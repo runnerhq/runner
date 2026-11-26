@@ -6,7 +6,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use crate::mounts::validate_no_home_mount;
+use crate::mounts::{validate_canonical_sensitive_mount, validate_no_sensitive_mount};
 
 /// Cumulative unpacked-bytes ceiling per stacking run (zip-bomb
 /// defense; two orders above realistic images).
@@ -65,7 +65,7 @@ fn ensure_within(canonical_root: &Path, dest: &Path) -> Result<(), String> {
             if !canonical.starts_with(canonical_root) {
                 return Err(format!("tar entry escapes rootfs: {}", dest.display()));
             }
-            validate_no_home_mount(&[&canonical])?;
+            validate_canonical_sensitive_mount(&canonical)?;
         }
         current = dir.parent();
     }
@@ -177,8 +177,40 @@ fn clear_dest(dest: &Path) -> Result<(), String> {
     }
 }
 
+/// Verify a whiteout target directory resolves inside the root.
+/// An existing directory canonicalizes first and containment is a
+/// plain prefix check on the resolved path: links dissolve (a
+/// planted link parent aiming outside fails, including `evil -> /`,
+/// whose parent-walk has nowhere to go and must never pass), and
+/// the root itself is trivially within. Missing directories fall
+/// back to the ancestor walk; any other resolution failure closes.
+fn ensure_dir_within(canonical_root: &Path, dir: &Path) -> Result<(), String> {
+    match std::fs::canonicalize(dir) {
+        Ok(resolved) => {
+            if !resolved.starts_with(canonical_root) {
+                return Err(format!("whiteout target escapes rootfs: {}", dir.display()));
+            }
+            validate_canonical_sensitive_mount(&resolved)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_within(canonical_root, dir),
+        Err(e) => Err(format!("cannot resolve {}: {e}", dir.display())),
+    }
+}
+
 /// Apply one OCI file whiteout: remove the victim, emit nothing.
+/// The victim must be a lone plain filename — `.wh...` (victim
+/// `..`) would otherwise delete the parent directory, escaping
+/// the rootfs entirely at depth zero.
 fn apply_file_whiteout(dir: &Path, victim: &str) -> Result<(), String> {
+    let mut components = Path::new(victim).components();
+    let plain = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    if !plain {
+        return Err(format!("invalid whiteout victim: {victim}"));
+    }
     clear_dest(&dir.join(victim))
 }
 
@@ -249,6 +281,7 @@ fn unpack_archive<R: Read>(
                     .parent()
                     .map(|p| canonical_root.join(p))
                     .unwrap_or_else(|| canonical_root.to_path_buf());
+                ensure_dir_within(canonical_root, &dir)?;
                 apply_opaque(&dir)?;
                 stats.whiteouts += 1;
                 continue;
@@ -259,6 +292,7 @@ fn unpack_archive<R: Read>(
                         .parent()
                         .map(|p| canonical_root.join(p))
                         .unwrap_or_else(|| canonical_root.to_path_buf());
+                    ensure_dir_within(canonical_root, &dir)?;
                     apply_file_whiteout(&dir, victim)?;
                     stats.whiteouts += 1;
                     continue;
@@ -267,7 +301,7 @@ fn unpack_archive<R: Read>(
         }
         let dest = canonical_root.join(&clean);
         ensure_within(canonical_root, &dest)?;
-        validate_no_home_mount(&[&dest])?;
+        validate_no_sensitive_mount(&[&dest])?;
         let kind = entry.header().entry_type();
         if kind.is_dir() {
             clear_dest(&dest)?;
@@ -346,8 +380,30 @@ fn unpack_archive<R: Read>(
             let clean_target = clean_entry_path(&target)?;
             let source = canonical_root.join(&clean_target);
             ensure_within(canonical_root, &source)?;
-            if !source.exists() {
-                return Err(format!("hardlink target missing: {}", target.display()));
+            // Presence through the link itself: `.exists()` follows
+            // links, misreporting dangling ones as missing.
+            let meta = std::fs::symlink_metadata(&source)
+                .map_err(|_| format!("hardlink target missing: {}", target.display()))?;
+            if meta.file_type().is_symlink() {
+                // Symlink hardlinks are routine in real Linux layers
+                // (`copy` hardlinked beside `alias -> real`): legal
+                // only while the link body also resolves confined
+                // from the hardlink's own parent — relocating a deep
+                // link's body beside the root must not climb out.
+                let body = std::fs::read_link(&source)
+                    .map_err(|e| format!("cannot read link {}: {e}", source.display()))?;
+                let dest_parent_rel = clean
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_path_buf();
+                resolve_link_target(&dest_parent_rel, &body).map_err(|_| {
+                    format!("hardlink through escaping symlink: {}", source.display())
+                })?;
+                // A dangling link passed the body check but has no
+                // bytes to pin: keep the missing-target diagnostic.
+                if !source.exists() {
+                    return Err(format!("hardlink target missing: {}", target.display()));
+                }
             }
             clear_dest(&dest)?;
             std::fs::hard_link(&source, &dest)
@@ -377,12 +433,12 @@ pub fn unpack_layers_with_budget(
     rootfs: &Path,
     budget: u64,
 ) -> Result<UnpackStats, String> {
-    validate_no_home_mount(&[rootfs])?;
+    validate_no_sensitive_mount(&[rootfs])?;
     std::fs::create_dir_all(rootfs)
         .map_err(|e| format!("cannot create {}: {e}", rootfs.display()))?;
     let canonical_root = std::fs::canonicalize(rootfs)
         .map_err(|e| format!("cannot resolve {}: {e}", rootfs.display()))?;
-    validate_no_home_mount(&[&canonical_root])?;
+    validate_no_sensitive_mount(&[&canonical_root])?;
     let mut remaining = budget;
     let mut stats = UnpackStats::default();
     for layer in layer_files {

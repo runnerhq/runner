@@ -18,11 +18,11 @@
 //!
 //! * Never `cgroup.freeze` active tests; trickle-throttle with `cpu.weight = 1`.
 //! * Wrap the official `actions/runner` worker via single-use JIT configs.
-//! * Never mount `/home/*` into job sandboxes; block RFC 1918 egress.
+//! * Never mount sensitive host roots (`/home`, `/etc`) into job sandboxes; block RFC 1918 egress.
 
 pub use runner_cli::{init, service};
 pub use runner_core::{
-    auth, cache, config, governor, ipc, mcp, mesh, pidfile, status, test_support,
+    auth, cache, config, fs, governor, ipc, mcp, mesh, pidfile, status, test_support,
 };
 pub use runner_enterprise::{audit, control_plane, policy, spend, sso, webhook};
 pub use runner_guest_agent as guest_agent;

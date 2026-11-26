@@ -1,28 +1,37 @@
-//! Sandbox tests: `/home/*` rejection, RFC 1918 classification, and
-//! tmpfs workspace lifecycle (create → scrub → remove).
+//! Sandbox tests: sensitive-root rejection, RFC 1918 classification,
+//! and tmpfs workspace lifecycle (create → scrub → remove).
 
-use runner::sandbox::mounts::{sanitize_job_id, validate_no_home_mount, Workspace};
+use runner::sandbox::mounts::{sanitize_job_id, validate_no_sensitive_mount, Workspace};
 use runner::sandbox::network::{is_blocked_egress, is_rfc1918, nftables_sandbox_ruleset};
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 
 #[test]
-fn home_directories_are_never_mountable() {
-    for blocked in ["/home", "/home/linux", "/home/linux/work/repo"] {
+fn sensitive_roots_are_never_mountable() {
+    for blocked in [
+        "/home",
+        "/home/linux",
+        "/home/linux/work/repo",
+        "/etc",
+        "/etc/ssl/certs",
+    ] {
         assert!(
-            validate_no_home_mount(&[Path::new(blocked)]).is_err(),
+            validate_no_sensitive_mount(&[Path::new(blocked)]).is_err(),
             "{blocked}"
         );
     }
     for allowed in ["/workspace", "/tmp/runner-jobs/job-1", "/opt/cache"] {
         assert!(
-            validate_no_home_mount(&[Path::new(allowed)]).is_ok(),
+            validate_no_sensitive_mount(&[Path::new(allowed)]).is_ok(),
             "{allowed}"
         );
     }
     // Mixed lists fail closed.
-    assert!(validate_no_home_mount(&[Path::new("/workspace"), Path::new("/home/x")]).is_err());
+    assert!(validate_no_sensitive_mount(&[Path::new("/workspace"), Path::new("/home/x")]).is_err());
+    assert!(
+        validate_no_sensitive_mount(&[Path::new("/workspace"), Path::new("/etc/shadow")]).is_err()
+    );
 }
 
 #[test]

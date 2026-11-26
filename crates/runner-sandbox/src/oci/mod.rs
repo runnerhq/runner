@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::mounts::validate_no_home_mount;
+use crate::mounts::{validate_no_sensitive_mount, validate_user_volume_source};
 
 /// OCI runtimes in probe order: standalone rootless runtimes first
 /// (fast C, reference, Rust-native), then engine CLIs, daemon last.
@@ -364,15 +364,17 @@ impl OciBundleSpec {
     }
 
     /// Extra bind mount (host `source` → container `destination`).
-    /// Host sources under `/home` fail closed (existing invariant);
-    /// the destination is container-namespaced and must be absolute.
+    /// Sensitive host sources fail closed under the strict
+    /// user-volume policy (shared roots plus the Windows user
+    /// profile tree); the destination is container-namespaced and
+    /// must be absolute.
     pub fn with_mount(
         mut self,
         source: &Path,
         destination: &str,
         readonly: bool,
     ) -> Result<Self, String> {
-        validate_no_home_mount(&[source])?;
+        validate_user_volume_source(source)?;
         if !destination.starts_with('/') {
             return Err(format!(
                 "container mount destination must be absolute, got '{destination}'"
@@ -423,7 +425,7 @@ impl OciBundleSpec {
     }
 
     /// Attach caller-specified volumes (each validated like
-    /// [`with_mount`](Self::with_mount): `/home` host sources fail
+    /// [`with_mount`](Self::with_mount): sensitive host sources fail
     /// closed before anything is written or spawned).
     pub fn with_volumes(mut self, volumes: &[OciVolume]) -> Result<Self, String> {
         for volume in volumes {
@@ -434,8 +436,8 @@ impl OciBundleSpec {
 }
 
 /// Parse one `-v/--volume` spec (`host:container[:ro|rw]`) into
-/// a bind volume. Syntax-only: `/home` policy enforces later at
-/// [`OciBundleSpec::with_mount`]. Windows drive letters (`C:\…`)
+/// a bind volume. Syntax-only: sensitive-source policy enforces
+/// later at [`OciBundleSpec::with_mount`]. Windows drive letters (`C:\…`)
 /// are honored; anything else with a stray `:` fails closed (same
 /// quirk as docker `-v`).
 pub fn parse_volume_spec(spec: &str) -> Result<OciVolume, String> {
@@ -555,7 +557,7 @@ fn runtime_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, 
 /// the engine flows; Phase 2 verifies lifecycle, not payloads).
 fn assemble_bundle_at(parent: &Path, id: &str, spec: &OciBundleSpec) -> Result<PathBuf, String> {
     let dir = parent.join(id);
-    validate_no_home_mount(&[&dir])?;
+    validate_no_sensitive_mount(&[&dir])?;
     std::fs::create_dir_all(dir.join("rootfs"))
         .map_err(|e| format!("cannot stage container bundle {}: {e}", dir.display()))?;
     let config = spec
@@ -1462,7 +1464,7 @@ mod tests {
     #[test]
     fn bundle_mounts_reject_home_and_relative() {
         let base = OciBundleSpec::new(vec!["x".to_string()], vec![]);
-        // Host paths under /home fail closed.
+        // Host paths under /home and /etc fail closed.
         assert!(base
             .clone()
             .with_mount(Path::new("/home/dev/data"), "/data", true)
@@ -1470,6 +1472,10 @@ mod tests {
         assert!(base
             .clone()
             .with_mount(Path::new("/home/dev/.ssh"), "/secrets", true)
+            .is_err());
+        assert!(base
+            .clone()
+            .with_mount(Path::new("/etc/ssl"), "/certs", true)
             .is_err());
         // Container-relative destinations fail closed.
         assert!(base

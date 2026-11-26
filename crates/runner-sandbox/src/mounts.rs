@@ -2,7 +2,8 @@
 //!
 //! Jobs run in an unprivileged user namespace
 //! (`unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)`) with a clean
-//! `tmpfs` workspace. Personal directories (`/home/*`) are never mounted.
+//! `tmpfs` workspace. Sensitive host roots are never mounted (see
+//! [`validate_no_sensitive_mount`]).
 //! On worker exit the workspace is cryptographically scrubbed and removed.
 //!
 //! Hosts that block unprivileged user namespaces (e.g. Ubuntu 24.04+
@@ -40,12 +41,232 @@ pub fn unshare_flags() -> nix::sched::CloneFlags {
     CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID
 }
 
-/// Reject any mount source under `/home` (invariant: never mount `/home/*`).
-pub fn validate_no_home_mount(sources: &[&Path]) -> Result<(), String> {
+/// Lexically normalize a mount source WITHOUT touching the
+/// filesystem: collapse `.`, resolve inner `..` against the
+/// preceding stack, clamp rooted climbs at the filesystem root.
+/// Returns `None` for relatively-escaping garbage (`a/../../x`)
+/// and drive-relative Windows paths (`C:foo`) — both refused
+/// outright as hostile-shaped.
+fn lexical_normalize(source: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::Component;
+    let mut prefix: Option<OsString> = None;
+    let mut rooted = false;
+    let mut saw_root = false;
+    let mut stack: Vec<OsString> = Vec::new();
+    for component in source.components() {
+        match component {
+            Component::Prefix(part) => {
+                prefix = Some(part.as_os_str().to_os_string());
+                rooted = true;
+                saw_root = false;
+                stack.clear();
+            }
+            Component::RootDir => {
+                rooted = true;
+                saw_root = true;
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() && !rooted {
+                    return None;
+                }
+            }
+            Component::Normal(part) => stack.push(part.to_os_string()),
+        }
+    }
+    if prefix.is_some() && !saw_root {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(&prefix);
+    }
+    if rooted {
+        out.push(Path::new("/"));
+    }
+    out.extend(stack);
+    Some(out)
+}
+
+/// Canonicalize the deepest existing ancestor (dissolving symlink
+/// aliases), re-appending the missing tail. Unresolvable paths
+/// return the input unchanged — lexical checks still apply, and
+/// nonexistent paths cannot redirect anywhere.
+fn canonicalize_existing(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                let mut out = canonical;
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            Err(_) => {
+                if let Some(name) = ancestor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Any-drive Windows tree match on the folded form (`d:/windows`,
+/// `e:/users/dev`): drive letter, colon, slash, then the tree root
+/// exact or descendant (`d:/windowsx` is not `d:/windows`).
+fn is_windows_drive_tree(folded: &str, tree: &str) -> bool {
+    let bytes = folded.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'/' {
+        return false;
+    }
+    folded[3..]
+        .strip_prefix(tree)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
+/// Policy comparison form: verbatim prefixes resolved (local
+/// drive paths unwrapped, UNC/device namespaces refused),
+/// separators unified, case folded for Windows-insensitive
+/// comparison. Returns the rule name on match.
+fn match_sensitive_root(path: &Path) -> Option<&'static str> {
+    let text = path.as_os_str().to_string_lossy();
+    let text = text.as_ref();
+    // Namespace gate: only `\\?\X:\…` unwraps to a local path;
+    // every other `\\` namespace (UNC, devices) is refused.
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let drive = rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':';
+        if !drive {
+            return Some("UNC/device paths");
+        }
+    } else if text.starts_with(r"\\") {
+        return Some("UNC/device paths");
+    }
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let folded = stripped.to_ascii_lowercase().replace('\\', "/");
+    let folded_path = Path::new(&folded);
+    if folded == "/" {
+        return Some("filesystem root (/)");
+    }
+    // Single-letter drive roots (`c:/`): ancestors of everything
+    // on the volume, never valid mount sources.
+    if folded.len() == 3
+        && folded.as_bytes()[0].is_ascii_alphabetic()
+        && folded.as_bytes()[1] == b':'
+        && folded.as_bytes()[2] == b'/'
+    {
+        return Some("drive roots");
+    }
+    for (root, rule) in [
+        ("/home", "user home roots (/home)"),
+        ("/etc", "host config roots (/etc)"),
+        // macOS canonical target of `/etc` (TempDir scratch lives
+        // under `/private/var`, so this cannot match it).
+        ("/private/etc", "macOS config roots (/private/etc)"),
+    ] {
+        if folded_path.starts_with(root) {
+            return Some(rule);
+        }
+    }
+    // Any drive letter: `d:/windows` is a system root exactly like
+    // `c:/windows` (runner scratch never lives under one).
+    if is_windows_drive_tree(&folded, "windows") {
+        return Some("Windows system roots");
+    }
+    None
+}
+
+/// Match-only sensitive-root check for already-canonical paths:
+/// unpack containment walks resolved ancestors, and re-normalizing
+/// plus re-canonicalizing every ancestor of every layer entry
+/// would be N×D redundant filesystem work for zero new signal.
+pub(crate) fn validate_canonical_sensitive_mount(canonical: &Path) -> Result<(), String> {
+    if let Some(rule) = match_sensitive_root(canonical) {
+        return Err(format!(
+            "refusing to mount {}: {} are never mounted into job sandboxes",
+            canonical.display(),
+            rule
+        ));
+    }
+    Ok(())
+}
+
+/// Reject mount sources under sensitive host roots: untrusted
+/// jobs must never see them, whether as mounts, workspaces, or
+/// unpack destinations. `..` must never collapse before symlinks
+/// resolve — the OS dissolves links first, so `/var/run/../etc`
+/// opens `/etc` (when `/var/run -> /run`) while lexical collapse
+/// sees a harmless `/var/etc`. Every form is checked: the raw
+/// source, the canonicalization of the UN-collapsed path, the
+/// normalization of that canonical form, and the normalized raw
+/// source; any match fails closed.
+pub fn validate_no_sensitive_mount(sources: &[&Path]) -> Result<(), String> {
     for source in sources {
-        if source.starts_with("/home") {
+        let Some(normalized) = lexical_normalize(source) else {
             return Err(format!(
-                "refusing to mount {}: /home/* is never mounted into job sandboxes",
+                "refusing to mount {}: relative path escapes its base; never mounted into job sandboxes",
+                source.display()
+            ));
+        };
+        let canonical = canonicalize_existing(source);
+        let canonical_normalized = lexical_normalize(&canonical);
+        if let Some(rule) = match_sensitive_root(source)
+            .or_else(|| match_sensitive_root(&canonical))
+            .or_else(|| {
+                canonical_normalized
+                    .as_deref()
+                    .and_then(match_sensitive_root)
+            })
+            .or_else(|| match_sensitive_root(&normalized))
+        {
+            return Err(format!(
+                "refusing to mount {}: {} are never mounted into job sandboxes",
+                source.display(),
+                rule
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strict user-volume check: the shared operational rule plus the
+/// Windows user-profile tree (exact or descendant, any case, any
+/// drive). Job authors must never mount it; the runner's own
+/// TempDir scratch never flows through volume specs, so only
+/// genuinely hostile or mistaken `-v` flags trip this. Both the
+/// lexical and canonical forms match, so a symlink alias to a
+/// profile (canonicalizing to verbatim `\\?\C:\Users\...` on
+/// Windows) trips exactly like the literal path.
+pub fn validate_user_volume_source(source: &Path) -> Result<(), String> {
+    validate_no_sensitive_mount(&[source])?;
+    let Some(normalized) = lexical_normalize(source) else {
+        return Err(format!(
+            "refusing to mount {}: relative path escapes its base; never mounted into job sandboxes",
+            source.display()
+        ));
+    };
+    for form in [normalized, canonicalize_existing(source)] {
+        let folded = form
+            .as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
+        // Verbatim `\\?\` unwraps post-fold (`//?/`); anything else
+        // keeps its shape (on unix the prefix is inert text).
+        let stripped = folded.strip_prefix("//?/").unwrap_or(&folded);
+        // The shared rule already covers system trees; matching it
+        // here too keeps the volume policy complete on its face.
+        if is_windows_drive_tree(stripped, "users") || is_windows_drive_tree(stripped, "windows") {
+            return Err(format!(
+                "refusing to mount {}: Windows user profiles are never mounted into job sandboxes",
                 source.display()
             ));
         }
@@ -65,7 +286,7 @@ pub struct SandboxSpec {
 
 impl SandboxSpec {
     pub fn new(workspace: PathBuf) -> Result<Self, String> {
-        validate_no_home_mount(&[&workspace])?;
+        validate_no_sensitive_mount(&[&workspace])?;
         Ok(Self {
             workspace,
             network_egress_filtering: false,
@@ -92,7 +313,7 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
         use nix::sched::unshare;
         use nix::unistd::{Gid, Uid};
 
-        validate_no_home_mount(&[&spec.workspace])
+        validate_no_sensitive_mount(&[&spec.workspace])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         unshare(unshare_flags())?;
 
@@ -275,7 +496,7 @@ impl Workspace {
     /// Create a fresh workspace directory for one job id.
     pub fn create(job_id: &str) -> io::Result<Self> {
         let path = job_workspace(&sanitize_job_id(job_id));
-        validate_no_home_mount(&[&path])
+        validate_no_sensitive_mount(&[&path])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         std::fs::create_dir_all(&path)?;
         Ok(Self {
@@ -319,10 +540,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn home_mounts_are_rejected() {
-        assert!(validate_no_home_mount(&[Path::new("/home/linux")]).is_err());
-        assert!(validate_no_home_mount(&[Path::new("/home/linux/.ssh")]).is_err());
-        assert!(validate_no_home_mount(&[Path::new("/workspace")]).is_ok());
+    fn sensitive_mounts_are_rejected() {
+        assert!(validate_no_sensitive_mount(&[Path::new("/home/linux")]).is_err());
+        assert!(validate_no_sensitive_mount(&[Path::new("/home/linux/.ssh")]).is_err());
+        assert!(validate_no_sensitive_mount(&[Path::new("/etc")]).is_err());
+        assert!(validate_no_sensitive_mount(&[Path::new("/etc/ssl")]).is_err());
+        assert!(validate_no_sensitive_mount(&[Path::new("/workspace")]).is_ok());
     }
 
     #[test]
