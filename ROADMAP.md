@@ -16,7 +16,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk governed without host starvation; Linux OCI CDI GPU isolation + read-only VRAM telemetry |
 | 3 | Zero-Trust Cross-Platform Isolation | Firecracker KVM, rootless OCI, Seatbelt, Windows AppContainer/Restricted Token process trees, eBPF + nftables + WFP egress |
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
-| 5 | Enterprise Trust & Scale | SLSA L3 provenance, OTLP/Prometheus telemetry, distributed CAS caching, 10,000-node HA federation |
+| 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
 Milestone progression:
 
@@ -177,23 +177,25 @@ always as a zero-dependency single static binary.
   scoping gap in `docs/windows.md`), macOS
   `Virtualization.framework` readiness, drop-in
   `RUNNER_TOOL_CACHE` parity, and lightweight REST burst drivers
-  (AWS EC2 Spot, Hetzner, GCP, Azure VMSS) with generic burst
-  boot orchestration.
-- **v2.21.0 — Candidate O (Verifiable SLSA L3 Provenance,
-  Distributed CAS & OpenTelemetry Observability):** signed
-  in-toto/SLSA v1.0 build attestations cryptographically bound
-  to sandbox digest + eBPF/WFP/Seatbelt egress verdict + OIDC
-  identity via `runner audit`, zero-dep OTLP spans + Prometheus
-  `/metrics` in `runner-telemetry`, block-level distributed CAS
-  (`sccache`/`rustc`/REAPI-compatible proxy over LAN/WAN), and
-  flake intelligence + MCP bisect bundles.
-- **v2.22.0 — Candidate P (10,000-Node HA Federated Control
-  Plane & Public Benchmark Certification):** multi-coordinator HA
-  leader election & lease replication (zero mandatory external
-  DB by default), multi-tenant org quotas & cost chargeback, and
-  a reproducible cross-platform CI benchmark suite proving
-  latency/throughput leadership across Linux, macOS, and native
-  Windows.
+  (AWS EC2 Spot, Hetzner, GCP, Azure VMSS) with a generic burst
+  webhook hook (no bare-metal PXE boot orchestration).
+- **v2.21.0 — Candidate O (Verifiable Scoped Provenance,
+  REAPI-Free CAS & OpenTelemetry Observability):** signed
+  in-toto/SLSA build attestations cryptographically bound to
+  sandbox digest + eBPF/WFP/Seatbelt egress verdict + OIDC
+  identity via `runner audit`, scoped to Tier-1 MicroVM L3 (L1/L2
+  on host/Tier-2), zero-dep OTLP spans + Prometheus `/metrics`
+  in `runner-telemetry`, an optional REAPI-free HTTP/WebDAV
+  `PUT`/`GET` CAS route on the existing LAN proxy (no
+  `sccache`/Bazel REAPI gRPC), and flake intelligence + MCP
+  bisect bundles.
+- **v2.22.0 — Candidate P (Active/Standby HA Coordinator
+  Failover & Public Benchmark Certification):** Active/Standby +
+  replicated HA coordinator failover (optional SQLite/PostgreSQL
+  backing, 1,000+ fleet nodes), multi-tenant org quotas & cost
+  chargeback, and a reproducible cross-platform CI benchmark
+  suite proving latency/throughput leadership across Linux,
+  macOS, WSL2, and native Windows.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
@@ -453,3 +455,11 @@ Rejected to protect runner's core identity (see v0.4.1 planning):
 - MCP Streamable HTTP transport (stdio stays the agent surface).
 - Hosted control-plane SaaS; the control plane remains embeddable
   and self-hosted.
+- Bazel REAPI gRPC (the optional REAPI-free HTTP/WebDAV `PUT`/`GET`
+  route on the LAN proxy covers CAS without the gRPC surface).
+- Embedded compiler wrappers (caching stays a proxy concern, never
+  a toolchain shim).
+- FUSE filesystems (CoW snapshots and the LAN proxy cover warm
+  baselines without kernel filesystems).
+- Bare-metal PXE boot orchestration (burst stays REST drivers plus
+  a generic webhook hook).
