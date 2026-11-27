@@ -1,12 +1,38 @@
 # Roadmap
 
-Streamlined direction for `runner`: harden what exists, then make the
-LAN mesh cache-transparent. Identity guardrail: **zero-dependency
-single static binary** — accepted work must not require new runtime
-services or heavyweight frameworks.
+Flagship mission for `runner`: the undisputed #1 CI execution engine
+across Linux, macOS, and native Windows — sub-second cold starts,
+zero-freeze kernel resource governance, hardware accelerator
+scheduling, defense-in-depth multi-tier sandboxing, verifiable
+supply-chain provenance, and AI-agent-native fleet orchestration.
+Identity guardrail: **zero-dependency single static binary** — accepted
+work must not require new runtime services or heavyweight frameworks.
 
-## Shipped (v2.16.0 and prior)
+## Flagship North-Star Pillars
 
+| # | Pillar | Bar |
+|---|--------|-----|
+| 1 | Hyperspeed Cold Starts | <= 25 ms Firecracker memory snapshot restore; < 1 s multi-GB lazy OCI launch |
+| 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk, and GPU/VRAM governed without host starvation |
+| 3 | Zero-Trust Cross-Platform Isolation | Firecracker KVM, rootless OCI, Seatbelt, Windows AppContainer/Restricted Token process trees, eBPF + nftables + WFP egress |
+| 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
+| 5 | Enterprise Trust & Scale | SLSA L3 provenance, OTLP/Prometheus telemetry, distributed CAS caching, 10,000-node HA federation |
+
+Milestone progression:
+
+```text
+v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
+  -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
+```
+
+## Shipped (v2.16.1 and prior)
+
+- Audit-log patch release: `ENV_MUTEX` serialization of audit test
+  environment mutation (v2.16.1, `c964a52`).
+- Win11 verification merge (PR `#3`, `22e17d5`): `docs/windows.md`
+  disclosure of `Runner.Worker.exe` parent-only WFP app-ID scoping,
+  fail-closed `unknown` dashboard RBAC fallback, 6/6 CI green across
+  Linux, macOS, and native Windows, 8 live release assets.
 - World-class hybrid web console & RBAC: `runner dashboard` / `runner ui`
   CLI (loopback serve, fail-open browser launch, pre-shared console
   token), authenticated SSE metrics streaming (`/api/v1/stream`),
@@ -104,24 +130,65 @@ services or heavyweight frameworks.
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Active Milestone: Candidate L ("Fortress Runner" Adversarial Pentest & Continuous Fuzzing)
+## Active Milestone: v2.17.0 — Candidate L (Fortress Runner)
 
-### Candidate L: Internal Adversarial Pentest & Continuous Fuzzing ("Fortress Runner")
-- **Stage 1: Internal Adversarial "Red Team" Exploit Suite** (`tests/test_adversarial_sandbox.rs`):
-  - Sandbox escape & jailbreak defense (OCI rootless container and Firecracker microVM boundary checks).
-  - Network egress boundary evasion testing (blocking raw sockets, DNS exfiltration, loopback redirects).
-  - Filesystem boundary & containment enforcement (Tar-Slip traversal, symlink host leaks, ReFS/APFS CoW escapes).
-  - Denial of Service & resource exhaustion resilience (fork bomb immunity via cgroups/Job Objects, zip bomb budget).
-  - Credential store protection (0600 flock file integrity, zero-memory token exposure).
-- **Stage 2: Continuous Fuzz Testing** (`cargo-fuzz` / `libFuzzer`):
-  - OCI layer Tar unpacker and whiteout resolver fuzzing with corrupted byte streams.
-  - Git credential helper protocol parser fuzzing (validating \r\n and injection defense).
-  - JSON-RPC MCP server message dispatch fuzzing.
-  - OCI registry manifest parser and HTTP chunk framing fuzzing.
+Internal adversarial pentest & continuous fuzzing ("Fortress Runner"):
 
-### Candidate J: Peer-to-Peer Web Tunnels & Silicon GPU Acceleration
-- Direct agent NAT-bypassing tunnels over WebRTC DataChannels with zero relay servers.
-- Apple Silicon (Metal) and NVIDIA (CUDA) GPU acceleration pass-through for local AI coding agents.
+- **Phase 1** (committed `6e371ef`): sandbox escape &
+  filesystem containment exploit suite — sensitive-mount and
+  whiteout boundaries with adversarial coverage.
+- **Phase 2** (committed `7a5a160`): network egress hardening —
+  mapped-v6 egress parity across eBPF/nftables/WFP plus O(N)
+  symlink-traced waitable mount admission.
+- **Phase 3** (planned): resource-exhaustion & credential hygiene —
+  cgroup `pids.max` / Windows `ActiveProcessLimit` /
+  `OciLinuxPids`, streaming download byte aborts, zip-bomb
+  stress, `TokenStore` `0600`/DACL hygiene.
+- **Phase 4** (planned): continuous fuzz testing (`cargo-fuzz` /
+  `libFuzzer`) — OCI layer Tar unpacker and whiteout resolver,
+  git credential helper protocol parser, JSON-RPC MCP dispatch,
+  registry manifest parser and HTTP chunk framing.
+- **Phase 5** (planned): Security Advisory & v2.17.0 release.
+
+## Flagship Horizon (v2.18.0 - v2.22.0) — Future Planned
+
+- **v2.18.0 — Candidate J (Hardware Accelerator Engine &
+  Zero-Relay Tunnels):** OCI CDI-compliant GPU/NPU isolation
+  (NVIDIA CUDA/MIG/MPS, AMD ROCm, Apple Metal/Neural Engine,
+  Direct3D 12; fail-closed under `--strict`), NVML/Metal/DXCore
+  VRAM telemetry & donor caps in the Zero-Freeze Governor,
+  capability routing (`gpu`, `cuda`, `metal`, `rocm`, `vram-*`,
+  `kvm`), bounded `/dev/kvm`/WHPX nested virt, and WebRTC/QUIC
+  zero-relay tunnels.
+- **v2.19.0 — Candidate M (Hyperspeed Cold Starts):** CoW-backed
+  Firecracker memory + rootfs snapshot restore (`<= 25 ms`),
+  seekable/eStargz on-demand lazy OCI chunk streaming (`< 1 s`
+  launch over HTTP range requests + LAN peer caches), and
+  predictive bare git mirrors + pre-warmed CoW workspace pools.
+- **v2.20.0 — Candidate N (Universal Cross-Platform Sandbox
+  Parity & Multi-Cloud Elasticity):** native Windows Tier-2
+  Restricted Token + AppContainer process-tree confinement
+  (closing the descendant `pwsh.exe`/`node.exe`/`cargo.exe` WFP
+  scoping gap in `docs/windows.md`), macOS
+  `Virtualization.framework` re-entry readiness probe, AWS EC2
+  Spot / GCP / Azure VMSS / Hetzner / bare-metal PXE auto-scale
+  drivers with `min_warm_nodes` and scale-to-zero, plus drop-in
+  `RUNNER_TOOL_CACHE` parity.
+- **v2.21.0 — Candidate O (Verifiable SLSA L3 Provenance,
+  Distributed CAS & OpenTelemetry Observability):** signed
+  in-toto/SLSA v1.0 build attestations cryptographically bound
+  to sandbox digest + eBPF/WFP/Seatbelt egress verdict + OIDC
+  identity via `runner audit`, zero-dep OTLP spans + Prometheus
+  `/metrics` in `runner-telemetry`, block-level distributed CAS
+  (`sccache`/`rustc`/REAPI-compatible proxy over LAN/WAN), and
+  flake intelligence + MCP bisect bundles.
+- **v2.22.0 — Candidate P (10,000-Node HA Federated Control
+  Plane & Public Benchmark Certification):** multi-coordinator HA
+  leader election & lease replication (zero mandatory external
+  DB by default), multi-tenant org quotas & cost chargeback, and
+  a reproducible cross-platform CI benchmark suite proving
+  latency/throughput leadership across Linux, macOS, and native
+  Windows.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
