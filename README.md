@@ -820,3 +820,23 @@ refuses cloud bursting at the pool; the audit trail (`runner::audit`),
 fleet policy (`runner::policy`), and SSO hooks (`runner::sso`) govern
 the fleet. `runner.toml` layers over `config.toml` (profile wins);
 a malformed profile warns and never blocks startup.
+
+## 13. License
+
+`runner` is distributed under the Runner Commercial Source-Available
+License v1.0 — see [LICENSE](LICENSE). Source is open for reading,
+evaluation, and permitted use; commercial use requires a Commercial
+License Agreement.
+
+- **Individual Developers** use `runner` free on any machine,
+  personal or non-personal, for personal education, evaluation,
+  research, and solo freelance development (Section 2(a)-(b)).
+- **Community open-source projects** (public OSI-approved repos,
+  not corporate CI infrastructure) and **registered non-profit /
+  charity and public educational organizations** use `runner`
+  free on any machine for non-commercial work (Section 2A).
+- **Commercial Entities** — companies, teams, and enterprise
+  deployments, including on their own public open-source
+  repositories — require a Commercial License (Section 3).
+  Operating `runner` as a commercial hosted SaaS/build farm for
+  third parties is prohibited (Section 4).

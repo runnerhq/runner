@@ -23,10 +23,19 @@ operations.
 behalf, and not as an employee, contractor, or agent for or on behalf of any
 Commercial Entity.
 
-"Permitted Environment" means hardware owned, leased, or rented directly by an
-Individual Developer for their personal development, including personal workstations,
-trusted peer-to-peer mesh nodes, and individual cloud virtual machines funded
-via personal accounts or developer credits.
+"Permitted Environment" means any machine, personal or non-personal, used
+directly by an Individual Developer, including personal workstations, trusted
+peer-to-peer mesh nodes, cloud virtual machines and servers funded via personal
+accounts or free developer credits, and third-party compute/sandbox instances
+used directly by the individual.
+
+"Community Open-Source Project" means a publicly available software project
+distributed under an OSI-approved open-source license, developed for
+non-commercial community purposes, and not owned, operated, or funded as
+corporate CI infrastructure for or by a Commercial Entity.
+
+"Non-Profit Organization" means a registered non-profit or charity organization,
+or a public educational institution, acting for non-commercial purposes.
 
 2. GRANT OF RIGHTS AND PERMITTED USE
 
@@ -38,16 +47,30 @@ Environment for:
   (b) solo freelance software development performed directly by the Individual
       Developer for their individual clients.
 
+2A. NON-COMMERCIAL COMMUNITY AND NON-PROFIT GRANT
+
+Subject to the terms and conditions of this Agreement, Licensor hereby grants to
+each natural person contributing to a Community Open-Source Project, and to each
+Non-Profit Organization and the natural persons acting directly on its behalf, a
+non-exclusive, worldwide, royalty-free, revocable license to view, download,
+compile, execute, and modify the Software on any personal or non-personal machine
+used directly for:
+  (a) non-commercial development of that Community Open-Source Project; or
+  (b) non-commercial work of that Non-Profit Organization.
+
 3. COMMERCIAL AND ENTERPRISE RESTRICTIONS
 
-Any use of the Software outside of the Permitted Use defined in Section 2 is
-strictly prohibited without a separate, written Commercial License Agreement
+Any use of the Software outside of the Permitted Use defined in Sections 2 and 2A
+is strictly prohibited without a separate, written Commercial License Agreement
 executed between the user and Licensor. Prohibited uses include, without limitation:
   (a) Execution, deployment, or integration of the Software by, within, or for the
       benefit of any Commercial Entity;
-  (b) Multi-user, team, or collaborative enterprise deployments; and
+  (b) Multi-user, team, or collaborative enterprise deployments;
   (c) Shared CI/CD infrastructure, automated server fleets, or internal corporate
-      developer platforms.
+      developer platforms; and
+  (d) Use of the Software by, within, or for the benefit of any Commercial Entity
+      on public open-source repositories owned, operated, funded, or maintained
+      as corporate infrastructure by that entity.
 
 4. PROHIBITION OF COMPETITION AND HOSTED SERVICES
 
@@ -57,6 +80,11 @@ Neither the Software nor any Derivative Work may be used, in whole or in part, t
   (b) redistribute, sublicense, or resell the Software or Derivative Works; or
   (c) provide any functionality substantially similar to or directly or indirectly
       competing with the Software or Licensor's commercial offerings.
+
+For the avoidance of doubt, direct use of the Software by a Section 2 or 2A
+grantee on cloud virtual machines, servers, or compute instances rented with, or
+credited to, that grantee's own accounts is use by that grantee — not the
+provision of a hosted service to third parties under 4(a).
 
 5. TERMINATION
 
