@@ -12,8 +12,8 @@ work must not require new runtime services or heavyweight frameworks.
 
 | # | Pillar | Bar |
 |---|--------|-----|
-| 1 | Hyperspeed Cold Starts | <= 25 ms Firecracker memory snapshot restore; < 1 s multi-GB lazy OCI launch |
-| 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk, and GPU/VRAM governed without host starvation |
+| 1 | Hyperspeed Cold Starts | <= 25 ms Firecracker memory snapshot restore; < 5 ms CoW rootfs snapshots |
+| 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk governed without host starvation; Linux OCI CDI GPU isolation + read-only VRAM telemetry |
 | 3 | Zero-Trust Cross-Platform Isolation | Firecracker KVM, rootless OCI, Seatbelt, Windows AppContainer/Restricted Token process trees, eBPF + nftables + WFP egress |
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | SLSA L3 provenance, OTLP/Prometheus telemetry, distributed CAS caching, 10,000-node HA federation |
@@ -152,28 +152,33 @@ Internal adversarial pentest & continuous fuzzing ("Fortress Runner"):
 
 ## Flagship Horizon (v2.18.0 - v2.22.0) — Future Planned
 
+Serving Individual, community open-source/non-profit, Team, and
+Enterprise users across Linux, macOS, WSL2, and native Windows —
+always as a zero-dependency single static binary.
+
 - **v2.18.0 — Candidate J (Hardware Accelerator Engine &
-  Zero-Relay Tunnels):** OCI CDI-compliant GPU/NPU isolation
-  (NVIDIA CUDA/MIG/MPS, AMD ROCm, Apple Metal/Neural Engine,
-  Direct3D 12; fail-closed under `--strict`), NVML/Metal/DXCore
-  VRAM telemetry & donor caps in the Zero-Freeze Governor,
-  capability routing (`gpu`, `cuda`, `metal`, `rocm`, `vram-*`,
-  `kvm`), bounded `/dev/kvm`/WHPX nested virt, and WebRTC/QUIC
-  zero-relay tunnels.
-- **v2.19.0 — Candidate M (Hyperspeed Cold Starts):** CoW-backed
-  Firecracker memory + rootfs snapshot restore (`<= 25 ms`),
-  seekable/eStargz on-demand lazy OCI chunk streaming (`< 1 s`
-  launch over HTTP range requests + LAN peer caches), and
-  predictive bare git mirrors + pre-warmed CoW workspace pools.
+  Zero-Relay Tunnels):** Linux OCI CDI GPU isolation (NVIDIA
+  MIG, AMD ROCm; fail-closed under `--strict`) with
+  cross-platform read-only VRAM telemetry (NVML/Metal/DXCore) &
+  donor caps in the Zero-Freeze Governor, capability routing
+  (`gpu`, `cuda`, `metal`, `rocm`, `vram-*`, `kvm`), bounded
+  `/dev/kvm` nested virt, and QUIC/TLS-relay Noise traversal
+  (no full browser WebRTC, no WHPX, no unenforceable
+  per-process Apple ANE / D3D12 VRAM isolation).
+- **v2.19.0 — Candidate M (Hyperspeed Cold Starts):**
+  Firecracker memory + CoW snapshot restore (`<= 25 ms`; `< 5 ms`
+  CoW snapshots cover warm baselines, no FUSE/eStargz lazy OCI
+  streaming), predictive bare git mirrors, and pre-warmed CoW
+  workspace pools.
 - **v2.20.0 — Candidate N (Universal Cross-Platform Sandbox
   Parity & Multi-Cloud Elasticity):** native Windows Tier-2
   Restricted Token + AppContainer process-tree confinement
   (closing the descendant `pwsh.exe`/`node.exe`/`cargo.exe` WFP
   scoping gap in `docs/windows.md`), macOS
-  `Virtualization.framework` re-entry readiness probe, AWS EC2
-  Spot / GCP / Azure VMSS / Hetzner / bare-metal PXE auto-scale
-  drivers with `min_warm_nodes` and scale-to-zero, plus drop-in
-  `RUNNER_TOOL_CACHE` parity.
+  `Virtualization.framework` readiness, drop-in
+  `RUNNER_TOOL_CACHE` parity, and lightweight REST burst drivers
+  (AWS EC2 Spot, Hetzner, GCP, Azure VMSS) with generic burst
+  boot orchestration.
 - **v2.21.0 — Candidate O (Verifiable SLSA L3 Provenance,
   Distributed CAS & OpenTelemetry Observability):** signed
   in-toto/SLSA v1.0 build attestations cryptographically bound
