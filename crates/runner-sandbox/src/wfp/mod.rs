@@ -1,9 +1,10 @@
 //! Windows Filtering Platform egress boundary (v2.6.0).
 //!
 //! Native Windows enforcement of the shared [`crate::network`] egress
-//! contract — drop RFC 1918, link-local, and ULA destinations, allow
-//! only DNS (UDP 53) and public HTTPS (TCP 443), drop everything
-//! else — bringing Windows to parity with the Linux eBPF boundary.
+//! contract — drop RFC 1918, link-local, ULA, and mapped-v6
+//! shadows, allow only DNS (UDP 53) and public HTTPS (TCP 443),
+//! drop everything else — bringing Windows to parity with the Linux
+//! eBPF boundary.
 //!
 //! Design (ratified for v2.6.0):
 //!

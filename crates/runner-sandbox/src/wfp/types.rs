@@ -294,8 +294,9 @@ impl WfpSession {
 }
 
 /// Build the sandbox egress ruleset from the shared [`network`]
-/// contract: drop RFC 1918, link-local, and ULA; allow only DNS
-/// (UDP 53) and public HTTPS (TCP 443); default-drop both families.
+/// contract: drop RFC 1918, link-local, ULA, and the mapped-v6
+/// shadows; allow only DNS (UDP 53) and public HTTPS (TCP 443);
+/// default-drop both families.
 ///
 /// Address literals below are the precomputed WFP mask values; the
 /// unit tests prove each equals the parsed [`network`] CIDR string.
@@ -398,6 +399,69 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             port: None,
             app: None,
         },
+        // --- IPv6: drop mapped-v6 shadows of every v4 range ---
+        // (V4 rules never match v6-layer traffic, so without these
+        // the mapped forms fall through to the v6 allowlist.)
+        WfpFilterRule {
+            name: "runner: block ::ffff:a00:0/104",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V6 {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0x0a, 0, 0, 0],
+                mask: [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0, 0, 0,
+                ],
+            }),
+            port: None,
+            app: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::ffff:ac10:0/108",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V6 {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xac, 0x10, 0, 0],
+                mask: [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xf0, 0, 0,
+                ],
+            }),
+            port: None,
+            app: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::ffff:c0a8:0/112",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V6 {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xc0, 0xa8, 0, 0],
+                mask: [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0, 0,
+                ],
+            }),
+            port: None,
+            app: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::ffff:a9fe:0/112",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V6 {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xa9, 0xfe, 0, 0],
+                mask: [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0, 0,
+                ],
+            }),
+            port: None,
+            app: None,
+        },
         // --- IPv6: allow DNS + HTTPS only ---
         WfpFilterRule {
             name: "runner: allow UDP DNS",
@@ -437,7 +501,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
 }
 
 /// Build the sandbox egress ruleset scoped to one application
-/// image: the same 11 rules, each carrying the app-identity
+/// image: the same 15 rules, each carrying the app-identity
 /// condition. Connections from other images match nothing and fall
 /// through to the fail-closed default (see [`arbitrate`]).
 pub fn sandbox_egress_rules_scoped(app: &WfpAppId) -> Vec<WfpFilterRule> {
@@ -570,9 +634,9 @@ mod tests {
     #[test]
     fn sandbox_ruleset_covers_contract() {
         let rules = sandbox_egress_rules();
-        // 4 v4 blocks + 2 v4 permits + 1 v4 default + 1 v6 block +
+        // 4 v4 blocks + 2 v4 permits + 1 v4 default + 5 v6 blocks +
         // 2 v6 permits + 1 v6 default.
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 15);
 
         // Every block rule's mask equals the parsed contract CIDR.
         let contract_v4 = [
@@ -607,7 +671,7 @@ mod tests {
                     && r.address.is_some()
             })
             .collect();
-        assert_eq!(block_v6.len(), 1);
+        assert_eq!(block_v6.len(), 5);
         let (net6, mask6) = parse_v6_cidr(network::ULA_CIDR).unwrap();
         assert_eq!(
             block_v6[0].address,
@@ -616,6 +680,15 @@ mod tests {
                 mask: mask6
             })
         );
+        for (rule, cidr) in block_v6[1..].iter().zip(network::MAPPED_V6_CIDRS.iter()) {
+            let (net, mask) = parse_v6_cidr(cidr).unwrap();
+            assert_eq!(
+                rule.address,
+                Some(WfpAddressCondition::V6 { addr: net, mask }),
+                "{}",
+                rule.name
+            );
+        }
 
         // Permits reference the contract ports, one per layer.
         for layer in [WfpLayer::AleAuthConnectV4, WfpLayer::AleAuthConnectV6] {
@@ -710,9 +783,9 @@ mod tests {
             arbitrate(&rules, v4("8.8.8.8"), Tcp, 53, None),
             WfpAction::Block
         );
-        // Family isolation: v4 block rules never match v6 traffic, so
-        // an IPv4-mapped address on the v6 layer falls through to the
-        // v6 allowlist instead of the v4 10/8 block.
+        // Family isolation still holds (v4 block rules never match
+        // v6 traffic), but mapped shadows now drop via their own v6
+        // rules instead of falling through to the v6 allowlist.
         let mapped = v6("::ffff:10.0.0.1");
         assert!(rules
             .iter()
@@ -720,7 +793,16 @@ mod tests {
                 && r.action == WfpAction::Block
                 && r.address.is_some())
             .all(|r| !r.matches(mapped, Tcp, 443, None)));
-        assert_eq!(arbitrate(&rules, mapped, Tcp, 443, None), WfpAction::Permit);
+        assert_eq!(arbitrate(&rules, mapped, Tcp, 443, None), WfpAction::Block);
+        assert_eq!(
+            arbitrate(&rules, v6("::ffff:169.254.169.254"), Tcp, 443, None),
+            WfpAction::Block
+        );
+        // Mapped-public still permits (precision, not a /96 blanket).
+        assert_eq!(
+            arbitrate(&rules, v6("::ffff:8.8.8.8"), Tcp, 443, None),
+            WfpAction::Permit
+        );
         // Fail-closed with no matching rule.
         assert_eq!(
             arbitrate(&[], v4("8.8.8.8"), Udp, 53, None),
@@ -734,7 +816,7 @@ mod tests {
         assert_eq!(session.name, SESSION_NAME);
         assert!(session.dynamic);
         assert_eq!(session.rules_for_layer(WfpLayer::AleAuthConnectV4).len(), 7);
-        assert_eq!(session.rules_for_layer(WfpLayer::AleAuthConnectV6).len(), 4);
+        assert_eq!(session.rules_for_layer(WfpLayer::AleAuthConnectV6).len(), 8);
     }
 
     #[test]
@@ -757,7 +839,7 @@ mod tests {
     fn scoped_builder_attaches_app_to_all_rules() {
         let app = WfpAppId::new(WORKER_EXE.to_string()).unwrap();
         let rules = sandbox_egress_rules_scoped(&app);
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 15);
         assert!(rules.iter().all(|r| r.app.as_ref() == Some(&app)));
         // The unscoped builder stays app-free.
         assert!(sandbox_egress_rules().iter().all(|r| r.app.is_none()));

@@ -115,6 +115,35 @@ fn require_symlink_privilege(box_dir: &Path) -> bool {
     made
 }
 
+/// Directory-link variant for tests that traverse directory links:
+/// proves a directory link lands AND reads back through listing
+/// (a file-typed link onto a directory fails traversal on
+/// Windows). Supersedes the file probe where used: directory
+/// creation implies the same process privilege file links need.
+fn require_dir_symlink_privilege(box_dir: &Path) -> bool {
+    let target = box_dir.join(".probe-dir-target");
+    let link = box_dir.join(".probe-dir-link");
+    if std::fs::create_dir_all(&target).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&target, &link).is_ok();
+    let made = made && std::fs::read_dir(&link).is_ok();
+    // Directory links unlink as directories on Windows (a file
+    // unlink refuses the reparse point); unix makes no distinction.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&target);
+    if !made {
+        eprintln!("no traversable dir-link support; skipping dir-link test");
+    }
+    made
+}
+
 /// Relative traversals and absolute paths fail closed, and
 /// nothing lands outside the rootfs.
 #[test]
@@ -199,7 +228,7 @@ fn null_byte_entry_names_fail_closed() {
 #[test]
 fn symlink_absolute_targets_rewrite_inside() {
     let (_tmp, rootfs, outside) = exploit_box("adv-abslink");
-    if !require_symlink_privilege(&rootfs) {
+    if !require_dir_symlink_privilege(&rootfs) {
         return;
     }
     let anchor = rootfs.parent().unwrap().to_path_buf();
@@ -480,7 +509,10 @@ fn mount_lexical_dotdot_collapses_into_refusal() {
             "{blocked}"
         );
     }
-    for allowed in ["/opt/data", "/tmp/runner-jobs/job-1", "data/x"] {
+    // Relative sources resolve against the process cwd, so their
+    // verdict is cwd-dependent by design (pinned hermetically in
+    // the mounts unit tests); only absolute paths pin here.
+    for allowed in ["/opt/data", "/tmp/runner-jobs/job-1"] {
         assert!(
             validate_no_sensitive_mount(&[Path::new(allowed)]).is_ok(),
             "{allowed}"
@@ -549,6 +581,13 @@ fn windows_sensitive_roots_refused() {
         "D:\\Windows\\..\\Windows",
         "\\\\srv\\share",
         "\\\\srv\\share\\dir",
+        "\\\\attacker\\share",
+        "\\\\attacker\\share\\loot",
+        "//attacker/share/loot",
+        "/\\attacker/share",
+        "\\/attacker/share",
+        "//?/UNC/srv/share",
+        "//./pipe/runner",
         "\\\\?\\C:\\Windows",
         "\\\\?\\UNC\\srv\\share",
         "\\\\.\\pipe\\runner",
@@ -558,12 +597,19 @@ fn windows_sensitive_roots_refused() {
             "{blocked}"
         );
     }
-    for allowed in ["C:\\opt\\data", "D:\\opt\\data", "/opt/data"] {
+    // Non-sensitive Windows trees bind — Windows-only assertion:
+    // elsewhere the drive spelling is a relative path whose
+    // verdict follows the process cwd by design.
+    #[cfg(windows)]
+    for allowed in ["C:\\opt\\data", "D:\\opt\\data"] {
         assert!(
             validate_no_sensitive_mount(&[Path::new(allowed)]).is_ok(),
             "{allowed}"
         );
     }
+    assert!(validate_no_sensitive_mount(&[Path::new("/opt/data")]).is_ok());
+    // Triple-slash POSIX paths collapse to the root and stay allowed.
+    assert!(validate_no_sensitive_mount(&[Path::new("///opt/data")]).is_ok());
 }
 
 /// User volume specs additionally refuse the Windows profile
@@ -647,13 +693,276 @@ fn hardlink_through_escaping_symlink_refused() {
     assert_outside_clean(&outside);
 }
 
+/// Symlinked-parent hardlinks resolve the body from the RESOLVED
+/// parent: through `bin -> usr/bin` the body `../../real.txt`
+/// lands at the root (confined), while the lexical parent `bin`
+/// would wrongly refuse it. Conversely `portal -> .` collapses
+/// depth, so a climbing body refused from the true root stays
+/// refused even though the lexical depth would allow it.
+#[test]
+fn hardlink_through_symlinked_parent_resolves() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-hardlink-symparent");
+    if !require_dir_symlink_privilege(&rootfs) {
+        return;
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    // Confined: dest `bin/copy` really lives in `usr/bin`.
+    let ok = write_layer(
+        &anchor,
+        "hardlink-symparent-ok.tar",
+        &raw_tar(&[
+            raw_file(b"real.txt", b"data"),
+            raw_dir(b"usr/"),
+            raw_dir(b"usr/bin/"),
+            raw_symlink(b"usr/bin/alias", b"../../real.txt"),
+            raw_symlink(b"bin", b"usr/bin"),
+            raw_hardlink(b"bin/copy", b"usr/bin/alias"),
+        ]),
+    );
+    let stats = unpack_layers(std::slice::from_ref(&ok), &rootfs).unwrap();
+    assert_eq!(stats.hardlinks, 1);
+    assert_eq!(
+        std::fs::read(rootfs.join("usr").join("bin").join("copy")).unwrap(),
+        b"data"
+    );
+    // Escape: dest `portal/copy` really lives at the root, where
+    // `../victim.txt` climbs out.
+    let evil = write_layer(
+        &anchor,
+        "hardlink-symparent-evil.tar",
+        &raw_tar(&[
+            raw_file(b"victim.txt", b"data"),
+            raw_dir(b"deep/"),
+            raw_symlink(b"deep/alias", b"../victim.txt"),
+            raw_symlink(b"portal", b"."),
+            raw_hardlink(b"portal/copy", b"deep/alias"),
+        ]),
+    );
+    let err = unpack_layers(std::slice::from_ref(&evil), &rootfs).unwrap_err();
+    assert!(err.contains("hardlink through escaping symlink"), "{err}");
+    assert_outside_clean(&outside);
+}
+
+/// Upper layers remove and replace directory symlinks:
+/// `.wh.alias` unlinks the `alias -> real` link itself (a file
+/// unlink refuses the reparse point on Windows) while `real/`
+/// keeps its files, and a later entry recreates `alias` as a real
+/// directory.
+#[test]
+fn whiteout_removes_and_replaces_directory_symlink() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-whdirlink");
+    if !require_dir_symlink_privilege(&rootfs) {
+        return;
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    let lower = write_layer(
+        &anchor,
+        "lower.tar",
+        &raw_tar(&[
+            raw_dir(b"real/"),
+            raw_file(b"real/keep.txt", b"keep"),
+            raw_symlink(b"alias", b"real"),
+        ]),
+    );
+    unpack_layers(std::slice::from_ref(&lower), &rootfs).unwrap();
+    // Whiteout removes the link; the target tree is untouched.
+    let wipe = write_layer(
+        &anchor,
+        "wipe.tar",
+        &raw_tar(&[raw_file(b".wh.alias", b"")]),
+    );
+    let stats = unpack_layers(std::slice::from_ref(&wipe), &rootfs).unwrap();
+    assert_eq!(stats.whiteouts, 1);
+    assert!(std::fs::symlink_metadata(rootfs.join("alias")).is_err());
+    assert_eq!(
+        std::fs::read(rootfs.join("real").join("keep.txt")).unwrap(),
+        b"keep"
+    );
+    // A later layer recreates the name as a real directory.
+    let replace = write_layer(
+        &anchor,
+        "replace.tar",
+        &raw_tar(&[raw_dir(b"alias/"), raw_file(b"alias/new.txt", b"new")]),
+    );
+    unpack_layers(std::slice::from_ref(&replace), &rootfs).unwrap();
+    assert!(!std::fs::symlink_metadata(rootfs.join("alias"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read(rootfs.join("alias").join("new.txt")).unwrap(),
+        b"new"
+    );
+    assert_outside_clean(&outside);
+}
+
+/// Symlink creation resolves the parent through live links:
+/// `portal -> .` plus `portal/out -> ../victim.txt` must fail
+/// closed — the lexical depth 1 would plant `out -> ../victim.txt`
+/// at the root, pointing outside the rootfs.
+#[test]
+fn symlink_through_collapsed_parent_refused() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-symparent");
+    if !require_dir_symlink_privilege(&rootfs) {
+        return;
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    // Direct: `portal/out` really lives at the root, where `..`
+    // climbs out.
+    let evil = write_layer(
+        &anchor,
+        "evil.tar",
+        &raw_tar(&[
+            raw_symlink(b"portal", b"."),
+            raw_symlink(b"portal/out", b"../victim.txt"),
+        ]),
+    );
+    let err = unpack_layers(std::slice::from_ref(&evil), &rootfs).unwrap_err();
+    assert!(err.contains("escapes"), "{err}");
+    // Nothing planted: the refused link never lands.
+    assert!(std::fs::symlink_metadata(rootfs.join("out")).is_err());
+    assert_outside_clean(&outside);
+    // Deep/missing tail: `portal2/sub/out` resolves `portal2` to the
+    // root first, leaving depth 1 (`sub`) — never the lexical 2.
+    let deep = write_layer(
+        &anchor,
+        "deep.tar",
+        &raw_tar(&[
+            raw_symlink(b"portal2", b"."),
+            raw_symlink(b"portal2/sub/out", b"../../victim.txt"),
+        ]),
+    );
+    let err = unpack_layers(std::slice::from_ref(&deep), &rootfs).unwrap_err();
+    assert!(err.contains("escapes"), "{err}");
+    assert_outside_clean(&outside);
+}
+
+/// Hardlinks through absolute-bodied symlinks fail closed: the
+/// resolver would rewrite a leading `/` as container-relative, but
+/// `hard_link` preserves the raw host body — so only relative
+/// bodies may proceed. (Layer creation always relativizes, so the
+/// hostile shape is pre-planted, as a compromised lower layer or a
+/// concurrent planter would leave it.)
+#[test]
+fn hardlink_through_absolute_symlink_refused() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-hardlink-abs");
+    if !require_symlink_privilege(&rootfs) {
+        return;
+    }
+    let victim = outside.join("sentinel.txt");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&victim, rootfs.join("alias")).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&victim, rootfs.join("alias")).is_ok();
+    if !made {
+        eprintln!("no symlink privilege; skipping absolute-hardlink test");
+        return;
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    let layer = write_layer(
+        &anchor,
+        "hardlink-abs.tar",
+        &raw_tar(&[raw_hardlink(b"copy", b"alias")]),
+    );
+    let err = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap_err();
+    assert!(err.contains("hardlink through escaping symlink"), "{err}");
+    assert!(std::fs::symlink_metadata(rootfs.join("copy")).is_err());
+    assert_outside_clean(&outside);
+}
+
+/// Hardlink bodies resolve for real, not just lexically: `alias ->
+/// hop/../real.txt` looks confined on paper, but `hop -> .` beside
+/// the hardlink redirects the `..` outside the rootfs (where the
+/// platform links the symlink itself, the literal body escapes).
+#[test]
+fn hardlink_through_redirected_parent_refused() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-hardlink-hop");
+    if !require_dir_symlink_privilege(&rootfs) {
+        return;
+    }
+    // Pre-planted host-side: layer creation rewrites dotted
+    // bodies away, so only a planter leaves this shape behind.
+    std::fs::create_dir_all(rootfs.join("deep").join("hop")).unwrap();
+    std::fs::write(rootfs.join("deep").join("real.txt"), b"data").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", rootfs.join("hop")).unwrap();
+        std::os::unix::fs::symlink("hop/../real.txt", rootfs.join("deep").join("alias")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(".", rootfs.join("hop")).unwrap();
+        std::os::windows::fs::symlink_file("hop/../real.txt", rootfs.join("deep").join("alias"))
+            .unwrap();
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    let attack = write_layer(
+        &anchor,
+        "attack.tar",
+        &raw_tar(&[raw_hardlink(b"copy", b"deep/alias")]),
+    );
+    let err = unpack_layers(std::slice::from_ref(&attack), &rootfs).unwrap_err();
+    assert!(err.contains("hardlink through escaping symlink"), "{err}");
+    assert!(std::fs::symlink_metadata(rootfs.join("copy")).is_err());
+    assert_outside_clean(&outside);
+}
+
+/// Ordered-later hardlink bodies verify component-wise: `a/alias
+/// -> h/f` cannot fully canonicalize from `b/` (no `b/h` yet),
+/// but resolving what exists proves no climb — so the confined
+/// hardlink is created instead of failing on absence, and reads
+/// correctly once a later layer fills in its target. (Unix-gated:
+/// hardlinking through a symlink is a Linux-layer shape with
+/// platform-defined Windows behavior.)
+#[cfg(unix)]
+#[test]
+fn hardlink_ordered_later_body_succeeds_when_confined() {
+    let (_tmp, rootfs, outside) = exploit_box("adv-hardlink-late");
+    if !require_symlink_privilege(&rootfs) {
+        return;
+    }
+    let anchor = rootfs.parent().unwrap().to_path_buf();
+    let layer = write_layer(
+        &anchor,
+        "hardlink-late.tar",
+        &raw_tar(&[
+            raw_dir(b"a/"),
+            raw_dir(b"a/h/"),
+            raw_file(b"a/h/f", b"data1"),
+            raw_dir(b"b/"),
+            raw_symlink(b"a/alias", b"h/f"),
+            raw_hardlink(b"b/copy", b"a/alias"),
+        ]),
+    );
+    let stats = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap();
+    assert_eq!(stats.hardlinks, 1);
+    // The entry lands (as a link preserving the literal body);
+    // a later layer completes its target and it reads through.
+    assert!(std::fs::symlink_metadata(rootfs.join("b").join("copy")).is_ok());
+    let later = write_layer(
+        &anchor,
+        "later.tar",
+        &raw_tar(&[raw_dir(b"b/h/"), raw_file(b"b/h/f", b"data2")]),
+    );
+    unpack_layers(std::slice::from_ref(&later), &rootfs).unwrap();
+    assert_eq!(
+        std::fs::read(rootfs.join("b").join("copy")).unwrap(),
+        b"data2"
+    );
+    assert_eq!(
+        std::fs::read(rootfs.join("a").join("h").join("f")).unwrap(),
+        b"data1"
+    );
+    assert_outside_clean(&outside);
+}
+
 /// Whiteouts verify containment first: a pre-planted link parent
 /// pointing outside aborts the wipe, while a legitimate
 /// inside link still clears through.
 #[test]
 fn whiteout_ensure_blocks_planted_link_parents() {
     let (_tmp, rootfs, outside) = exploit_box("adv-whlink");
-    if !require_symlink_privilege(&rootfs) {
+    if !require_dir_symlink_privilege(&rootfs) {
         return;
     }
     let anchor = rootfs.parent().unwrap().to_path_buf();
@@ -764,6 +1073,25 @@ fn macos_private_etc_refused_but_tmp_allowed() {
         "/private/var/tmp",
         "/private/var/folders/xy/abc/T/scratch",
     ] {
+        assert!(
+            validate_no_sensitive_mount(&[Path::new(allowed)]).is_ok(),
+            "{allowed}"
+        );
+    }
+}
+
+/// Ancestors of sensitive roots refuse too: mounting `/private`
+/// would expose `/private/etc`. Near-misses (`/priv`) and disjoint
+/// subtrees (`/private/var/tmp`, `/var/lib/runner`) stay allowed.
+#[test]
+fn private_ancestor_mounts_refused() {
+    for blocked in ["/private", "/private/", "/private/etc/.."] {
+        assert!(
+            validate_no_sensitive_mount(&[Path::new(blocked)]).is_err(),
+            "{blocked}"
+        );
+    }
+    for allowed in ["/priv", "/private/var/tmp", "/var/lib/runner"] {
         assert!(
             validate_no_sensitive_mount(&[Path::new(allowed)]).is_ok(),
             "{allowed}"

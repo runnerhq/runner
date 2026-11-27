@@ -8,7 +8,7 @@
 //!
 //! Platform legs:
 //!
-//! * Windows: opens a dynamic WFP engine session and installs the 11
+//! * Windows: opens a dynamic WFP engine session and installs the 15
 //!   sandbox filters — live kernel enforcement — scoped to the
 //!   worker image when resolvable, unscoped otherwise (both bounded
 //!   in time by the dynamic session).
@@ -54,7 +54,7 @@ impl EgressGuard {
 
     /// Acquire enforcement scoped to one application image. With no
     /// path, installs the unscoped session rules (clean fallback).
-    /// On Windows a resolvable path scopes all 11 filters to that
+    /// On Windows a resolvable path scopes all 15 filters to that
     /// image; when resolution fails the guard falls back to unscoped
     /// filters with a loud log — filtering (the invariant) is
     /// preserved while precision degrades, never the reverse. Off
@@ -290,7 +290,7 @@ mod tests {
         assert!(err.contains("https"), "{err}");
     }
 
-    /// Live acquisition: dynamic session plus 11 installed filters.
+    /// Live acquisition: dynamic session plus 15 installed filters.
     /// Requires elevated Windows plus `RUNNER_LIVE_WFP=1` (the CI
     /// windows-native job sets it).
     #[cfg(windows)]

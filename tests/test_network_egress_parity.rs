@@ -126,11 +126,28 @@ fn egress_parity_across_engines_and_contract() {
         // Link-local / cloud metadata.
         ("169.254.0.1", false),
         ("169.254.169.254", false),
+        // CGNAT is intentionally public (host-shared output hook;
+        // see the network module docs), so it sorts with the
+        // boundary negatives below.
+        ("100.64.0.1", true),
+        ("100.127.255.254", true),
+        ("100.63.255.255", true),
+        ("100.128.0.1", true),
         // IPv6 ULA, both halves of fc00::/7.
         ("fd00::1", false),
         ("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
         ("fc00::1", false),
         ("fc12:34::56", false),
+        // Mapped-v6 shadows: same verdict as the inner v4 address
+        // in all three engines (mapped loopback/unspecified stay
+        // out: classifier-only, like their plain-v4 selves).
+        ("::ffff:10.0.0.1", false),
+        ("::ffff:172.16.0.1", false),
+        ("::ffff:192.168.0.1", false),
+        ("::ffff:169.254.169.254", false),
+        ("::ffff:100.64.0.1", true),
+        ("::ffff:11.0.0.1", true),
+        ("::ffff:8.8.8.8", true),
         // CIDR boundary negatives: just outside the blocked ranges.
         ("172.15.255.255", true),
         ("172.32.0.1", true),
@@ -178,7 +195,7 @@ fn egress_parity_across_engines_and_contract() {
             agreed += 1;
         }
     }
-    assert_eq!((agreed, total), (198, 198));
+    assert_eq!((agreed, total), (297, 297));
 }
 
 #[test]
@@ -199,10 +216,14 @@ fn egress_parity_with_ip_options_and_ext_headers() {
         check_vector(&program, ip_text, proto, port, &packet, "ihl-options");
     }
     // IPv6 Hop-by-Hop and Fragment headers shift the transport.
+    // (The mapped-metadata vector proves the shadow check runs
+    // before the walk: extension headers cannot smuggle it past.)
     let v6_plain_ext = [
         ("2606:4700:4700::1111", 6u8, 443u16),
         ("2001:db8::1", 6, 80),
         ("fd00::1", 6, 443),
+        ("::ffff:169.254.169.254", 6, 443),
+        ("::ffff:8.8.8.8", 6, 443),
     ];
     for (ip_text, proto, port) in v6_plain_ext {
         let IpAddr::V6(dst) = IpAddr::from_str(ip_text).unwrap() else {

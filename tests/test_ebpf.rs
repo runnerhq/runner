@@ -15,7 +15,8 @@ fn instruction_encodings_match_isa() {
 fn program_filters_ipv4_ranges() {
     let insns = EgressFilterProgram::new().to_instructions().unwrap();
     let imms: Vec<i32> = insns.iter().map(|i| i.imm).collect();
-    // Masked network constants for 10/8, 172.16/12, 192.168/16, 169.254/16.
+    // Masked network constants for 10/8, 172.16/12, 192.168/16,
+    // 169.254/16.
     for net in [
         0x0a00_0000i32,
         0xac10_0000u32 as i32,
@@ -85,8 +86,8 @@ fn ipv6_walk_emits_bounded_stages() {
     let insns = EgressFilterProgram::new().to_instructions().unwrap();
     // One dispatch per walkable next-header value, per stage. Imm 0
     // appears twice per stage (Hop-by-Hop dispatch + fragment-first
-    // check), hence 8.
-    for (proto, count) in [(0i32, 8), (43, 4), (44, 4), (60, 4)] {
+    // check), hence 8, plus the mapped-prefix half-word stage.
+    for (proto, count) in [(0i32, 9), (43, 4), (44, 4), (60, 4)] {
         assert_eq!(
             insns
                 .iter()

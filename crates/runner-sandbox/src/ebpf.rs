@@ -5,7 +5,7 @@
 //! offset 0 (no Ethernet header in socket-filter context):
 //!
 //! * Drops RFC 1918 IPv4 destinations and `169.254/16` metadata.
-//! * Drops IPv6 ULA (`fc00::/7`).
+//! * Drops IPv6 ULA (`fc00::/7`) and mapped-v6 shadows of every v4 range.
 //! * Allows only UDP 53 (DNS) and TCP 443 (public HTTPS).
 //! * Default-drops everything else.
 //!
@@ -317,11 +317,13 @@ impl EgressFilterProgram {
         self.emit_port_check_v4(&mut asm, "tcp_v4", 6);
         self.emit_port_check_v4(&mut asm, "udp_v4", 17);
 
-        // IPv6: ULA check on first dst byte, then ports at offset 42.
+        // IPv6: ULA check on first dst byte, mapped-v6 shadow
+        // check on the full prefix, then the header walk.
         asm.label("ipv6");
         asm.emit(ld_abs(LD_ABS_B, 24));
         asm.emit(alu64_imm(0x50, 0, 0xfe));
         asm.jump(0x10, 0, 0xfc, "drop");
+        self.emit_v6_mapped_check(&mut asm);
         self.emit_v6_walk(&mut asm);
         self.emit_port_check(&mut asm, "tcp_v6", 6);
         self.emit_port_check(&mut asm, "udp_v6", 17);
@@ -375,7 +377,41 @@ impl EgressFilterProgram {
     /// reading R1+0 after the advance would fetch the next header's
     /// first payload byte (a source port for transport headers) and
     /// dispatch on attacker-controlled data.
+    /// IPv4-mapped IPv6 shadow check (`::ffff:0:0/96`): dst words
+    /// at 24/28 must be zero, the half-word at 32 zero and at 34
+    /// `0xffff`; the trailing word at 36 then runs the same v4
+    /// masked drops as the plain path. Non-mapped destinations fall
+    /// through to the header walk. (No JNE opcode exists, so each
+    /// stage jumps-equal forward and unconditionally jumps to the
+    /// walk on mismatch; truncated reads yield 0, which fails the
+    /// `0xffff` stage and walks on toward the port drop.)
+    fn emit_v6_mapped_check(&self, asm: &mut Assembler) {
+        asm.emit(ld_abs(op::LD_ABS_W, 24));
+        asm.jump32(0x10, 0, 0, "map1");
+        asm.jump(0x00, 0, 0, "walk_entry");
+        asm.label("map1");
+        asm.emit(ld_abs(op::LD_ABS_W, 28));
+        asm.jump32(0x10, 0, 0, "map2");
+        asm.jump(0x00, 0, 0, "walk_entry");
+        asm.label("map2");
+        asm.emit(ld_abs(op::LD_ABS_H, 32));
+        asm.jump(0x10, 0, 0, "map3");
+        asm.jump(0x00, 0, 0, "walk_entry");
+        asm.label("map3");
+        asm.emit(ld_abs(op::LD_ABS_H, 34));
+        asm.jump(0x10, 0, 0xffff, "mapped");
+        asm.jump(0x00, 0, 0, "walk_entry");
+        asm.label("mapped");
+        for (net, mask) in &self.blocked_v4 {
+            asm.emit(ld_abs(op::LD_ABS_W, 36));
+            asm.emit(alu32_imm(0x50, 0, *mask as i32)); // AND_IMM
+            asm.jump32(0x10, 0, *net as i32, "drop"); // JEQ32_IMM
+        }
+        asm.jump(0x00, 0, 0, "walk_entry");
+    }
+
     fn emit_v6_walk(&self, asm: &mut Assembler) {
+        asm.label("walk_entry");
         asm.emit(mov64_imm(1, 40)); // R1 = base header length
         asm.emit(ld_abs(op::LD_ABS_B, 6)); // R0 = first next-header
         for stage in 0..MAX_V6_EXTENSIONS {
@@ -686,12 +722,12 @@ pub mod nft {
 
         /// Attach an explicit ruleset text (the live test applies an
         /// empty table through this seam: mechanics without filtering).
+        /// The text stages through a private directory (never a
+        /// predictable shared-`/tmp` path a local attacker could
+        /// pre-plant a symlink at).
         fn attach_with_ruleset(ruleset: &str, table: &str) -> std::io::Result<Self> {
-            let path = std::env::temp_dir().join(format!("{table}.nft"));
-            std::fs::write(&path, ruleset)?;
-            let result = Self::apply_ruleset_file(&path);
-            let _ = std::fs::remove_file(&path);
-            result?;
+            let staged = StagedRuleset::stage(ruleset)?;
+            Self::apply_ruleset_file(staged.path())?;
             Ok(Self {
                 table: table.to_string(),
             })
@@ -761,6 +797,93 @@ pub mod nft {
         )
     }
 
+    /// Staged ruleset file: a private `0o700` directory holding one
+    /// `0o600` file, both under an unpredictable name, removed on
+    /// drop. Every `nft -f` invocation stages through here — never a
+    /// predictable path in shared `/tmp`, where a local attacker
+    /// could pre-plant a symlink that a plain write would follow
+    /// (file spray) or collide with (attach DoS).
+    struct StagedRuleset {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl StagedRuleset {
+        /// Stage `ruleset` privately, retrying on (vanishingly rare)
+        /// nonce collision.
+        fn stage(ruleset: &str) -> std::io::Result<Self> {
+            for _ in 0..8 {
+                let dir = match create_stage_dir(&stage_dir_name()) {
+                    Ok(dir) => dir,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                };
+                let path = dir.join("ruleset.nft");
+                if let Err(e) = write_private(&path, ruleset.as_bytes()) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+                return Ok(Self { dir, path });
+            }
+            Err(std::io::Error::other(
+                "could not stage nftables ruleset: nonce collisions",
+            ))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for StagedRuleset {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Unpredictable staging directory name (pid + process counter +
+    /// nanos): nothing an attacker can pre-plant.
+    fn stage_dir_name() -> String {
+        format!(
+            "runner-nft-stage-{}-{}-{:016x}",
+            std::process::id(),
+            NFT_TABLE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )
+    }
+
+    /// Exclusively create one `0o700` staging directory: fails if
+    /// anything (file, dir, or symlink) already occupies the name —
+    /// never follows, never reuses.
+    fn create_stage_dir(name: &str) -> std::io::Result<std::path::PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        // Enforce exact modes regardless of umask (we own the
+        // directory: exclusive creation, sticky-parent /tmp).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    /// Exclusively write one `0o600` file: `create_new` fails
+    /// instead of following symlinks or overwriting.
+    fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
     /// Owner pid from a guard table name (`runner_egress_<pid>_<ctr>`);
     /// `None` for foreign or malformed names (never touched).
     fn parse_table_owner(name: &str) -> Option<u32> {
@@ -816,7 +939,7 @@ pub mod nft {
                              chain runner_egress {\n\
                              \x20 type filter hook output priority 0; policy accept;\n\
                              \x20 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n\
-                             \x20 ip6 daddr { fc00::/7 } drop\n\
+                             \x20 ip6 daddr { fc00::/7, ::ffff:a00:0/104, ::ffff:ac10:0/108, ::ffff:c0a8:0/112, ::ffff:a9fe:0/112 } drop\n\
                              \x20 ct state established,related accept\n\
                              \x20 udp dport 53 accept\n\
                              \x20 tcp dport 443 accept\n\
@@ -824,6 +947,106 @@ pub mod nft {
                              }\n\
                              }\n";
             assert_eq!(render_egress_table("runner_egress_1_2"), expected);
+        }
+
+        /// True when the `nft` binary answers at all (needs no
+        /// netlink, unlike `--check`): gates artifact creation.
+        fn nft_present() -> bool {
+            std::process::Command::new(NFT_BIN)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+
+        #[test]
+        fn rendered_table_passes_nft_check() {
+            // The real parser validates our render (mapped-v6 CIDR
+            // grammar included). Skips before creating any artifact
+            // when nft is absent, and via a control table where
+            // --check itself cannot run (no netlink): staging always
+            // goes through the private helper, never a shared path.
+            if !nft_present() {
+                eprintln!("nft binary absent; skipping parser validation");
+                return;
+            }
+            fn check(text: &str) -> Option<bool> {
+                let staged = StagedRuleset::stage(text).ok()?;
+                let out = std::process::Command::new(NFT_BIN)
+                    .args(["--check", "-f"])
+                    .arg(staged.path())
+                    .stdin(std::process::Stdio::null())
+                    .output();
+                out.ok().map(|o| o.status.success())
+            }
+            let control = "table inet runner_check_ctl {\n\
+                 \x20 chain c {\n\
+                 \x20 \x20 type filter hook output priority 0; policy accept;\n\
+                 \x20 \x20 ip daddr 10.0.0.0/8 drop\n\
+                 \x20 }\n\
+                 }\n";
+            if check(control) != Some(true) {
+                eprintln!("nft --check unavailable; skipping parser validation");
+                return;
+            }
+            let table = format!("runner_egress_check_{}", std::process::id());
+            assert_eq!(
+                check(&render_egress_table(&table)),
+                Some(true),
+                "nftables rejected our own render"
+            );
+        }
+
+        #[test]
+        fn staging_is_private_unique_and_roundtrips() {
+            use std::os::unix::fs::PermissionsExt;
+            let first = StagedRuleset::stage("table inet a {}").unwrap();
+            let second = StagedRuleset::stage("table inet b {}").unwrap();
+            // Unpredictable: distinct nonces per stage.
+            assert_ne!(first.path(), second.path());
+            assert!(first.path().starts_with(std::env::temp_dir()));
+            // Private: 0o700 dir, 0o600 file, exact (umask-proof).
+            for staged in [&first, &second] {
+                let dir_mode = std::fs::metadata(&staged.dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700, "{dir_mode:o}");
+                let file_mode = std::fs::metadata(staged.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(file_mode, 0o600, "{file_mode:o}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(first.path()).unwrap(),
+                "table inet a {}"
+            );
+            // Drop removes the whole staging directory.
+            let dir = first.dir.clone();
+            drop(first);
+            assert!(!dir.exists());
+        }
+
+        #[test]
+        fn staging_never_follows_or_overwrites() {
+            // Planted symlink at a fixed name: exclusive creation
+            // fails instead of following it, and the victim keeps
+            // its bytes.
+            let victim_dir = runner_core::test_support::TempDir::new("nft-victim").unwrap();
+            let victim = victim_dir.path().join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let link_name = format!("runner-nft-stage-link-{}", std::process::id());
+            let link = std::env::temp_dir().join(&link_name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(create_stage_dir(&link_name).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            // Same for the file writer: planted file or link at the
+            // target path fails instead of overwriting.
+            assert!(write_private(&link, b"spray").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            assert!(write_private(&victim, b"spray").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            let _ = std::fs::remove_file(&link);
         }
 
         #[test]
@@ -1102,12 +1325,15 @@ mod tests {
     #[test]
     fn range_compares_use_32bit_domain() {
         // Guards the sign-extension fix: 64-bit JEQ against high-bit
-        // nets can never match, so all four range checks must stay in
-        // the 32-bit domain.
+        // nets can never match, so every range check must stay in
+        // the 32-bit domain: four plain-path nets, four mapped-path
+        // nets, plus the two mapped-prefix word compares (the
+        // half-word prefix stages compare in 64-bit, where small
+        // positives cannot sign-extend wrong).
         let insns = EgressFilterProgram::new().to_instructions().unwrap();
         let and32 = insns.iter().filter(|i| i.code == op::ALU_IMM_AND).count();
         let jeq32 = insns.iter().filter(|i| i.code == op::JMP32_IMM_JEQ).count();
-        assert_eq!((and32, jeq32), (4, 4));
+        assert_eq!((and32, jeq32), (8, 10));
     }
 
     #[test]

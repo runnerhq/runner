@@ -192,7 +192,7 @@ mod imp {
             Ok(ids)
         }
 
-        /// Install the 11 sandbox egress filters scoped to one
+        /// Install the 15 sandbox egress filters scoped to one
         /// application image; returns their filter IDs. The app id is
         /// resolved once and shared across the install. See
         /// [`WfpAppId`] for the scoping boundary (one image, not a
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn condition_plans_cover_ruleset() {
         let rules = sandbox_egress_rules();
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 15);
         let mut total = 0;
         for rule in &rules {
             let plans = plan_conditions(rule);
@@ -434,9 +434,9 @@ mod tests {
                 shape => panic!("unexpected rule shape: {shape:?}"),
             }
         }
-        // 4 v4 blocks + 2 v4 permits(x2) + v4 default + 1 v6 block +
+        // 4 v4 blocks + 2 v4 permits(x2) + v4 default + 5 v6 blocks +
         // 2 v6 permits(x2) + v6 default.
-        assert_eq!(total, 13);
+        assert_eq!(total, 17);
     }
 
     #[test]
@@ -570,7 +570,7 @@ mod tests {
         assert_send::<WfpEngineSession>();
     }
 
-    /// Live engine lifecycle: open a dynamic session, install the 11
+    /// Live engine lifecycle: open a dynamic session, install the 15
     /// sandbox filters, drop. Requires elevated Windows plus
     /// `RUNNER_LIVE_WFP=1` (mirrors the `RUNNER_LIVE_KVM` gate); the
     /// CI windows-native job sets it.
@@ -584,18 +584,18 @@ mod tests {
         let session = WfpEngineSession::open().expect("open dynamic WFP session");
         let ids = session
             .install_sandbox_rules()
-            .expect("install 11 sandbox filters");
-        assert_eq!(ids.len(), 11);
+            .expect("install 15 sandbox filters");
+        assert_eq!(ids.len(), 15);
         assert!(ids.iter().all(|id| *id != 0));
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 11, "filter IDs are unique");
+        assert_eq!(sorted.len(), 15, "filter IDs are unique");
         // `session` drops here: explicit engine close, and dynamic
-        // teardown reaps the 11 filters either way.
+        // teardown reaps the 15 filters either way.
     }
 
-    /// Live scoped install: all 11 filters attach with the app-id
+    /// Live scoped install: all 15 filters attach with the app-id
     /// condition resolved from this test binary's own image. Same
     /// elevation + `RUNNER_LIVE_WFP=1` gate as the unscoped test.
     #[cfg(windows)]
@@ -612,12 +612,12 @@ mod tests {
         let session = WfpEngineSession::open().expect("open dynamic WFP session");
         let ids = session
             .install_sandbox_rules_scoped(&app)
-            .expect("install 11 scoped sandbox filters");
-        assert_eq!(ids.len(), 11);
+            .expect("install 15 scoped sandbox filters");
+        assert_eq!(ids.len(), 15);
         assert!(ids.iter().all(|id| *id != 0));
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 11, "filter IDs are unique");
+        assert_eq!(sorted.len(), 15, "filter IDs are unique");
     }
 }

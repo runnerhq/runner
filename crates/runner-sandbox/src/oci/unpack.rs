@@ -159,6 +159,152 @@ fn resolve_link_target(link_parent_rel: &Path, target: &Path) -> Result<PathBuf,
     Ok(PathBuf::from(out))
 }
 
+/// `FILE_ATTRIBUTE_DIRECTORY` bit: marks directory symlinks, which
+/// Windows refuses to unlink via `remove_file`.
+#[cfg(not(unix))]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// Resolve a link destination's parent directory relative to the
+/// rootfs, seeing through live links: walks upward from
+/// `dest.parent()` to the deepest existing ancestor (links count —
+/// they are exactly what must dissolve), canonicalizes it,
+/// verifies containment, and appends only the missing tail. So
+/// `portal -> .` plus `portal/sub/out` yields depth 1 (`sub`),
+/// never the lexical depth 2 — while a fully missing chain
+/// reproduces the lexical parent exactly (the final link creation
+/// still fail-closes on it). Shared by the symlink and hardlink
+/// arms; `label` names the caller in diagnostics.
+fn resolved_parent_rel(
+    canonical_root: &Path,
+    dest: &Path,
+    clean: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    // Invariant both call sites uphold: `dest` is `root.join(clean)`,
+    // so the upward walk always terminates at `canonical_root`.
+    debug_assert_eq!(canonical_root.join(clean).as_path(), dest);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = dest.parent().unwrap_or(canonical_root).to_path_buf();
+    loop {
+        if current == canonical_root {
+            let mut rel = PathBuf::new();
+            for part in tail.iter().rev() {
+                rel.push(part);
+            }
+            return Ok(rel);
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => {
+                let resolved = std::fs::canonicalize(&current)
+                    .map_err(|e| format!("cannot resolve {}: {e}", current.display()))?;
+                if !resolved.starts_with(canonical_root) {
+                    return Err(format!("{label} parent escapes rootfs: {}", dest.display()));
+                }
+                let mut rel = resolved
+                    .strip_prefix(canonical_root)
+                    .map(Path::to_path_buf)
+                    .map_err(|_| format!("{label} parent escapes rootfs: {}", dest.display()))?;
+                for part in tail.iter().rev() {
+                    rel.push(part);
+                }
+                return Ok(rel);
+            }
+            Err(_) => {
+                if let Some(name) = current.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                match current.parent() {
+                    Some(parent) => current = parent.to_path_buf(),
+                    None => {
+                        return Err(format!(
+                            "cannot resolve {}: no root ancestor",
+                            dest.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verify a hardlink body that cannot fully canonicalize (its leaf
+/// is ordered later in the layer): resolve intermediate components
+/// left-to-right from the destination's resolved parent, expanding
+/// on-disk symlinks in place, and require that no `..` climbs above
+/// the root. Missing components resolve lexically; absolute
+/// intermediate bodies, resolution cycles, and unreadable (non-`NotFound`)
+/// components fail closed.
+fn verify_unresolved_hardlink_body(
+    canonical_root: &Path,
+    dest_parent_rel: &Path,
+    body: &Path,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+    /// Owned path segment (bodies splice across locals, so borrowed
+    /// `Component`s cannot live in the worklist).
+    #[derive(Clone)]
+    enum Seg {
+        Cur,
+        Parent,
+        Normal(std::ffi::OsString),
+    }
+    fn segs(path: &Path) -> Option<VecDeque<Seg>> {
+        let mut out = VecDeque::new();
+        for c in path.components() {
+            match c {
+                Component::CurDir => out.push_back(Seg::Cur),
+                Component::ParentDir => out.push_back(Seg::Parent),
+                Component::Normal(name) => out.push_back(Seg::Normal(name.to_os_string())),
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(out)
+    }
+    let escape = || "hardlink body escapes rootfs".to_string();
+    let mut stack: Vec<std::ffi::OsString> = dest_parent_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut worklist = segs(body).ok_or_else(escape)?;
+    let mut fuel = 40u32;
+    while let Some(comp) = worklist.pop_front() {
+        match comp {
+            Seg::Cur => {}
+            Seg::Parent => {
+                if stack.pop().is_none() {
+                    return Err(escape());
+                }
+            }
+            Seg::Normal(name) => {
+                let mut candidate = canonical_root.to_path_buf();
+                for part in &stack {
+                    candidate.push(part);
+                }
+                candidate.push(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&candidate).map_err(|_| escape())?;
+                        let mut expanded = segs(&target).ok_or_else(escape)?;
+                        if fuel == 0 {
+                            return Err(escape());
+                        }
+                        fuel -= 1;
+                        expanded.append(&mut worklist);
+                        worklist = expanded;
+                    }
+                    Ok(_) => stack.push(name),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => stack.push(name),
+                    Err(_) => return Err(escape()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove whatever exists at `dest` (file/symlink/dir tree) so upper
 /// layers replace lower entries of any kind. Missing paths are fine.
 fn clear_dest(dest: &Path) -> Result<(), String> {
@@ -169,6 +315,26 @@ fn clear_dest(dest: &Path) -> Result<(), String> {
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 std::fs::remove_dir_all(dest)
                     .map_err(|e| format!("cannot clear {}: {e}", dest.display()))
+            } else if meta.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    std::fs::remove_file(dest)
+                        .map_err(|e| format!("cannot clear {}: {e}", dest.display()))
+                }
+                // Directory symlinks are reparse points `remove_file`
+                // refuses: `remove_dir` unlinks the link itself
+                // without touching target files.
+                #[cfg(not(unix))]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        std::fs::remove_dir(dest)
+                            .map_err(|e| format!("cannot clear {}: {e}", dest.display()))
+                    } else {
+                        std::fs::remove_file(dest)
+                            .map_err(|e| format!("cannot clear {}: {e}", dest.display()))
+                    }
+                }
             } else {
                 std::fs::remove_file(dest)
                     .map_err(|e| format!("cannot clear {}: {e}", dest.display()))
@@ -237,9 +403,21 @@ fn create_symlink(target: &Path, dest: &Path) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        std::os::windows::fs::symlink_file(target, dest)
-            .or_else(|_| std::os::windows::fs::symlink_dir(target, dest))
-            .map_err(|e| format!("cannot link {}: {e}", dest.display()))
+        // `symlink_file` SUCCEEDS on directories while leaving the
+        // link non-traversable, so file-first ordering silently
+        // breaks every directory link (the `or_else` fallback never
+        // runs). Probe the resolved target instead: an existing
+        // directory gets `symlink_dir`, anything else `symlink_file`
+        // — with no fallback, so a failed dir link surfaces instead
+        // of degrading into a non-traversable file link.
+        let target_abs = dest.parent().unwrap_or_else(|| Path::new("")).join(target);
+        if target_abs.is_dir() {
+            std::os::windows::fs::symlink_dir(target, dest)
+                .map_err(|e| format!("cannot link {}: {e}", dest.display()))
+        } else {
+            std::os::windows::fs::symlink_file(target, dest)
+                .map_err(|e| format!("cannot link {}: {e}", dest.display()))
+        }
     }
 }
 
@@ -362,10 +540,7 @@ fn unpack_archive<R: Read>(
                 .map_err(|e| format!("cannot decode link target: {e}"))?
                 .ok_or_else(|| format!("symlink without target: {}", dest.display()))?
                 .into_owned();
-            let parent_rel = clean
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf();
+            let parent_rel = resolved_parent_rel(canonical_root, &dest, &clean, "symlink")?;
             let resolved = resolve_link_target(&parent_rel, &target)?;
             clear_dest(&dest)?;
             create_symlink(&resolved, &dest)?;
@@ -392,10 +567,26 @@ fn unpack_archive<R: Read>(
                 // link's body beside the root must not climb out.
                 let body = std::fs::read_link(&source)
                     .map_err(|e| format!("cannot read link {}: {e}", source.display()))?;
-                let dest_parent_rel = clean
-                    .parent()
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_path_buf();
+                // Absolute/rooted bodies refuse outright: the resolver
+                // would rewrite a leading `/` as container-relative,
+                // but `hard_link` below preserves the RAW host body —
+                // so only relative bodies may proceed.
+                if body.is_absolute()
+                    || body
+                        .components()
+                        .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+                {
+                    return Err(format!(
+                        "hardlink through escaping symlink: {}",
+                        source.display()
+                    ));
+                }
+                // The link body resolves from the RESOLVED parent, not
+                // the lexical one: through `bin -> usr/bin` the body
+                // `../../real.txt` lands at the root (confined), while
+                // the lexical parent `bin` would wrongly refuse it.
+                let dest_parent_rel =
+                    resolved_parent_rel(canonical_root, &dest, &clean, "hardlink")?;
                 resolve_link_target(&dest_parent_rel, &body).map_err(|_| {
                     format!("hardlink through escaping symlink: {}", source.display())
                 })?;
@@ -403,6 +594,32 @@ fn unpack_archive<R: Read>(
                 // bytes to pin: keep the missing-target diagnostic.
                 if !source.exists() {
                     return Err(format!("hardlink target missing: {}", target.display()));
+                }
+                // The resolver collapses lexically, but `hard_link`
+                // copies the LITERAL body onto the new entry (the new
+                // entry itself is a symlink carrying the source's
+                // body): a `hop` component that is itself a link
+                // redirects `..` elsewhere. Resolve the body for real
+                // when the target exists; otherwise verify
+                // component-wise so ordered-later leaves still prove
+                // confined.
+                let dest_resolved_parent = canonical_root.join(&dest_parent_rel);
+                match std::fs::canonicalize(dest_resolved_parent.join(&body)) {
+                    Ok(actual) => {
+                        if !actual.starts_with(canonical_root) {
+                            return Err(format!(
+                                "hardlink through escaping symlink: {}",
+                                source.display()
+                            ));
+                        }
+                        validate_canonical_sensitive_mount(&actual)?;
+                    }
+                    Err(_) => {
+                        verify_unresolved_hardlink_body(canonical_root, &dest_parent_rel, &body)
+                            .map_err(|_| {
+                                format!("hardlink through escaping symlink: {}", source.display())
+                            })?
+                    }
                 }
             }
             clear_dest(&dest)?;
@@ -766,6 +983,38 @@ mod tests {
         assert!(ensure_within(&canonical_root, &canonical_root.join("in/ok")).is_ok());
         // Plain paths pass.
         assert!(ensure_within(&canonical_root, &canonical_root.join("a/b")).is_ok());
+    }
+
+    #[test]
+    fn resolved_parent_reproduces_lexical_for_missing() {
+        let dir = runner_core::test_support::TempDir::new("respar-miss").unwrap();
+        let rootfs = dir.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let canonical_root = std::fs::canonicalize(&rootfs).unwrap();
+        // Missing intermediates append as the tail: identical to the
+        // lexical parent (creation still fail-closes later).
+        let dest = canonical_root.join("sub/dir/out");
+        let rel = resolved_parent_rel(&canonical_root, &dest, Path::new("sub/dir/out"), "symlink")
+            .unwrap();
+        assert_eq!(rel, PathBuf::from("sub/dir"));
+        // Root-level links resolve to the empty parent.
+        let dest = canonical_root.join("out");
+        let rel = resolved_parent_rel(&canonical_root, &dest, Path::new("out"), "symlink").unwrap();
+        assert!(rel.as_os_str().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_parent_rejects_outside_links() {
+        let dir = runner_core::test_support::TempDir::new("respar-evil").unwrap();
+        let rootfs = dir.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let canonical_root = std::fs::canonicalize(&rootfs).unwrap();
+        std::os::unix::fs::symlink("/tmp", rootfs.join("evil")).unwrap();
+        let dest = canonical_root.join("evil/x");
+        let err = resolved_parent_rel(&canonical_root, &dest, Path::new("evil/x"), "symlink")
+            .unwrap_err();
+        assert!(err.contains("symlink parent escapes rootfs"), "{err}");
     }
 
     #[cfg(unix)]
