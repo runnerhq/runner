@@ -838,5 +838,8 @@ License Agreement.
 - **Commercial Entities** — companies, teams, and enterprise
   deployments, including on their own public open-source
   repositories — require a Commercial License (Section 3).
-  Operating `runner` as a commercial hosted SaaS/build farm for
-  third parties is prohibited (Section 4).
+  Operating `runner` as a hosted/managed service, build farm,
+  or SaaS for third parties (commercial or non-commercial) is
+  prohibited, while direct use by Section 2 or 2A grantees on
+  cloud instances rented or credited to their own accounts is
+  permitted (Section 4).
