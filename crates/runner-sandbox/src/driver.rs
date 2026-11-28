@@ -288,6 +288,20 @@ async fn execute_process(
     let mut child = spawn_with_transient_retry(&mut cmd)
         .await
         .map_err(|e| format!("failed to spawn command: {e}"))?;
+    // Best-effort fork-bomb containment (same value as the worker
+    // tier; idempotent, loud when undelegated, never fatal) plus
+    // slice attachment, so process-tier children outside
+    // runner.slice actually enter it.
+    #[cfg(unix)]
+    {
+        let slice = runner_core::governor::cgroup::CgroupSlice::system_default();
+        crate::worker::constrain_slice_forks(&slice);
+        if let Some(pid) = child.id() {
+            crate::worker::attach_to_slice(&slice, pid);
+        }
+    }
+    #[cfg(windows)]
+    let _per_job_cap = child.id().and_then(crate::worker::constrain_child_forks);
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => return Err(format!("command wait failed: {e}")),
@@ -380,6 +394,31 @@ mod tests {
             .unwrap();
         assert_ne!(fail, 0);
         assert!(engine.execute(&[], Duration::from_secs(5)).await.is_err());
+    }
+
+    /// Process-tier spawns apply the fork-bomb ceiling to the
+    /// system slice (fake cgroup root via env override).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_tier_constrains_system_slice_pids() {
+        use runner_core::governor::cgroup::CGROUP_ROOT_ENV;
+        let dir = runner_core::test_support::TempDir::new("driver-pids").unwrap();
+        std::fs::create_dir_all(dir.path().join("runner.slice")).unwrap();
+        std::env::set_var(CGROUP_ROOT_ENV, dir.path());
+        let engine = SandboxEngine::new(SandboxDriver::Process);
+        engine
+            .execute(&exit_zero_argv(), Duration::from_secs(30))
+            .await
+            .unwrap();
+        std::env::remove_var(CGROUP_ROOT_ENV);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("runner.slice").join("pids.max")).unwrap(),
+            "512"
+        );
+        // The child entered the slice: cgroup.procs carries a pid.
+        let procs =
+            std::fs::read_to_string(dir.path().join("runner.slice").join("cgroup.procs")).unwrap();
+        assert!(procs.trim().parse::<u32>().is_ok(), "{procs:?}");
     }
 
     #[test]

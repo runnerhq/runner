@@ -30,6 +30,9 @@ pub const WEIGHT_TRICKLE: u32 = 1;
 /// Kernel-valid `cpu.weight` range.
 pub const WEIGHT_MIN: u32 = 1;
 pub const WEIGHT_MAX: u32 = 10_000;
+/// Default fork-bomb ceiling: max processes per job slice/span.
+/// Generous for build/test fan-out, fatal to exponential forks.
+pub const DEFAULT_PIDS_MAX: u64 = 512;
 
 /// Env override for the cgroup root (used by tests to avoid touching the host).
 pub const CGROUP_ROOT_ENV: &str = "RUNNER_CGROUP_ROOT";
@@ -135,6 +138,50 @@ impl CgroupSlice {
         ))
     }
 
+    /// Read the current `pids.max` value (`"max"` parses as
+    /// `u64::MAX`, matching kernel semantics for "unlimited").
+    #[cfg(unix)]
+    pub fn pids_max(&self) -> io::Result<u64> {
+        let raw = fs::read_to_string(self.path.join("pids.max"))?;
+        let trimmed = raw.trim();
+        if trimmed == "max" {
+            return Ok(u64::MAX);
+        }
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    #[cfg(windows)]
+    pub fn pids_max(&self) -> io::Result<u64> {
+        eprintln!("cgroups unavailable on Windows");
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write a `pids.max` fork-bomb ceiling (must be positive).
+    #[cfg(unix)]
+    pub fn set_pids_max(&self, max: u64) -> io::Result<()> {
+        if max == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pids.max must be positive",
+            ));
+        }
+        fs::write(self.path.join("pids.max"), max.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn set_pids_max(&self, _max: u64) -> io::Result<()> {
+        eprintln!("cgroups unavailable on Windows");
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
     /// Ensure the slice exists and reset it to the baseline weight.
     #[cfg(unix)]
     pub fn ensure_baseline(&self) -> io::Result<()> {
@@ -224,6 +271,32 @@ mod tests {
             slice.ensure().unwrap();
             assert!(slice.set_weight(0).is_err());
             assert!(slice.set_weight(10_001).is_err());
+        }
+    }
+
+    #[test]
+    fn pids_max_roundtrip_in_tempdir() {
+        let dir = crate::test_support::TempDir::new("cgroup-pids").unwrap();
+        let slice = CgroupSlice::new(dir.path().join(SLICE_NAME));
+        if cfg!(windows) {
+            assert_eq!(
+                slice.set_pids_max(512).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                slice.pids_max().unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        } else {
+            slice.ensure().unwrap();
+            assert_eq!(
+                slice.set_pids_max(0).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            slice.set_pids_max(DEFAULT_PIDS_MAX).unwrap();
+            assert_eq!(slice.pids_max().unwrap(), DEFAULT_PIDS_MAX);
+            fs::write(slice.path().join("pids.max"), "max\n").unwrap();
+            assert_eq!(slice.pids_max().unwrap(), u64::MAX);
         }
     }
 }

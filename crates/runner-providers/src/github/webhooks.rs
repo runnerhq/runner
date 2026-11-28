@@ -470,6 +470,33 @@ pub async fn run_watchdog_cycle(
     }
 }
 
+/// Best-effort stale-workspace sweep on the blocking pool (the
+/// reaper is synchronous IO): logs a line only when it reclaimed
+/// or errored, never fails dispatch.
+async fn sweep_stale_workspaces() {
+    let report = tokio::task::spawn_blocking(|| {
+        runner_sandbox::mounts::reap_stale_workspaces(
+            &runner_sandbox::mounts::job_root(),
+            &runner_sandbox::mounts::ReapConfig::default(),
+        )
+    })
+    .await;
+    match report {
+        Ok(report) => {
+            if report.reaped > 0 || report.reclaimed_sidecars > 0 || report.errors > 0 {
+                eprintln!(
+                    "runner: workspace sweep: {} reaped, {} sidecars, {} live kept, {} errors",
+                    report.reaped, report.reclaimed_sidecars, report.skipped_live, report.errors
+                );
+            }
+        }
+        Err(e) => eprintln!("runner: workspace sweep failed: {e}"),
+    }
+}
+
+/// Idle-workspace sweep cadence inside the coordinator loop.
+const WORKSPACE_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
 pub async fn run_coordinator(
     poller: QueuePoller,
     dispatch: Option<DispatchContext>,
@@ -483,12 +510,20 @@ pub async fn run_coordinator(
         "runner: coordinator polling every {:?} (auto_dispatch={auto}, webhook wakeups armed)",
         poller.interval()
     );
+    // Stale-workspace reclamation: one sweep at startup, then
+    // hourly — always off-executor, always best-effort.
+    sweep_stale_workspaces().await;
+    let mut last_sweep = Instant::now();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(poller.interval()) => {},
             _ = wakeup.notified() => {
                 eprintln!("runner: webhook wakeup: polling immediately");
             }
+        }
+        if last_sweep.elapsed() >= WORKSPACE_SWEEP_INTERVAL {
+            last_sweep = Instant::now();
+            sweep_stale_workspaces().await;
         }
         let jobs = match poller.poll_once().await {
             Ok(jobs) => jobs,
@@ -738,6 +773,11 @@ async fn burst_cloud(
 mod tests {
     use super::*;
 
+    /// Serializes `JOB_ROOT_ENV`-mutating tests (mirrors the
+    /// mounts-tests mutex; this binary is a separate process).
+    /// Async: one holder awaits the sweep across the guard.
+    static JOB_ROOT_ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     use runner_core::governor::supervisor::new_shared_state;
     use runner_core::mesh::cloud::autoscale::ScaleAction;
     use runner_core::mesh::cloud::{CloudNode, CloudPool};
@@ -779,9 +819,10 @@ mod tests {
     // Redispatch after a crash: repeated workspace opens with one
     // job tag succeed in distinct directories while a surviving
     // deterministic leaf stays untouched.
-    #[test]
-    fn repeated_job_tag_opens_distinct_workspaces() {
+    #[tokio::test]
+    async fn repeated_job_tag_opens_distinct_workspaces() {
         use runner_sandbox::mounts::JOB_ROOT_ENV;
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().await;
         let dir = runner_core::test_support::TempDir::new("wh-ws").unwrap();
         std::env::set_var(JOB_ROOT_ENV, dir.path());
         let survivor = dir.path().join("job-stable-tag");
@@ -802,6 +843,24 @@ mod tests {
             std::fs::read(survivor.join("sentinel.txt")).unwrap(),
             b"survivor"
         );
+        std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    // Coordinator sweep wiring: live workspaces survive the
+    // helper's default-config pass while orphan sidecars sweep.
+    #[tokio::test]
+    async fn coordinator_sweep_preserves_live_reaps_orphans() {
+        use runner_sandbox::mounts::{Workspace, JOB_ROOT_ENV};
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("wh-sweep").unwrap();
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        let ws = Workspace::create("job-live").unwrap();
+        std::fs::write(dir.path().join("ghost.owner"), b"1 2\n").unwrap();
+        sweep_stale_workspaces().await;
+        assert!(ws.path().exists());
+        assert!(dir.path().join("job-live.owner").exists());
+        assert!(!dir.path().join("ghost.owner").exists());
+        drop(ws);
         std::env::remove_var(JOB_ROOT_ENV);
     }
 

@@ -33,7 +33,8 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
@@ -117,6 +118,35 @@ impl JobObject {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
             info.JobMemoryLimit = bytes as usize;
         })
+    }
+
+    /// Cap the job tree at `limit` live processes (fork-bomb
+    /// ceiling; must be positive). Read-modify-write preserves
+    /// sibling flags (`KILL_ON_JOB_CLOSE`, `JOB_MEMORY`).
+    pub fn set_active_process_limit(&self, limit: u32) -> io::Result<()> {
+        if limit == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "active process limit must be positive",
+            ));
+        }
+        self.modify_extended_limits(|info| {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.BasicLimitInformation.ActiveProcessLimit = limit;
+        })
+    }
+
+    /// Per-job nested job: fresh job with an active-process ceiling
+    /// plus kill-on-close, so one job's fork bomb cannot exhaust
+    /// concurrent workers sharing [`Self::system_default`]. Held by
+    /// the spawner across the child's lifetime.
+    pub fn with_process_limit(limit: u32) -> io::Result<Self> {
+        let job = Self::create()?;
+        job.set_active_process_limit(limit)?;
+        job.modify_extended_limits(|info| {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        })?;
+        Ok(job)
     }
 
     /// Set the CPU weight (1-9, 9 = largest share). Out-of-range
@@ -455,6 +485,38 @@ mod tests {
         job.set_memory_cap(512 * 1024 * 1024).expect("set cap");
         let back = job.query_extended_limits().expect("query limits");
         assert_eq!(back.JobMemoryLimit as u64, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn active_process_limit_round_trips_and_preserves_siblings() {
+        let job = JobObject::create().expect("create job");
+        assert!(job.set_active_process_limit(0).is_err());
+        job.set_memory_cap(512 * 1024 * 1024).expect("set cap");
+        job.set_active_process_limit(512).expect("set limit");
+        let back = job.query_extended_limits().expect("query limits");
+        assert_eq!(back.BasicLimitInformation.ActiveProcessLimit, 512);
+        // Sibling flags survive the read-modify-write cycle.
+        assert_ne!(
+            back.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY,
+            0
+        );
+        assert_eq!(back.JobMemoryLimit as u64, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn per_job_nested_job_carries_limit_and_kill_on_close() {
+        let job = JobObject::with_process_limit(512).expect("per-job job");
+        assert!(JobObject::with_process_limit(0).is_err());
+        let back = job.query_extended_limits().expect("query limits");
+        assert_eq!(back.BasicLimitInformation.ActiveProcessLimit, 512);
+        assert_ne!(
+            back.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            0
+        );
+        assert_ne!(
+            back.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0
+        );
     }
 
     #[test]

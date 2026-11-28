@@ -526,6 +526,42 @@ pub struct ResolvedImage {
 /// watchdog instead.
 const REGISTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Byte caps for small registry documents (bearer tokens and
+/// manifests are KBs in practice; the caps are generous ceilings
+/// so hostile registries cannot OOM us before parsing begins).
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Stream one small response body with a byte cap: an upfront
+/// `Content-Length` refusal plus a mid-stream abort, so lying
+/// lengths and chunked floods both fail closed fast.
+async fn read_capped_body(
+    mut response: reqwest::Response,
+    cap: usize,
+    role: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(declared) = response.content_length() {
+        if declared > cap as u64 {
+            return Err(format!(
+                "{role} response declares {declared} bytes (cap {cap})"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                if body.len().saturating_add(bytes.len()) > cap {
+                    return Err(format!("{role} response exceeds {cap} bytes"));
+                }
+                body.extend_from_slice(&bytes);
+            }
+            Ok(None) => return Ok(body),
+            Err(e) => return Err(format!("{role} response body failed: {e}")),
+        }
+    }
+}
+
 /// Minimal registry client with a single-flight token cache (one
 /// cached token: clients are short-lived per pull). Optional Basic
 /// credentials ride the realm token request only, never the bearer
@@ -661,10 +697,9 @@ impl RegistryClient {
         if !response.status().is_success() {
             return Err(format!("token request failed: HTTP {}", response.status()));
         }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("token response is not JSON: {e}"))?;
+        let raw = read_capped_body(response, MAX_TOKEN_BYTES, "token").await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| format!("token response is not JSON: {e}"))?;
         let token = parse_token_response(&body)?;
         *self.cached.lock().await = Some((scope, token.clone()));
         Ok(token)
@@ -752,11 +787,7 @@ impl RegistryClient {
                     return Err(format!("manifest digest header is malformed: '{digest}'"));
                 }
             }
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| format!("manifest response has no body: {e}"))?
-                .to_vec();
+            let bytes = read_capped_body(response, MAX_MANIFEST_BYTES, "manifest").await?;
             let doc = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("manifest response is not JSON: {e}"))?;
             Ok((doc, bytes, header))
@@ -1314,6 +1345,95 @@ mod tests {
             token_hits,
             token_always_401,
         }
+    }
+
+    /// Serve one canned body (test-local flood mock; the shared
+    /// registry mock only serves fixed small documents).
+    async fn serve_once(body: Vec<u8>, chunked: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while head.len() < 8192 {
+                match sock.read(&mut byte).await {
+                    Ok(1) => {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if chunked {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock
+                    .write_all(format!("{:X}\r\n", body.len()).as_bytes())
+                    .await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                return;
+            }
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = sock.write_all(&body).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn oversized_manifest_refuses_before_parsing() {
+        let big = vec![b'x'; MAX_MANIFEST_BYTES + 1];
+        let base = serve_once(big, false).await;
+        let err = RegistryClient::new()
+            .get_manifest_doc(&format!("http://{base}/v2/lib/manifests/latest"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("manifest response declares"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn chunked_manifest_flood_aborts_mid_stream() {
+        let big = vec![b'y'; MAX_MANIFEST_BYTES + 1];
+        let base = serve_once(big, true).await;
+        let err = RegistryClient::new()
+            .get_manifest_doc(&format!("http://{base}/v2/lib/manifests/latest"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_token_refuses_before_parsing() {
+        let body = format!("{{\"token\":\"{}\"}}", "z".repeat(MAX_TOKEN_BYTES));
+        let base = serve_once(body.into_bytes(), false).await;
+        let challenge = BearerChallenge {
+            realm: format!("http://{base}/token"),
+            service: None,
+            scope: None,
+        };
+        let host = base.split(':').next().unwrap().to_string();
+        let err = RegistryClient::new()
+            .token_for_inner(&challenge, &host)
+            .await
+            .unwrap_err();
+        assert!(err.contains("token response declares"), "{err}");
     }
 
     #[tokio::test]

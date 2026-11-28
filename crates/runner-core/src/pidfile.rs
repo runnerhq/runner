@@ -94,6 +94,87 @@ pub fn process_alive(pid: u32) -> bool {
     ok != 0 && code == STILL_ACTIVE as u32
 }
 
+/// Opaque process start identity for PID-reuse-safe liveness
+/// (the workspace reaper's second factor): equal values mean the
+/// same boot of the pid. `None` is Unknown — callers MUST treat
+/// alive-but-unknown as live (never reap). Units differ per
+/// platform (ticks / FILETIME / microseconds); only equality
+/// within one boot matters, so values never persist across boots.
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Comm may contain spaces/parens: field 22 (starttime) follows
+    // the LAST ')'. Index 19 — index 20 is field 23 (vsize), which
+    // drifts with allocation and would false-positive pid reuse.
+    let after = stat.rsplit(')').next()?.trim_start();
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Start identity via process creation time (100ns FILETIME).
+#[cfg(windows)]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let handle =
+        crate::governor::windows::open_process_with(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    use std::os::windows::io::AsRawHandle;
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut discard = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: live handle plus valid out-words.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle() as _,
+            &mut creation,
+            &mut discard,
+            &mut discard,
+            &mut discard,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((creation.dwHighDateTime as u64) << 32 | creation.dwLowDateTime as u64)
+}
+
+/// Start identity via `proc_pidinfo(PROC_PIDTBSDINFO)` boot-time
+/// microseconds since the epoch.
+#[cfg(target_os = "macos")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out-buffer of exactly its size.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    if ret <= 0 {
+        return None;
+    }
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
+}
+
+/// Other platforms cannot vouch start identity: always Unknown.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// Send SIGTERM (or SIGKILL when `force`) to the recorded daemon.
 #[cfg(unix)]
 pub fn signal_daemon(pid: u32, force: bool) -> Result<(), String> {
@@ -154,6 +235,28 @@ mod tests {
         assert_eq!(pid, std::process::id());
         assert!(process_alive(pid));
         assert!(!process_alive(u32::MAX - 100));
+    }
+
+    #[test]
+    fn own_start_time_is_stable_when_known() {
+        let pid = std::process::id();
+        match process_start_time(pid) {
+            Some(first) => {
+                // Grow the address space between reads: vsize
+                // drifts, starttime must not (catches an off-by-one
+                // field index loudly).
+                let mut buf = vec![0u8; 8 * 1024 * 1024];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = (i & 0xFF) as u8;
+                }
+                std::hint::black_box(&buf);
+                assert_eq!(process_start_time(pid), Some(first));
+                std::hint::black_box(buf);
+            }
+            // Unknown-start platforms (or EPERM sandboxes) report
+            // None consistently instead of fabricating identity.
+            None => assert_eq!(process_start_time(pid), None),
+        }
     }
 
     // Windows stop path end to end: a live sleeper reports alive,

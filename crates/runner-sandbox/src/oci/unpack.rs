@@ -11,6 +11,39 @@ use crate::mounts::{validate_canonical_sensitive_mount, validate_no_sensitive_mo
 /// Cumulative unpacked-bytes ceiling per stacking run (zip-bomb
 /// defense; two orders above realistic images).
 pub const MAX_UNPACKED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Cumulative entry ceiling per stacking run, across ALL entry
+/// kinds (files, dirs, links, whiteouts): real layers hold
+/// thousands; a million-entry archive is hostile.
+pub const MAX_UNPACK_ENTRIES: u64 = 1_000_000;
+/// Decompression-ratio tripwire: checked only past this much
+/// decoded output, so tiny archives never false-positive.
+pub const UNPACK_RATIO_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum decoded-per-compressed-byte ratio past the floor.
+pub const MAX_UNPACK_RATIO: u64 = 200;
+
+/// Decompression-bomb ceilings for one unpack run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnpackLimits {
+    /// Cumulative content bytes across all layers.
+    pub max_bytes: u64,
+    /// Cumulative entries across all layers and kinds.
+    pub max_entries: u64,
+    /// Decoded-output floor before ratio trips.
+    pub ratio_floor: u64,
+    /// Max decoded/compressed ratio past the floor.
+    pub max_ratio: u64,
+}
+
+impl Default for UnpackLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_UNPACKED_BYTES,
+            max_entries: MAX_UNPACK_ENTRIES,
+            ratio_floor: UNPACK_RATIO_FLOOR_BYTES,
+            max_ratio: MAX_UNPACK_RATIO,
+        }
+    }
+}
 
 /// Per-run extraction counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,7 +59,7 @@ pub struct UnpackStats {
 /// root-relative path. Component-walking (not string matching) so
 /// platform separators and `.` segments resolve correctly — and any
 /// `..`, even a normalizable one, fails closed per spec.
-fn clean_entry_path(raw: &Path) -> Result<PathBuf, String> {
+pub(crate) fn clean_entry_path(raw: &Path) -> Result<PathBuf, String> {
     if raw.is_absolute() {
         return Err(format!("tar entry is absolute: {}", raw.display()));
     }
@@ -51,7 +84,7 @@ fn clean_entry_path(raw: &Path) -> Result<PathBuf, String> {
 /// lexical ancestor below the root must canonicalize inside it.
 /// This is the load-bearing barrier — lexical checks alone cannot
 /// see writes routed through earlier links.
-fn ensure_within(canonical_root: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn ensure_within(canonical_root: &Path, dest: &Path) -> Result<(), String> {
     let mut current = dest.parent();
     while let Some(dir) = current {
         if dir == canonical_root {
@@ -307,7 +340,7 @@ fn verify_unresolved_hardlink_body(
 
 /// Remove whatever exists at `dest` (file/symlink/dir tree) so upper
 /// layers replace lower entries of any kind. Missing paths are fine.
-fn clear_dest(dest: &Path) -> Result<(), String> {
+pub(crate) fn clear_dest(dest: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dest) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("cannot stat {}: {e}", dest.display())),
@@ -422,15 +455,109 @@ fn create_symlink(target: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// Unpack one layer stream (gzip sniffed by magic, else raw tar) into
-/// an already-validated canonical root, enforcing the byte budget.
+/// Byte-counting `Read` adapter (compressed-side metering):
+/// the counter lives behind a shared `Cell` so the unpack loop can
+/// sample it mid-iteration without holding a borrow.
+pub(crate) struct CountingReader<'a, R> {
+    pub(crate) inner: R,
+    pub(crate) count: &'a std::cell::Cell<u64>,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.set(self.count.get().saturating_add(n as u64));
+        Ok(n)
+    }
+}
+
+/// Capped `Read` adapter (decoded-side metering): content, tar
+/// padding, and PAX header reads all count. Any read past the cap
+/// errors the stream (so a giant PAX section fails inside the
+/// `tar` iterator instead of slurping unbounded memory first),
+/// and output past `ratio_floor` trips the streaming
+/// decompression-ratio check mid-read — bombs abort during the
+/// copy, never after gigabytes hit the disk. Shared with the
+/// worker-tar extractor.
+pub(crate) struct CappedReader<'a, R> {
+    pub(crate) inner: R,
+    pub(crate) consumed: &'a std::cell::Cell<u64>,
+    pub(crate) cap: u64,
+    pub(crate) compressed: &'a std::cell::Cell<u64>,
+    pub(crate) ratio_floor: u64,
+    pub(crate) max_ratio: u64,
+}
+
+impl<R: Read> Read for CappedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let used = self.consumed.get();
+        if used >= self.cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::QuotaExceeded,
+                "decoded stream exceeds the unpack byte budget",
+            ));
+        }
+        let allowed = (self.cap - used).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..allowed])?;
+        let total = used + n as u64;
+        self.consumed.set(total);
+        if total > self.ratio_floor
+            && total > self.compressed.get().max(1).saturating_mul(self.max_ratio)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::QuotaExceeded,
+                "decoded stream exceeds the unpack decompression ratio",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Classify a failed bounded copy from the meter cells (the
+/// stream errors without naming itself): byte budget, ratio, or a
+/// genuine write failure. Callers scrub the partial file first.
+pub(crate) fn copy_diagnostic(
+    role: &str,
+    consumed: u64,
+    cap: u64,
+    compressed: u64,
+    limits: &UnpackLimits,
+    dest: &Path,
+    err: &std::io::Error,
+) -> String {
+    if consumed >= cap {
+        return format!("{role} exceeds the unpack byte budget");
+    }
+    if consumed > limits.ratio_floor
+        && consumed > compressed.max(1).saturating_mul(limits.max_ratio)
+    {
+        return format!("{role} exceeds the unpack decompression ratio");
+    }
+    format!("cannot write {}: {err}", dest.display())
+}
+
+/// Unpack one layer archive into an already-validated canonical
+/// root, enforcing `limits`: the content byte budget (global
+/// remainder), the entry count (all kinds, global via `stats`), a
+/// per-layer decoded-stream ceiling (content + tar padding + PAX
+/// reads, capped at the entering remainder), and a streaming gzip
+/// ratio tripwire past `ratio_floor` (tripped inside the reader,
+/// mid-copy).
 fn unpack_archive<R: Read>(
     reader: R,
     canonical_root: &Path,
     budget: &mut u64,
     stats: &mut UnpackStats,
+    limits: &UnpackLimits,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
-    let mut peek = BufReader::new(reader);
+    let budget_before = *budget;
+    let compressed = std::cell::Cell::new(0u64);
+    let decoded_bytes = std::cell::Cell::new(0u64);
+    let mut peek = BufReader::new(CountingReader {
+        inner: reader,
+        count: &compressed,
+    });
     let gzipped =
         matches!(peek.fill_buf(), Ok(buf) if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b);
     let decoded: Box<dyn Read> = if gzipped {
@@ -438,12 +565,34 @@ fn unpack_archive<R: Read>(
     } else {
         Box::new(peek)
     };
-    let mut archive = tar::Archive::new(decoded);
+    // Decoded-stream cap is the entering remainder (not the
+    // configured max): headers, padding, and PAX reads spend the
+    // same budget as content.
+    let capped = CappedReader {
+        inner: decoded,
+        consumed: &decoded_bytes,
+        cap: *budget,
+        compressed: &compressed,
+        ratio_floor: limits.ratio_floor,
+        max_ratio: limits.max_ratio,
+    };
+    let mut archive = tar::Archive::new(capped);
     let entries = archive
         .entries()
         .map_err(|e| format!("cannot read layer stream: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("cannot read layer entry: {e}"))?;
+        // Entry count spans every kind (whiteouts and dirs count:
+        // a million-key opaque flood is still a flood).
+        let seen = stats
+            .files
+            .saturating_add(stats.dirs)
+            .saturating_add(stats.symlinks)
+            .saturating_add(stats.hardlinks)
+            .saturating_add(stats.whiteouts);
+        if seen >= limits.max_entries {
+            return Err("layer exceeds the unpack entry budget".to_string());
+        }
         let raw = entry
             .path()
             .map_err(|e| format!("cannot decode entry path: {e}"))?
@@ -499,13 +648,30 @@ fn unpack_archive<R: Read>(
                 .open(&dest)
                 .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
             // Budget-bounded copy: Take caps the read side so an
-            // over-budget file fails before filling the disk.
+            // over-budget file fails before filling the disk. A
+            // meter trip mid-copy scrubs the partial file and
+            // reports the meter's own verdict (budget vs ratio).
             let mut limited = (&mut entry).take(*budget);
             let wrote = {
                 use std::io::Write;
                 let mut file = file;
-                let wrote = std::io::copy(&mut limited, &mut file)
-                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                let copied = std::io::copy(&mut limited, &mut file);
+                let wrote = match copied {
+                    Ok(wrote) => wrote,
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(copy_diagnostic(
+                            "layer",
+                            decoded_bytes.get(),
+                            *budget,
+                            compressed.get(),
+                            limits,
+                            &dest,
+                            &e,
+                        ));
+                    }
+                };
                 file.flush()
                     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                 wrote
@@ -634,6 +800,12 @@ fn unpack_archive<R: Read>(
             ));
         }
     }
+    // Tar headers, padding, and PAX reads are real stream cost:
+    // charge the decoded-but-not-content overhead against the
+    // global budget so padding floods cannot dodge it.
+    let content = budget_before.saturating_sub(*budget);
+    let overhead = decoded_bytes.get().saturating_sub(content);
+    *budget = budget.saturating_sub(overhead);
     Ok(())
 }
 
@@ -650,18 +822,35 @@ pub fn unpack_layers_with_budget(
     rootfs: &Path,
     budget: u64,
 ) -> Result<UnpackStats, String> {
+    unpack_layers_with_limits(
+        layer_files,
+        rootfs,
+        UnpackLimits {
+            max_bytes: budget,
+            ..UnpackLimits::default()
+        },
+    )
+}
+
+/// [`unpack_layers`] with explicit [`UnpackLimits`] (tests pin
+/// small ceilings; production uses the defaults).
+pub fn unpack_layers_with_limits(
+    layer_files: &[PathBuf],
+    rootfs: &Path,
+    limits: UnpackLimits,
+) -> Result<UnpackStats, String> {
     validate_no_sensitive_mount(&[rootfs])?;
     std::fs::create_dir_all(rootfs)
         .map_err(|e| format!("cannot create {}: {e}", rootfs.display()))?;
     let canonical_root = std::fs::canonicalize(rootfs)
         .map_err(|e| format!("cannot resolve {}: {e}", rootfs.display()))?;
     validate_no_sensitive_mount(&[&canonical_root])?;
-    let mut remaining = budget;
+    let mut remaining = limits.max_bytes;
     let mut stats = UnpackStats::default();
     for layer in layer_files {
         let file = std::fs::File::open(layer)
             .map_err(|e| format!("cannot open layer {}: {e}", layer.display()))?;
-        unpack_archive(file, &canonical_root, &mut remaining, &mut stats)?;
+        unpack_archive(file, &canonical_root, &mut remaining, &mut stats, &limits)?;
     }
     Ok(stats)
 }
@@ -929,6 +1118,142 @@ mod tests {
         }
         tar.extend_from_slice(&[0u8; 1024]);
         tar
+    }
+
+    /// Entry-count floods fail closed: 300 tiny entries against a
+    /// 100-entry ceiling refuse with zero ambiguity.
+    #[test]
+    fn entry_flood_hits_entry_budget() {
+        let dir = runner_core::test_support::TempDir::new("unpack-flood").unwrap();
+        let files: Vec<(String, Vec<u8>)> = (0..300)
+            .map(|n| (format!("f{n}.txt"), vec![b'x'; 8]))
+            .collect();
+        let layer = write_layer(
+            dir.path(),
+            "flood.tgz",
+            &LayerRecipe {
+                files,
+                dirs: vec![],
+                symlinks: vec![],
+                gzip: false,
+            },
+        );
+        let rootfs = dir.path().join("rootfs");
+        let limits = UnpackLimits {
+            max_entries: 100,
+            ..UnpackLimits::default()
+        };
+        let err =
+            unpack_layers_with_limits(std::slice::from_ref(&layer), &rootfs, limits).unwrap_err();
+        assert!(err.contains("entry budget"), "{err}");
+    }
+
+    /// Zip bombs die on the ratio tripwire: 5MB of zeros (~5KB
+    /// gzipped) at a 1MB floor and 200:1 ceiling refuses — while
+    /// the same archive passes untouched under default limits
+    /// (5MB < 64MB floor, no false positive).
+    #[test]
+    fn gzip_bomb_hits_ratio_tripwire() {
+        let dir = runner_core::test_support::TempDir::new("unpack-bomb").unwrap();
+        let layer = write_layer(
+            dir.path(),
+            "bomb.tgz",
+            &LayerRecipe {
+                files: vec![("bomb.bin".to_string(), vec![0u8; 5 * 1024 * 1024])],
+                dirs: vec![],
+                symlinks: vec![],
+                gzip: true,
+            },
+        );
+        let limits = UnpackLimits {
+            ratio_floor: 1024 * 1024,
+            max_ratio: 200,
+            ..UnpackLimits::default()
+        };
+        let rootfs = dir.path().join("rootfs");
+        let err =
+            unpack_layers_with_limits(std::slice::from_ref(&layer), &rootfs, limits).unwrap_err();
+        assert!(err.contains("decompression ratio"), "{err}");
+        assert!(!rootfs.join("bomb.bin").exists());
+        // Default limits: under the floor, unpacks cleanly.
+        let rootfs = dir.path().join("rootfs-ok");
+        let stats = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap();
+        assert_eq!(stats.files, 1);
+    }
+
+    /// Tar headers/padding are real stream cost: the budget sits
+    /// strictly between one layer's decoded size and decoded +
+    /// content, so the second layer fits on content alone yet fails
+    /// once the first layer's header overhead is charged. The
+    /// guards fail loud (not vacuous) if tar framing ever drifts.
+    #[test]
+    fn header_overhead_charges_the_byte_budget() {
+        let dir = runner_core::test_support::TempDir::new("unpack-overhead").unwrap();
+        const CONTENT: usize = 1000;
+        let recipe = LayerRecipe {
+            files: vec![("a.bin".to_string(), vec![1u8; CONTENT])],
+            dirs: vec![],
+            symlinks: vec![],
+            gzip: false,
+        };
+        let l0 = write_layer(dir.path(), "l0.tar", &recipe);
+        let l1 = write_layer(dir.path(), "l1.tar", &recipe);
+        let decoded = std::fs::metadata(&l0).unwrap().len();
+        let max_bytes = decoded + 100;
+        assert!(decoded < max_bytes, "per-layer cap must pass layer one");
+        assert!(
+            max_bytes < decoded + CONTENT as u64,
+            "content alone must fit layer two"
+        );
+        assert!(
+            max_bytes >= 2 * CONTENT as u64,
+            "content-only accounting must pass (else the bite is vacuous)"
+        );
+        let rootfs = dir.path().join("rootfs");
+        let limits = UnpackLimits {
+            max_bytes,
+            ..UnpackLimits::default()
+        };
+        let err = unpack_layers_with_limits(&[l0, l1], &rootfs, limits).unwrap_err();
+        assert!(err.contains("byte budget"), "{err}");
+    }
+
+    /// The decoded-stream cap tracks the live remainder (not the
+    /// configured max): layer two's headers alone exceed what
+    /// layer one left, so the capped reader trips even though its
+    /// 10-byte content would fit the Take. Guards pin the
+    /// arithmetic (loud, not vacuous, if framing drifts).
+    #[test]
+    fn decoded_cap_follows_budget_remainder() {
+        let dir = runner_core::test_support::TempDir::new("unpack-remainder").unwrap();
+        const CONTENT: usize = 10;
+        let recipe = LayerRecipe {
+            files: vec![("a.bin".to_string(), vec![1u8; CONTENT])],
+            dirs: vec![],
+            symlinks: vec![],
+            gzip: false,
+        };
+        let l0 = write_layer(dir.path(), "l0.tar", &recipe);
+        let l1 = write_layer(dir.path(), "l1.tar", &recipe);
+        let decoded = std::fs::metadata(&l0).unwrap().len();
+        let max_bytes = decoded + 50;
+        let remaining_after_l0 = max_bytes - decoded;
+        assert!(decoded < max_bytes, "layer one must pass its own cap");
+        assert!(
+            remaining_after_l0 >= CONTENT as u64,
+            "layer two content must fit the Take (only the decoded cap may fire)"
+        );
+        assert!(
+            decoded > remaining_after_l0,
+            "layer two headers must exceed the remainder"
+        );
+        let rootfs = dir.path().join("rootfs");
+        let limits = UnpackLimits {
+            max_bytes,
+            ..UnpackLimits::default()
+        };
+        let err = unpack_layers_with_limits(&[l0, l1], &rootfs, limits).unwrap_err();
+        assert!(err.contains("byte budget"), "{err}");
     }
 
     #[test]

@@ -1091,6 +1091,7 @@ impl Workspace {
         validate_no_sensitive_mount(&[&path])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         create_owned_dir(&path)?;
+        write_workspace_owner(&path)?;
         Ok(Self {
             path,
             scrubbed_files: 0,
@@ -1137,10 +1138,313 @@ impl Workspace {
     }
 }
 
+/// Sidecar owner file for a workspace dir: `<leaf>.owner` BESIDE
+/// the workspace in the job root — never inside it, where job
+/// code (`current_dir`) could spoof or delete it. Derived from the
+/// workspace path itself (immune to `JOB_ROOT` env churn).
+fn owner_sidecar_for(workspace: &Path) -> Option<PathBuf> {
+    let leaf = workspace.file_name()?;
+    let mut name = leaf.to_os_string();
+    name.push(".owner");
+    workspace.parent().map(|root| root.join(name))
+}
+
+/// Parsed owner sidecar: creator pid plus its start identity
+/// (`None` = Unknown — alive-but-unknown is always treated live).
+struct WorkspaceOwner {
+    pid: u32,
+    start: Option<u64>,
+}
+
+/// Strict sidecar parse (`"<pid> <start>"`, start `-` when
+/// unknown): anything malformed reads as absent (unowned path).
+/// The read itself is plant-proof: `symlink_metadata` first
+/// (regular files under 128 bytes only — symlinks and FIFOs
+/// refuse without touching them), then on Unix an
+/// `O_NOFOLLOW | O_NONBLOCK` open plus an fd re-check, so a
+/// swap race between the check and the read still fails closed
+/// instead of following a link or hanging on a fifo.
+fn read_workspace_owner(path: &Path) -> Option<WorkspaceOwner> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 {
+        return None;
+    }
+    let text = read_sidecar_bytes(path)?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let start = match parts.next()? {
+        "-" => None,
+        digits => Some(digits.parse::<u64>().ok()?),
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(WorkspaceOwner { pid, start })
+}
+
+/// Plant-proof sidecar body read: the metadata gate above ran on
+/// the path; this re-verifies the opened fd (same file, regular,
+/// still small) and reads bounded.
+#[cfg(unix)]
+fn read_sidecar_bytes(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(129).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Non-Unix sidecars: the metadata gate above suffices (no FIFOs
+/// and no `/proc`-style races; symlinks already refused).
+#[cfg(not(unix))]
+fn read_sidecar_bytes(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Record this process as a fresh workspace's owner. Failure
+/// removes the just-created dir and fails creation: an owned dir
+/// without a sidecar must never exist.
+fn write_workspace_owner(dir: &Path) -> io::Result<()> {
+    let sidecar = owner_sidecar_for(dir).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot derive owner sidecar for {}", dir.display()),
+        )
+    })?;
+    let pid = std::process::id();
+    let start = runner_core::pidfile::process_start_time(pid)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    // Clear any stale sidecar first (a previous generation's dir is
+    // gone — `create_owned_dir` just proved this leaf fresh — so no
+    // live generation owns it): `remove_file` unlinks plants
+    // without following them, and anything re-planted in the race
+    // window still fails closed below via `create_new`.
+    let _ = std::fs::remove_file(&sidecar);
+    if let Err(e) = runner_core::auth::store::atomic_private_write(
+        &sidecar,
+        format!("{pid} {start}\n").as_bytes(),
+    ) {
+        let _ = std::fs::remove_dir(dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
         self.scrubbed_files = scrub_workspace(&self.path);
+        // Owner sidecar goes only after the scrub: a crash between
+        // leaves a dead-owned dir the reaper reclaims (never a
+        // live dir without provenance).
+        if let Some(sidecar) = owner_sidecar_for(&self.path) {
+            let _ = std::fs::remove_file(sidecar);
+        }
     }
+}
+
+/// Sweep ceilings for [`reap_stale_workspaces`].
+#[derive(Debug, Clone)]
+pub struct ReapConfig {
+    /// Owned dirs reap only past this age (default 60s; `ZERO` in
+    /// tests for immediate eligibility).
+    pub min_owned_age: std::time::Duration,
+    /// Ownerless legacy dirs reap only past this age (default 24h,
+    /// so concurrent/in-progress setups are never disturbed).
+    pub unowned_ttl: std::time::Duration,
+    /// Max workspaces reclaimed per sweep (default 64; dirs and
+    /// orphan sidecars share the budget).
+    pub max_reap: usize,
+    /// Report decisions without deleting anything.
+    pub dry_run: bool,
+}
+
+impl Default for ReapConfig {
+    fn default() -> Self {
+        Self {
+            min_owned_age: std::time::Duration::from_secs(60),
+            unowned_ttl: std::time::Duration::from_secs(24 * 3600),
+            max_reap: 64,
+            dry_run: false,
+        }
+    }
+}
+
+/// One sweep's outcome (counts only; callers log what they need).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    /// Entries examined (dirs, sidecars, strays, links).
+    pub scanned: usize,
+    /// Workspace dirs reclaimed (or would-be, under `dry_run`).
+    pub reaped: usize,
+    /// Orphan sidecars unlinked (or would-be).
+    pub reclaimed_sidecars: usize,
+    /// Owned dirs kept: owner live (or alive-but-unknown).
+    pub skipped_live: usize,
+    /// Dead-owned dirs kept: younger than `min_owned_age`.
+    pub skipped_recent: usize,
+    /// Ownerless dirs kept: younger than `unowned_ttl`.
+    pub skipped_unowned: usize,
+    /// Symlink leaves refused (never followed).
+    pub skipped_symlink: usize,
+    /// Unreadable entries + failed deletions.
+    pub errors: usize,
+}
+
+/// Reclaim abandoned job workspaces under `root` (sibling of the
+/// live-workspace paths — call off-executor; IO is synchronous).
+/// Fail-safe in every direction: symlink leaves are never
+/// followed; alive owners (including alive-but-unknown start
+/// identity) always keep their dirs; pid reuse only reaps on a
+/// PROVEN start-time mismatch; unowned dirs wait out the long TTL;
+/// each sweep reaps at most `max_reap` entries in sorted-name
+/// order (deterministic caps). Best-effort throughout: unreadable
+/// entries and failed deletions count as `errors`, never panic.
+pub fn reap_stale_workspaces(root: &Path, config: &ReapConfig) -> ReapReport {
+    let mut report = ReapReport::default();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => {
+            report.errors += 1;
+            return report;
+        }
+    };
+    let mut names: Vec<std::ffi::OsString> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+        .collect();
+    names.sort();
+    let now = std::time::SystemTime::now();
+    for name in names {
+        if report.reaped + report.reclaimed_sidecars >= config.max_reap {
+            break;
+        }
+        report.scanned += 1;
+        let path = root.join(&name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            report.skipped_symlink += 1;
+            continue;
+        }
+        // Strict UTF-8 sidecar match: our sidecars are always
+        // UTF-8 (`<leaf>.owner`); anything else is a stray real
+        // file (ignored) or a foreign entry (unowned path below).
+        let name_str = name.to_str().unwrap_or("");
+        if !meta.file_type().is_dir() {
+            if let Some(leaf) = name_str.strip_suffix(".owner") {
+                let sibling = root.join(leaf);
+                let sibling_gone = std::fs::symlink_metadata(&sibling).is_err();
+                if sibling_gone && unlink_quietly_unless_dry(&path, config.dry_run) {
+                    report.reclaimed_sidecars += 1;
+                }
+            }
+            continue;
+        }
+        // Workspace dir: resolve liveness, then age-gate. The
+        // sidecar derives from the path itself (byte-exact for
+        // non-UTF-8 leaves — never through a lossy string).
+        let sidecar = match owner_sidecar_for(&path) {
+            Some(sidecar) => sidecar,
+            None => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        let owned = read_workspace_owner(&sidecar);
+        let dead_owned = match owned {
+            None => None, // Unowned path below.
+            Some(owner) => {
+                if !runner_core::pidfile::process_alive(owner.pid) {
+                    Some(true)
+                } else {
+                    match (
+                        owner.start,
+                        runner_core::pidfile::process_start_time(owner.pid),
+                    ) {
+                        // Proven pid reuse: same number, new boot.
+                        (Some(recorded), Some(current)) if recorded != current => Some(true),
+                        // Live owner, or alive-but-unknown: keep.
+                        _ => {
+                            report.skipped_live += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .unwrap_or(std::time::Duration::ZERO);
+        match dead_owned {
+            // Owned + dead: short fuse.
+            Some(true) if age >= config.min_owned_age => {
+                if reap_workspace_dir(&path, &sidecar, config.dry_run) {
+                    report.reaped += 1;
+                } else {
+                    report.errors += 1;
+                }
+            }
+            Some(true) => report.skipped_recent += 1,
+            // Unowned legacy: long fuse (in-progress setups without
+            // sidecars are never disturbed).
+            None if age >= config.unowned_ttl => {
+                if reap_workspace_dir(&path, &sidecar, config.dry_run) {
+                    report.reaped += 1;
+                } else {
+                    report.errors += 1;
+                }
+            }
+            None => report.skipped_unowned += 1,
+            // `Some(false)` is uninhabited (all live owners
+            // `continue` above); keep the sweep total anyway.
+            Some(false) => report.skipped_live += 1,
+        }
+    }
+    report
+}
+
+/// Scrub + remove one dead workspace and its sidecar (or report
+/// success without touching anything under `dry_run`).
+fn reap_workspace_dir(dir: &Path, sidecar: &Path, dry_run: bool) -> bool {
+    if dry_run {
+        return true;
+    }
+    scrub_workspace(dir);
+    if dir.exists() {
+        return false;
+    }
+    unlink_quietly_unless_dry(sidecar, dry_run)
+}
+
+/// Unlink one path, best-effort (`true` unless the file survives;
+/// `dry_run` always reports success without touching anything).
+fn unlink_quietly_unless_dry(path: &Path, dry_run: bool) -> bool {
+    if dry_run {
+        return true;
+    }
+    // `symlink_metadata` (not `exists`, which follows links): a
+    // surviving entry — including a dangling link — reports
+    // failure so the sweep retries instead of lying clean.
+    if std::fs::remove_file(path).is_err() && std::fs::symlink_metadata(path).is_ok() {
+        return false;
+    }
+    true
 }
 
 /// Strip path separators from job ids so workspaces cannot escape the root.
@@ -1262,6 +1566,294 @@ mod tests {
             b"leaked"
         );
         std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    /// A pid that is deterministically dead (spawned and waited).
+    /// Forged owner starts use `u64::MAX` (never a real boot-tick
+    /// count), so even instant pid reuse still mismatches.
+    fn exited_pid() -> u32 {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// Forge one owned workspace dir directly (bypassing
+    /// `Workspace::create`, which always stamps the live owner).
+    fn forge_owned_dir(root: &std::path::Path, leaf: &str, pid: u32, start: &str) -> PathBuf {
+        let dir = root.join(leaf);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("payload.txt"), b"stale").unwrap();
+        std::fs::write(
+            root.join(format!("{leaf}.owner")),
+            format!("{pid} {start}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// A live owner keeps its workspace through any sweep, even
+    /// with zero age gates (liveness beats age).
+    #[test]
+    fn reaper_preserves_live_owner() {
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = runner_core::test_support::TempDir::new("reap-live").unwrap();
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        let ws = Workspace::create("job-live").unwrap();
+        assert!(dir.path().join("job-live.owner").exists());
+        let config = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            unowned_ttl: std::time::Duration::ZERO,
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(dir.path(), &config);
+        assert_eq!(report.skipped_live, 1);
+        assert_eq!(report.reaped, 0);
+        assert!(ws.path().exists());
+        // Drop unlinks the sidecar only after the scrub.
+        let sidecar = dir.path().join("job-live.owner");
+        drop(ws);
+        assert!(!sidecar.exists());
+        std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    /// Dead owners reap (dir + payload + sidecar gone) while an
+    /// alive-but-unknown owner is always kept.
+    #[test]
+    fn reaper_reaps_dead_and_keeps_unknown() {
+        let dir = runner_core::test_support::TempDir::new("reap-dead").unwrap();
+        let dead = forge_owned_dir(dir.path(), "job-dead", exited_pid(), &u64::MAX.to_string());
+        let unknown = forge_owned_dir(dir.path(), "job-unk", std::process::id(), "-");
+        let config = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(dir.path(), &config);
+        assert_eq!(report.reaped, 1);
+        assert_eq!(report.skipped_live, 1);
+        assert!(!dead.exists());
+        assert!(!dir.path().join("job-dead.owner").exists());
+        assert!(unknown.join("payload.txt").exists());
+        assert!(dir.path().join("job-unk.owner").exists());
+    }
+
+    /// Proven pid reuse (live pid, mismatching start) reaps like a
+    /// death; when our own start is Unknown the same shape keeps.
+    #[test]
+    fn reaper_handles_pid_reuse_safely() {
+        let dir = runner_core::test_support::TempDir::new("reap-reuse").unwrap();
+        let me = std::process::id();
+        let forged = match runner_core::pidfile::process_start_time(me) {
+            Some(real) => {
+                let wrong = real.wrapping_add(1);
+                assert_ne!(wrong, real);
+                (
+                    forge_owned_dir(dir.path(), "job-re", me, &wrong.to_string()),
+                    true,
+                )
+            }
+            None => (forge_owned_dir(dir.path(), "job-re", me, "1"), false),
+        };
+        let config = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(dir.path(), &config);
+        if forged.1 {
+            assert_eq!(report.reaped, 1);
+            assert!(!forged.0.exists());
+        } else {
+            assert_eq!(report.skipped_live, 1);
+            assert!(forged.0.join("payload.txt").exists());
+        }
+    }
+
+    /// Symlink leaves are refused (never followed): link, target,
+    /// and target bytes all survive the sweep.
+    #[test]
+    fn reaper_refuses_symlink_leaves() {
+        let dir = runner_core::test_support::TempDir::new("reap-link").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"untouched").unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("job-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &link).unwrap();
+        let config = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            unowned_ttl: std::time::Duration::ZERO,
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(&root, &config);
+        assert_eq!(report.skipped_symlink, 1);
+        assert_eq!(report.reaped, 0);
+        assert!(link.is_symlink());
+        assert_eq!(
+            std::fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"untouched"
+        );
+    }
+
+    /// Quiet unlink reports honestly: a dangling link in an
+    /// unwritable dir survives removal and must report `false`
+    /// (the old `exists()` check followed the link, saw nothing,
+    /// and lied success).
+    #[cfg(unix)]
+    #[test]
+    fn unlink_reports_surviving_dangling_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = runner_core::test_support::TempDir::new("reap-unlink").unwrap();
+        let sub = dir.path().join("ro");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), sub.join("dangling")).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!unlink_quietly_unless_dry(&sub.join("dangling"), false));
+        assert!(unlink_quietly_unless_dry(&sub.join("dangling"), true));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Planted sidecars fail closed: a symlink sidecar reads as
+    /// absent (unowned path — never followed), so with a long TTL
+    /// the dir is kept and the link left intact.
+    #[test]
+    fn reaper_refuses_symlink_sidecar() {
+        let dir = runner_core::test_support::TempDir::new("reap-symside").unwrap();
+        let leaf = dir.path().join("job-x");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let loot = dir.path().join("loot.txt");
+        std::fs::write(&loot, format!("{} 1\n", u32::MAX - 100)).unwrap();
+        let sidecar = dir.path().join("job-x.owner");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&loot, &sidecar).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&loot, &sidecar).unwrap();
+        let report = reap_stale_workspaces(dir.path(), &ReapConfig::default());
+        assert_eq!(report.skipped_unowned, 1);
+        assert_eq!(report.reaped, 0);
+        assert!(sidecar.is_symlink());
+        assert!(leaf.exists());
+    }
+
+    /// A FIFO sidecar never hangs the sweep: the metadata gate
+    /// refuses it before any read (test completion is the
+    /// assertion), and the dir falls back to the unowned TTL.
+    #[cfg(unix)]
+    #[test]
+    fn reaper_never_blocks_on_fifo_sidecar() {
+        let dir = runner_core::test_support::TempDir::new("reap-fifo").unwrap();
+        let leaf = dir.path().join("job-f");
+        std::fs::create_dir_all(&leaf).unwrap();
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = dir.path().join("job-f.owner");
+            let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path, mode bits only.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        }
+        let report = reap_stale_workspaces(dir.path(), &ReapConfig::default());
+        assert_eq!(report.skipped_unowned, 1);
+        assert_eq!(report.reaped, 0);
+        assert!(leaf.exists());
+    }
+
+    /// Malformed sidecars read as absent (unowned path), never as
+    /// a live owner and never as a parse panic.
+    #[test]
+    fn reaper_treats_garbage_sidecar_as_unowned() {
+        let dir = runner_core::test_support::TempDir::new("reap-garbage").unwrap();
+        let leaf = dir.path().join("job-g");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(dir.path().join("job-g.owner"), b"not a pid at all\n").unwrap();
+        let report = reap_stale_workspaces(dir.path(), &ReapConfig::default());
+        assert_eq!(report.skipped_unowned, 1);
+        assert!(leaf.exists());
+    }
+
+    /// Non-UTF-8 leaves resolve their sidecars byte-exactly: a
+    /// dead-owned non-UTF-8 dir reaps via the owned path (zero
+    /// owned age) even with a huge unowned TTL that would keep
+    /// an unowned dir.
+    #[cfg(unix)]
+    #[test]
+    fn reaper_resolves_non_utf8_sidecar() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = runner_core::test_support::TempDir::new("reap-nonutf8").unwrap();
+        let leaf_name = std::ffi::OsString::from_vec(b"job-\xff\xfe".to_vec());
+        let leaf = dir.path().join(&leaf_name);
+        std::fs::create_dir_all(&leaf).unwrap();
+        let mut sidecar_name = leaf_name.clone();
+        sidecar_name.push(".owner");
+        std::fs::write(
+            dir.path().join(&sidecar_name),
+            format!("{} {}\n", exited_pid(), u64::MAX),
+        )
+        .unwrap();
+        let config = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            unowned_ttl: std::time::Duration::from_secs(24 * 3600),
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(dir.path(), &config);
+        assert_eq!(report.reaped, 1);
+        assert!(!leaf.exists());
+    }
+
+    /// Sweeps stop at `max_reap` (sorted-name order), `dry_run`
+    /// reports without deleting, and unowned dirs obey the long
+    /// TTL while orphan sidecars sweep cheaply.
+    #[test]
+    fn reaper_caps_dry_runs_and_ages_unowned() {
+        let dir = runner_core::test_support::TempDir::new("reap-cap").unwrap();
+        let dead_pid = exited_pid();
+        for leaf in ["job-a", "job-b", "job-c"] {
+            forge_owned_dir(dir.path(), leaf, dead_pid, &u64::MAX.to_string());
+        }
+        let zero = ReapConfig {
+            min_owned_age: std::time::Duration::ZERO,
+            max_reap: 1,
+            ..ReapConfig::default()
+        };
+        // Dry run first: identical report, zero deletion.
+        let dry = ReapConfig {
+            dry_run: true,
+            ..zero.clone()
+        };
+        let report = reap_stale_workspaces(dir.path(), &dry);
+        assert_eq!(report.reaped, 1);
+        assert!(dir.path().join("job-a").exists());
+        assert!(dir.path().join("job-a.owner").exists());
+        // Live cap: exactly one goes (sorted order: job-a).
+        let report = reap_stale_workspaces(dir.path(), &zero);
+        assert_eq!(report.reaped, 1);
+        assert!(!dir.path().join("job-a").exists());
+        assert!(dir.path().join("job-b").exists());
+        // Unowned legacy: fresh dirs wait out the TTL…
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(legacy.join("sub")).unwrap();
+        let report = reap_stale_workspaces(dir.path(), &ReapConfig::default());
+        assert_eq!(report.skipped_unowned, 1);
+        assert!(legacy.exists());
+        // …while a zero TTL reaps them (and the orphan sidecar).
+        std::fs::write(dir.path().join("ghost.owner"), b"1 2\n").unwrap();
+        let sweep = ReapConfig {
+            unowned_ttl: std::time::Duration::ZERO,
+            max_reap: 64,
+            ..ReapConfig::default()
+        };
+        let report = reap_stale_workspaces(dir.path(), &sweep);
+        assert!(!legacy.exists());
+        assert!(!dir.path().join("ghost.owner").exists());
+        assert_eq!(report.reclaimed_sidecars, 1);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! (also `0600`, owner-only DACL on Windows), written atomically so
 //! a failed save can never clobber working credentials.
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -117,22 +117,25 @@ impl TokenStore {
         &self.path
     }
 
-    /// Write or update a provider token, creating parents as needed and
-    /// forcing `0600` permissions (owner-only DACL on Windows).
-    /// Returns the store path.
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
+    }
+
+    /// Write or update a provider token through the shared atomic
+    /// private writer: the whole read-modify-write holds the
+    /// cross-process lock (concurrent writers serialize), the file
+    /// is private from creation, and a pre-existing lax file is
+    /// replaced (tightened) rather than patched. Returns the path.
     pub fn set_token(&self, slot: ProviderSlot, token: &str) -> std::io::Result<PathBuf> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let _guard = StoreLock::acquire(&self.lock_path())?;
         let current = std::fs::read_to_string(&self.path).unwrap_or_default();
-        std::fs::write(
+        atomic_private_write(
             &self.path,
-            upsert_env_var(&current, slot.env_var(), token.trim()),
+            upsert_env_var(&current, slot.env_var(), token.trim()).as_bytes(),
         )?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))?;
-        #[cfg(windows)]
-        crate::winacl::restrict_to_owner(&self.path)?;
         Ok(self.path.clone())
     }
 
@@ -225,6 +228,60 @@ enum StoreRead {
 /// is a wedged peer, never silent waiting).
 const LOCK_RETRIES: u32 = 40;
 const LOCK_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Process-wide disambiguator for atomic-write temp siblings
+/// (pid + nanos alone can repeat across clock jumps).
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomic private write shared by [`AuthStore`] and [`TokenStore`]:
+/// a uniquely-named temp sibling (`create_new`, so a planted entry
+/// fails instead of truncating), private from creation (`0600` at
+/// open on Unix, owner-only DACL before rename on Windows), then an
+/// atomic rename. Any failure scrubs the temp; nothing is left
+/// behind and the destination is never half-written.
+pub fn atomic_private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            use std::io::Write;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    file.write_all(bytes)
+                })?;
+            crate::winacl::restrict_to_owner(&tmp)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
 /// Cross-process exclusive lock guarding store read-modify-write.
 /// Unix holds a POSIX `flock`; Windows holds the lock file open
@@ -440,47 +497,12 @@ impl AuthStore {
     }
 
     /// Atomic private write of pre-encoded bytes (unique temp plus
-    /// rename, scrubbed on failure).
+    /// rename, scrubbed on failure). Shared with [`TokenStore`].
     fn write_bytes(&self, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Unique temp sibling (pid + nanos): concurrent savers never
-        // share a staging file, and a crash leaves only orphans.
-        let tmp = self.path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let result = (|| -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                use std::io::Write;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(&tmp, bytes)?;
-                crate::winacl::restrict_to_owner(&tmp)?;
-            }
-            std::fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        atomic_private_write(&self.path, bytes)
     }
 
     /// Delete one forge entry, preserving the rest (`Ok(true)`
@@ -591,6 +613,115 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("RUNNER_GITHUB_TOKEN=").count(), 1);
         assert!(text.contains("ghp_next"));
+    }
+
+    #[test]
+    fn concurrent_set_token_writes_preserve_all_slots() {
+        let dir = crate::test_support::TempDir::new("auth-conc").unwrap();
+        let store = TokenStore::new(dir.path().join("env"));
+        let jobs = [
+            (ProviderSlot::Github, "ghp_a"),
+            (ProviderSlot::Gitlab, "glpat_b"),
+            (ProviderSlot::BitbucketClientId, "bb_id"),
+            (ProviderSlot::BitbucketClientSecret, "bb_secret"),
+        ];
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(slot, token)| {
+                let store = store.clone();
+                std::thread::spawn(move || store.set_token(slot, token).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        for (env, value) in [
+            ("RUNNER_GITHUB_TOKEN=", "ghp_a"),
+            ("RUNNER_GITLAB_TOKEN=", "glpat_b"),
+            ("RUNNER_BITBUCKET_CLIENT_ID=", "bb_id"),
+            ("RUNNER_BITBUCKET_CLIENT_SECRET=", "bb_secret"),
+        ] {
+            assert!(text.contains(env), "{text}");
+            assert!(text.contains(value), "{text}");
+            assert_eq!(text.matches(env).count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn set_token_tightens_preexisting_lax_file() {
+        let dir = crate::test_support::TempDir::new("auth-tighten").unwrap();
+        let path = dir.path().join("env");
+        std::fs::write(&path, "RUNNER_GITHUB_TOKEN=ghp_old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let store = TokenStore::new(path.clone());
+        store.set_token(ProviderSlot::Gitlab, "glpat_new").unwrap();
+        // Old slot preserved, new slot added, file private.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ghp_old"), "{text}");
+        assert!(text.contains("glpat_new"), "{text}");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            use crate::winacl::{read_dacl_sids, DaclTarget};
+            assert_eq!(read_dacl_sids(DaclTarget::File(&path)).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn set_token_failure_leaves_zero_temp_files() {
+        let dir = crate::test_support::TempDir::new("auth-clean").unwrap();
+        let sub = dir.path().join("ro");
+        std::fs::create_dir_all(&sub).unwrap();
+        let store = TokenStore::new(sub.join("env"));
+        store.set_token(ProviderSlot::Github, "ghp_first").unwrap();
+        // Read-only parent: temp creation fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&sub).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&sub, perms).unwrap();
+        }
+        assert!(store.set_token(ProviderSlot::Gitlab, "glpat_x").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&sub)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Original store untouched by the failed write.
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("ghp_first"), "{text}");
+        assert!(!text.contains("glpat_x"), "{text}");
+        // Post-create failure (rename onto a directory) also
+        // scrubs the staged temp instead of stranding it (fresh
+        // writable sibling: the read-only dir above is never
+        // mutated again).
+        let wide = dir.path().join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        let blocked = wide.join("adir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let stuck = TokenStore::new(blocked);
+        assert!(stuck.set_token(ProviderSlot::Github, "ghp_z").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&wide)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

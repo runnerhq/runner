@@ -14,6 +14,11 @@ pub const BLOB_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Staging write buffer (matches the cache pump).
 const STAGE_BUF_BYTES: usize = 64 * 1024;
 
+/// Absolute ceiling for one blob: no single layer may exceed the
+/// total unpack budget (backstop for lying manifests; the exact
+/// manifest size is the primary bound).
+pub const MAX_BLOB_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 /// Fetch one blob into the cache, verifying bytes + digest + size.
 /// Cache hits return without touching the network; every failure
 /// leaves no staging file behind.
@@ -67,7 +72,22 @@ async fn download_blob_inner(
         reference.repository,
         digest
     );
+    // Absurd manifests refuse before any fetch (zero bytes staged).
+    if expected_size > MAX_BLOB_BYTES {
+        return Err(format!(
+            "blob manifest size {expected_size} exceeds cap {MAX_BLOB_BYTES}"
+        ));
+    }
     let mut response = client.get_blob(&url).await?;
+    // Upfront length check: OCI sizes are exact, so any declared
+    // disagreement (or a declaration past the cap) aborts now.
+    if let Some(declared) = response.content_length() {
+        if declared != expected_size || declared > MAX_BLOB_BYTES {
+            return Err(format!(
+                "blob content-length {declared} disagrees with manifest {expected_size}"
+            ));
+        }
+    }
     let file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -89,12 +109,20 @@ async fn download_blob_inner(
                 ))
             }
         };
+        // Mid-stream abort (chunked/lying servers have no usable
+        // upfront length): never hash or stage past the bound.
+        let ahead = staged.saturating_add(chunk.len() as u64);
+        if ahead > expected_size || ahead > MAX_BLOB_BYTES {
+            return Err(format!(
+                "blob overrun: staging {ahead} bytes would exceed manifest {expected_size}"
+            ));
+        }
         hasher.update(&chunk);
         writer
             .write_all(&chunk)
             .await
             .map_err(|e| format!("cannot stage blob {}: {e}", tmp.display()))?;
-        staged = staged.saturating_add(chunk.len() as u64);
+        staged = ahead;
     }
     writer
         .flush()
@@ -137,6 +165,7 @@ mod tests {
         body: Vec<u8>,
         stall_after: Option<usize>,
         require_auth: bool,
+        chunked: bool,
     }
 
     struct MockBlobs {
@@ -217,6 +246,19 @@ mod tests {
                     Some(n) => &script.body[..n.min(script.body.len())],
                     None => &script.body[..],
                 };
+                if script.chunked {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = sock
+                        .write_all(format!("{:X}\r\n", prefix.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(prefix).await;
+                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                    continue;
+                }
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close",
                     script.body.len()
@@ -250,6 +292,7 @@ mod tests {
             body: body.clone(),
             stall_after: None,
             require_auth: true,
+            chunked: false,
         })
         .await;
         let cache = test_cache(dir.path());
@@ -279,6 +322,7 @@ mod tests {
             body: body.clone(),
             stall_after: None,
             require_auth: false,
+            chunked: false,
         })
         .await;
         let cache = test_cache(dir.path());
@@ -320,6 +364,7 @@ mod tests {
             body: body.clone(),
             stall_after: None,
             require_auth: false,
+            chunked: false,
         })
         .await;
         let cache = test_cache(dir.path());
@@ -343,11 +388,14 @@ mod tests {
         let dir = runner_core::test_support::TempDir::new("blob-short").unwrap();
         let body = vec![3u8; 256];
         let digest = sha256_hex(&body);
+        // Chunked framing (no declared length): the end-of-stream
+        // size check fires, not the upfront length gate.
         let blobs = spawn_mock_blobs(BlobScript {
             digest: digest.clone(),
             body,
             stall_after: None,
             require_auth: false,
+            chunked: true,
         })
         .await;
         let cache = test_cache(dir.path());
@@ -366,6 +414,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absurd_manifest_size_refuses_before_any_fetch() {
+        let dir = runner_core::test_support::TempDir::new("blob-absurd").unwrap();
+        let body = vec![7u8; 16];
+        let digest = sha256_hex(&body);
+        let blobs = spawn_mock_blobs(BlobScript {
+            digest: digest.clone(),
+            body,
+            stall_after: None,
+            require_auth: false,
+            chunked: false,
+        })
+        .await;
+        let cache = test_cache(dir.path());
+        let err = download_blob(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            MAX_BLOB_BYTES + 1,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exceeds cap"), "{err}");
+        assert_eq!(blobs.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!cache.tmp_path(&digest).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn declared_length_mismatch_aborts_upfront() {
+        let dir = runner_core::test_support::TempDir::new("blob-declared").unwrap();
+        let body = vec![9u8; 512];
+        let digest = sha256_hex(&body);
+        let blobs = spawn_mock_blobs(BlobScript {
+            digest: digest.clone(),
+            body,
+            stall_after: None,
+            require_auth: false,
+            chunked: false,
+        })
+        .await;
+        let cache = test_cache(dir.path());
+        // Server declares 512; manifest says 256.
+        let err = download_blob(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            256,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("content-length"), "{err}");
+        assert!(!cache.tmp_path(&digest).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn chunked_overrun_aborts_mid_stream() {
+        let dir = runner_core::test_support::TempDir::new("blob-overrun").unwrap();
+        let body = vec![11u8; 512];
+        let digest = sha256_hex(&body);
+        let blobs = spawn_mock_blobs(BlobScript {
+            digest: digest.clone(),
+            body,
+            stall_after: None,
+            require_auth: false,
+            chunked: true,
+        })
+        .await;
+        let cache = test_cache(dir.path());
+        // No content-length on chunked framing: the loop bound
+        // fires instead of streaming to completion.
+        let err = download_blob(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            256,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("overrun"), "{err}");
+        assert!(!cache.tmp_path(&digest).unwrap().exists());
+    }
+
+    #[tokio::test]
     async fn watchdog_fires_on_mid_body_stall() {
         let dir = runner_core::test_support::TempDir::new("blob-stall").unwrap();
         let body = vec![5u8; 2048];
@@ -375,6 +508,7 @@ mod tests {
             body,
             stall_after: Some(128),
             require_auth: false,
+            chunked: false,
         })
         .await;
         let cache = test_cache(dir.path());
@@ -416,6 +550,7 @@ mod tests {
             body,
             stall_after: None,
             require_auth: false,
+            chunked: false,
         })
         .await;
         let cache = test_cache(dir.path());

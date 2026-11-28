@@ -35,6 +35,11 @@ fn launcher_file_name() -> &'static str {
 }
 /// Default worker version (verified `actions/runner` release tag).
 pub const DEFAULT_WORKER_VERSION: &str = "2.338.2";
+/// Absolute ceiling for one worker package download (releases are
+/// ~200MB; the cap is a generous backstop, not a quota).
+pub const MAX_WORKER_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Idle watchdog per download chunk (mirrors the blob stanzas).
+const WORKER_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Unprivileged cache root (`~/.runner/cache/worker/`,
 /// `%APPDATA%\runner\cache\worker` on Windows).
@@ -103,13 +108,194 @@ pub fn release_url(version: &str, arch: &str) -> String {
 
 /// Unpack a downloaded worker archive: gzip-tarball on unix, zip on
 /// Windows (the `actions/runner` Windows assets ship as `.zip`).
+/// Worker-package unpack ceilings (tighter than layer limits:
+/// the staged archive is already capped, and worker trees hold
+/// thousands of entries, not millions). Shared by the Unix tar
+/// extractor and the Windows ZIP preflight.
+fn worker_unpack_limits() -> crate::oci::unpack::UnpackLimits {
+    crate::oci::unpack::UnpackLimits {
+        max_bytes: MAX_WORKER_ARCHIVE_BYTES.saturating_mul(4),
+        max_entries: 100_000,
+        ratio_floor: 16 * 1024 * 1024,
+        max_ratio: 100,
+    }
+}
+
+/// Bounded worker-package extraction: cumulative bytes, entry
+/// count, gzip ratio, and traversal/link escape checks. Stricter
+/// than layer unpacking (no whiteouts, no hardlinks, no absolute
+/// or `..`-carrying link targets — worker trees need none of
+/// them); shares `clean_entry_path` / `ensure_within` /
+/// `clear_dest` / `CountingReader` with it.
 #[cfg(unix)]
-fn extract_archive(bytes: &[u8], dir: &Path) -> Result<(), String> {
-    let tar = flate2::read::GzDecoder::new(bytes);
-    let mut archive = tar::Archive::new(tar);
-    archive
-        .unpack(dir)
-        .map_err(|e| format!("worker extract: {e}"))
+fn extract_archive(stage: &Path, dir: &Path) -> Result<(), String> {
+    extract_archive_with_limits(stage, dir, &worker_unpack_limits())
+}
+
+/// [`extract_archive`] with explicit limits (tests pin small
+/// ceilings; production uses [`worker_unpack_limits`]).
+#[cfg(unix)]
+fn extract_archive_with_limits(
+    stage: &Path,
+    dir: &Path,
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<(), String> {
+    use crate::oci::unpack::{
+        clean_entry_path, clear_dest, copy_diagnostic, ensure_within, CappedReader, CountingReader,
+    };
+    use std::io::Read;
+    let canonical_root =
+        std::fs::canonicalize(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    let file = std::fs::File::open(stage).map_err(|e| format!("worker stage: {e}"))?;
+    let compressed = std::cell::Cell::new(0u64);
+    let decoded_bytes = std::cell::Cell::new(0u64);
+    let metered = CountingReader {
+        inner: file,
+        count: &compressed,
+    };
+    let tar = flate2::read::GzDecoder::new(metered);
+    // Shared decoded guard: padding/PAX floods and the streaming
+    // ratio trip inside the reader (single-shot extraction, so the
+    // configured ceiling is the entering remainder).
+    let capped = CappedReader {
+        inner: tar,
+        consumed: &decoded_bytes,
+        cap: limits.max_bytes,
+        compressed: &compressed,
+        ratio_floor: limits.ratio_floor,
+        max_ratio: limits.max_ratio,
+    };
+    let mut archive = tar::Archive::new(capped);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("cannot read worker stream: {e}"))?;
+    let mut budget = limits.max_bytes;
+    let mut seen: u64 = 0;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("cannot read worker entry: {e}"))?;
+        seen += 1;
+        if seen > limits.max_entries {
+            return Err("worker package exceeds the entry budget".to_string());
+        }
+        let raw = entry
+            .path()
+            .map_err(|e| format!("cannot decode entry path: {e}"))?
+            .into_owned();
+        let clean = clean_entry_path(&raw).map_err(|e| format!("worker package: {e}"))?;
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = canonical_root.join(&clean);
+        ensure_within(&canonical_root, &dest).map_err(|e| format!("worker package: {e}"))?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            clear_dest(&dest)?;
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        } else if kind.is_file() {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            clear_dest(&dest)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&dest)
+                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            let mut limited = (&mut entry).take(budget);
+            let wrote = {
+                use std::io::Write;
+                let mut file = file;
+                let copied = std::io::copy(&mut limited, &mut file);
+                let wrote = match copied {
+                    Ok(wrote) => wrote,
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(copy_diagnostic(
+                            "worker package",
+                            decoded_bytes.get(),
+                            limits.max_bytes,
+                            compressed.get(),
+                            limits,
+                            &dest,
+                            &e,
+                        ));
+                    }
+                };
+                file.flush()
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                wrote
+            };
+            budget = budget.saturating_sub(wrote);
+            let mut probe = [0u8; 1];
+            if entry
+                .read(&mut probe)
+                .map_err(|e| format!("cannot read worker stream: {e}"))?
+                != 0
+            {
+                let _ = std::fs::remove_file(&dest);
+                return Err("worker package exceeds the byte budget".to_string());
+            }
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(mode) = entry.header().mode() {
+                    let _ = std::fs::set_permissions(
+                        &dest,
+                        std::fs::Permissions::from_mode(mode & 0o777),
+                    );
+                }
+            }
+        } else if kind.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|e| format!("cannot decode link target: {e}"))?
+                .ok_or_else(|| format!("symlink without target: {}", dest.display()))?
+                .into_owned();
+            // Strict link bodies: relative, `..`-free (no upward
+            // traversal, even redirected through planted links).
+            // Resolvable targets must also land inside the root;
+            // dangling `..`-free targets can only descend from an
+            // already-confined parent, so they pass.
+            if target.is_absolute()
+                || target.components().any(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(format!(
+                    "worker package symlink escapes root: {}",
+                    dest.display()
+                ));
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                if let Ok(resolved) = std::fs::canonicalize(parent.join(&target)) {
+                    if !resolved.starts_with(&canonical_root) {
+                        return Err(format!(
+                            "worker package symlink escapes root: {}",
+                            dest.display()
+                        ));
+                    }
+                }
+            }
+            clear_dest(&dest)?;
+            std::os::unix::fs::symlink(&target, &dest)
+                .map_err(|e| format!("cannot link {}: {e}", dest.display()))?;
+        } else {
+            return Err(format!(
+                "unsupported worker entry {:?}: {}",
+                kind,
+                dest.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Unpack a downloaded worker archive: gzip-tarball on unix, zip on
@@ -123,23 +309,418 @@ fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
+/// ZIP structural ceilings for the preflight read itself (the
+/// central directory is untrusted input — never slurp it whole).
+/// 64MB covers ~1M entries; EOCD + comment tail is 64KB + 22B.
+#[cfg(any(windows, test))]
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const ZIP_EOCD_TAIL_BYTES: u64 = 66 * 1024;
+
+/// Parsed end-of-central-directory: entry count plus the central
+/// directory's file range. Multi-disk and ZIP64 archives refuse
+/// outright (worker packages are neither).
+#[cfg(any(windows, test))]
+struct ZipEocd {
+    entries: u64,
+    cd_offset: u64,
+    cd_size: u64,
+}
+
+/// Preflight verdict: accepted central-directory totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+struct ZipPreflight {
+    entries: u64,
+    compressed: u64,
+    uncompressed: u64,
+}
+
+#[cfg(any(windows, test))]
+fn zip_u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
+    bytes
+        .get(at..at + 2)
+        .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| "worker package: truncated zip structure".to_string())
+}
+
+#[cfg(any(windows, test))]
+fn zip_u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
+    bytes
+        .get(at..at + 4)
+        .and_then(|quad| <[u8; 4]>::try_from(quad).ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| "worker package: truncated zip structure".to_string())
+}
+
+/// Locate the end-of-central-directory in the file tail (last
+/// signature wins: comments may embed the magic) and validate its
+/// shape. `tail` MUST be the file's last `min(total_len, 66KB)`
+/// bytes (both callers slice exactly that); pure over bytes.
+#[cfg(any(windows, test))]
+fn find_zip_eocd(tail: &[u8], total_len: u64) -> Result<ZipEocd, String> {
+    const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
+    const EOCD_LEN: usize = 22;
+    let mut at = None;
+    for start in 0..tail.len().saturating_add(1).saturating_sub(EOCD_LEN) {
+        if tail[start..start + 4] == EOCD_SIG {
+            at = Some(start);
+        }
+    }
+    let Some(at) = at else {
+        return Err("worker package: zip end-of-central-directory not found".to_string());
+    };
+    let record = &tail[at..];
+    if record.len() < EOCD_LEN {
+        return Err("worker package: truncated zip end record".to_string());
+    }
+    let entries = zip_u16_at(record, 10)? as u64;
+    let cd_size = zip_u32_at(record, 12)? as u64;
+    let cd_offset = zip_u32_at(record, 16)? as u64;
+    if zip_u16_at(record, 4)? != 0 || zip_u16_at(record, 6)? != 0 {
+        return Err("worker package: multi-disk zip archives refused".to_string());
+    }
+    if entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        return Err("worker package: zip64 archives refused".to_string());
+    }
+    if cd_offset.saturating_add(cd_size) > total_len {
+        return Err("worker package: zip central directory out of range".to_string());
+    }
+    // The EOCD must actually END the file (modulo comment): a
+    // trailing garbage tail hides a second archive.
+    let comment_len = zip_u16_at(record, 20)? as usize;
+    if at + EOCD_LEN + comment_len != tail.len() {
+        return Err("worker package: trailing bytes after zip end record".to_string());
+    }
+    Ok(ZipEocd {
+        entries,
+        cd_offset,
+        cd_size,
+    })
+}
+
+/// Metering sink for Deflate verification: counts decoded
+/// output and fails the stream the moment the running ratio
+/// trips, so bombs abort mid-decode instead of after.
+#[cfg(any(windows, test))]
+struct RatioMeter {
+    out_this_entry: u64,
+    comp_total: u64,
+    uncomp_prior: u64,
+    floor: u64,
+    ratio: u64,
+    tripped: bool,
+}
+
+#[cfg(any(windows, test))]
+impl std::io::Write for RatioMeter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out_this_entry += buf.len() as u64;
+        let total = self.uncomp_prior + self.out_this_entry;
+        if total > self.floor && total > self.comp_total.max(1).saturating_mul(self.ratio) {
+            self.tripped = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::QuotaExceeded,
+                "worker package exceeds the decompression ratio",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Check one central directory against `limits`: full entry
+/// bounds, Zip64-sentinel + `:`/`NUL` refusal, local-header
+/// verification, method allowlist, and metered Deflate output
+/// (declared sizes are never trusted). `reader` provides random
+/// access to the archive for header/data verification.
+#[cfg(any(windows, test))]
+fn check_zip_central_dir<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    cd: &[u8],
+    eocd: &ZipEocd,
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<ZipPreflight, String> {
+    use crate::oci::unpack::clean_entry_path;
+    const ENTRY_SIG: [u8; 4] = 0x0201_4b50u32.to_le_bytes();
+    const ENTRY_FIXED: usize = 46;
+    let mut entries: u64 = 0;
+    let mut compressed: u64 = 0;
+    let mut uncompressed: u64 = 0;
+    let mut at: usize = 0;
+    while at < cd.len() {
+        if cd.len() - at < ENTRY_FIXED || cd[at..at + 4] != ENTRY_SIG {
+            return Err("worker package: malformed zip central directory".to_string());
+        }
+        let record = &cd[at..];
+        let method = zip_u16_at(record, 10)?;
+        let comp_size = zip_u32_at(record, 20)? as u64;
+        let uncomp_size = zip_u32_at(record, 24)? as u64;
+        let name_len = zip_u16_at(record, 28)? as usize;
+        let extra_len = zip_u16_at(record, 30)? as usize;
+        let comment_len = zip_u16_at(record, 32)? as usize;
+        let local_offset = zip_u32_at(record, 42)? as u64;
+        // Full-record bounds: truncated extra/comment tails refuse
+        // instead of silently dropping trailing records.
+        let record_len = ENTRY_FIXED + name_len + extra_len + comment_len;
+        if cd.len() - at < record_len {
+            return Err("worker package: truncated zip central record".to_string());
+        }
+        // Per-entry Zip64 sentinels refuse outright.
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF {
+            return Err("worker package: zip64 entry refused".to_string());
+        }
+        let name_bytes = &cd[at + ENTRY_FIXED..at + ENTRY_FIXED + name_len];
+        if name_bytes.contains(&0) {
+            return Err("worker package: NUL byte in zip entry name".to_string());
+        }
+        // Windows-bound names: backslashes separate there even
+        // though tests run on Linux, so normalize first; colons
+        // refuse outright (drive spellings like `./C:/x`, NTFS ADS
+        // `sub/a:b`); then the shared cleaner refuses `..` and
+        // absolute spellings.
+        let raw_name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
+        if raw_name.contains(':') {
+            return Err(format!(
+                "worker package zip entry has drive/ADS colon: {raw_name}"
+            ));
+        }
+        if raw_name.is_empty() {
+            return Err("worker package: empty zip entry name".to_string());
+        }
+        clean_entry_path(std::path::Path::new(&raw_name))
+            .map_err(|e| format!("worker package: {e}"))?;
+        entries += 1;
+        if entries > limits.max_entries {
+            return Err("worker package exceeds the entry budget".to_string());
+        }
+        // Local-header verification: signature, method, and name
+        // must match the central record (a CD-only forgery that
+        // `Expand-Archive` would read differently fails here).
+        verify_zip_local_header(reader, local_offset, &raw_name, method)?;
+        // Only Stored (exact sizes) and Deflate (metered decode);
+        // anything else (imploded, shrunk, encrypted blobs with
+        // exotic methods) refuses outright.
+        let actual_out = match method {
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err("worker package: stored entry size mismatch".to_string());
+                }
+                uncomp_size
+            }
+            8 => meter_deflate_entry(
+                reader,
+                local_offset,
+                comp_size,
+                uncomp_size,
+                compressed,
+                uncompressed,
+                limits,
+            )?,
+            _ => {
+                return Err(format!(
+                    "worker package: unsupported zip method {method} for {raw_name}"
+                ))
+            }
+        };
+        compressed = compressed.saturating_add(comp_size);
+        uncompressed = uncompressed.saturating_add(actual_out);
+        if uncompressed > limits.max_bytes {
+            return Err("worker package exceeds the byte budget".to_string());
+        }
+        if uncompressed > limits.ratio_floor
+            && uncompressed > compressed.max(1).saturating_mul(limits.max_ratio)
+        {
+            return Err("worker package exceeds the decompression ratio".to_string());
+        }
+        at += record_len;
+    }
+    if entries != eocd.entries {
+        return Err("worker package: zip entry count disagrees with end record".to_string());
+    }
+    Ok(ZipPreflight {
+        entries,
+        compressed,
+        uncompressed,
+    })
+}
+
+/// Verify one local file header against its central record: seek
+/// to the claimed offset, check the signature and method, and
+/// require the stored filename to match byte-for-byte.
+#[cfg(any(windows, test))]
+fn verify_zip_local_header<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    offset: u64,
+    central_name: &str,
+    central_method: u16,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    const LOCAL_SIG: [u8; 4] = 0x0403_4b50u32.to_le_bytes();
+    const LOCAL_FIXED: usize = 30;
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("worker package: bad zip local offset: {e}"))?;
+    let mut fixed = [0u8; LOCAL_FIXED];
+    reader
+        .read_exact(&mut fixed)
+        .map_err(|_| "worker package: truncated zip local header".to_string())?;
+    if fixed[0..4] != LOCAL_SIG {
+        return Err("worker package: zip local signature mismatch".to_string());
+    }
+    if u16::from_le_bytes([fixed[8], fixed[9]]) != central_method {
+        return Err("worker package: zip method mismatch".to_string());
+    }
+    let name_len = u16::from_le_bytes([fixed[26], fixed[27]]) as usize;
+    let extra_len = u16::from_le_bytes([fixed[28], fixed[29]]) as usize;
+    if name_len > 64 * 1024 || extra_len > 64 * 1024 {
+        return Err("worker package: absurd zip local lengths".to_string());
+    }
+    let mut name = vec![0u8; name_len];
+    reader
+        .read_exact(&mut name)
+        .map_err(|_| "worker package: truncated zip local name".to_string())?;
+    if name != central_name.as_bytes() {
+        return Err("worker package: zip local/central name mismatch".to_string());
+    }
+    Ok(())
+}
+
+/// Decode one Deflate member fully (metered): data starts after
+/// the local header + name + extra, exactly `comp_size` bytes are
+/// consumed, and output past the running ratio aborts mid-decode.
+/// Returns actual output bytes (must equal the claim).
+#[cfg(any(windows, test))]
+fn meter_deflate_entry<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    local_offset: u64,
+    comp_size: u64,
+    uncomp_claim: u64,
+    comp_prior: u64,
+    uncomp_prior: u64,
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<u64, String> {
+    use std::io::SeekFrom;
+    const LOCAL_FIXED: usize = 30;
+    reader
+        .seek(SeekFrom::Start(local_offset))
+        .map_err(|e| format!("worker package: bad zip local offset: {e}"))?;
+    let mut fixed = [0u8; LOCAL_FIXED];
+    reader
+        .read_exact(&mut fixed)
+        .map_err(|_| "worker package: truncated zip local header".to_string())?;
+    let name_len = u16::from_le_bytes([fixed[26], fixed[27]]) as u64;
+    let extra_len = u16::from_le_bytes([fixed[28], fixed[29]]) as u64;
+    let data_at = local_offset + LOCAL_FIXED as u64 + name_len + extra_len;
+    reader
+        .seek(SeekFrom::Start(data_at))
+        .map_err(|e| format!("worker package: bad zip data offset: {e}"))?;
+    // Bounded input (the claim caps the take) + metered output
+    // (the truth trips the ratio mid-decode, streaming).
+    let take = std::io::Read::take(&mut *reader, comp_size);
+    let mut decoder = flate2::read::DeflateDecoder::new(take);
+    let mut meter = RatioMeter {
+        out_this_entry: 0,
+        comp_total: comp_prior.saturating_add(comp_size),
+        uncomp_prior,
+        floor: limits.ratio_floor,
+        ratio: limits.max_ratio,
+        tripped: false,
+    };
+    match std::io::copy(&mut decoder, &mut meter) {
+        Ok(_) => {}
+        Err(_) if meter.tripped => {
+            return Err("worker package exceeds the decompression ratio".to_string());
+        }
+        Err(e) => return Err(format!("worker package: corrupt deflate data: {e}")),
+    }
+    // Forged claims fail closed even when the bytes fit: a lying
+    // central directory is itself hostile-shaped.
+    if meter.out_this_entry != uncomp_claim {
+        return Err("worker package: deflate size disagrees with central directory".to_string());
+    }
+    Ok(meter.out_this_entry)
+}
+
+#[cfg(any(windows, test))]
+fn preflight_zip_stream<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    total_len: u64,
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<ZipPreflight, String> {
+    use std::io::SeekFrom;
+    let tail_len = total_len.min(ZIP_EOCD_TAIL_BYTES);
+    reader
+        .seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|e| format!("worker package: cannot read zip tail: {e}"))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    reader
+        .read_exact(&mut tail)
+        .map_err(|e| format!("worker package: cannot read zip tail: {e}"))?;
+    let eocd = find_zip_eocd(&tail, total_len)?;
+    if eocd.cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err("worker package: zip central directory too large".to_string());
+    }
+    reader
+        .seek(SeekFrom::Start(eocd.cd_offset))
+        .map_err(|e| format!("worker package: cannot read zip directory: {e}"))?;
+    let mut cd = vec![0u8; eocd.cd_size as usize];
+    reader
+        .read_exact(&mut cd)
+        .map_err(|e| format!("worker package: cannot read zip directory: {e}"))?;
+    check_zip_central_dir(reader, &cd, &eocd, limits)
+}
+
+/// Pure-Rust ZIP preflight over full bytes (tests): the unified
+/// stream helper over an in-memory cursor.
+#[cfg(test)]
+fn preflight_zip_bytes(
+    bytes: &[u8],
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<ZipPreflight, String> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    preflight_zip_stream(&mut cursor, bytes.len() as u64, limits)
+}
+
+/// Bounded file preflight: the unified helper over the stage
+/// file — never slurps multi-hundred-megabyte stages.
 #[cfg(windows)]
-fn extract_archive(bytes: &[u8], dir: &Path) -> Result<(), String> {
+fn preflight_zip_archive(
+    stage: &Path,
+    limits: &crate::oci::unpack::UnpackLimits,
+) -> Result<(), String> {
+    let mut file = std::fs::File::open(stage).map_err(|e| format!("worker stage: {e}"))?;
+    let total = file
+        .metadata()
+        .map_err(|e| format!("worker stage: {e}"))?
+        .len();
+    preflight_zip_stream(&mut file, total, limits)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_archive(stage: &Path, dir: &Path) -> Result<(), String> {
     // No zip crate: the `zip` 2.x line carries RustSec advisories
     // against exactly this extraction API, so unpack via the inbox
     // `Expand-Archive` cmdlet instead (zero new supply-chain surface).
-    let zip_path = dir.join("worker.zip");
-    std::fs::write(&zip_path, bytes).map_err(|e| format!("worker stage: {e}"))?;
+    // The staged download is consumed directly (no re-write).
+    // `Expand-Archive` itself is uncapped, so the preflight gate
+    // above is the only bound on hostile worker zips.
+    preflight_zip_archive(stage, &worker_unpack_limits())?;
     let script = format!(
         "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
-        ps_quote(&zip_path),
+        ps_quote(stage),
         ps_quote(dir),
     );
     let status = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
         .map_err(|e| format!("worker extract: {e}"))?;
-    let _ = std::fs::remove_file(&zip_path);
+    // Stage cleanup belongs to the caller (runs on both arms).
     if status.success() {
         Ok(())
     } else {
@@ -172,27 +753,128 @@ pub async fn ensure_cached(version: &str) -> Result<PathBuf, String> {
 /// Ensure-cached under an explicit root (tests pass a temp dir; download
 /// still hits the network only on cache miss).
 pub async fn ensure_cached_in(root: &Path, version: &str, arch: &str) -> Result<PathBuf, String> {
+    ensure_cached_from_url_in(root, version, &release_url(version, arch)).await
+}
+
+/// Ensure-cached from an explicit URL (tests inject a loopback mock;
+/// production passes [`release_url`]). Streams the archive to a
+/// staging file under a byte cap — never buffers it whole in RAM.
+/// Per-process disambiguator for staging dirs (pid + nanos can
+/// repeat across clock jumps; the sequence closes the loop).
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Staged archive filename: PowerShell `Expand-Archive` refuses
+/// non-`.zip` names, so the suffix is platform-selected.
+fn stage_file_name() -> &'static str {
+    if cfg!(windows) {
+        "worker.pkg.zip"
+    } else {
+        "worker.pkg.tar.gz"
+    }
+}
+
+/// Ensure-cached from an explicit URL (tests inject a loopback mock;
+/// production passes [`release_url`]). Downloads and extracts inside
+/// a unique staging dir, verifies the launcher, then atomically
+/// promotes into place: partial failures never touch (or poison)
+/// the cache dir, and concurrent cold fetches never collide.
+pub async fn ensure_cached_from_url_in(
+    root: &Path,
+    version: &str,
+    url: &str,
+) -> Result<PathBuf, String> {
     let dir = cache_dir_in(root, version);
     if dir.join(launcher_file_name()).exists() {
         return Ok(dir);
     }
-    let url = release_url(version, arch);
-    eprintln!("runner: downloading worker {version} ({arch})");
-    let bytes = reqwest::get(&url)
+    eprintln!("runner: downloading worker {version} ({url})");
+    let staging = root.join(format!(
+        "staging-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&staging).map_err(|e| format!("worker cache: {e}"))?;
+    let result = (async {
+        let stage = staging.join(stage_file_name());
+        stream_download_capped(url, &stage, MAX_WORKER_ARCHIVE_BYTES).await?;
+        let tree = staging.join("tree");
+        std::fs::create_dir_all(&tree).map_err(|e| format!("worker cache: {e}"))?;
+        extract_archive(&stage, &tree)?;
+        let launcher = launcher_file_name();
+        if !tree.join(launcher).exists() {
+            return Err(format!("worker package missing {launcher} after extract"));
+        }
+        // Atomic promotion; a lost race validates the winner (its
+        // launcher must exist) instead of failing the fetch.
+        match std::fs::rename(&tree, &dir) {
+            Ok(()) => Ok(dir.clone()),
+            Err(_) if dir.join(launcher).exists() => Ok(dir.clone()),
+            Err(e) => Err(format!("worker promote {}: {e}", dir.display())),
+        }
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+/// GET `url` into `stage` with a chunk idle watchdog and a byte
+/// cap: upfront `Content-Length` refusal plus a mid-stream abort,
+/// so hostile mirrors cannot fill disk or RAM.
+async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut response = reqwest::get(url)
         .await
         .map_err(|e| format!("worker download failed: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("worker download: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("worker download body: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("worker cache: {e}"))?;
-    extract_archive(&bytes[..], &dir)?;
-    let launcher = launcher_file_name();
-    if !dir.join(launcher).exists() {
-        return Err(format!("worker package missing {launcher} after extract"));
+        .map_err(|e| format!("worker download: {e}"))?;
+    if let Some(declared) = response.content_length() {
+        if declared > cap {
+            return Err(format!(
+                "worker archive declares {declared} bytes (cap {cap})"
+            ));
+        }
     }
-    Ok(dir)
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(stage)
+        .await
+        .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
+    let mut writer = tokio::io::BufWriter::new(file);
+    let mut staged: u64 = 0;
+    loop {
+        let chunk = match tokio::time::timeout(WORKER_CHUNK_TIMEOUT, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(format!("worker download body: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "worker download stalled: no bytes for {WORKER_CHUNK_TIMEOUT:?}"
+                ))
+            }
+        };
+        let ahead = staged.saturating_add(chunk.len() as u64);
+        if ahead > cap {
+            return Err(format!(
+                "worker archive overrun: staging {ahead} bytes would exceed cap {cap}"
+            ));
+        }
+        writer
+            .write_all(&chunk)
+            .await
+            .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
+        staged = ahead;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
+    Ok(())
 }
 
 /// Ephemeral single-job worker launch specification.
@@ -274,7 +956,7 @@ pub struct WorkerOutcome {
 
 /// Attach a pid to the supervisor slice (best-effort: logs, never fails).
 #[cfg(unix)]
-fn attach_to_slice(slice: &runner_core::governor::cgroup::CgroupSlice, pid: u32) {
+pub(crate) fn attach_to_slice(slice: &runner_core::governor::cgroup::CgroupSlice, pid: u32) {
     let procs = slice.path().join("cgroup.procs");
     if let Err(e) = std::fs::write(&procs, pid.to_string()) {
         eprintln!("runner: cgroup attach of pid {pid} failed ({e}); unsliced");
@@ -284,7 +966,43 @@ fn attach_to_slice(slice: &runner_core::governor::cgroup::CgroupSlice, pid: u32)
 /// No cgroup slices on Windows; silently skipped (the governor-disabled
 /// notice is emitted once by the dispatch path, not per spawn).
 #[cfg(windows)]
-fn attach_to_slice(_slice: &runner_core::governor::cgroup::CgroupSlice, _pid: u32) {}
+pub(crate) fn attach_to_slice(_slice: &runner_core::governor::cgroup::CgroupSlice, _pid: u32) {}
+
+/// Best-effort fork-bomb ceiling on a supervisor slice. Idempotent
+/// (same value every spawn); loud when rootless `pids` is
+/// undelegated, never fatal.
+#[cfg(unix)]
+pub(crate) fn constrain_slice_forks(slice: &runner_core::governor::cgroup::CgroupSlice) {
+    use runner_core::governor::cgroup::DEFAULT_PIDS_MAX;
+    if let Err(e) = slice.set_pids_max(DEFAULT_PIDS_MAX) {
+        eprintln!(
+            "runner: pids.max {DEFAULT_PIDS_MAX} refused on {} ({e}); fork-bomb cap unset",
+            slice.path().display()
+        );
+    }
+}
+
+/// Per-job nested Windows job with a fork-bomb ceiling, held by the
+/// spawner across the child's lifetime. `None` when restricted
+/// (loud); the daemon-job assignment still applies.
+#[cfg(windows)]
+pub(crate) fn constrain_child_forks(pid: u32) -> Option<runner_core::governor::windows::JobObject> {
+    use runner_core::governor::cgroup::DEFAULT_PIDS_MAX;
+    let limit = u32::try_from(DEFAULT_PIDS_MAX).unwrap_or(u32::MAX);
+    match runner_core::governor::windows::JobObject::with_process_limit(limit) {
+        Ok(job) => {
+            if let Err(e) = job.assign(pid) {
+                eprintln!("[runner] worker pid {pid} not capped: {e}");
+                return None;
+            }
+            Some(job)
+        }
+        Err(e) => {
+            eprintln!("[runner] per-job process cap unavailable: {e}");
+            None
+        }
+    }
+}
 
 /// Spawn the worker, attach it to the cgroup slice, and supervise it to
 /// Spawn with `ETXTBSY` tolerance: under parallel load the kernel may
@@ -371,6 +1089,15 @@ pub async fn run_supervised(
     if let (Some(pid), Some(slice)) = (child.id(), slice) {
         attach_to_slice(slice, pid);
     }
+    #[cfg(unix)]
+    if let Some(slice) = slice {
+        constrain_slice_forks(slice);
+    }
+    // Per-job fork-bomb cap first (held across supervision), then
+    // the existing daemon-job assignment (nesting forms when
+    // allowed; refusal logs and continues as before).
+    #[cfg(windows)]
+    let _per_job_cap = child.id().and_then(constrain_child_forks);
     // Automatic containment in the daemon job; a refusal (rare:
     // nesting covers CI-agent jobs) logs and continues governed-direct.
     #[cfg(windows)]
@@ -495,6 +1222,595 @@ mod tests {
         );
     }
 
+    /// Serve one canned download body (honest or chunked framing).
+    async fn serve_bytes(body: Vec<u8>, chunked: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while head.len() < 8192 {
+                match sock.read(&mut byte).await {
+                    Ok(1) => {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if chunked {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock
+                    .write_all(format!("{:X}\r\n", body.len()).as_bytes())
+                    .await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                return;
+            }
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = sock.write_all(&body).await;
+        });
+        base
+    }
+
+    /// Minimal valid worker package: a tar.gz holding run.sh.
+    #[cfg(unix)]
+    fn tiny_worker_tarball() -> Vec<u8> {
+        use std::io::Write;
+        let mut tar_data = Vec::new();
+        {
+            let mut archive = tar::Builder::new(&mut tar_data);
+            let contents = b"#!/bin/sh\nexit 0\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "run.sh", &contents[..])
+                .unwrap();
+            archive.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            enc.write_all(&tar_data).unwrap();
+            enc.finish().unwrap();
+        }
+        gz
+    }
+
+    /// Build one worker-style tar.gz: files, dirs, symlinks.
+    #[cfg(unix)]
+    #[cfg(unix)]
+    fn worker_tarball(
+        files: &[(&str, &[u8])],
+        dirs: &[&str],
+        symlinks: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        let mut tar_data = Vec::new();
+        {
+            let mut archive = tar::Builder::new(&mut tar_data);
+            for dir in dirs {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(0o755);
+                header.set_path(dir).unwrap();
+                header.set_size(0);
+                header.set_cksum();
+                archive.append(&header, std::io::empty()).unwrap();
+            }
+            for (path, link) in symlinks {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_path(path).unwrap();
+                header.set_link_name(link).unwrap();
+                header.set_size(0);
+                header.set_cksum();
+                archive.append(&header, std::io::empty()).unwrap();
+            }
+            for (path, bytes) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o755);
+                header.set_path(path).unwrap();
+                header.set_size(bytes.len() as u64);
+                header.set_cksum();
+                archive.append(&header, *bytes).unwrap();
+            }
+            archive.into_inner().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            enc.write_all(&tar_data).unwrap();
+            enc.finish().unwrap();
+        }
+        gz
+    }
+
+    /// Raw tar member writer (bypasses `tar::Builder`'s own
+    /// guards so hostile shapes reach the extractor).
+    #[cfg(unix)]
+    #[cfg(unix)]
+    fn raw_member(name: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(format!("{:07o}\0", 0o644).as_bytes());
+        header[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+        header[156] = b'0';
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|b| *b as u32).sum();
+        header[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+        let mut out = header.to_vec();
+        out.extend_from_slice(body);
+        while out.len() % 512 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Gzip-compress raw tar bytes into a stageable archive.
+    #[cfg(unix)]
+    #[cfg(unix)]
+    fn gzip_tar(tar: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = Vec::new();
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+        enc.write_all(tar).unwrap();
+        enc.finish().unwrap();
+        gz
+    }
+
+    /// Stage bytes to a temp file for extractor tests.
+    #[cfg(unix)]
+    #[cfg(unix)]
+    fn stage_bytes(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let stage = dir.join(name);
+        std::fs::write(&stage, bytes).unwrap();
+        stage
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_extract_accepts_plain_tree_with_relative_link() {
+        use crate::oci::unpack::UnpackLimits;
+        let dir = runner_core::test_support::TempDir::new("worker-xtree").unwrap();
+        let stage = stage_bytes(
+            dir.path(),
+            "w.tgz",
+            &worker_tarball(
+                &[("run.sh", b"#!/bin/sh\nexit 0\n"), ("bin/tool", b"tool")],
+                &["bin"],
+                &[("latest", "run.sh")],
+            ),
+        );
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_archive_with_limits(&stage, &out, &UnpackLimits::default()).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("run.sh")).unwrap(),
+            b"#!/bin/sh\nexit 0\n"
+        );
+        assert_eq!(
+            std::fs::read_link(out.join("latest")).unwrap(),
+            std::path::PathBuf::from("run.sh")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_extract_refuses_escapes_and_exotic_links() {
+        use crate::oci::unpack::UnpackLimits;
+        let dir = runner_core::test_support::TempDir::new("worker-xesc").unwrap();
+        let limits = UnpackLimits::default();
+        // `..` member refused.
+        let mut hostile = raw_member(b"../evil", b"x");
+        hostile.extend_from_slice(&[0u8; 1024]);
+        let stage = stage_bytes(dir.path(), "a.tgz", &gzip_tar(&hostile));
+        let out = dir.path().join("o1");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(extract_archive_with_limits(&stage, &out, &limits).is_err());
+        // Absolute symlink target refused.
+        let stage = stage_bytes(
+            dir.path(),
+            "b.tgz",
+            &worker_tarball(&[], &[], &[("l", "/etc/passwd")]),
+        );
+        let out = dir.path().join("o2");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(extract_archive_with_limits(&stage, &out, &limits).is_err());
+        // `..`-carrying symlink target refused.
+        let stage = stage_bytes(
+            dir.path(),
+            "c.tgz",
+            &worker_tarball(&[], &[], &[("l", "sub/../../etc")]),
+        );
+        let out = dir.path().join("o3");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(extract_archive_with_limits(&stage, &out, &limits).is_err());
+        // Inner-`..` member refused by the lexical cleaner (the
+        // ancestor walk alone would pass it: every visited ancestor
+        // is absent until the root itself).
+        let mut sneaky = raw_member(b"sub/../../evil", b"x");
+        sneaky.extend_from_slice(&[0u8; 1024]);
+        let stage = stage_bytes(dir.path(), "d.tgz", &gzip_tar(&sneaky));
+        let out = dir.path().join("o4");
+        std::fs::create_dir_all(&out).unwrap();
+        let err = extract_archive_with_limits(&stage, &out, &limits).unwrap_err();
+        assert!(err.contains("escapes rootfs"), "{err}");
+        assert!(!dir.path().join("evil").exists());
+        assert!(!out.join("evil").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_extract_enforces_entry_and_ratio_budgets() {
+        use crate::oci::unpack::UnpackLimits;
+        let dir = runner_core::test_support::TempDir::new("worker-xbud").unwrap();
+        // Entry flood: 50 files against a 10-entry ceiling.
+        let files: Vec<(String, Vec<u8>)> =
+            (0..50).map(|n| (format!("f{n}"), vec![b'x'; 4])).collect();
+        let file_refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let stage = stage_bytes(
+            dir.path(),
+            "flood.tgz",
+            &worker_tarball(&file_refs, &[], &[]),
+        );
+        let out = dir.path().join("o1");
+        std::fs::create_dir_all(&out).unwrap();
+        let limits = UnpackLimits {
+            max_entries: 10,
+            ..UnpackLimits::default()
+        };
+        let err = extract_archive_with_limits(&stage, &out, &limits).unwrap_err();
+        assert!(err.contains("entry budget"), "{err}");
+        // Ratio bomb: 2MB of zeros (~2KB gzipped) at a 1MB floor
+        // and 10:1 ceiling trips; defaults would pass it.
+        let stage = stage_bytes(
+            dir.path(),
+            "bomb.tgz",
+            &worker_tarball(&[("bomb.bin", &vec![0u8; 2 * 1024 * 1024])], &[], &[]),
+        );
+        let out = dir.path().join("o2");
+        std::fs::create_dir_all(&out).unwrap();
+        let limits = UnpackLimits {
+            ratio_floor: 1024 * 1024,
+            max_ratio: 10,
+            ..UnpackLimits::default()
+        };
+        let err = extract_archive_with_limits(&stage, &out, &limits).unwrap_err();
+        assert!(err.contains("decompression ratio"), "{err}");
+        assert!(!out.join("bomb.bin").exists());
+    }
+
+    /// Build a zip with one method for all members (STORED = no
+    /// compression; DEFLATE compresses member bytes honestly).
+    fn zip_archive_with(entries: &[(&str, &[u8])], method: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let stored: Vec<u8>;
+            let payload: &[u8] = if method == 8 {
+                use std::io::Write;
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(data).unwrap();
+                stored = enc.finish().unwrap();
+                &stored
+            } else {
+                data
+            };
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(payload);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// STORED-method shorthand (existing traversal/count tests).
+    fn zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        zip_archive_with(entries, 0)
+    }
+
+    /// Overwrite the first central entry's compressed/uncompressed
+    /// sizes (forging the exact shape of a real ratio bomb).
+    fn patch_central_sizes(zip: &mut [u8], comp: u32, uncomp: u32) {
+        const SIG: [u8; 4] = 0x0201_4b50u32.to_le_bytes();
+        let at = zip
+            .windows(4)
+            .position(|w| w == SIG)
+            .expect("central entry");
+        zip[at + 20..at + 24].copy_from_slice(&comp.to_le_bytes());
+        zip[at + 24..at + 28].copy_from_slice(&uncomp.to_le_bytes());
+    }
+
+    #[test]
+    fn zip_preflight_accepts_plain_tree_with_totals() {
+        use crate::oci::unpack::UnpackLimits;
+        let zip = zip_archive(&[("run.cmd", b"@exit 0"), ("bin/tool.exe", b"tool")]);
+        let verdict = preflight_zip_bytes(&zip, &UnpackLimits::default()).unwrap();
+        assert_eq!(
+            verdict,
+            ZipPreflight {
+                entries: 2,
+                compressed: 11,
+                uncompressed: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn zip_preflight_refuses_traversal_spellings() {
+        use crate::oci::unpack::UnpackLimits;
+        let limits = UnpackLimits::default();
+        for hostile in [
+            "../evil.exe",
+            "/abs/evil.exe",
+            "C:/evil.exe",
+            "a\\..\\..\\evil.exe",
+            "./C:/evil.exe",
+            "sub/a:b",
+            "a\0b.exe",
+        ] {
+            let zip = zip_archive(&[(hostile, b"x")]);
+            assert!(
+                preflight_zip_bytes(&zip, &limits).is_err(),
+                "{hostile} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_preflight_enforces_entry_and_ratio_budgets() {
+        use crate::oci::unpack::UnpackLimits;
+        // Entry flood: 50 members against a 10-entry ceiling.
+        let names: Vec<String> = (0..50).map(|n| format!("f{n}.bin")).collect();
+        let entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), b"x".as_slice()))
+            .collect();
+        let zip = zip_archive(&entries);
+        let limits = UnpackLimits {
+            max_entries: 10,
+            ..UnpackLimits::default()
+        };
+        let err = preflight_zip_bytes(&zip, &limits).unwrap_err();
+        assert!(err.contains("entry budget"), "{err}");
+        // Real ratio bomb: 2MB of zeros (~2KB deflated) at a 1MB
+        // floor and 10:1 ceiling trips on metered truth.
+        let zip = zip_archive_with(&[("bomb.bin", &vec![0u8; 2 * 1024 * 1024])], 8);
+        let limits = UnpackLimits {
+            ratio_floor: 1024 * 1024,
+            max_ratio: 10,
+            ..UnpackLimits::default()
+        };
+        let err = preflight_zip_bytes(&zip, &limits).unwrap_err();
+        assert!(err.contains("decompression ratio"), "{err}");
+        // Forged SMALL claim (uncomp = 1) with real 2MB output
+        // refuses on the lie even though the bytes would fit.
+        let mut zip = zip_archive_with(&[("bomb.bin", &vec![0u8; 2048])], 8);
+        patch_central_sizes(&mut zip, 64, 1);
+        let err = preflight_zip_bytes(&zip, &UnpackLimits::default()).unwrap_err();
+        assert!(err.contains("disagrees"), "{err}");
+    }
+
+    #[test]
+    fn zip_preflight_verifies_local_headers() {
+        use crate::oci::unpack::UnpackLimits;
+        let limits = UnpackLimits::default();
+        // Local/central name mismatch refuses.
+        let mut zip = zip_archive(&[("run.cmd", b"@exit 0")]);
+        let local_at = zip
+            .windows(b"run.cmd".len())
+            .position(|w| w == b"run.cmd")
+            .unwrap();
+        zip[local_at] = b'X';
+        let err = preflight_zip_bytes(&zip, &limits).unwrap_err();
+        assert!(err.contains("name mismatch"), "{err}");
+        // Truncated trailing record (inflated extra length on the
+        // LAST entry) refuses instead of dropping silently.
+        let mut zip = zip_archive(&[("a.bin", b"a"), ("b.bin", b"b")]);
+        const SIG: [u8; 4] = 0x0201_4b50u32.to_le_bytes();
+        let starts: Vec<usize> = zip
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == SIG)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        let at = starts[1];
+        zip[at + 30..at + 32].copy_from_slice(&5000u16.to_le_bytes());
+        let err = preflight_zip_bytes(&zip, &limits).unwrap_err();
+        assert!(err.contains("truncated zip central record"), "{err}");
+    }
+
+    #[test]
+    fn zip_preflight_refuses_structural_damage() {
+        use crate::oci::unpack::UnpackLimits;
+        let limits = UnpackLimits::default();
+        // No EOCD at all.
+        assert!(preflight_zip_bytes(b"not a zip", &limits).is_err());
+        // Truncated EOCD signature.
+        let mut zip = zip_archive(&[("a", b"b")]);
+        zip.truncate(zip.len() - 10);
+        assert!(preflight_zip_bytes(&zip, &limits).is_err());
+        // Trailing garbage after the end record.
+        let mut zip = zip_archive(&[("a", b"b")]);
+        zip.extend_from_slice(b"junk");
+        assert!(preflight_zip_bytes(&zip, &limits).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_fetch_caps_declared_size_upfront() {
+        let dir = runner_core::test_support::TempDir::new("worker-cap").unwrap();
+        // Declared 512MB+1 with only 16 bytes behind it: the header
+        // alone must refuse (no test can stage half a gigabyte).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while head.len() < 8192 {
+                match sock.read(&mut byte).await {
+                    Ok(1) => {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        MAX_WORKER_ARCHIVE_BYTES + 1
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = sock.write_all(&[0u8; 16]).await;
+        });
+        let err =
+            ensure_cached_from_url_in(dir.path(), "9.9.9-test", &format!("http://{base}/pkg"))
+                .await
+                .unwrap_err();
+        assert!(err.contains("declares"), "{err}");
+        // Failed fetch: no cache dir, no staging leftovers.
+        assert!(!cache_dir_in(dir.path(), "9.9.9-test").exists());
+        assert_no_staging_leftovers(dir.path());
+    }
+
+    #[tokio::test]
+    async fn worker_stream_aborts_past_cap_mid_body() {
+        let dir = runner_core::test_support::TempDir::new("worker-mid").unwrap();
+        let base = serve_bytes(vec![5u8; 1024], true).await;
+        let stage = dir.path().join("s.part");
+        let err = stream_download_capped(&format!("http://{base}/pkg"), &stage, 16)
+            .await
+            .unwrap_err();
+        assert!(err.contains("overrun"), "{err}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn worker_fetch_streams_small_package_cleanly() {
+        let dir = runner_core::test_support::TempDir::new("worker-ok").unwrap();
+        let base = serve_bytes(tiny_worker_tarball(), false).await;
+        let cached =
+            ensure_cached_from_url_in(dir.path(), "9.9.9-test", &format!("http://{base}/pkg"))
+                .await
+                .unwrap();
+        assert!(cached.join("run.sh").exists());
+        assert_no_staging_leftovers(dir.path());
+    }
+
+    /// No `staging-*` dirs survive a fetch (success or failure).
+    fn assert_no_staging_leftovers(root: &std::path::Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with("staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A poisoned archive (valid run.sh, then a traversal bomb)
+    /// fails the fetch WITHOUT poisoning the cache: no version dir
+    /// materializes, and a subsequent good fetch for the same
+    /// version succeeds cleanly.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn worker_fetch_poison_leaves_cache_clean() {
+        let dir = runner_core::test_support::TempDir::new("worker-poison").unwrap();
+        let mut hostile = raw_member(b"run.sh", b"#!/bin/sh\nexit 0\n");
+        hostile.extend_from_slice(&raw_member(b"../evil", b"x"));
+        hostile.extend_from_slice(&[0u8; 1024]);
+        let bad = serve_bytes(gzip_tar(&hostile), false).await;
+        let err =
+            ensure_cached_from_url_in(dir.path(), "9.9.9-poison", &format!("http://{bad}/pkg"))
+                .await
+                .unwrap_err();
+        assert!(err.contains("escapes rootfs"), "{err}");
+        assert!(!cache_dir_in(dir.path(), "9.9.9-poison").exists());
+        assert_no_staging_leftovers(dir.path());
+        // Retry with a good package: full success, no residue.
+        let good = serve_bytes(tiny_worker_tarball(), false).await;
+        let cached =
+            ensure_cached_from_url_in(dir.path(), "9.9.9-poison", &format!("http://{good}/pkg"))
+                .await
+                .unwrap();
+        assert!(cached.join("run.sh").exists());
+        assert_no_staging_leftovers(dir.path());
+    }
+
     #[tokio::test]
     #[cfg(unix)] // executes a fixture `run.sh` via the Unix shell contract
     async fn supervises_fake_worker_exit_codes() {
@@ -519,6 +1835,38 @@ mod tests {
                 exit_code: Some(0),
                 killed: false
             }
+        );
+    }
+
+    /// Supervised spawns apply the fork-bomb ceiling to the
+    /// passed slice (fake cgroupfs: the write lands verbatim).
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn supervised_spawn_constrains_slice_pids() {
+        let dir = runner_core::test_support::TempDir::new("worker-pids").unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        write_script(&pkg.join("run.sh"), "#!/bin/sh\nexit 0\n");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(pkg.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let slice_dir = dir.path().join("runner.slice");
+        std::fs::create_dir_all(&slice_dir).unwrap();
+        let slice = runner_core::governor::cgroup::CgroupSlice::new(slice_dir);
+        let launch = WorkerLaunch::new(pkg, "BLOB");
+        run_supervised(
+            &launch,
+            Some(&slice),
+            Duration::from_secs(10),
+            Arc::new(DarwinQos),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("pids.max")).unwrap(),
+            "512"
         );
     }
 

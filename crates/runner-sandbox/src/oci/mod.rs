@@ -223,12 +223,24 @@ pub struct OciLinuxMemory {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciLinuxPids {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OciLinuxResources {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<OciLinuxCpu>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<OciLinuxMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pids: Option<OciLinuxPids>,
 }
+
+/// Default fork-bomb ceiling for launched containers (mirrors
+/// the process-tier `DEFAULT_PIDS_MAX`).
+pub const DEFAULT_CONTAINER_PIDS_MAX: i64 = 512;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OciLinux {
@@ -459,6 +471,11 @@ impl OciBundleSpec {
                 i64::MAX as u64
             ));
         }
+        let pids = self
+            .linux
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.pids.clone());
         self.linux.resources = Some(OciLinuxResources {
             cpu: Some(OciLinuxCpu {
                 weight: Some(cpu_weight),
@@ -466,7 +483,27 @@ impl OciBundleSpec {
             memory: Some(OciLinuxMemory {
                 limit: Some(memory_max_bytes as i64),
             }),
+            pids,
         });
+        Ok(self)
+    }
+
+    /// Cap container processes (fork-bomb ceiling; must be
+    /// positive). Merges with any existing cpu/memory limits, so
+    /// call order against [`with_limits`](Self::with_limits) never
+    /// matters.
+    pub fn with_pids_limit(mut self, limit: i64) -> Result<Self, String> {
+        if limit <= 0 {
+            return Err(format!(
+                "container pids limit must be positive, got {limit}"
+            ));
+        }
+        let resources = self.linux.resources.get_or_insert(OciLinuxResources {
+            cpu: None,
+            memory: None,
+            pids: None,
+        });
+        resources.pids = Some(OciLinuxPids { limit: Some(limit) });
         Ok(self)
     }
 
@@ -2973,7 +3010,8 @@ async fn launch_container(
     // Blocking filesystem validation (canonicalization can stall on
     // hard-mounted network paths) runs bounded off the executor.
     let env = launch.env.clone().unwrap_or_else(host_env);
-    let mut spec = OciBundleSpec::new(launch.command.clone(), env);
+    let mut spec = OciBundleSpec::new(launch.command.clone(), env)
+        .with_pids_limit(DEFAULT_CONTAINER_PIDS_MAX)?;
     if !launch.volumes.is_empty() {
         let mounts = validate_volumes_bounded(launch.volumes.clone()).await?;
         spec.mounts.extend(mounts);
@@ -3284,6 +3322,37 @@ mod tests {
     }
 
     #[test]
+    fn pids_limit_merges_with_cpu_memory_in_either_order() {
+        for spec in [
+            spec().with_pids_limit(256).unwrap(),
+            OciBundleSpec::new(vec!["x".to_string()], vec![])
+                .with_pids_limit(256)
+                .unwrap()
+                .with_limits(500, 512 * 1024 * 1024)
+                .unwrap(),
+        ] {
+            let json = spec.to_json().unwrap();
+            assert_eq!(json["linux"]["resources"]["cpu"]["weight"], 500);
+            assert_eq!(
+                json["linux"]["resources"]["memory"]["limit"],
+                512 * 1024 * 1024
+            );
+            assert_eq!(json["linux"]["resources"]["pids"]["limit"], 256);
+            let back: OciBundleSpec = serde_json::from_value(json).unwrap();
+            assert_eq!(spec, back);
+        }
+        assert!(spec().with_pids_limit(0).is_err());
+        assert!(spec().with_pids_limit(-1).is_err());
+        // Untouched specs omit pids entirely (runtime default).
+        let bare = OciBundleSpec::new(vec!["x".to_string()], vec![])
+            .with_limits(500, 512 * 1024 * 1024)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        assert!(bare["linux"]["resources"].get("pids").is_none());
+    }
+
+    #[test]
     fn bundle_json_roundtrips_losslessly() {
         let spec = spec();
         let json = spec.to_json().unwrap();
@@ -3497,6 +3566,35 @@ mod tests {
             image: "test:latest".to_string(),
             ..Default::default()
         }
+    }
+
+    /// Launched bundles carry the default pids ceiling: a fake
+    /// runtime launch writes `pids.limit = 512` into config.json.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launched_bundles_carry_default_pids_limit() {
+        let dir = runner_core::test_support::TempDir::new("oci-pids").unwrap();
+        let parent = bundle_parent(dir.path());
+        let shim = shim_script(dir.path(), "rt-pids", "exit 0");
+        let mut launched = launch_container(
+            &parent,
+            &test_launch(
+                Some(shim),
+                vec!["true".to_string()],
+                std::time::Duration::from_secs(10),
+            ),
+        )
+        .await
+        .unwrap();
+        let config =
+            std::fs::read_to_string(parent.join(&launched.id).join("config.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            json["linux"]["resources"]["pids"]["limit"],
+            DEFAULT_CONTAINER_PIDS_MAX
+        );
+        let _ = launched.child.kill().await;
+        let _ = launched.child.wait().await;
     }
 
     #[cfg(unix)]
