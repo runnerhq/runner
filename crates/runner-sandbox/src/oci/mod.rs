@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod download;
 pub mod gc;
+pub mod nfd;
 pub mod pull;
 pub mod registry;
 pub mod snapshot;
@@ -16,8 +17,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::mounts::{
+    contains_parent_dir, create_owned_dir, is_verbatim_windows, lexical_normalize,
     validate_no_sensitive_mount, validate_user_volume_source_lexical,
-    validate_user_volume_source_traced, TracedStep,
+    validate_user_volume_source_traced_gated, TargetHalt, TracedStep,
 };
 
 /// OCI runtimes in probe order: standalone rootless runtimes first
@@ -385,16 +387,45 @@ impl OciBundleSpec {
     /// each link traversed (wired to the validation [`Breadcrumb`]
     /// on the async path).
     pub(crate) fn with_mount_traced<F>(
+        self,
+        source: &Path,
+        destination: &str,
+        readonly: bool,
+        mut on_step: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(TracedStep),
+    {
+        self.with_mount_traced_gated(
+            source,
+            destination,
+            readonly,
+            |step| {
+                on_step(step);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// [`with_mount_traced`](Self::with_mount_traced) with a
+    /// pre-probe target gate: `on_target` admits each revealed
+    /// symlink destination before the walk touches it, so fresh
+    /// aliases into a stalled target refuse or defer instead of
+    /// entering blocking probes.
+    pub(crate) fn with_mount_traced_gated<F, G>(
         mut self,
         source: &Path,
         destination: &str,
         readonly: bool,
         on_step: F,
+        on_target: G,
     ) -> Result<Self, String>
     where
-        F: FnMut(TracedStep),
+        F: FnMut(TracedStep) -> Result<(), TargetHalt>,
+        G: FnMut(&Path) -> Result<(), TargetHalt>,
     {
-        validate_user_volume_source_traced(source, on_step)?;
+        validate_user_volume_source_traced_gated(source, on_step, on_target, cfg!(windows))?;
         if !destination.starts_with('/') {
             return Err(format!(
                 "container mount destination must be absolute, got '{destination}'"
@@ -576,16 +607,42 @@ fn runtime_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, 
 /// plus a minimal `rootfs/` directory (image population lands with
 /// the engine flows; Phase 2 verifies lifecycle, not payloads).
 fn assemble_bundle_at(parent: &Path, id: &str, spec: &OciBundleSpec) -> Result<PathBuf, String> {
+    // The id is a single leaf: empty/dotted/multi-segment ids
+    // would stage into `parent` itself or escape it.
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return Err(format!(
+            "refusing to stage bundle: invalid bundle id {id:?} (must be a single non-empty path segment)"
+        ));
+    }
     let dir = parent.join(id);
+    // Consistency with workspace create/scrub: a `..` bundle path
+    // must fail here, before creation, or teardown could never
+    // clean what setup built.
+    if contains_parent_dir(&dir) {
+        return Err(format!(
+            "refusing to stage bundle {}: parent references (..) are never staged into job bundles",
+            dir.display()
+        ));
+    }
     validate_no_sensitive_mount(&[&dir])?;
-    std::fs::create_dir_all(dir.join("rootfs"))
+    create_owned_dir(&dir)
+        .map_err(|e| format!("cannot stage container bundle {}: {e}", dir.display()))?;
+    create_owned_dir(&dir.join("rootfs"))
         .map_err(|e| format!("cannot stage container bundle {}: {e}", dir.display()))?;
     let config = spec
         .to_json()
         .and_then(|json| serde_json::to_string_pretty(&json).map_err(|e| e.to_string()))
         .map_err(|e| format!("cannot encode bundle spec: {e}"))?;
-    std::fs::write(dir.join("config.json"), config)
-        .map_err(|e| format!("cannot write bundle config {}: {e}", dir.display()))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("config.json"))
+            .map_err(|e| format!("cannot write bundle config {}: {e}", dir.display()))?;
+        file.write_all(config.as_bytes())
+            .map_err(|e| format!("cannot write bundle config {}: {e}", dir.display()))?;
+    }
     Ok(dir)
 }
 
@@ -908,21 +965,49 @@ static VALIDATION_SEMAPHORE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Sem
         std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT))
     });
 
+/// Hard cap on one egress-guard acquisition: session open plus
+/// filter install completes in milliseconds when healthy; past
+/// this the subsystem is hung and the launch must fail closed.
+const EGRESS_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Dedicated bound on concurrent egress-acquisition workers (kept
+/// off the validation semaphore so caller permit assertions never
+/// race acquisition pileup).
+static EGRESS_ACQUIRE_SEMAPHORE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
+/// Dedicated bound on concurrent plan-discovery workers (same
+/// isolation rationale: discovery pileup must never consume
+/// validation permits).
+static DISCOVERY_SEMAPHORE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
 /// Process-wide per-prefix stall tracker (see [`MAX_STALLED_PER_KEY`]).
 static KEY_TRACKER: std::sync::LazyLock<std::sync::Arc<KeyTracker>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(KeyTracker::default()));
 
+/// Live stall state: the exact-path prefix trie plus per-failed-
+/// mount-domain counts of still-running timed-out workers, so
+/// sibling lookups inside one dead domain stay bounded instead of
+/// draining the global pool. One mutex for both halves, so every
+/// transfer is atomic.
+#[derive(Debug, Default)]
+struct StalledState {
+    trie: StalledTrie,
+    domains: std::collections::HashMap<String, usize>,
+}
+
 /// Process-wide stall tracker: transient `active` counts per
-/// mount fault domain plus exact-path `stalled` counts in a
-/// prefix trie. Lock discipline: books is outermost-or-alone;
-/// `stalled` nests inside nothing and `active` nests only under
-/// `stalled` in [`admit`](KeyTracker::admit) (brief, never across
-/// an await); every other path takes each lock in its own scope.
-/// No mutex is ever held across an await.
+/// mount fault domain plus live `stalled` state (exact-path trie
+/// and failed-domain counts). Lock discipline is books ->
+/// stalled -> active everywhere: books is outermost-or-alone,
+/// `stalled` nests only under books, `active` nests only under
+/// `stalled` (brief, never across an await). No mutex is ever
+/// held across an await.
 #[derive(Debug, Default)]
 struct KeyTracker {
     active: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    stalled: std::sync::Mutex<StalledTrie>,
+    stalled: std::sync::Mutex<StalledState>,
     notify: tokio::sync::Notify,
 }
 
@@ -934,19 +1019,26 @@ struct KeyTracker {
 #[derive(Debug)]
 enum BooksMode {
     Active(Vec<String>),
-    Stalled(Vec<StalledPath>),
+    Stalled {
+        paths: Vec<StalledPath>,
+        domain: Option<String>,
+    },
     Released,
 }
 
 /// Per-call books: attribution mode, the candidate's full
 /// resolved path (fail-closed blame when a hang reports nothing),
-/// and the thread's live report (hang point + traversed links).
+/// the thread's live hang-point report, the mount table snapshot
+/// (shared, zero syscalls — hang-domain resolution inside locks
+/// and `Drop` never touches the fs), and a stashed deferred
+/// target plan awaiting merged re-admission.
 #[derive(Debug)]
 struct CallBooks {
     mode: BooksMode,
     candidate: StalledPath,
     hung_prefix: Option<StalledPath>,
-    traversed_links: Vec<StalledPath>,
+    mounts: std::sync::Arc<[SystemMount]>,
+    deferred_target: Option<AdmissionPlan>,
 }
 
 /// Per-call admission receipt, shared between the awaiting task
@@ -968,6 +1060,9 @@ struct Breadcrumb {
 impl Breadcrumb {
     /// Traced-walk report: the prefix currently being probed (last
     /// report wins — a hang freezes it at the stall point).
+    /// Test/simulated-path hook: ignores settled books (production
+    /// walks go through [`Breadcrumb::report_step`]).
+    #[cfg(test)]
     fn report_prefix(&self, path: &Path) {
         let hung = StalledPath::of(path);
         self.guard
@@ -977,16 +1072,140 @@ impl Breadcrumb {
             .hung_prefix = Some(hung);
     }
 
-    /// Traced-walk report: a symlink being traversed (accumulates —
-    /// retries of the link spelling stall alike).
-    fn report_link(&self, path: &Path) {
-        let link = StalledPath::of(path);
-        self.guard
-            .books
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .traversed_links
-            .push(link);
+    /// Shared gated step handler: requires `Active` books, records
+    /// `Prefix` and `AncestorProbe` reports as the hang point, and
+    /// refuses settled stragglers — halting the walk before ANY
+    /// subsequent `symlink_metadata`, `read_link`, or `canonicalize`
+    /// touches released domains.
+    fn report_step(&self, step: &TracedStep) -> Result<(), TargetHalt> {
+        let mut books = self.guard.books.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(books.mode, BooksMode::Active(_)) {
+            return Err(TargetHalt::Refused(
+                "volume validation already settled; refusing to report step".to_string(),
+            ));
+        }
+        if let TracedStep::Prefix(prefix) | TracedStep::AncestorProbe(prefix) = step {
+            books.hung_prefix = Some(StalledPath::of(prefix));
+        }
+        Ok(())
+    }
+
+    /// Pre-probe target gate: admit the freshly revealed symlink
+    /// destination before the walk touches any of its components.
+    /// Calls whose books already settled (timeout/cancel won)
+    /// refuse at once — stragglers never probe uncounted.
+    /// Stalled targets refuse at 0ms; unheld target domains with
+    /// headroom charge atomically and proceed in-thread; a full
+    /// gate with live workers stashes the target plan and defers
+    /// (the worker exits, the waiter re-runs merged). Pure lock
+    /// discipline (books -> stalled -> active), zero I/O, never
+    /// across an await — safe on the worker thread.
+    fn enter_target(&self, target: &Path) -> Result<(), TargetHalt> {
+        let mut books = self.guard.books.lock().unwrap_or_else(|e| e.into_inner());
+        // Settled stragglers fail closed: a timeout/cancel that
+        // already converted these books must never probe a newly
+        // revealed target uncounted. The books lock stays held
+        // through the verdict below, so the mode cannot change
+        // mid-gate.
+        let BooksMode::Active(domains) = &books.mode else {
+            return Err(TargetHalt::Refused(
+                "volume validation already settled; refusing to enter target".to_string(),
+            ));
+        };
+        let held = domains.clone();
+        // No lex-first collapse: the walk traverses the uncollapsed
+        // spelling step-by-step, so intermediate climbs (e.g.
+        // `c:/offline` inside `C:\links\..\offline\..\data`) must be
+        // preserved and charged/checked — never collapsed away.
+        // Separator conversion and case folding still apply to
+        // drive/UNC spellings.
+        let target_plan = AdmissionPlan::for_anchored_with(
+            target,
+            std::sync::Arc::clone(&books.mounts),
+            false,
+            host_case_insensitive(),
+            cfg!(target_os = "macos"),
+        );
+        let is_held = |d: &String| held.iter().any(|h| h == d);
+        let fresh_domains: Vec<&String> =
+            target_plan.domains.iter().filter(|d| !is_held(d)).collect();
+        let fresh_parents: Vec<&String> = target_plan
+            .parent_mounts
+            .iter()
+            .filter(|d| !is_held(d))
+            .collect();
+        let held_charges: Vec<&String> = target_plan
+            .domains
+            .iter()
+            .chain(target_plan.parent_mounts.iter())
+            .filter(|d| is_held(d))
+            .collect();
+        {
+            let stalled = self
+                .guard
+                .tracker
+                .stalled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let outcome =
+                stalled
+                    .trie
+                    .check(&target_plan.prefix, &target_plan.parts, target_plan.rooted);
+            if let Some(blame) = outcome.blame {
+                return Err(TargetHalt::Refused(format!(
+                    "volume validation stalled for prefix '{blame}'; refusing to launch"
+                )));
+            }
+            if let Some(dead) = target_plan
+                .domains
+                .iter()
+                .find(|d| stalled.domains.get(*d).copied().unwrap_or(0) >= MAX_STALLED_PER_KEY)
+            {
+                return Err(TargetHalt::Refused(format!(
+                    "volume validation stalled for prefix '{dead}'; refusing to launch"
+                )));
+            }
+            let mut active = self
+                .guard
+                .tracker
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Held charges (possibly held only as a parent mount)
+            // re-verify headroom with `<=`: our own charge accounts
+            // for one unit, so at-cap still proceeds.
+            let held_clear = held_charges.iter().all(|d| {
+                KeyTracker::live_occupancy(&active, &stalled.domains, outcome.matched_stalled, d)
+                    <= MAX_STALLED_PER_KEY
+            });
+            let fresh_clear = fresh_domains.iter().all(|d| {
+                KeyTracker::live_occupancy(&active, &stalled.domains, outcome.matched_stalled, d)
+                    < MAX_STALLED_PER_KEY
+            }) && fresh_parents.iter().all(|p| {
+                KeyTracker::live_occupancy(&active, &stalled.domains, outcome.matched_stalled, p)
+                    < MAX_STALLED_PER_KEY
+            });
+            if !(held_clear && fresh_clear) {
+                books.deferred_target = Some(target_plan);
+                return Err(TargetHalt::Deferred);
+            }
+            // Mode is provably still Active: the books lock has
+            // been held since the entry check, so no timeout or
+            // release could have converted it mid-gate.
+            let BooksMode::Active(domains) = &mut books.mode else {
+                unreachable!("books mode changed under held lock");
+            };
+            for domain in fresh_domains.iter().chain(fresh_parents.iter()) {
+                *active.entry((*domain).clone()).or_default() += 1;
+            }
+            domains.extend(
+                fresh_domains
+                    .iter()
+                    .chain(fresh_parents.iter())
+                    .map(|d| (*d).clone()),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1036,11 +1255,12 @@ impl Drop for CancelToStalledOnDrop {
 
 impl CallGuard {
     /// Timeout path: release every `active` domain charge and move
-    /// the books to `Stalled`, blamed on the reported hang point
-    /// plus traversed links — or, when the thread reported nothing,
-    /// on the candidate's own full path (an unattributed hang
-    /// stalls its exact spelling, never siblings). Nop when the
-    /// thread already released (completion won the timeout race).
+    /// the books to `Stalled`, blamed strictly on the reported
+    /// hang point — or, when the thread reported nothing, on the
+    /// candidate's own full path (an unattributed hang stalls its
+    /// exact spelling, never siblings). Succeeded symlink
+    /// traversals are never blamed. Nop when the thread already
+    /// released (completion won the timeout race).
     fn mark_timeout(&self) {
         let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
         let mode = std::mem::replace(&mut books.mode, BooksMode::Released);
@@ -1048,14 +1268,35 @@ impl CallGuard {
             books.mode = mode;
             return;
         };
-        let mut blamed: Vec<StalledPath> = books.traversed_links.clone();
+        // Blame strictly the hang point (else the candidate):
+        // succeeded symlinks are healthy ancestors, never blame —
+        // a link probe that ITSELF blocks already set hung_prefix
+        // to the link via its Prefix report.
+        let mut blamed: Vec<StalledPath> = Vec::new();
         if let Some(hung) = books.hung_prefix.clone() {
             blamed.push(hung);
         }
         if blamed.is_empty() {
             blamed.push(books.candidate.clone());
         }
+        // Hang domain ONLY (traversal companions like `/tmp` release
+        // immediately): hung point else candidate, resolved against
+        // the books' mount snapshot — zero syscalls under locks.
+        let hang_path = books
+            .hung_prefix
+            .clone()
+            .unwrap_or_else(|| books.candidate.clone());
+        let hang_comps: Vec<&str> = hang_path.components.iter().map(String::as_str).collect();
+        let hang_domain = domain_for_stack(&hang_path.prefix, &hang_comps, &books.mounts);
+        // Atomic active -> stalled transfer in one critical section
+        // (books -> stalled -> active, matching admit): no window
+        // where a concurrent admit observes zero on both tables.
         {
+            let mut stalled = self
+                .tracker
+                .stalled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut active = self
                 .tracker
                 .active
@@ -1064,18 +1305,17 @@ impl CallGuard {
             for domain in &domains {
                 KeyTracker::dec_active(&mut active, domain);
             }
-        }
-        {
-            let mut stalled = self
-                .tracker
-                .stalled
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             for path in &blamed {
-                stalled.insert(path);
+                stalled.trie.insert(path);
+            }
+            if let Some(domain) = &hang_domain {
+                *stalled.domains.entry(domain.clone()).or_default() += 1;
             }
         }
-        books.mode = BooksMode::Stalled(blamed);
+        books.mode = BooksMode::Stalled {
+            paths: blamed,
+            domain: hang_domain,
+        };
         // Active counts dropped: wake waiters whose prefix condition
         // the conversion may now satisfy.
         self.tracker.notify.notify_waiters();
@@ -1098,14 +1338,17 @@ impl CallGuard {
                     KeyTracker::dec_active(&mut active, domain);
                 }
             }
-            BooksMode::Stalled(paths) => {
+            BooksMode::Stalled { paths, domain } => {
                 let mut stalled = self
                     .tracker
                     .stalled
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 for path in &paths {
-                    stalled.remove(path);
+                    stalled.trie.remove(path);
+                }
+                if let Some(domain) = &domain {
+                    KeyTracker::dec_stalled_domain(&mut stalled.domains, domain);
                 }
             }
             BooksMode::Released => {}
@@ -1124,17 +1367,65 @@ impl KeyTracker {
         }
     }
 
-    /// Admit one call under `plan`, all or nothing: any traversed
+    fn dec_stalled_domain(domains: &mut std::collections::HashMap<String, usize>, domain: &str) {
+        if let Some(n) = domains.get_mut(domain) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                domains.remove(domain);
+            }
+        }
+    }
+
+    /// Combined live occupancy for one charge: active workers plus
+    /// the binding stall count (failed-mount domain stalls, else
+    /// matched path stalls). Fresh charges need `< MAX`; held
+    /// charges re-verify with `<= MAX` (their own unit counts).
+    fn live_occupancy(
+        active: &std::collections::HashMap<String, usize>,
+        stalled: &std::collections::HashMap<String, usize>,
+        matched_stalled: usize,
+        key: &str,
+    ) -> usize {
+        active.get(key).copied().unwrap_or(0)
+            + stalled.get(key).copied().unwrap_or(0).max(matched_stalled)
+    }
+
+    /// Admit one call under `plans`, all or nothing: any traversed
     /// trie prefix with `stalled >= cap` refuses immediately (0ms,
-    /// no thread); domains merely at `active` capacity wait for a
-    /// release, bounded by `deadline`. The trie check and the
-    /// capacity charge hold both locks together so a stall landing
-    /// between them cannot slip an admission through.
+    /// no thread), as does any plan domain whose failed-mount count
+    /// reached the cap; below that, per-domain
+    /// `active + max(domain stalls, matched path stalls)` plus
+    /// per-parent `active + matched` must clear the cap or the
+    /// call waits for a release, bounded by `deadline` (at most 2
+    /// workers ever hold permits for one path, mount, or traversed
+    /// parent). Matched counts scope per key to the plans that own
+    /// it — never a global max over the set. Takes the cumulative
+    /// plan set (initial plus
+    /// deferred targets): every walk checked, domains and parents
+    /// unioned and charged once, all-or-nothing. The stalled check
+    /// and the capacity charge hold both locks together so a stall
+    /// landing between them cannot slip an admission through.
     async fn admit(
         self: &std::sync::Arc<Self>,
-        plan: &AdmissionPlan,
+        plans: &[AdmissionPlan],
         deadline: std::time::Instant,
     ) -> Result<std::sync::Arc<CallGuard>, String> {
+        let Some(deepest) = plans.last() else {
+            return Err("volume validation refused: empty admission set".to_string());
+        };
+        // Union domains + parent mounts, deduplicated (a
+        // twice-deferred target must not double-charge). Domains
+        // carry quarantine verdicts; parents carry capacity only.
+        let mut domains_union: Vec<&String> = plans.iter().flat_map(|p| p.domains.iter()).collect();
+        domains_union.sort();
+        domains_union.dedup();
+        let mut parents_union: Vec<&String> = plans
+            .iter()
+            .flat_map(|p| p.parent_mounts.iter())
+            .filter(|p| !domains_union.contains(p))
+            .collect();
+        parents_union.sort();
+        parents_union.dedup();
         loop {
             // Pin the waiter BEFORE checking: a release landing
             // between the check and the wait must still wake us
@@ -1143,28 +1434,68 @@ impl KeyTracker {
             // sleep through it until the deadline).
             let notified = self.notify.notified();
             {
-                let trie = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(blame) = trie.check(&plan.prefix, &plan.parts, plan.rooted) {
+                let stalled = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                // Per-plan trie outcomes: blame refuses the whole call
+                // (all-or-nothing), but matched counts scope strictly
+                // to the keys of the plans they came from — a stall on
+                // one plan's path must not inflate unrelated sibling
+                // keys in a merged admission set.
+                let mut matched_by_key: HashMap<&str, usize> = HashMap::new();
+                for plan in plans {
+                    let outcome = stalled.trie.check(&plan.prefix, &plan.parts, plan.rooted);
+                    if let Some(blame) = outcome.blame {
+                        return Err(format!(
+                            "volume validation stalled for prefix '{blame}'; refusing to launch"
+                        ));
+                    }
+                    if outcome.matched_stalled > 0 {
+                        for key in plan.domains.iter().chain(plan.parent_mounts.iter()) {
+                            let slot = matched_by_key.entry(key.as_str()).or_default();
+                            *slot = (*slot).max(outcome.matched_stalled);
+                        }
+                    }
+                }
+                let matched_for = |key: &str| matched_by_key.get(key).copied().unwrap_or(0);
+                // Failed-mount quarantine applies strictly to plan
+                // domains — never to traversed parents.
+                if let Some(dead) = domains_union.iter().find(|d| {
+                    stalled.domains.get(d.as_str()).copied().unwrap_or(0) >= MAX_STALLED_PER_KEY
+                }) {
                     return Err(format!(
-                        "volume validation stalled for prefix '{blame}'; refusing to launch"
+                        "volume validation stalled for prefix '{dead}'; refusing to launch"
                     ));
                 }
                 let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                let ready = plan
-                    .domains
-                    .iter()
-                    .all(|d| active.get(d).copied().unwrap_or(0) < MAX_STALLED_PER_KEY);
-                if ready {
-                    for domain in &plan.domains {
-                        *active.entry(domain.clone()).or_default() += 1;
+                // Total ceiling: live stalls (failed mount or
+                // matched path, whichever binds) consume active
+                // headroom on both domains and traversed parents,
+                // so at most 2 workers (stalled + active) ever hold
+                // permits for one path.
+                let dom_ready = domains_union.iter().all(|d| {
+                    Self::live_occupancy(&active, &stalled.domains, matched_for(d), d)
+                        < MAX_STALLED_PER_KEY
+                });
+                let parents_ready = parents_union.iter().all(|p| {
+                    Self::live_occupancy(&active, &stalled.domains, matched_for(p), p)
+                        < MAX_STALLED_PER_KEY
+                });
+                if dom_ready && parents_ready {
+                    for domain in domains_union.iter().chain(parents_union.iter()) {
+                        *active.entry((*domain).clone()).or_default() += 1;
                     }
+                    let owned: Vec<String> = domains_union
+                        .iter()
+                        .chain(parents_union.iter())
+                        .map(|d| (*d).clone())
+                        .collect();
                     return Ok(std::sync::Arc::new(CallGuard {
                         tracker: std::sync::Arc::clone(self),
                         books: std::sync::Mutex::new(CallBooks {
-                            mode: BooksMode::Active(plan.domains.clone()),
-                            candidate: plan.candidate.clone(),
+                            mode: BooksMode::Active(owned),
+                            candidate: deepest.candidate.clone(),
                             hung_prefix: None,
-                            traversed_links: Vec::new(),
+                            mounts: std::sync::Arc::clone(&deepest.mounts),
+                            deferred_target: None,
                         }),
                     }));
                 }
@@ -1175,7 +1506,12 @@ impl KeyTracker {
             {
                 return Err(format!(
                     "volume validation timed out waiting for prefix '{}'; refusing to launch",
-                    plan.domains.join(", ")
+                    domains_union
+                        .iter()
+                        .chain(parents_union.iter())
+                        .map(|d| d.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
         }
@@ -1197,34 +1533,324 @@ enum KeyPrefix {
 
 /// Split a source into its prefix kind plus raw components (empty
 /// and `.` segments dropped, `..` kept for the caller to resolve or
-/// skip). Pure string surgery — identical on every host.
+/// skip) on the current host's rules.
+/// Lowercase hex digits for the lossless-escape codec below.
+const HEXDIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Lossless byte-string decode shared by path keys and mountinfo
+/// mountpoints: valid UTF-8 passes through byte-identical, each
+/// invalid byte `b` escapes as U+FFFD + `{b:02x}` hex, and literal
+/// U+FFFD escapes as U+FFFD + `_` — injective, printable, NUL-free.
+#[cfg_attr(windows, allow(dead_code))]
+fn decode_bytes_losslessly(raw: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in raw.utf8_chunks() {
+        out.push_str(&chunk.valid().replace('\u{FFFD}', "\u{FFFD}_"));
+        for &b in chunk.invalid() {
+            out.push('\u{FFFD}');
+            out.push(HEXDIGITS_LOWER[(b >> 4) as usize] as char);
+            out.push(HEXDIGITS_LOWER[(b & 0xF) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Unix path decode: [`decode_bytes_losslessly`] over the raw OS
+/// bytes (existing keys unchanged — valid UTF-8 passes through
+/// byte-identical, and escapes never introduce separators, so
+/// downstream splitting is exact).
+#[cfg(unix)]
+fn decode_path_losslessly(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    decode_bytes_losslessly(path.as_os_str().as_bytes())
+}
+
+/// Windows analogue over WTF-16 units: lone surrogates escape as
+/// `\u{FFFD}{s:04x}` (per-host injectivity is what matters — Unix
+/// and Windows never share a keyspace).
+#[cfg(windows)]
+fn decode_path_losslessly(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = String::new();
+    for unit in char::decode_utf16(path.as_os_str().encode_wide()) {
+        match unit {
+            Ok('\u{FFFD}') => out.push_str("\u{FFFD}_"),
+            Ok(c) => out.push(c),
+            Err(e) => {
+                out.push('\u{FFFD}');
+                let s = e.unpaired_surrogate();
+                for shift in [12, 8, 4, 0] {
+                    out.push(HEXDIGITS_LOWER[((s >> shift) & 0xF) as usize] as char);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the host filesystem compares names case-insensitively:
+/// always on Windows, never on Linux, and on macOS determined once
+/// from the root filesystem (never touching possibly-hung remote
+/// mounts). Unknown/error fails toward case-sensitive (status quo).
+fn host_case_insensitive() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static ROOT_CASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ROOT_CASE.get_or_init(|| {
+            // SAFETY: `pathconf` only reads filesystem attributes;
+            // `"/"` is a valid static C string.
+            unsafe { libc::pathconf(c"/".as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
 fn split_key_parts(source: &Path) -> (KeyPrefix, Vec<String>) {
-    let folded = source
-        .as_os_str()
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .replace('\\', "/");
-    let bytes = folded.as_bytes();
+    split_key_parts_with(
+        source,
+        cfg!(windows),
+        host_case_insensitive(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Non-contextual Unicode case equivalence for admission keys:
+/// per-character lowercase, plus the mappings `lowercase` misses
+/// but case-insensitive filesystems honor — final sigma `ς` → `σ`
+/// (so Σ, σ, ς coalesce), micro sign `µ` → `μ`, long s `ſ` → `s`.
+/// When `win32_ntfs` holds (Windows host rules, drive paths, UNC
+/// paths), NTFS `$UpCase` equivalences apply too: dotless `ı` →
+/// `i`, plus the simple-uppercase pairs `to_lowercase` misses
+/// (`ϐ` → `β`, `ϵ` → `ε`, `ϑ` → `θ`, `ϰ` → `κ`, `ϖ` → `π`, `ϱ` →
+/// `ρ`, `ϕ` → `φ`, `ẛ` → `ṡ`, `ͅ`/`ι` → `ι`, Cyrillic `ᲀ`–`ᲈ` →
+/// their lowercase). APFS (macOS POSIX paths) keeps `ı` distinct
+/// from `i`, so non-Win32 rules never apply the NTFS pairs.
+/// Deliberately untouched everywhere: `ß` (never expands to `ss`
+/// on the lowercase path — NTFS agrees).
+fn fold_key_case(text: &str, win32_ntfs: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        for d in c.to_lowercase() {
+            out.push(match d {
+                '\u{3c2}' => '\u{3c3}',
+                '\u{b5}' => '\u{3bc}',
+                '\u{17f}' => 's',
+                '\u{131}' if win32_ntfs => 'i',
+                '\u{3d0}' if win32_ntfs => '\u{3b2}',
+                '\u{3f5}' if win32_ntfs => '\u{3b5}',
+                '\u{3d1}' if win32_ntfs => '\u{3b8}',
+                '\u{3f0}' if win32_ntfs => '\u{3ba}',
+                '\u{3d6}' if win32_ntfs => '\u{3c0}',
+                '\u{3f1}' if win32_ntfs => '\u{3c1}',
+                '\u{3d5}' if win32_ntfs => '\u{3c6}',
+                '\u{1e9b}' if win32_ntfs => '\u{1e61}',
+                '\u{345}' | '\u{1fbe}' if win32_ntfs => '\u{3b9}',
+                '\u{1c80}' if win32_ntfs => '\u{432}',
+                '\u{1c81}' if win32_ntfs => '\u{434}',
+                '\u{1c82}' if win32_ntfs => '\u{43e}',
+                '\u{1c83}' if win32_ntfs => '\u{441}',
+                '\u{1c84}' if win32_ntfs => '\u{442}',
+                '\u{1c85}' if win32_ntfs => '\u{442}',
+                '\u{1c86}' if win32_ntfs => '\u{44a}',
+                '\u{1c87}' if win32_ntfs => '\u{463}',
+                '\u{1c88}' if win32_ntfs => '\u{a64b}',
+                _ => d,
+            });
+        }
+    }
+    out
+}
+
+/// Canonical normalization for one key segment: NFD first when
+/// `canon_unicode` holds (macOS APFS equates NFC/NFD spellings),
+/// then case folding when `fold` holds, then NFD again (fold
+/// outputs re-normalize so combining marks order canonically).
+fn canon_fold_segment(text: &str, fold: bool, canon_unicode: bool, win32_ntfs: bool) -> String {
+    let normalized;
+    let text = if canon_unicode {
+        normalized = nfd::nfd_normalize(text);
+        normalized.as_str()
+    } else {
+        text
+    };
+    let folded;
+    let text = if fold {
+        folded = fold_key_case(text, win32_ntfs);
+        folded.as_str()
+    } else {
+        text
+    };
+    if canon_unicode {
+        nfd::nfd_normalize(text)
+    } else {
+        text.to_string()
+    }
+}
+
+/// Strip a verbatim local-drive prefix (`\\?\<alpha>:` or
+/// `//?/<alpha>:` + separator-or-end, mirroring
+/// `match_sensitive_root`), returning the remainder for drive
+/// parsing. Non-drive verbatim (UNC/device namespaces) is left
+/// intact for the UNC branch + upstream refusal.
+fn strip_verbatim_drive(text: &str) -> Option<&str> {
+    let rest = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix("//?/"))?;
+    let bytes = rest.as_bytes();
+    if rest.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (rest.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Split with explicit host rules. Pure string surgery. Backslashes
+/// normalize when `backslash_sep` holds or the spelling is
+/// explicitly Windows-syntax (local drive, backslash UNC,
+/// verbatim); otherwise Unix POSIX/relative paths split strictly
+/// on `/` and keep `\` verbatim inside component names (matching
+/// `Path::components`, where `..\..` is one filename — it must
+/// never collapse into climbs that quarantine `/`). Case folds when
+/// `case_insensitive` holds, or on drive/UNC spellings (whose
+/// semantics travel with the spelling on any host); otherwise
+/// root/relative paths keep exact segment case, so distinct
+/// `/mnt/Data/x` and `/mnt/data/x` never conflate.
+fn split_key_parts_with(
+    source: &Path,
+    backslash_sep: bool,
+    case_insensitive: bool,
+    canon_unicode: bool,
+) -> (KeyPrefix, Vec<String>) {
+    split_key_parts_str(
+        &decode_path_losslessly(source),
+        backslash_sep,
+        case_insensitive,
+        canon_unicode,
+    )
+}
+
+/// [`split_key_parts_with`] over an already-decoded spelling: the
+/// input MUST be [`decode_path_losslessly`] output (or derived from
+/// it without loss, e.g. separator-swapped) — never
+/// `.to_string_lossy()`, which would collapse distinct lone
+/// surrogates onto U+FFFD before splitting.
+/// Win32 trailing-dot/space trimming for one non-`..` key
+/// component: NTFS ignores trailing ASCII spaces and periods on
+/// non-verbatim paths, so `offline.` keys as `offline`. A segment
+/// that would trim to empty (`...`, `"   "`) is retained untouched
+/// so it never vanishes silently; leading dots (`.git`) are never
+/// touched.
+fn trim_win32_trailing(component: &str) -> &str {
+    if component == ".." {
+        return component;
+    }
+    let trimmed = component.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        component
+    } else {
+        trimmed
+    }
+}
+
+fn split_key_parts_str(
+    spelling: &str,
+    backslash_sep: bool,
+    case_insensitive: bool,
+    canon_unicode: bool,
+) -> (KeyPrefix, Vec<String>) {
+    // Verbatim detection BEFORE unwrapping: verbatim paths keep
+    // trailing dots/spaces significant (never trimmed below).
+    let is_verbatim = spelling.starts_with(r"\\?\") || spelling.starts_with("//?/");
+    // Verbatim local drives unwrap first so they key exactly like
+    // the bare drive spelling — never as UNC `//?/...`.
+    let unfolded: &str = match strip_verbatim_drive(spelling) {
+        Some(unwrapped) => unwrapped,
+        None => spelling,
+    };
+    let bytes = unfolded.as_bytes();
+    // Explicitly Windows-syntax spellings on any host: local
+    // drive `X:` or backslash UNC/verbatim `\\...`.
+    let windows_syntax = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || unfolded.starts_with(r"\\");
+    let converted;
+    let raw: &str = if backslash_sep || windows_syntax {
+        converted = unfolded.replace('\\', "/");
+        &converted
+    } else {
+        unfolded
+    };
+    // Prefix kind first, on the unfolded spelling (drive-letter
+    // detection is case-agnostic on its face).
+    let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = bytes[0] as char;
-        let parts = folded[2..]
+        // Full Unicode fold: the ASCII gate above makes the drive
+        // byte itself fold-identical either way.
+        let drive = (bytes[0] as char)
+            .to_lowercase()
+            .next()
+            .unwrap_or(bytes[0] as char);
+        let win32_trim = !is_verbatim;
+        let parts = canon_fold_segment(&raw[2..], true, canon_unicode, true)
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
-            .map(str::to_string)
+            .map(|p| {
+                if win32_trim {
+                    trim_win32_trailing(p).to_string()
+                } else {
+                    p.to_string()
+                }
+            })
             .collect();
         return (KeyPrefix::Drive(drive), parts);
     }
-    let (prefix, rest) = if let Some(rest) = folded.strip_prefix("//") {
+    // Triple-slash Unix spellings are Root (`Path::components`
+    // probes `/mnt/dead` for `///mnt/dead/x`), never UNC — check
+    // before the two-slash UNC branch. Unc is only for genuine
+    // `//server/share` spellings.
+    let (prefix, rest) = if raw.starts_with("///") {
+        (KeyPrefix::Root, raw.trim_start_matches('/'))
+    } else if let Some(rest) = raw.strip_prefix("//") {
         (KeyPrefix::Unc, rest)
-    } else if let Some(rest) = folded.strip_prefix('/') {
+    } else if let Some(rest) = raw.strip_prefix('/') {
         (KeyPrefix::Root, rest)
     } else {
-        (KeyPrefix::Relative, folded.as_str())
+        (KeyPrefix::Relative, raw)
     };
+    let fold = case_insensitive || matches!(prefix, KeyPrefix::Unc);
+    let win32_ntfs = backslash_sep || windows_syntax || matches!(prefix, KeyPrefix::Unc);
+    let folded;
+    let rest = if fold || canon_unicode {
+        // Full Unicode fold (Kelvin K, dotted capitals, sigmas,
+        // and friends coalesce exactly as the filesystem compares),
+        // plus NFD where the host equates canonically equivalent
+        // spellings. Neither active: borrow the input untouched.
+        folded = canon_fold_segment(rest, fold, canon_unicode, win32_ntfs);
+        folded.as_str()
+    } else {
+        rest
+    };
+    let win32_trim = !is_verbatim && win32_ntfs;
     let parts = rest
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
-        .map(str::to_string)
+        .map(|p| {
+            if win32_trim {
+                trim_win32_trailing(p).to_string()
+            } else {
+                p.to_string()
+            }
+        })
         .collect();
     (prefix, parts)
 }
@@ -1335,17 +1961,39 @@ struct StalledTrie {
     roots: std::collections::HashMap<KeyPrefix, StalledTrieNode>,
 }
 
+/// Outcome of one admission walk: fast-refusal blame plus the
+/// maximum `stalled` count on matched trie ancestors/leaf, so
+/// admission can cap `active + stalled` workers per path even
+/// below the fast-refusal threshold.
+#[derive(Debug)]
+struct TrieCheck {
+    blame: Option<String>,
+    matched_stalled: usize,
+}
+
 impl StalledTrie {
     /// Check every traversed prefix of raw `parts` in one O(N)
     /// cursor walk (`..` pops the cursor stack, rooted climbs
-    /// clamp): `Some(blame)` on the first prefix with `stalled >=
-    /// MAX_STALLED_PER_KEY`, else `None`. Both scratch stacks are
-    /// pre-sized — zero heap allocations per segment on the clean
-    /// path (blame formats only on a hit).
-    fn check(&self, prefix: &KeyPrefix, parts: &[String], rooted: bool) -> Option<String> {
-        let base = self.roots.get(prefix)?;
+    /// clamp): blame names the first prefix with `stalled >=
+    /// MAX_STALLED_PER_KEY`, and `matched_stalled` carries the max
+    /// on every matched node for the combined ceiling. Both
+    /// scratch stacks are pre-sized — zero heap allocations per
+    /// segment on the clean path (blame formats only on a hit).
+    fn check(&self, prefix: &KeyPrefix, parts: &[String], rooted: bool) -> TrieCheck {
+        let clean = TrieCheck {
+            blame: None,
+            matched_stalled: 0,
+        };
+        let base = match self.roots.get(prefix) {
+            Some(base) => base,
+            None => return clean,
+        };
+        let mut matched_stalled = base.stalled;
         if base.stalled >= MAX_STALLED_PER_KEY {
-            return Some(format_stalled_path(prefix, &[] as &[String]));
+            return TrieCheck {
+                blame: Some(format_stalled_path(prefix, &[] as &[String])),
+                matched_stalled,
+            };
         }
         let mut stack: Vec<&str> = Vec::new();
         let mut cursors: Vec<Option<&StalledTrieNode>> = Vec::new();
@@ -1363,17 +2011,33 @@ impl StalledTrie {
                     continue;
                 }
             }
-            let parent = cursors.last().copied().flatten().unwrap_or(base);
-            let child = parent.children.get(part.as_str());
-            if child.is_some_and(|n| n.stalled >= MAX_STALLED_PER_KEY) {
-                let mut blamed: Vec<&str> = stack.clone();
-                blamed.push(part.as_str());
-                return Some(format_stalled_path(prefix, &blamed));
+            // Empty stack restarts at the prefix root; a
+            // present-but-`None` cursor is off-trie and stays
+            // off-trie until `..` pops back onto a matched
+            // ancestor — never silently reset to root mid-path.
+            let parent = match cursors.last() {
+                None => Some(base),
+                Some(node) => *node,
+            };
+            let child = parent.and_then(|n| n.children.get(part.as_str()));
+            if let Some(node) = child {
+                matched_stalled = matched_stalled.max(node.stalled);
+                if node.stalled >= MAX_STALLED_PER_KEY {
+                    let mut blamed: Vec<&str> = stack.clone();
+                    blamed.push(part.as_str());
+                    return TrieCheck {
+                        blame: Some(format_stalled_path(prefix, &blamed)),
+                        matched_stalled,
+                    };
+                }
             }
             stack.push(part.as_str());
             cursors.push(child);
         }
-        None
+        TrieCheck {
+            blame: None,
+            matched_stalled,
+        }
     }
 
     /// Record one stall at an exact resolved path (bare paths count
@@ -1449,27 +2113,35 @@ struct SystemMount {
     fstype: String,
 }
 
-/// Unescape one mountinfo field (`\040` → space, `\011` → tab,
-/// `\012` → newline, `\134` → backslash).
-fn unescape_mountinfo(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+/// Unescape one mountinfo field at the byte level (`\040` →
+/// space, `\011` → tab, `\012` → newline, `\134` → backslash);
+/// malformed escapes pass through literally. Byte-based so raw
+/// non-UTF-8 mountpoints survive (mountinfo escapes are ASCII, so
+/// this matches the old char-based behavior on valid input).
+// Production-unused off Linux by design (table reads are
+// Linux-gated); unit tests still exercise the parser everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mountinfo_bytes(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] != b'\\' {
+            out.push(field[i]);
+            i += 1;
             continue;
         }
-        let code: String = chars.by_ref().take(3).collect();
-        match code.as_str() {
-            "040" => out.push(' '),
-            "011" => out.push('\t'),
-            "012" => out.push('\n'),
-            "134" => out.push('\\'),
+        let code = &field[i + 1..field.len().min(i + 4)];
+        match code {
+            b"040" => out.push(b' '),
+            b"011" => out.push(b'\t'),
+            b"012" => out.push(b'\n'),
+            b"134" => out.push(b'\\'),
             _ => {
-                out.push('\\');
-                out.push_str(&code);
+                out.push(b'\\');
+                out.extend_from_slice(code);
             }
         }
+        i += 1 + code.len();
     }
     out
 }
@@ -1478,21 +2150,39 @@ fn unescape_mountinfo(field: &str) -> String {
 /// pairs. Pure and table-tested; malformed lines are skipped.
 /// Field 5 is the mountpoint (never a literal space — always
 /// octal-escaped); the fstype follows the standalone `-` field.
+// Test/compat delegate (production reads raw bytes via
+// `parse_mountinfo_bytes`); unit tests exercise it everywhere.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_mountinfo(text: &str) -> Vec<SystemMount> {
+    parse_mountinfo_bytes(text.as_bytes())
+}
+
+/// Byte-core mountinfo parser: works on raw procfs bytes so one
+/// non-UTF-8 mountpoint never drops the whole table. Every
+/// unescaped mountpoint decodes via [`decode_bytes_losslessly`],
+/// exactly matching admission-plan and breadcrumb key encoding
+/// (literal U+FFFD escapes identically on both sides).
+// Production-unused off Linux by design (table reads are
+// Linux-gated); unit tests still exercise the parser everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mountinfo_bytes(data: &[u8]) -> Vec<SystemMount> {
     let mut mounts = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+    for line in data.split(|b| *b == b'\n') {
+        let fields: Vec<&[u8]> = line
+            .split(|b: &u8| b.is_ascii_whitespace())
+            .filter(|f| !f.is_empty())
+            .collect();
         if fields.len() < 10 {
             continue;
         }
-        let dash = fields[6..].iter().position(|f| *f == "-");
+        let dash = fields[6..].iter().position(|f| *f == b"-");
         let Some(offset) = dash else { continue };
         let fstype = match fields.get(6 + offset + 1) {
-            Some(fstype) => fstype.to_string(),
+            Some(fstype) => String::from_utf8_lossy(fstype).into_owned(),
             None => continue,
         };
         mounts.push(SystemMount {
-            mountpoint: unescape_mountinfo(fields[4]),
+            mountpoint: decode_bytes_losslessly(&unescape_mountinfo_bytes(fields[4])),
             fstype,
         });
     }
@@ -1500,25 +2190,43 @@ fn parse_mountinfo(text: &str) -> Vec<SystemMount> {
 }
 
 /// Virtual fstypes share the kernel's fate, never a disk's: they
-/// never name a fault domain.
+/// never name a fault domain. `autofs` dispatchers count too: each
+/// automount key resolves independently, so sibling keys must
+/// never share a quarantine.
 fn is_virtual_fstype(fstype: &str) -> bool {
-    matches!(fstype, "tmpfs" | "devtmpfs" | "proc" | "sysfs" | "cgroup2")
+    matches!(
+        fstype,
+        "tmpfs" | "devtmpfs" | "proc" | "sysfs" | "cgroup2" | "autofs"
+    )
 }
 
 /// Anchor mountpoints that never name a fault domain (`/` would
-/// match everything; the rest are virtual or shared scratch).
+/// match everything; the rest are virtual). `/tmp` is NOT skipped:
+/// `tmpfs /tmp` still isolates per directory via the virtual
+/// boundary rule, while a real disk/NFS `/tmp` shares one mount
+/// domain cap across siblings.
 fn is_skipped_mountpoint(mountpoint: &str) -> bool {
-    matches!(mountpoint, "/" | "/tmp" | "/proc" | "/sys" | "/dev")
+    matches!(mountpoint, "/" | "/proc" | "/sys" | "/dev")
 }
 
 /// Live mount table on Linux (`/proc/self/mountinfo` — a pure
 /// in-kernel procfs read, zero NFS RPCs). Empty when unreadable
-/// (macOS, Windows, bare containers): callers fall back to
-/// depth-2 segments.
+/// (bare containers) and unattempted off Linux (macOS, Windows):
+/// callers fall back to depth-2 segments.
 fn read_mount_table() -> Vec<SystemMount> {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|text| parse_mountinfo(&text))
-        .unwrap_or_default()
+    // Linux only: on Windows a rooted `/proc/...` read resolves
+    // against the current drive and can dial/block on an
+    // unresponsive share — zero filesystem I/O off Linux.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read("/proc/self/mountinfo")
+            .map(|data| parse_mountinfo_bytes(&data))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
 }
 
 /// Fallback fault domain from a resolved stack: depth-2 segments
@@ -1546,31 +2254,57 @@ fn fallback_domain(prefix: &KeyPrefix, stack: &[&str]) -> String {
     }
 }
 
-/// Fault domain for one resolved stack: the longest non-virtual
-/// mountpoint prefixing it on Linux Root paths, else the
-/// depth-2 fallback. `None` for an empty stack (bare floors emit
-/// nothing while deeper domains exist).
+/// Deepest mountpoint prefixing `path`, skipping only anchor
+/// mountpoints (`/`, `/proc`, `/sys`, `/dev`) — virtual
+/// fstypes still match, so callers can scope *inside* a virtual
+/// boundary instead of inheriting the enclosing disk mount.
+fn longest_matching_mount<'m>(path: &str, mounts: &'m [SystemMount]) -> Option<&'m SystemMount> {
+    let mut best: Option<&SystemMount> = None;
+    for mount in mounts {
+        if is_skipped_mountpoint(&mount.mountpoint) {
+            continue;
+        }
+        let mp = mount.mountpoint.as_str();
+        let matches =
+            path.len() > mp.len() && path.starts_with(mp) && path.as_bytes()[mp.len()] == b'/'
+                || path == mp;
+        // Equal-length ties select the latest entry: stacked mounts
+        // list the topmost/visible mount last, so an `autofs`
+        // trigger must never shadow its covering filesystem.
+        if matches && best.is_none_or(|b: &SystemMount| mp.len() >= b.mountpoint.len()) {
+            best = Some(mount);
+        }
+    }
+    best
+}
+
+/// Fault domain for one resolved stack on Linux Root paths: the
+/// longest matching mountpoint, except a virtual winner scopes
+/// the domain inside/below the virtual boundary (one component
+/// past it, so nested virtual mounts never inherit an enclosing
+/// disk quarantine); depth-1 virtual mounts fall back exactly.
+/// Other prefixes use the depth-2 fallback. `None` for an empty
+/// stack (bare floors emit nothing while deeper domains exist).
 fn domain_for_stack(prefix: &KeyPrefix, stack: &[&str], mounts: &[SystemMount]) -> Option<String> {
     if stack.is_empty() {
         return None;
     }
     if matches!(prefix, KeyPrefix::Root) {
         let path = format!("/{}", stack.join("/"));
-        let mut best: Option<&str> = None;
-        for mount in mounts {
-            if is_virtual_fstype(&mount.fstype) || is_skipped_mountpoint(&mount.mountpoint) {
-                continue;
+        if let Some(winner) = longest_matching_mount(&path, mounts) {
+            if !is_virtual_fstype(&winner.fstype) {
+                return Some(winner.mountpoint.clone());
             }
-            let mp = mount.mountpoint.as_str();
-            let matches =
-                path.len() > mp.len() && path.starts_with(mp) && path.as_bytes()[mp.len()] == b'/'
-                    || path == mp;
-            if matches && best.is_none_or(|b: &str| mp.len() > b.len()) {
-                best = Some(mp);
+            let mp_depth = winner
+                .mountpoint
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .count();
+            if mp_depth >= 2 {
+                let end = (mp_depth + 1).min(stack.len());
+                return Some(format!("/{}", stack[..end].join("/")));
             }
-        }
-        if let Some(mp) = best {
-            return Some(mp.to_string());
+            return Some(fallback_domain(prefix, stack));
         }
     }
     Some(fallback_domain(prefix, stack))
@@ -1582,16 +2316,26 @@ fn domain_for_stack(prefix: &KeyPrefix, stack: &[&str], mounts: &[SystemMount]) 
 /// Consecutive climbs emit nothing further, so `/mnt` never
 /// appears while `/mnt/dead` exists; bare floors emit nothing
 /// while deeper domains exist (floor only when the whole path
-/// stays there).
+/// stays there). Returns `(domains, parent_mounts)`: on Root
+/// paths, `parent_mounts` additionally collects every distinct
+/// non-skipped, non-virtual mountpoint the descended prefixes
+/// traverse that is not already a domain — the parent metadata
+/// the walk probes before reaching the child mount.
 fn emit_active_domains(
     prefix: &KeyPrefix,
     parts: &[String],
     mounts: &[SystemMount],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     use std::collections::BTreeSet;
     let rooted = !matches!(prefix, KeyPrefix::Relative);
     let mut domains = BTreeSet::new();
+    let mut parents = BTreeSet::new();
     let mut stack: Vec<&str> = Vec::new();
+    // Incrementally maintained "/a/b/..." rendering of `stack`
+    // (with truncation points), so parent matching stays O(N)
+    // total instead of rejoining per descent.
+    let mut descended = String::new();
+    let mut lens: Vec<usize> = Vec::new();
     let mut prev_was_descent = false;
     for part in parts {
         if part == ".." {
@@ -1603,12 +2347,25 @@ fn emit_active_domains(
                     }
                 }
                 stack.pop();
+                if let Some(len) = lens.pop() {
+                    descended.truncate(len);
+                }
             } else if !rooted {
                 stack.push("..");
             }
             prev_was_descent = false;
         } else {
             stack.push(part.as_str());
+            if matches!(prefix, KeyPrefix::Root) {
+                lens.push(descended.len());
+                descended.push('/');
+                descended.push_str(part.as_str());
+                if let Some(hit) = longest_matching_mount(&descended, mounts) {
+                    if !is_virtual_fstype(&hit.fstype) {
+                        parents.insert(hit.mountpoint.clone());
+                    }
+                }
+            }
             prev_was_descent = true;
         }
     }
@@ -1618,38 +2375,95 @@ fn emit_active_domains(
     if domains.is_empty() {
         domains.insert(prefix_floor(prefix));
     }
-    domains.into_iter().collect()
+    let domains: Vec<String> = domains.into_iter().collect();
+    let parent_mounts: Vec<String> = parents
+        .into_iter()
+        .filter(|p| !domains.contains(p))
+        .collect();
+    (domains, parent_mounts)
 }
 
 /// One admission request: raw parts for the O(N) trie cursor
 /// walk plus pre-derived fault domains (derived once, consulted
-/// on every loop pass) and the full resolved candidate (the
-/// fail-closed blame when a hang reports nothing).
+/// on every loop pass), traversed parent mounts (capacity-held
+/// alongside domains so concurrent entries through shared parent
+/// metadata stay bounded), the full resolved candidate (the
+/// fail-closed blame when a hang reports nothing), and the mount
+/// table snapshot the domains were derived from (shared into the
+/// books so hang-domain resolution never re-reads `/proc`).
 #[derive(Debug, Clone)]
 struct AdmissionPlan {
     prefix: KeyPrefix,
     parts: Vec<String>,
     rooted: bool,
     domains: Vec<String>,
+    parent_mounts: Vec<String>,
     candidate: StalledPath,
+    mounts: std::sync::Arc<[SystemMount]>,
 }
 
 impl AdmissionPlan {
-    /// Plan from a live source: anchored at the cwd, domains from
-    /// the live mount table.
-    fn for_source(source: &Path) -> Self {
-        Self::for_anchored(&anchor_source(source), &read_mount_table())
-    }
-
     /// Hermetic core over an already-anchored path: explicit mount
     /// table (no `/proc` read, no cwd join), so domain tests pin
     /// the fallback exactly on every host.
+    #[cfg(test)]
     fn for_anchored(anchored: &Path, mounts: &[SystemMount]) -> Self {
-        let (prefix, parts) = split_key_parts(anchored);
+        Self::for_anchored_with(
+            anchored,
+            std::sync::Arc::from(mounts),
+            cfg!(windows),
+            host_case_insensitive(),
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    /// Hermetic core with explicit Win32 mode: when
+    /// `win32_lex_first` holds and the path is non-verbatim, `.`
+    /// and `..` collapse lexically first — matching the validating
+    /// walk on Windows — so admission plans the probed
+    /// destination, never the raw spelling. `case_insensitive`
+    /// folds root-segment case per the host filesystem rule
+    /// (production passes [`host_case_insensitive`]). Takes the
+    /// mount table as a shared `Arc` (moved in, never reallocated);
+    /// [`for_anchored`](Self::for_anchored) stays the thin
+    /// slice-based wrapper for tests.
+    fn for_anchored_with(
+        anchored: &Path,
+        mounts: std::sync::Arc<[SystemMount]>,
+        win32_lex_first: bool,
+        case_insensitive: bool,
+        canon_unicode: bool,
+    ) -> Self {
+        // Decode once, losslessly, up front: every downstream
+        // consumer works on this spelling, so distinct lone
+        // surrogates never collapse before splitting. (The escape
+        // codec emits the U+FFFD *character* plus hex — no
+        // backslashes — so separator-swapping below only touches
+        // genuine separators.)
+        let decoded = decode_path_losslessly(anchored);
+        let collapsed;
+        let spelling = if win32_lex_first && !is_verbatim_windows(anchored) {
+            // Separators first: identical structure on every host
+            // (no-op on Windows, where both separate; required for
+            // forced-mode collapse of backslash spellings).
+            match lexical_normalize(Path::new(&decoded.replace('\\', "/"))) {
+                Some(normalized) => {
+                    collapsed = normalized.to_str().unwrap_or(&decoded).to_string();
+                    collapsed.as_str()
+                }
+                None => decoded.as_str(),
+            }
+        } else {
+            decoded.as_str()
+        };
+        let (prefix, parts) =
+            split_key_parts_str(spelling, win32_lex_first, case_insensitive, canon_unicode);
         let rooted = !matches!(prefix, KeyPrefix::Relative);
-        let mut domains = emit_active_domains(&prefix, &parts, mounts);
+        let (mut domains, mut parent_mounts) = emit_active_domains(&prefix, &parts, &mounts);
         domains.sort();
         domains.dedup();
+        parent_mounts.sort();
+        parent_mounts.dedup();
         let candidate = StalledPath {
             prefix,
             components: resolve_key_components(&parts, rooted),
@@ -1659,7 +2473,9 @@ impl AdmissionPlan {
             parts,
             rooted,
             domains,
+            parent_mounts,
             candidate,
+            mounts,
         }
     }
 }
@@ -1706,6 +2522,144 @@ enum BoundedOutcome<T> {
     WorkerDropped,
 }
 
+/// Handoff cell for off-executor results: the worker stores its
+/// value (or drops it in-thread if already abandoned) and waits
+/// until the executor claims it or abandons — so UNCLAIMED values
+/// (timed out, abandoned, or post-store cancelled before the claim)
+/// are NEVER dropped on the Tokio runtime thread, even when
+/// produced before the timeout. Notably `EgressGuard`, whose drop
+/// runs nft/WFP teardown, always resolves in-thread unless the
+/// executor claimed it first — a claim transfers ownership (and
+/// the eventual drop) to the caller.
+struct Handoff<T> {
+    value: Option<Result<T, String>>,
+    abandoned: bool,
+}
+
+type SharedHandoff<T> = std::sync::Arc<(std::sync::Mutex<Handoff<T>>, std::sync::Condvar)>;
+
+/// RAII abandonment shared by both spawn seams: on drop (timeout,
+/// cancellation) marks the handoff abandoned and wakes the worker —
+/// without touching or dropping the value itself. Disarm after a
+/// clean claim.
+struct AbandonOnDrop<T> {
+    shared: Option<SharedHandoff<T>>,
+}
+
+impl<T> AbandonOnDrop<T> {
+    fn disarm(mut self) {
+        self.shared.take();
+    }
+}
+
+impl<T> Drop for AbandonOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let (lock, condvar) = &*shared;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).abandoned = true;
+            condvar.notify_one();
+        }
+    }
+}
+
+/// Drive one handoff worker to completion under `deadline`: spawn,
+/// await the unit readiness signal, then claim the value (waking
+/// the worker to exit) or abandon on timeout. Cancellation-safe:
+/// dropping the future abandons via [`AbandonOnDrop`], and the
+/// worker always resolves unclaimed values in-thread. A
+/// `Completed(result)` return transfers ownership to the caller —
+/// only unclaimed results enjoy the off-executor drop guarantee.
+async fn drive_handoff_worker<F, T>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    thread_name: &'static str,
+    stage: &'static str,
+    deadline: tokio::time::Instant,
+    f: F,
+) -> Result<BoundedOutcome<T>, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let shared: SharedHandoff<T> = std::sync::Arc::new((
+        std::sync::Mutex::new(Handoff {
+            value: None,
+            abandoned: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let abandon = AbandonOnDrop {
+        shared: Some(std::sync::Arc::clone(&shared)),
+    };
+    {
+        let shared = std::sync::Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let _permit = permit;
+                let mut result = Some(f());
+                let (lock, condvar) = &*shared;
+                {
+                    let mut handoff = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !handoff.abandoned {
+                        handoff.value = result.take();
+                    }
+                }
+                // Outside the mutex: teardown (guard/nft drops)
+                // must never run under the handoff lock.
+                drop(result);
+                let _ = ready_tx.send(());
+                let mut handoff = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !(handoff.abandoned || handoff.value.is_none()) {
+                    handoff = condvar.wait(handoff).unwrap_or_else(|e| e.into_inner());
+                }
+                // Post-store abandonment: reclaim the unclaimed value
+                // HERE so the final `Arc` never hits zero on the
+                // runtime thread — teardown runs in this worker with
+                // `_permit` still held.
+                let unclaimed = if handoff.abandoned {
+                    handoff.value.take()
+                } else {
+                    None
+                };
+                drop(handoff);
+                drop(unclaimed);
+            })
+            .map_err(|e| format!("{stage} failed to spawn: {e}"))?;
+    }
+    match tokio::time::timeout_at(deadline, ready_rx).await {
+        Ok(Ok(())) => {
+            let mut handoff = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            match handoff.value.take() {
+                Some(result) => {
+                    drop(handoff);
+                    shared.1.notify_one();
+                    abandon.disarm();
+                    Ok(BoundedOutcome::Completed(result))
+                }
+                // Defensive: readiness implies a stored value (the
+                // worker stores-or-drops before signaling, and only
+                // this path abandons — yet it hasn't). Fail closed.
+                None => {
+                    drop(handoff);
+                    drop(abandon);
+                    Ok(BoundedOutcome::WorkerDropped)
+                }
+            }
+        }
+        // Sender dropped: the worker died before storing (panic in
+        // `f()`); nothing is stashed, so plain disarm suffices.
+        Ok(Err(_)) => {
+            abandon.disarm();
+            Ok(BoundedOutcome::WorkerDropped)
+        }
+        Err(_) => {
+            drop(abandon);
+            Ok(BoundedOutcome::TimedOut)
+        }
+    }
+}
+
 /// Spawn `f` on a dedicated detached thread (never the Tokio
 /// blocking pool) and await it with a hard timeout, reporting the
 /// outcome structurally. Shared by the plain and keyed seams.
@@ -1722,19 +2676,41 @@ where
         .clone()
         .try_acquire_owned()
         .map_err(|_| "volume validation saturated; refusing to launch".to_string())?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("runner-vol-validate".into())
-        .spawn(move || {
-            let _permit = permit;
-            let _ = tx.send(f());
-        })
-        .map_err(|e| format!("volume validation failed to spawn: {e}"))?;
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(result)) => Ok(BoundedOutcome::Completed(result)),
-        Ok(Err(_)) => Ok(BoundedOutcome::WorkerDropped),
-        Err(_) => Ok(BoundedOutcome::TimedOut),
-    }
+    let deadline = tokio::time::Instant::from_std(std::time::Instant::now() + timeout);
+    drive_handoff_worker(
+        permit,
+        "runner-vol-validate",
+        "volume validation",
+        deadline,
+        f,
+    )
+    .await
+}
+
+/// [`spawn_bounded`] for internal steps: the permit wait itself is
+/// deadline-bounded instead of fail-fast, so healthy bursts queue
+/// for milliseconds instead of refusing — while a hung subsystem
+/// still resolves by the deadline. Total step time never exceeds
+/// `timeout` (one deadline covers queueing plus work).
+async fn spawn_bounded_waiting<F, T>(
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+    timeout: std::time::Duration,
+    stage: &'static str,
+    f: F,
+) -> Result<BoundedOutcome<T>, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let deadline = tokio::time::Instant::from_std(std::time::Instant::now() + timeout);
+    let permit = match tokio::time::timeout_at(deadline, semaphore.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return Err(format!("{stage} saturated; refusing to launch"));
+        }
+        Err(_) => return Ok(BoundedOutcome::TimedOut),
+    };
+    drive_handoff_worker(permit, "runner-bounded-worker", stage, deadline, f).await
 }
 
 /// Keyed admission around [`spawn_bounded`]: trie + domain
@@ -1752,57 +2728,88 @@ async fn run_keyed_validation_bounded<F, T>(
     f: F,
 ) -> Result<T, String>
 where
-    F: FnOnce(Breadcrumb) -> Result<T, String> + Send + 'static,
+    // `Fn`, not `FnOnce`: a deferred pass re-invokes the closure
+    // after merged re-admission.
+    F: Fn(Breadcrumb) -> Result<T, String> + Send + Sync + 'static,
     T: Send + 'static,
 {
     let deadline = std::time::Instant::now() + timeout;
-    let guard = tracker.admit(plan, deadline).await?;
-    // Time spent waiting for admission counts against the total
-    // budget: the spawn gets only what remains, and an exhausted
-    // budget fails fast (releasing the admission) without spawning.
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() {
-        guard.release();
-        return Err("volume validation budget exhausted; refusing to launch".to_string());
-    }
-    // Armed across the spawn await: dropping this future
-    // mid-await (abort, cancellation) settles the books at once
-    // instead of stranding `active` charges on unrelated domains
-    // until the worker returns.
-    let cancel = CancelToStalledOnDrop::armed(&guard);
-    let outcome = match spawn_bounded(semaphore, remaining, {
-        let guard = std::sync::Arc::clone(&guard);
-        move || {
-            let _release = ReleaseOnReturn {
-                guard: std::sync::Arc::clone(&guard),
-            };
-            let breadcrumb = Breadcrumb { guard };
-            f(breadcrumb)
-        }
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        // Spawn never happened (saturated pool, thread failure):
-        // release the admission instead of leaking it.
-        Err(e) => {
-            cancel.disarm();
+    // Cumulative admission set: the initial plan, plus one merged
+    // target plan per deferred pass. Re-admission pre-charges each
+    // merged target, so the re-walk finds its domains held and
+    // proceeds (at most two passes per target); the shared
+    // deadline bounds the loop regardless.
+    let mut plans = vec![plan.clone()];
+    // Shared across passes AND detached stragglers: a timed-out
+    // thread may still be inside `f` when the next pass spawns.
+    let f = std::sync::Arc::new(f);
+    loop {
+        let guard = tracker.admit(&plans, deadline).await?;
+        // Time spent waiting for admission counts against the total
+        // budget: the spawn gets only what remains, and an exhausted
+        // budget fails fast (releasing the admission) without spawning.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             guard.release();
-            return Err(e);
+            return Err("volume validation budget exhausted; refusing to launch".to_string());
         }
-    };
-    cancel.disarm();
-    match outcome {
-        BoundedOutcome::Completed(result) => result,
-        BoundedOutcome::WorkerDropped => {
-            Err("volume validation failed: worker dropped".to_string())
-        }
-        BoundedOutcome::TimedOut => {
-            guard.mark_timeout();
-            Err(format!(
-                "volume validation timed out after {}s; refusing to launch",
-                timeout.as_secs()
-            ))
+        // Armed across the spawn await: dropping this future
+        // mid-await (abort, cancellation) settles the books at once
+        // instead of stranding `active` charges on unrelated domains
+        // until the worker returns.
+        let cancel = CancelToStalledOnDrop::armed(&guard);
+        let outcome = match spawn_bounded(semaphore, remaining, {
+            let guard = std::sync::Arc::clone(&guard);
+            let f = std::sync::Arc::clone(&f);
+            move || {
+                let _release = ReleaseOnReturn {
+                    guard: std::sync::Arc::clone(&guard),
+                };
+                let breadcrumb = Breadcrumb { guard };
+                f(breadcrumb)
+            }
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            // Spawn never happened (saturated pool, thread failure):
+            // release the admission instead of leaking it.
+            Err(e) => {
+                cancel.disarm();
+                guard.release();
+                return Err(e);
+            }
+        };
+        cancel.disarm();
+        match outcome {
+            BoundedOutcome::Completed(result) => {
+                // Deferred target stashed mid-walk? Release the
+                // spent guard (the exited worker's own release is
+                // then a nop, in either order) and re-run merged
+                // inside the remaining deadline.
+                let deferred = guard
+                    .books
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .deferred_target
+                    .take();
+                if let Some(target) = deferred {
+                    guard.release();
+                    plans.push(target);
+                    continue;
+                }
+                return result;
+            }
+            BoundedOutcome::WorkerDropped => {
+                return Err("volume validation failed: worker dropped".to_string());
+            }
+            BoundedOutcome::TimedOut => {
+                guard.mark_timeout();
+                return Err(format!(
+                    "volume validation timed out after {}s; refusing to launch",
+                    timeout.as_secs()
+                ));
+            }
         }
     }
 }
@@ -1823,27 +2830,43 @@ async fn validate_volumes_with<F>(
     validate_one: F,
 ) -> Result<Vec<OciMount>, String>
 where
-    F: Fn(&OciVolume, &Breadcrumb) -> Result<OciMount, String> + Clone + Send + 'static,
+    F: Fn(&OciVolume, &Breadcrumb) -> Result<OciMount, String> + Clone + Send + Sync + 'static,
 {
     let deadline = std::time::Instant::now() + timeout;
     let mut mounts = Vec::with_capacity(volumes.len());
-    for volume in &volumes {
+    let mut plans: Option<Vec<AdmissionPlan>> = None;
+    for (i, volume) in volumes.iter().enumerate() {
         // Zero-I/O gate first: hostile spellings (notably UNC)
         // refuse here, before admission, traced walks, thread
         // spawns, or anything that could dial.
         validate_user_volume_source_lexical(&volume.source)?;
-        let plan = AdmissionPlan::for_source(&volume.source);
-        // AFTER plan derivation: time spent deriving counts against
-        // the budget, and an exhausted budget fails fast without
-        // admitting or spawning.
+        // Budget check immediately after the gate: an exhausted
+        // budget fails fast without discovery, admission, or spawn.
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return Err("volume validation budget exhausted; refusing to launch".to_string());
         }
+        // OS plan discovery runs once, lazily, on a bounded
+        // detached worker under the remaining launch budget — never
+        // inline on the executor.
+        if plans.is_none() {
+            let owned = volumes.clone();
+            plans = Some(
+                discover_volume_plans_bounded(remaining, move || discover_volume_plans(&owned))
+                    .await?,
+            );
+        }
+        // Discovery consumed budget too: refresh before admission so
+        // queueing/I/O never escapes the caller's single timeout.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("volume validation budget exhausted; refusing to launch".to_string());
+        }
+        let plan = &plans.as_ref().expect("discovered above")[i];
         let validate_one = validate_one.clone();
         let volume = volume.clone();
         let mount =
-            run_keyed_validation_bounded(tracker, &plan, semaphore, remaining, move |breadcrumb| {
+            run_keyed_validation_bounded(tracker, plan, semaphore, remaining, move |breadcrumb| {
                 validate_one(&volume, &breadcrumb)
             })
             .await?;
@@ -1852,11 +2875,61 @@ where
     Ok(mounts)
 }
 
-/// Validate bind volumes off the executor: `with_mount_traced`
+/// Blocking OS discovery for one validation batch: the mount
+/// table (read once, shared by every volume) plus per-volume
+/// anchoring into admission plans.
+fn discover_volume_plans(volumes: &[OciVolume]) -> Vec<AdmissionPlan> {
+    let mounts: std::sync::Arc<[SystemMount]> = read_mount_table().into();
+    volumes
+        .iter()
+        .map(|volume| {
+            AdmissionPlan::for_anchored_with(
+                &anchor_source(&volume.source),
+                std::sync::Arc::clone(&mounts),
+                cfg!(windows),
+                host_case_insensitive(),
+                cfg!(target_os = "macos"),
+            )
+        })
+        .collect()
+}
+
+/// [`discover_volume_plans`] off the async executor: table reads
+/// and anchoring can block on unresponsive filesystems, so they
+/// run on a bounded detached worker under the remaining launch
+/// budget. Generic over the discovery closure for deterministic
+/// tests (production passes [`discover_volume_plans`]).
+async fn discover_volume_plans_bounded<F>(
+    timeout: std::time::Duration,
+    discover: F,
+) -> Result<Vec<AdmissionPlan>, String>
+where
+    F: FnOnce() -> Vec<AdmissionPlan> + Send + 'static,
+{
+    match spawn_bounded_waiting(
+        &DISCOVERY_SEMAPHORE,
+        timeout,
+        "volume validation discovery",
+        || Ok(discover()),
+    )
+    .await?
+    {
+        BoundedOutcome::Completed(plans) => plans,
+        BoundedOutcome::WorkerDropped => {
+            Err("volume validation discovery worker dropped; refusing to launch".to_string())
+        }
+        BoundedOutcome::TimedOut => {
+            Err("volume validation budget exhausted; refusing to launch".to_string())
+        }
+    }
+}
+
+/// Validate bind volumes off the executor: `with_mount_traced_gated`
 /// runs per volume on a scratch spec (mount assembly is
 /// command/env-independent), reporting each probed prefix and
-/// traversed link to the validation breadcrumb; mounts merge in
-/// order.
+/// traversed link to the validation breadcrumb and gating each
+/// revealed symlink target through breadcrumb admission before
+/// probing it; mounts merge in order.
 async fn validate_volumes_bounded(volumes: Vec<OciVolume>) -> Result<Vec<OciMount>, String> {
     validate_volumes_with(
         &KEY_TRACKER,
@@ -1864,14 +2937,12 @@ async fn validate_volumes_bounded(volumes: Vec<OciVolume>) -> Result<Vec<OciMoun
         VOLUME_VALIDATE_TIMEOUT,
         volumes,
         |volume, breadcrumb| {
-            let mut spec = OciBundleSpec::new(Vec::new(), Vec::new()).with_mount_traced(
+            let mut spec = OciBundleSpec::new(Vec::new(), Vec::new()).with_mount_traced_gated(
                 &volume.source,
                 &volume.destination,
                 volume.readonly,
-                |step| match step {
-                    TracedStep::Prefix(prefix) => breadcrumb.report_prefix(&prefix),
-                    TracedStep::Link(link) => breadcrumb.report_link(&link),
-                },
+                |step| breadcrumb.report_step(&step),
+                |target| breadcrumb.enter_target(target),
             )?;
             spec.mounts
                 .pop()
@@ -1991,6 +3062,43 @@ async fn launch_container(
     })
 }
 
+/// Acquire the egress guard off the async executor: acquisition
+/// can block (WFP engine open, nftables attach), so it runs on a
+/// bounded detached worker with a hard timeout. `enabled == false`
+/// short-circuits without spawning. A timed-out worker's late
+/// guard drops in the worker thread when the completion send
+/// fails, so tables/sessions never leak.
+async fn acquire_egress_bounded<F>(
+    enabled: bool,
+    timeout: std::time::Duration,
+    acquire: F,
+) -> Result<Option<crate::egress::EgressGuard>, String>
+where
+    F: FnOnce() -> Result<Option<crate::egress::EgressGuard>, String> + Send + 'static,
+{
+    if !enabled {
+        return Ok(None);
+    }
+    match spawn_bounded_waiting(
+        &EGRESS_ACQUIRE_SEMAPHORE,
+        timeout,
+        "network egress filtering",
+        acquire,
+    )
+    .await?
+    {
+        BoundedOutcome::Completed(result) => result,
+        BoundedOutcome::WorkerDropped => Err(
+            "network egress filtering: acquisition worker dropped; refusing to launch unfiltered"
+                .to_string(),
+        ),
+        BoundedOutcome::TimedOut => Err(format!(
+            "network egress filtering: acquisition timed out after {}s; refusing to launch unfiltered",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// Execute one command in an ephemeral OCI container: guard, launch,
 /// supervise (live stdio), tear down. The egress guard runs before
 /// any setup so failures abort before touching disk or spawn — in
@@ -2008,7 +3116,12 @@ async fn execute_container_in(
 ) -> Result<i32, String> {
     // Egress boundary first (mirrors the process tier): held across
     // the whole lifecycle; acquisition failure aborts unfiltered-never.
-    let _egress_guard = crate::egress::EgressGuard::acquire(launch.network_egress_filtering)?;
+    let _egress_guard = acquire_egress_bounded(
+        launch.network_egress_filtering,
+        EGRESS_ACQUIRE_TIMEOUT,
+        || crate::egress::EgressGuard::acquire(true),
+    )
+    .await?;
     let mut launched = launch_container(bundle_parent, &launch).await?;
     let outcome = supervise_container(
         &mut launched.child,
@@ -2034,7 +3147,12 @@ async fn execute_container_captured_in(
     bundle_parent: &Path,
     launch: ContainerLaunch,
 ) -> Result<ContainerOutput, String> {
-    let _egress_guard = crate::egress::EgressGuard::acquire(launch.network_egress_filtering)?;
+    let _egress_guard = acquire_egress_bounded(
+        launch.network_egress_filtering,
+        EGRESS_ACQUIRE_TIMEOUT,
+        || crate::egress::EgressGuard::acquire(true),
+    )
+    .await?;
     let mut launched = launch_container(bundle_parent, &launch).await?;
     let outcome = supervise_container_captured(
         &mut launched.child,
@@ -2050,6 +3168,12 @@ async fn execute_container_captured_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that hinge on the process-global discovery
+    /// semaphore: the budget-sharing test deliberately exhausts it,
+    /// which would starve siblings with tight timeouts. Async-aware
+    /// so guards may span awaits.
+    static DISCOVERY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Fake runnable binary (executable bit where the platform has one).
     fn fake_runtime(dir: &Path, name: &str) -> PathBuf {
@@ -2286,6 +3410,78 @@ mod tests {
     fn assert_parent_empty(parent: &Path) {
         let leftovers: Vec<_> = std::fs::read_dir(parent).unwrap().collect();
         assert!(leftovers.is_empty(), "orphaned bundles: {leftovers:?}");
+    }
+
+    /// Bundle staging refuses `..` parents before creating
+    /// anything: no `rootfs/`, no `config.json`, nothing left for
+    /// teardown to miss.
+    #[test]
+    fn bundle_assembly_rejects_dotdot_parent() {
+        let dir = runner_core::test_support::TempDir::new("oci-dotdot").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let parent = dir.path().join("sub").join("..");
+        let spec = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let err = assemble_bundle_at(&parent, "b1", &spec).unwrap_err();
+        assert!(err.contains("(..)"), "{err}");
+        assert!(!dir.path().join("b1").exists());
+    }
+
+    /// Bundle staging rejects empty/dotted/multi-segment ids
+    /// before joining: nothing is created, `parent` stays empty.
+    #[test]
+    fn bundle_assembly_rejects_bad_ids() {
+        let dir = runner_core::test_support::TempDir::new("oci-badid").unwrap();
+        let parent = bundle_parent(dir.path());
+        let spec = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            let err = assemble_bundle_at(&parent, bad, &spec).unwrap_err();
+            assert!(err.contains("invalid bundle id"), "{bad:?}: {err}");
+        }
+        assert_parent_empty(&parent);
+    }
+
+    /// Bundle staging refuses a leaf pre-planted as a symlink with
+    /// an explicit diagnostic: no `rootfs/`, no `config.json`, and
+    /// the link target keeps only its own bytes. Pre-existing
+    /// entries fail closed too.
+    #[test]
+    fn bundle_assembly_refuses_symlink_root() {
+        let dir = runner_core::test_support::TempDir::new("oci-linkroot").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"untouched").unwrap();
+        let parent = dir.path().join("bundles");
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, parent.join("b1")).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&outside, parent.join("b1")).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping bundle-linkroot test");
+            return;
+        }
+        let spec = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let err = assemble_bundle_at(&parent, "b1", &spec).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(std::fs::symlink_metadata(parent.join("b1"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"untouched"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+        assert_eq!(leftovers.len(), 1);
+        // Directory symlinks unlink via `remove_dir` on Windows
+        // (`remove_file` fails there); `remove_file` everywhere else.
+        #[cfg(unix)]
+        std::fs::remove_file(parent.join("b1")).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(parent.join("b1")).unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::create_dir_all(taken.join("b1")).unwrap();
+        assert!(assemble_bundle_at(&taken, "b1", &spec).is_err());
     }
 
     /// Launch builder for tests (image pre-resolved; tweak per test).
@@ -2711,6 +3907,470 @@ mod tests {
         drop(guard);
     }
 
+    /// A timed-out detached worker's late value drops in the
+    /// worker thread when the completion send fails — timed-out
+    /// guards (tables/sessions) never leak, and teardown never runs
+    /// on the runtime thread.
+    #[tokio::test]
+    async fn spawn_bounded_drops_late_value_after_timeout() {
+        struct DropProbe {
+            count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dropped_on: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+            }
+        }
+        let runtime = std::thread::current().id();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let dropped_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_id_cell = std::sync::Arc::clone(&worker);
+        let dropped_flag = std::sync::Arc::clone(&dropped);
+        let dropped_cell = std::sync::Arc::clone(&dropped_on);
+        let outcome = spawn_bounded(&sem, std::time::Duration::from_millis(20), move || {
+            *worker_id_cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::thread::current().id());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok::<DropProbe, String>(DropProbe {
+                count: dropped_flag,
+                dropped_on: dropped_cell,
+            })
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, BoundedOutcome::TimedOut),
+            "expected timeout verdict"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let worker_id = worker.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped_id = dropped_on.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*dropped_id, *worker_id);
+        assert_ne!(*dropped_id, Some(runtime));
+    }
+
+    /// Cancelling a handoff future after its worker finished drops
+    /// the value in the worker thread — never on the runtime — in
+    /// every abandon interleaving (channel coordination, no timing
+    /// races: the worker parks inside `f()` until the test cancels
+    /// first, then finishes into an already-abandoned handoff).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_bounded_waiting_cancel_drops_off_executor() {
+        struct DropProbe {
+            dropped_on: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+            }
+        }
+        let runtime = std::thread::current().id();
+        // Leaked deliberately: `tokio::spawn` needs a `'static`
+        // future, and the semaphore must outlive the aborted task.
+        let sem: &'static std::sync::Arc<tokio::sync::Semaphore> = Box::leak(Box::new(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        ));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let dropped_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let flag = std::sync::Arc::clone(&dropped_on);
+        let task = tokio::spawn(spawn_bounded_waiting(
+            sem,
+            std::time::Duration::from_secs(30),
+            "test cancel",
+            move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok::<DropProbe, String>(DropProbe { dropped_on: flag })
+            },
+        ));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        task.abort();
+        match task.await {
+            Err(err) => assert!(err.is_cancelled()),
+            Ok(_) => panic!("expected the aborted task to be cancelled"),
+        }
+        drop(release_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if dropped_on
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(
+            *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(runtime)
+        );
+    }
+
+    /// Dropping the abandon guard (task cancel) marks the
+    /// handoff abandoned and wakes the worker WITHOUT touching the
+    /// stored value — teardown never runs on the runtime thread.
+    #[tokio::test]
+    async fn abandon_on_drop_never_touches_value() {
+        struct DropProbe {
+            dropped_on: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+            }
+        }
+        let runtime = std::thread::current().id();
+        let dropped_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe = DropProbe {
+            dropped_on: std::sync::Arc::clone(&dropped_on),
+        };
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(Handoff {
+                value: Some(Ok::<DropProbe, String>(probe)),
+                abandoned: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        {
+            let guard = AbandonOnDrop {
+                shared: Some(std::sync::Arc::clone(&shared)),
+            };
+            drop(guard);
+        }
+        let handoff = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(handoff.abandoned);
+        assert!(
+            handoff.value.is_some(),
+            "abandon must not consume the stored value"
+        );
+        drop(handoff);
+        let worker_cell = std::sync::Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut handoff = worker_cell.0.lock().unwrap_or_else(|e| e.into_inner());
+            drop(handoff.value.take());
+        })
+        .join()
+        .unwrap();
+        assert_ne!(
+            *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(runtime)
+        );
+    }
+
+    /// Post-store abandonment drops the value in the worker
+    /// thread with the permit still held: poll once with a
+    /// `Notify`-backed waker, wait for the store signal (the ready
+    /// send strictly follows the store — zero sleeps), then drop
+    /// the future on the runtime thread.
+    #[tokio::test]
+    async fn drive_handoff_post_store_abandon_drops_in_worker() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct NotifyWake(std::sync::Arc<tokio::sync::Notify>);
+        impl Wake for NotifyWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        struct DropProbe {
+            sem: std::sync::Arc<tokio::sync::Semaphore>,
+            dropped_on: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+            permits_during_drop: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+                *self
+                    .permits_during_drop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(self.sem.available_permits());
+            }
+        }
+        let runtime = std::thread::current().id();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let worker = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let dropped_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let permits = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_cell = std::sync::Arc::clone(&worker);
+        let sem_cell = std::sync::Arc::clone(&sem);
+        let drop_cell = std::sync::Arc::clone(&dropped_on);
+        let permits_cell = std::sync::Arc::clone(&permits);
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut fut = Box::pin(drive_handoff_worker(
+            permit,
+            "runner-post-store-test",
+            "test post-store",
+            deadline,
+            move || {
+                *worker_cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+                Ok::<DropProbe, String>(DropProbe {
+                    sem: sem_cell,
+                    dropped_on: drop_cell,
+                    permits_during_drop: permits_cell,
+                })
+            },
+        ));
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waker = Waker::from(std::sync::Arc::new(NotifyWake(std::sync::Arc::clone(
+            &notify,
+        ))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+            .await
+            .unwrap();
+        drop(fut);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if dropped_on
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let worker_id = worker.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
+            *worker_id
+        );
+        assert_ne!(*worker_id, Some(runtime));
+        assert_eq!(*permits.lock().unwrap_or_else(|e| e.into_inner()), Some(0));
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    /// Aborting a pending egress acquisition is prompt and clean:
+    /// no hang, no leaked worker, permits fully recover.
+    #[tokio::test]
+    async fn egress_acquire_abort_is_prompt_and_clean() {
+        let task = tokio::spawn(acquire_egress_bounded(
+            true,
+            std::time::Duration::from_secs(30),
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(None)
+            },
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        task.abort();
+        match task.await {
+            Err(err) => assert!(err.is_cancelled()),
+            Ok(_) => panic!("expected the aborted task to be cancelled"),
+        }
+        await_permits(&EGRESS_ACQUIRE_SEMAPHORE, 4).await;
+    }
+
+    /// Disabled egress acquisition spawns nothing: the closure
+    /// never runs (a poison flag would trip within milliseconds).
+    #[tokio::test]
+    async fn egress_acquire_disabled_spawns_nothing() {
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&spawned);
+        let out = acquire_egress_bounded(false, std::time::Duration::from_millis(10), move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert!(out.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!spawned.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Slow acquisition never pins the executor: a concurrent task
+    /// completes while the detached worker still sleeps (default
+    /// current-thread runtime — a direct blocking call would stall
+    /// the only worker past the timeout).
+    #[tokio::test]
+    async fn egress_acquire_slow_never_blocks_executor() {
+        // `join!` polls the slow acquisition first: offloaded it
+        // pends while the 20ms task completes; a direct blocking
+        // call would stall the only worker past the 100ms timeout.
+        let (slow_out, quick_out) = tokio::join!(
+            acquire_egress_bounded(true, std::time::Duration::from_secs(5), || {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                Ok(None)
+            }),
+            tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                42u32
+            })
+        );
+        assert!(slow_out.unwrap().is_none());
+        assert_eq!(quick_out.unwrap(), 42);
+    }
+
+    /// Hung acquisition fails bounded: a never-returning worker
+    /// surfaces a timeout error, never a hang.
+    #[tokio::test]
+    async fn egress_acquire_times_out_bounded() {
+        let err = acquire_egress_bounded(true, std::time::Duration::from_millis(50), || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok(None)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    /// Healthy bursts queue instead of refusing: 8 concurrent
+    /// acquisitions against the cap-4 semaphore all succeed (a
+    /// fail-fast acquire would reject containers 5-8 as
+    /// "saturated"), and every permit returns.
+    #[tokio::test]
+    async fn egress_acquire_burst_queues_without_refusing() {
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            tasks.push(tokio::spawn(acquire_egress_bounded(
+                true,
+                std::time::Duration::from_secs(5),
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Ok(None)
+                },
+            )));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap().unwrap().is_none());
+        }
+        await_permits(&EGRESS_ACQUIRE_SEMAPHORE, 4).await;
+    }
+
+    /// Slow discovery never pins the executor: `join!` polls
+    /// the 1s discovery first — offloaded it pends while the 20ms
+    /// task completes; inline discovery would stall the only
+    /// worker past the 100ms timeout.
+    #[tokio::test]
+    async fn discovery_slow_never_blocks_executor() {
+        let _disc_lock = DISCOVERY_TEST_MUTEX.lock().await;
+        let (slow_out, quick_out) = tokio::join!(
+            discover_volume_plans_bounded(std::time::Duration::from_secs(5), || {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                Vec::new()
+            }),
+            tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                42u32
+            })
+        );
+        assert!(slow_out.unwrap().is_empty());
+        assert_eq!(quick_out.unwrap(), 42);
+    }
+
+    /// Hung discovery fails bounded: a never-returning worker
+    /// surfaces budget exhaustion, never a hang.
+    #[tokio::test]
+    async fn discovery_times_out_bounded() {
+        let _disc_lock = DISCOVERY_TEST_MUTEX.lock().await;
+        let err = discover_volume_plans_bounded(std::time::Duration::from_millis(50), || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Vec::new()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("budget exhausted"), "{err}");
+    }
+
+    /// An exhausted budget fails before any discovery, admission,
+    /// or spawn: validation never runs.
+    #[tokio::test]
+    async fn volumes_exhausted_budget_fails_before_discovery() {
+        use std::path::PathBuf;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let err = validate_volumes_with(
+            &tracker,
+            &sem,
+            std::time::Duration::ZERO,
+            vec![OciVolume {
+                source: PathBuf::from("/opt/data"),
+                destination: "/data".to_string(),
+                readonly: true,
+            }],
+            |_, _| unreachable!("exhausted budget must fail before validation"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("budget exhausted"), "{err}");
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT);
+    }
+
+    /// Discovery waiting shares the caller's single budget: with
+    /// discovery stalled 400ms of a 500ms budget, validation runs
+    /// on the ~100ms leftover and the whole call resolves by the
+    /// deadline — never discovery time plus a full budget.
+    #[tokio::test]
+    async fn volumes_discovery_wait_shares_launch_budget() {
+        use std::path::PathBuf;
+        let _disc_lock = DISCOVERY_TEST_MUTEX.lock().await;
+        // Exhaust discovery permits for 400ms, then release.
+        let held = DISCOVERY_SEMAPHORE
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let start = std::time::Instant::now();
+        let err = validate_volumes_with(
+            &tracker,
+            &sem,
+            std::time::Duration::from_millis(500),
+            vec![OciVolume {
+                source: PathBuf::from("/opt/data"),
+                destination: "/data".to_string(),
+                readonly: true,
+            }],
+            |volume, _| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok(OciMount {
+                    destination: volume.destination.clone(),
+                    mount_type: None,
+                    source: Some(volume.source.display().to_string()),
+                    options: Vec::new(),
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        // The hang verdict proves validation ran (on the leftover);
+        // the elapsed bounds prove discovery time counted.
+        assert!(err.contains("timed out"), "{err}");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(350)
+                && elapsed < std::time::Duration::from_millis(750),
+            "elapsed out of band: {elapsed:?}"
+        );
+    }
+
     /// A stalled validation fails closed at the timeout instead of
     /// pinning an executor worker: the verdict lands in ~timeout
     /// while the blocking thread still sleeps, and a concurrent
@@ -2817,6 +4477,952 @@ mod tests {
         );
     }
 
+    /// Merged admissions scope trie matches to owning plans: a
+    /// single pure-trie stall on `/vol_a/dead` (zero domain
+    /// charges) never inflates the healthy sibling domain `/vol_b`
+    /// or the unrelated parent `/vol_c` — a second `[B, D]` guard
+    /// admits immediately — while `/vol_a` itself still waits on
+    /// its own match (no over-correction). Fully synchronous: no
+    /// threads, no permits, no timing.
+    #[tokio::test]
+    async fn merged_admission_scopes_trie_matches_per_plan() {
+        use std::path::Path;
+        let mounts = vec![
+            SystemMount {
+                mountpoint: "/vol_a".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/vol_b".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/vol_c".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/vol_c/ram".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+        ];
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        {
+            let mut stalled = tracker.stalled.lock().unwrap_or_else(|e| e.into_inner());
+            stalled
+                .trie
+                .insert(&StalledPath::of(Path::new("/vol_a/dead")));
+        }
+        let plan_a = AdmissionPlan::for_anchored(Path::new("/vol_a/dead/y"), &mounts);
+        let plan_b = AdmissionPlan::for_anchored(Path::new("/vol_b/ok"), &mounts);
+        let plan_d = AdmissionPlan::for_anchored(Path::new("/vol_c/ram/input"), &mounts);
+        assert_eq!(plan_a.domains, vec!["/vol_a".to_string()]);
+        assert_eq!(plan_b.domains, vec!["/vol_b".to_string()]);
+        assert_eq!(plan_d.parent_mounts, vec!["/vol_c".to_string()]);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let near = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        // Sibling keys held once by a stall-free guard...
+        let guard1 = tracker.admit(&[plan_b, plan_d], far).await.unwrap();
+        // ...then a merged set carrying the stalled plan still
+        // admits immediately: A's match binds only A's keys (a
+        // global max would park B and `/vol_c` past `near`).
+        let plans_all = [
+            plan_a,
+            AdmissionPlan::for_anchored(Path::new("/vol_b/ok"), &mounts),
+            AdmissionPlan::for_anchored(Path::new("/vol_c/ram/input"), &mounts),
+        ];
+        let guard2 = tracker.admit(&plans_all, near).await.unwrap();
+        // `/vol_a` still waits on its OWN match (1 active + 1
+        // matched): scoping never leaks headroom onto the stalled
+        // path itself.
+        let plan_a2 = AdmissionPlan::for_anchored(Path::new("/vol_a/dead/y"), &mounts);
+        let err = tracker
+            .admit(std::slice::from_ref(&plan_a2), near)
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        guard2.release();
+        guard1.release();
+        assert!(tracker
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+    }
+
+    /// Unix literal backslashes never become separators or
+    /// climbs: `/mnt/share/..\..\..\..` splits with the backslash
+    /// run intact as one filename (matching `Path::components`),
+    /// binds its domain under `/mnt/share`, and two stalled
+    /// workers on it leave `/`, `/opt/data`, and `/mnt/cache`
+    /// admitting cleanly — root is never quarantined. Windows
+    /// mode still splits the run into climbs (documented mode
+    /// split).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_literal_backslashes_stay_inert() {
+        use std::path::Path;
+        let literal = "/mnt/share/..\\..\\..\\..";
+        let (prefix, parts) = split_key_parts_with(Path::new(literal), false, false, false);
+        assert!(matches!(prefix, KeyPrefix::Root));
+        assert_eq!(
+            parts,
+            vec![
+                "mnt".to_string(),
+                "share".to_string(),
+                "..\\..\\..\\..".to_string()
+            ]
+        );
+        let (w_prefix, w_parts) = split_key_parts_with(Path::new(literal), true, true, false);
+        assert!(matches!(w_prefix, KeyPrefix::Root));
+        assert!(w_parts.iter().any(|p| p == ".."), "{w_parts:?}");
+        let plan = AdmissionPlan::for_anchored(Path::new(literal), &[]);
+        assert_eq!(plan.domains, vec!["/mnt/share".to_string()]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new(literal));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        for healthy in ["/", "/opt/data", "/mnt/cache"] {
+            let probe = AdmissionPlan::for_anchored(Path::new(healthy), &[]);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &probe,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42, "{healthy}");
+        }
+    }
+
+    /// Verbatim local-drive spellings key as Drive, identically to
+    /// the bare drive form on either host flag — never as UNC
+    /// `//?/...` — sharing one domain while other drives stay
+    /// isolated.
+    #[test]
+    fn verbatim_drive_spellings_key_as_drive() {
+        use std::path::Path;
+        for windows_host in [false, true] {
+            let bare = split_key_parts_with(
+                Path::new("C:\\mnt\\dead\\x"),
+                windows_host,
+                windows_host,
+                false,
+            );
+            assert!(matches!(bare.0, KeyPrefix::Drive('c')), "{bare:?}");
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("\\\\?\\C:\\mnt\\dead\\x"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+                bare
+            );
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("//?/C:/mnt/dead/x"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+                bare
+            );
+            let plan = AdmissionPlan::for_anchored(Path::new("\\\\?\\C:\\mnt\\dead\\x"), &[]);
+            assert_eq!(plan.domains, vec!["c:/mnt".to_string()]);
+            // Sibling drive scope stays isolated from a stall.
+            let mut trie = StalledTrie::default();
+            let stalled = StalledPath::of(Path::new("\\\\?\\C:\\mnt\\dead\\x"));
+            trie.insert(&stalled);
+            trie.insert(&stalled);
+            let (prefix, parts) = split_key_parts_with(
+                Path::new("\\\\?\\C:\\scratch\\data"),
+                windows_host,
+                windows_host,
+                false,
+            );
+            assert!(trie.check(&prefix, &parts, true).blame.is_none());
+        }
+    }
+
+    /// Explicit case rules pin both behaviors on every host:
+    /// `(backslash_sep=false, case_insensitive=true)` coalesces
+    /// `/Volumes/Offline/x` with `/volumes/offline/x` across keys
+    /// and domains (the macOS-insensitive rule), while
+    /// `(false, false)` keeps `/mnt/Data/x` distinct (the Unix
+    /// rule) — no host dependence either way.
+    #[test]
+    fn explicit_case_rules_coalesce_and_isolate() {
+        use std::path::Path;
+        let (up, uparts) =
+            split_key_parts_with(Path::new("/Volumes/Offline/x"), false, true, false);
+        let (low, lparts) =
+            split_key_parts_with(Path::new("/volumes/offline/x"), false, true, false);
+        assert!(matches!(up, KeyPrefix::Root) && matches!(low, KeyPrefix::Root));
+        assert_eq!(uparts, lparts);
+        let up_plan = AdmissionPlan::for_anchored_with(
+            Path::new("/Volumes/Offline/x"),
+            std::sync::Arc::from([]),
+            false,
+            true,
+            false,
+        );
+        let low_plan = AdmissionPlan::for_anchored_with(
+            Path::new("/volumes/offline/x"),
+            std::sync::Arc::from([]),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(up_plan.domains, low_plan.domains);
+        assert_eq!(up_plan.domains, vec!["/volumes/offline".to_string()]);
+        let (_, sparts) = split_key_parts_with(Path::new("/mnt/Data/x"), false, false, false);
+        assert_eq!(
+            sparts,
+            vec!["mnt".to_string(), "Data".to_string(), "x".to_string()]
+        );
+        let splan = AdmissionPlan::for_anchored_with(
+            Path::new("/mnt/Data/x"),
+            std::sync::Arc::from([]),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(splan.domains, vec!["/mnt/Data".to_string()]);
+    }
+
+    /// Breadcrumb coalescing follows the host rule: `StalledPath`
+    /// spellings merge on case-insensitive hosts and stay distinct
+    /// elsewhere — deterministic per host, meaningful both ways.
+    #[test]
+    fn breadcrumb_case_follows_host_rule() {
+        use std::path::Path;
+        let upper = StalledPath::of(Path::new("/Volumes/Offline/x"));
+        let lower = StalledPath::of(Path::new("/volumes/offline/x"));
+        if host_case_insensitive() {
+            assert_eq!(upper, lower);
+        } else {
+            assert_ne!(upper, lower);
+        }
+    }
+
+    /// Key splitting folds full Unicode, not ASCII-only: the
+    /// Kelvin sign coalesces with `k` (drive and UNC branches),
+    /// dotted capitals expand per Unicode special-casing, and
+    /// plain all-caps ASCII coalesces as before — adversarial
+    /// case variants share one key on either host flag.
+    #[test]
+    fn unicode_case_variants_coalesce_keys() {
+        use std::path::Path;
+        for windows_host in [false, true] {
+            // Kelvin sign (U+212A) lowercases to ASCII `k`.
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("C:\\\u{212a}ab\\x"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+                split_key_parts_with(Path::new("C:\\kab\\x"), windows_host, windows_host, false),
+            );
+            let (prefix, parts) =
+                split_key_parts_with(Path::new("C:\\KAB\\x"), windows_host, windows_host, false);
+            assert!(matches!(prefix, KeyPrefix::Drive('c')), "{prefix:?}");
+            assert_eq!(parts, vec!["kab".to_string(), "x".to_string()]);
+            // Dotted capital I (U+0130) expands to `i` + U+0307.
+            let (_, dotted) = split_key_parts_with(
+                Path::new("C:\\W\u{130}NDOWS\\x"),
+                windows_host,
+                windows_host,
+                false,
+            );
+            assert_eq!(dotted, vec!["wi\u{307}ndows".to_string(), "x".to_string()]);
+            // UNC branch folds on either host flag too.
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("//\u{212a}erver/share"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+                split_key_parts_with(
+                    Path::new("//kerver/share"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+            );
+        }
+    }
+
+    /// Sigma-family case equivalence: `Σ`, `σ`, and `ς` coalesce
+    /// (plus multi-char `Ασ` vs `Ας`), `µ`↔`μ` and `ſ`↔`s` merge,
+    /// while `ß`↔`ẞ` stay distinct from `ss` and dotless `ı` from
+    /// `i` — on either host flag, since drive semantics travel
+    /// with the spelling.
+    #[test]
+    fn sigma_family_coalesces_without_conflating() {
+        use std::path::Path;
+        for windows_host in [false, true] {
+            let sigma =
+                split_key_parts_with(Path::new("C:\\σ\\x"), windows_host, windows_host, false);
+            let final_ =
+                split_key_parts_with(Path::new("C:\\ς\\x"), windows_host, windows_host, false);
+            let capital =
+                split_key_parts_with(Path::new("C:\\Σ\\x"), windows_host, windows_host, false);
+            assert_eq!(sigma, final_);
+            assert_eq!(sigma, capital);
+            assert!(matches!(sigma.0, KeyPrefix::Drive('c')), "{sigma:?}");
+            assert_eq!(sigma.1, vec!["\u{3c3}".to_string(), "x".to_string()]);
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\Ασ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\Ας\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\µ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\μ\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ſ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\s\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ẞ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\ß\\x"), windows_host, windows_host, false),
+            );
+            assert_ne!(
+                split_key_parts_with(Path::new("C:\\ß\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\ss\\x"), windows_host, windows_host, false),
+            );
+            // NTFS $UpCase: dotless ı coalesces with i/I on drive
+            // spellings in both host modes ...
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ı\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\i\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ı\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\I\\x"), windows_host, windows_host, false),
+            );
+            // ... while APFS POSIX keeps ı distinct in both modes.
+            assert_ne!(
+                split_key_parts_with(Path::new("/Volumes/ı/x"), false, windows_host, false),
+                split_key_parts_with(Path::new("/Volumes/i/x"), false, windows_host, false),
+            );
+            // Simple-uppercase pairs coalesce on NTFS spellings ...
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ϐ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\β\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("C:\\ẛ\\x"), windows_host, windows_host, false),
+                split_key_parts_with(Path::new("C:\\ṡ\\x"), windows_host, windows_host, false),
+            );
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("C:\\\u{1c80}\\x"),
+                    windows_host,
+                    windows_host,
+                    false
+                ),
+                split_key_parts_with(Path::new("C:\\в\\x"), windows_host, windows_host, false),
+            );
+            // ... but stay distinct on POSIX spellings.
+            assert_ne!(
+                split_key_parts_with(Path::new("/mnt/ϐ/x"), false, windows_host, false),
+                split_key_parts_with(Path::new("/mnt/β/x"), false, windows_host, false),
+            );
+        }
+    }
+
+    /// Win32 trailing dots/spaces coalesce on non-verbatim
+    /// spellings (drive, UNC, collapsed): all five `offline`
+    /// variants key identically, verbatim keeps them distinct,
+    /// and POSIX never trims.
+    #[test]
+    fn win32_trailing_dots_spaces_coalesce() {
+        use std::path::Path;
+        let plain = split_key_parts_with(Path::new("C:\\offline"), true, true, false);
+        for variant in [
+            "C:\\offline.",
+            "C:\\offline..",
+            "C:\\offline ",
+            "C:\\offline. . ",
+        ] {
+            assert_eq!(
+                split_key_parts_with(Path::new(variant), true, true, false),
+                plain,
+                "{variant}"
+            );
+        }
+        assert_eq!(plain.1, vec!["offline".to_string()]);
+        // Mapped UNC trims too.
+        assert_eq!(
+            split_key_parts_with(Path::new("\\\\srv\\share\\offline."), true, true, false),
+            split_key_parts_with(Path::new("\\\\srv\\share\\offline"), true, true, false),
+        );
+        // Collapse keeps the trim: `C:\sub\..\offline.\x`.
+        let mounts: std::sync::Arc<[SystemMount]> = std::sync::Arc::from([]);
+        let collapsed = AdmissionPlan::for_anchored_with(
+            Path::new("C:\\sub\\..\\offline.\\x"),
+            std::sync::Arc::clone(&mounts),
+            true,
+            true,
+            false,
+        );
+        let direct = AdmissionPlan::for_anchored_with(
+            Path::new("C:\\offline\\x"),
+            mounts,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(collapsed.parts, direct.parts);
+        // Verbatim preserves trailing dots/spaces distinctly.
+        assert_ne!(
+            split_key_parts_with(Path::new("\\\\?\\C:\\offline."), true, true, false),
+            split_key_parts_with(Path::new("\\\\?\\C:\\offline"), true, true, false),
+        );
+        // POSIX never trims.
+        assert_ne!(
+            split_key_parts_with(Path::new("/mnt/offline."), false, false, false),
+            split_key_parts_with(Path::new("/mnt/offline"), false, false, false),
+        );
+        // Degenerate segments never vanish; leading dots untouched.
+        assert_eq!(
+            split_key_parts_with(Path::new("C:\\...\\x"), true, true, false).1,
+            vec!["...".to_string(), "x".to_string()]
+        );
+        assert_eq!(
+            split_key_parts_with(Path::new("C:\\.git\\x"), true, true, false).1,
+            vec![".git".to_string(), "x".to_string()]
+        );
+    }
+
+    /// Cross-spelling quarantine: 2 timeouts on `C:\σ\x` refuse
+    /// `C:\ς\x` stalled-fast (pre-spawn, zero permits consumed) —
+    /// adversarial case variants share one fault domain.
+    #[tokio::test]
+    async fn sigma_spellings_share_one_stall_domain() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = AdmissionPlan::for_anchored(Path::new("C:\\σ\\x"), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("C:\\σ\\x"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let alias = AdmissionPlan::for_anchored(Path::new("C:\\ς\\x"), &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &alias,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+    }
+
+    /// NTFS dotless-ı quarantine: 2 timeouts on `C:\I\x` refuse
+    /// `C:\ı\x` stalled-fast (pre-spawn, zero permits wasted).
+    #[tokio::test]
+    async fn dotless_i_spellings_share_one_stall_domain() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = AdmissionPlan::for_anchored(Path::new("C:\\I\\x"), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("C:\\I\\x"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let alias = AdmissionPlan::for_anchored(Path::new("C:\\ı\\x"), &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &alias,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+    }
+
+    /// Win32 trailing-dot quarantine: 2 timeouts on `C:\offline\x`
+    /// refuse `C:\offline.\x` stalled-fast (pre-spawn, zero
+    /// permits wasted).
+    #[tokio::test]
+    async fn trailing_dot_spellings_share_one_stall_domain() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = AdmissionPlan::for_anchored(Path::new("C:\\offline\\x"), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("C:\\offline\\x"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let alias = AdmissionPlan::for_anchored(Path::new("C:\\offline.\\x"), &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &alias,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+    }
+
+    /// macOS APFS canonical equivalence: NFC/NFD spellings
+    /// coalesce across keys and domains under explicit
+    /// `canon_unicode` (both case modes), spanning precomposed
+    /// latin, multi-level accents, Hangul syllables, and reordered
+    /// combining marks — while NFKD-only pairs stay distinct.
+    /// Host-independent: pure spelling logic.
+    #[test]
+    fn macos_nfd_coalescence_with_nfkd_boundary() {
+        use std::path::Path;
+        for case_insensitive in [false, true] {
+            // NFC vs NFD café.
+            let nfc = split_key_parts_with(
+                Path::new("/Volumes/Caf\u{e9}/data"),
+                false,
+                case_insensitive,
+                true,
+            );
+            let nfd = split_key_parts_with(
+                Path::new("/Volumes/Cafe\u{301}/data"),
+                false,
+                case_insensitive,
+                true,
+            );
+            assert_eq!(nfc, nfd);
+            let nfc_plan = AdmissionPlan::for_anchored_with(
+                Path::new("/Volumes/Caf\u{e9}/data"),
+                std::sync::Arc::from([]),
+                false,
+                case_insensitive,
+                true,
+            );
+            let nfd_plan = AdmissionPlan::for_anchored_with(
+                Path::new("/Volumes/Cafe\u{301}/data"),
+                std::sync::Arc::from([]),
+                false,
+                case_insensitive,
+                true,
+            );
+            assert_eq!(nfc_plan.domains, nfd_plan.domains);
+            // Multi-level accent, Hangul, reordered marks.
+            assert_eq!(
+                split_key_parts_with(Path::new("/x/\u{1ec7}/y"), false, case_insensitive, true),
+                split_key_parts_with(
+                    Path::new("/x/e\u{323}\u{302}/y"),
+                    false,
+                    case_insensitive,
+                    true
+                ),
+            );
+            assert_eq!(
+                split_key_parts_with(Path::new("/x/\u{ac00}/y"), false, case_insensitive, true),
+                split_key_parts_with(
+                    Path::new("/x/\u{1100}\u{1161}/y"),
+                    false,
+                    case_insensitive,
+                    true
+                ),
+            );
+            assert_eq!(
+                split_key_parts_with(
+                    Path::new("/x/e\u{301}\u{327}/y"),
+                    false,
+                    case_insensitive,
+                    true
+                ),
+                split_key_parts_with(
+                    Path::new("/x/e\u{327}\u{301}/y"),
+                    false,
+                    case_insensitive,
+                    true
+                ),
+            );
+            // NFKD-only pairs never conflate.
+            assert_ne!(
+                split_key_parts_with(Path::new("/x/\u{fb01}/y"), false, case_insensitive, true),
+                split_key_parts_with(Path::new("/x/fi/y"), false, case_insensitive, true),
+            );
+            assert_ne!(
+                split_key_parts_with(Path::new("/x/\u{b2}/y"), false, case_insensitive, true),
+                split_key_parts_with(Path::new("/x/2/y"), false, case_insensitive, true),
+            );
+        }
+        // Linux/Windows keep NFC and NFD distinct.
+        assert_ne!(
+            split_key_parts_with(Path::new("/Volumes/Caf\u{e9}/x"), false, false, false),
+            split_key_parts_with(Path::new("/Volumes/Cafe\u{301}/x"), false, false, false),
+        );
+        assert_ne!(
+            split_key_parts_with(Path::new("C:\\Caf\u{e9}\\x"), true, true, false),
+            split_key_parts_with(Path::new("C:\\Cafe\u{301}\\x"), true, true, false),
+        );
+    }
+
+    /// Breadcrumb coalescing follows the host canon rule:
+    /// NFC/NFD spellings blame alike on macOS and stay distinct
+    /// elsewhere — deterministic per host, meaningful both ways.
+    #[test]
+    fn breadcrumb_nfd_follows_host_rule() {
+        use std::path::Path;
+        let nfc = StalledPath::of(Path::new("/Volumes/Caf\u{e9}/data"));
+        let nfd = StalledPath::of(Path::new("/Volumes/Cafe\u{301}/data"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(nfc, nfd);
+        } else {
+            assert_ne!(nfc, nfd);
+        }
+    }
+
+    /// Cross-spelling quarantine under explicit macOS rules: an
+    /// NFD-shaped stall refuses both spellings' plans stalled-fast
+    /// pre-spawn (zero workers, full permits) on every host.
+    #[tokio::test]
+    async fn nfd_spellings_share_one_stall_domain() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let stalled = StalledPath {
+            prefix: KeyPrefix::Root,
+            components: vec![
+                "Volumes".to_string(),
+                "Cafe\u{301}".to_string(),
+                "data".to_string(),
+            ],
+        };
+        {
+            let mut stalled_state = tracker.stalled.lock().unwrap_or_else(|e| e.into_inner());
+            stalled_state.trie.insert(&stalled);
+            stalled_state.trie.insert(&stalled);
+        }
+        for source in ["/Volumes/Caf\u{e9}/data", "/Volumes/Cafe\u{301}/data"] {
+            let plan = AdmissionPlan::for_anchored_with(
+                Path::new(source),
+                std::sync::Arc::from([]),
+                false,
+                false,
+                true,
+            );
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("stalled"), "{source}: {err}");
+        }
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT);
+    }
+
+    /// Full flood on macOS: 2 timeouts on NFC `/Volumes/Café/data`
+    /// refuse the NFD spelling stalled-fast (host blame spelling
+    /// matches host plan spelling there).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nfd_flood_quarantines_alias_spelling() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = AdmissionPlan::for_anchored(Path::new("/Volumes/Caf\u{e9}/data"), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("/Volumes/Caf\u{e9}/data"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let alias = AdmissionPlan::for_anchored(Path::new("/Volumes/Cafe\u{301}/data"), &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &alias,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+    }
+
+    /// Raw Unix bytes key injectively: `0xfe` vs `0xff`
+    /// components escape distinctly (never collapsing to one
+    /// replacement char as `to_string_lossy` would), and a literal
+    /// U+FFFD escapes with a `_` suffix so it collides with
+    /// neither.
+    #[cfg(unix)]
+    #[test]
+    fn raw_bytes_key_injectively() {
+        use std::os::unix::ffi::OsStrExt;
+        let fe = split_key_parts_with(
+            std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/raw_\xfe")),
+            false,
+            false,
+            false,
+        );
+        let ff = split_key_parts_with(
+            std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/raw_\xff")),
+            false,
+            false,
+            false,
+        );
+        let lit = split_key_parts_with(
+            std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/raw_\xef\xbf\xbdfe")),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(fe.1, vec!["mnt".to_string(), "raw_\u{fffd}fe".to_string()]);
+        assert_eq!(ff.1, vec!["mnt".to_string(), "raw_\u{fffd}ff".to_string()]);
+        assert_eq!(
+            lit.1,
+            vec!["mnt".to_string(), "raw_\u{fffd}_fe".to_string()]
+        );
+        assert_ne!(fe, ff);
+        assert_ne!(fe, lit);
+        assert_ne!(ff, lit);
+    }
+
+    /// Byte-distinct siblings isolate: 2 timeouts on `raw_\xfe`
+    /// leave `raw_\xff` admitting and succeeding `Ok`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_byte_siblings_isolate_independently() {
+        use std::os::unix::ffi::OsStrExt;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = std::ffi::OsStr::from_bytes(b"/mnt/raw_\xfe");
+        let hung_plan = AdmissionPlan::for_anchored(std::path::Path::new(hung), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung_plan,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(std::path::Path::new(hung));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let sibling = std::ffi::OsStr::from_bytes(b"/mnt/raw_\xff");
+        let sibling_plan = AdmissionPlan::for_anchored(std::path::Path::new(sibling), &[]);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &sibling_plan,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+    }
+
+    /// Lone WTF-16 surrogates escape injectively on Windows: distinct
+    /// surrogates key distinctly and never collide with valid text
+    /// (compile-checked everywhere via `windows-gnu` clippy).
+    #[cfg(windows)]
+    #[test]
+    fn lone_surrogates_key_injectively() {
+        use std::os::windows::ffi::OsStringExt;
+        let low = std::ffi::OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800, 0x5c, 0x78]);
+        let high = std::ffi::OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd801, 0x5c, 0x78]);
+        let low_parts = split_key_parts_with(std::path::Path::new(&low), true, true, false);
+        let high_parts = split_key_parts_with(std::path::Path::new(&high), true, true, false);
+        assert!(matches!(low_parts.0, KeyPrefix::Drive('c')));
+        assert_eq!(
+            low_parts.1,
+            vec!["\u{fffd}d800".to_string(), "x".to_string()]
+        );
+        assert_eq!(
+            high_parts.1,
+            vec!["\u{fffd}d801".to_string(), "x".to_string()]
+        );
+        assert_ne!(low_parts, high_parts);
+        // Surrogates also survive `..` collapse in admission plans:
+        // `C:\sub\..\<0xd800>\x` vs `C:\sub\..\<0xd801>\x`
+        // plan distinctly (no lossy collapse before splitting).
+        let low_c = std::ffi::OsString::from_wide(&[
+            0x43, 0x3a, 0x5c, 0x73, 0x75, 0x62, 0x5c, 0x2e, 0x2e, 0x5c, 0xd800, 0x5c, 0x78,
+        ]);
+        let high_c = std::ffi::OsString::from_wide(&[
+            0x43, 0x3a, 0x5c, 0x73, 0x75, 0x62, 0x5c, 0x2e, 0x2e, 0x5c, 0xd801, 0x5c, 0x78,
+        ]);
+        let low_plan = AdmissionPlan::for_anchored(std::path::Path::new(&low_c), &[]);
+        let high_plan = AdmissionPlan::for_anchored(std::path::Path::new(&high_c), &[]);
+        assert_eq!(
+            low_plan.parts,
+            vec!["\u{fffd}d800".to_string(), "x".to_string()]
+        );
+        assert_ne!(low_plan.parts, high_plan.parts);
+    }
+
+    /// Invalid UTF-8 bytes survive `..` collapse in admission
+    /// plans: forced Win32 mode decodes losslessly before
+    /// collapsing (the Windows lone-surrogate analogue above runs
+    /// on CI; both exercise `for_anchored_with`).
+    #[cfg(unix)]
+    #[test]
+    fn invalid_bytes_survive_collapse_injectively() {
+        use std::os::unix::ffi::OsStringExt;
+        let low = std::ffi::OsString::from_vec(b"C:\\sub\\..\\\x80\\x".to_vec());
+        let high = std::ffi::OsString::from_vec(b"C:\\sub\\..\\\x81\\x".to_vec());
+        let mounts: std::sync::Arc<[SystemMount]> = std::sync::Arc::from([]);
+        let low_plan = AdmissionPlan::for_anchored_with(
+            std::path::Path::new(&low),
+            std::sync::Arc::clone(&mounts),
+            true,
+            true,
+            false,
+        );
+        let high_plan = AdmissionPlan::for_anchored_with(
+            std::path::Path::new(&high),
+            mounts,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            low_plan.parts,
+            vec!["\u{fffd}80".to_string(), "x".to_string()]
+        );
+        assert_ne!(low_plan.parts, high_plan.parts);
+    }
+
+    /// Triple-slash Unix spellings key as Root, identically to
+    /// their single-slash form: same split, same (case-preserved)
+    /// components, same mountinfo lookup, and mutual stall
+    /// attribution in both directions. Genuine `//server/share`
+    /// spellings stay Unc.
+    #[test]
+    fn triple_slash_sources_key_as_root() {
+        use std::path::Path;
+        assert_eq!(
+            split_key_parts(Path::new("///mnt/dead/x")),
+            split_key_parts(Path::new("/mnt/dead/x"))
+        );
+        assert!(matches!(
+            split_key_parts(Path::new("//srv/share")).0,
+            KeyPrefix::Unc
+        ));
+        #[cfg(unix)]
+        {
+            let (_, parts) = split_key_parts(Path::new("///mnt/Data/x"));
+            if host_case_insensitive() {
+                assert_eq!(
+                    parts,
+                    vec!["mnt".to_string(), "data".to_string(), "x".to_string()]
+                );
+            } else {
+                assert_eq!(
+                    parts,
+                    vec!["mnt".to_string(), "Data".to_string(), "x".to_string()]
+                );
+            }
+        }
+        // Root-only mountinfo lookup applies to the triple form.
+        let mounts = vec![SystemMount {
+            mountpoint: "/mnt/dead".to_string(),
+            fstype: "nfs".to_string(),
+        }];
+        let plan = AdmissionPlan::for_anchored(Path::new("///mnt/dead/x"), &mounts);
+        assert_eq!(plan.domains, vec!["/mnt/dead".to_string()]);
+        // Cross-retry refusal in both directions.
+        let mut trie = StalledTrie::default();
+        let single = StalledPath::of(Path::new("/mnt/dead/x"));
+        trie.insert(&single);
+        trie.insert(&single);
+        let (prefix, parts) = split_key_parts(Path::new("///mnt/dead/x"));
+        assert!(trie.check(&prefix, &parts, true).blame.is_some());
+        let mut trie = StalledTrie::default();
+        let triple = StalledPath::of(Path::new("///mnt/dead/y"));
+        trie.insert(&triple);
+        trie.insert(&triple);
+        let (prefix, parts) = split_key_parts(Path::new("/mnt/dead/y"));
+        assert!(trie.check(&prefix, &parts, true).blame.is_some());
+    }
+
     /// Fault domains emit at `..` turning points (descent peaks)
     /// and path end over the fallback (empty mount table, so this
     /// pins identically on every host): siblings always split
@@ -2846,7 +5452,8 @@ mod tests {
                 "/tmp/key1/../../mnt/dead/data",
                 &["/mnt/dead", "/tmp/key1"][..],
             ),
-            ("/mnt/dead/../../tmp/keyN", &["/mnt/dead", "/tmp/keyn"][..]),
+            // Unix keeps exact case (`keyN`, never folded).
+            ("/mnt/dead/../../tmp/keyN", &["/mnt/dead", "/tmp/keyN"][..]),
             // The report's traversal: every touched unit, never the
             // bare `/mnt` or `/` floors.
             (
@@ -2861,9 +5468,75 @@ mod tests {
             ("../b", &["../b"][..]),
             ("./a", &["a"][..]),
         ] {
-            let plan = AdmissionPlan::for_anchored(std::path::Path::new(source), &[]);
+            // Explicit Unix mode: the table pins uncollapsed
+            // traversal shapes (notably `c:/a/../b`) identically on
+            // every host, including windows-latest CI.
+            let plan = AdmissionPlan::for_anchored_with(
+                std::path::Path::new(source),
+                std::sync::Arc::from([]),
+                false,
+                false,
+                false,
+            );
             assert_eq!(plan.domains, domains, "{source}");
         }
+    }
+
+    /// Win32 admission parity: non-verbatim `C:\offline\..\data`
+    /// collapses to `c:/data` (never `c:/offline`) and admits
+    /// cleanly even with `c:/offline` stalled, while verbatim
+    /// `\\?\C:\offline\..\data` stays uncollapsed.
+    #[tokio::test]
+    async fn win32_admission_parity_collapses_before_keying() {
+        use std::path::Path;
+        let plan = AdmissionPlan::for_anchored_with(
+            Path::new("C:\\offline\\..\\data"),
+            std::sync::Arc::from([]),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(plan.domains, vec!["c:/data".to_string()]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        {
+            let mut stalled = tracker.stalled.lock().unwrap_or_else(|e| e.into_inner());
+            let capped = StalledPath::of(Path::new("C:\\offline\\x"));
+            stalled.trie.insert(&capped);
+            stalled.trie.insert(&capped);
+            stalled
+                .domains
+                .insert("c:/offline".to_string(), MAX_STALLED_PER_KEY);
+        }
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        guard.release();
+        // Verbatim keeps both the peak and the end.
+        let verbatim = AdmissionPlan::for_anchored_with(
+            Path::new("\\\\?\\C:\\offline\\..\\data"),
+            std::sync::Arc::from([]),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            verbatim.domains,
+            vec!["c:/data".to_string(), "c:/offline".to_string()]
+        );
+        // Explicit Unix mode preserves the traversal shape.
+        let raw = AdmissionPlan::for_anchored_with(
+            Path::new("C:\\offline\\..\\data"),
+            std::sync::Arc::from([]),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            raw.domains,
+            vec!["c:/data".to_string(), "c:/offline".to_string()]
+        );
     }
 
     /// Stalled-trie semantics: exact-prefix hits (blame names the
@@ -2876,36 +5549,162 @@ mod tests {
         let mut trie = StalledTrie::default();
         let dead = StalledPath::of(Path::new("/mnt/dead"));
         let (prefix, parts) = split_key_parts(Path::new("/mnt/dead/x"));
-        assert_eq!(trie.check(&prefix, &parts, true), None);
+        assert_eq!(trie.check(&prefix, &parts, true).blame, None);
         trie.insert(&dead);
-        assert_eq!(trie.check(&prefix, &parts, true), None);
+        assert_eq!(trie.check(&prefix, &parts, true).blame, None);
         trie.insert(&dead);
         assert_eq!(
-            trie.check(&prefix, &parts, true),
+            trie.check(&prefix, &parts, true).blame,
             Some("/mnt/dead".to_string())
         );
         // Sibling shares the `/mnt` node (stalled 0) but never the blame.
         let (sibling, sparts) = split_key_parts(Path::new("/mnt/cache/x"));
-        assert_eq!(trie.check(&sibling, &sparts, true), None);
+        assert_eq!(trie.check(&sibling, &sparts, true).blame, None);
         // A traversal crossing the stall trips on the same prefix.
         let (crossed, cparts) = split_key_parts(Path::new("/tmp/../mnt/dead/y"));
         assert_eq!(
-            trie.check(&crossed, &cparts, true),
+            trie.check(&crossed, &cparts, true).blame,
             Some("/mnt/dead".to_string())
         );
         // Drain to under-cap, then to pruned-clean.
         trie.remove(&dead);
-        assert_eq!(trie.check(&prefix, &parts, true), None);
+        assert_eq!(trie.check(&prefix, &parts, true).blame, None);
         trie.remove(&dead);
         assert!(trie.roots.is_empty());
         // Bare-`/` hangs block everything under the root.
         let floor = StalledPath::of(Path::new("/"));
         trie.insert(&floor);
         trie.insert(&floor);
-        assert_eq!(trie.check(&prefix, &parts, true), Some("/".to_string()));
+        assert_eq!(
+            trie.check(&prefix, &parts, true).blame,
+            Some("/".to_string())
+        );
         trie.remove(&floor);
         trie.remove(&floor);
         assert!(trie.roots.is_empty());
+    }
+
+    /// Off-trie descents never reset to root: with `/mnt/dead`
+    /// stalled, `/srv/mnt/dead` (miss at `srv`) admits — while
+    /// `/mnt/srv/../dead/x` (`..` pops back onto the matched
+    /// `/mnt` node) is caught. (`/srv/mnt/../mnt/dead` resolves to
+    /// the sibling `/srv/mnt/dead`, so it correctly admits too.)
+    #[test]
+    fn stalled_trie_keeps_off_trie_descents_off_trie() {
+        use std::path::Path;
+        let mut trie = StalledTrie::default();
+        let dead = StalledPath::of(Path::new("/mnt/dead"));
+        trie.insert(&dead);
+        trie.insert(&dead);
+        // Miss at `srv`: the whole descent stays off-trie.
+        let (prefix, parts) = split_key_parts(Path::new("/srv/mnt/dead"));
+        assert_eq!(trie.check(&prefix, &parts, true).blame, None);
+        // `..` pops back onto the MATCHED `/mnt` node: caught.
+        let (prefix, parts) = split_key_parts(Path::new("/mnt/srv/../dead/x"));
+        assert_eq!(
+            trie.check(&prefix, &parts, true).blame,
+            Some("/mnt/dead".to_string())
+        );
+        // Resolves to the sibling: correctly admits.
+        let (prefix, parts) = split_key_parts(Path::new("/srv/mnt/../mnt/dead"));
+        assert_eq!(trie.check(&prefix, &parts, true).blame, None);
+    }
+
+    /// Unix paths are case-sensitive: stalling `/mnt/Data/x` to
+    /// the cap leaves `/mnt/data/x` admitting cleanly, and
+    /// mixed-case mountinfo mountpoints match exactly — while
+    /// drive spellings still fold on every host.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_validation_keeps_unix_case_sensitive() {
+        use std::path::Path;
+        let upper = AdmissionPlan::for_anchored(Path::new("/mnt/Data/x"), &[]);
+        let lower = AdmissionPlan::for_anchored(Path::new("/mnt/data/x"), &[]);
+        // Drive spellings fold on every host (semantics travel with
+        // the spelling).
+        let drive = AdmissionPlan::for_anchored(Path::new("C:\\USERS\\DEV"), &[]);
+        assert_eq!(drive.domains, vec!["c:/users".to_string()]);
+        if host_case_insensitive() {
+            // Case-insensitive host: spellings coalesce onto one
+            // domain, so capping it refuses the sibling.
+            assert_eq!(upper.domains, vec!["/mnt/data".to_string()]);
+            assert_eq!(lower.domains, vec!["/mnt/data".to_string()]);
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            for _ in 0..MAX_STALLED_PER_KEY {
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &upper,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    |bc| {
+                        bc.report_prefix(std::path::Path::new("/mnt/Data/x"));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &lower,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("stalled"), "{err}");
+            // Mount matching stays exact: the folded path misses the
+            // mixed-case mountpoint and falls back.
+            let mounts = vec![SystemMount {
+                mountpoint: "/mnt/Data".to_string(),
+                fstype: "ext4".to_string(),
+            }];
+            let plan = AdmissionPlan::for_anchored(Path::new("/mnt/Data/x"), &mounts);
+            assert_eq!(plan.domains, vec!["/mnt/data".to_string()]);
+            return;
+        }
+        assert_eq!(upper.domains, vec!["/mnt/Data".to_string()]);
+        assert_eq!(lower.domains, vec!["/mnt/data".to_string()]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &upper,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(std::path::Path::new("/mnt/Data/x"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        // The lowercase sibling admits cleanly despite the cap.
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &lower,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        // Mixed-case mountinfo mountpoints match exactly.
+        let mounts = vec![SystemMount {
+            mountpoint: "/mnt/Data".to_string(),
+            fstype: "ext4".to_string(),
+        }];
+        let plan = AdmissionPlan::for_anchored(Path::new("/mnt/Data/x"), &mounts);
+        assert_eq!(plan.domains, vec!["/mnt/Data".to_string()]);
     }
 
     /// Mountinfo parsing: mountpoint is field 5, fstype follows the
@@ -2938,6 +5737,105 @@ mod tests {
                 "{mountpoint} {fstype}"
             );
         }
+    }
+
+    /// Literal-U+FFFD mountpoints decode identically on both sides:
+    /// the parsed table matches `decode_path_losslessly` output, so
+    /// `/mnt/�/dead` and `/mnt/�/healthy` isolate (and the
+    /// `/mnt/�dead/x` sibling never conflates with `/mnt/�/dead`).
+    #[test]
+    fn parse_mountinfo_decodes_replacement_char_losslessly() {
+        use std::path::Path;
+        let text = "40 36 8:1 /data /mnt/\u{fffd}/dead rw,relatime - ext4 /dev/sda1 rw\n\
+            41 36 8:2 /data /mnt/\u{fffd}/healthy rw,relatime - ext4 /dev/sdb1 rw\n";
+        let mounts = parse_mountinfo(text);
+        assert_eq!(mounts.len(), 2);
+        let dead = decode_path_losslessly(Path::new("/mnt/\u{fffd}/dead"));
+        let healthy = decode_path_losslessly(Path::new("/mnt/\u{fffd}/healthy"));
+        assert!(mounts.contains(&SystemMount {
+            mountpoint: dead.clone(),
+            fstype: "ext4".to_string(),
+        }));
+        assert!(mounts.contains(&SystemMount {
+            mountpoint: healthy.clone(),
+            fstype: "ext4".to_string(),
+        }));
+        assert_ne!(dead, healthy);
+        let sibling = decode_path_losslessly(Path::new("/mnt/\u{fffd}dead/x"));
+        assert_ne!(sibling, dead);
+        assert!(!sibling.starts_with(&format!("{dead}/")));
+    }
+
+    /// Raw non-UTF-8 mountpoints survive table parsing: invalid
+    /// bytes escape injectively instead of dropping the table.
+    #[test]
+    fn parse_mountinfo_bytes_decodes_raw_mountpoints() {
+        let data = b"40 36 8:1 /data /mnt/raw_\xfe/dead rw,relatime - ext4 /dev/sda1 rw\n\
+            41 36 8:2 /data /mnt/raw_\xff/healthy rw,relatime - ext4 /dev/sdb1 rw\n";
+        let mounts = parse_mountinfo_bytes(data);
+        assert_eq!(mounts.len(), 2);
+        assert!(mounts.contains(&SystemMount {
+            mountpoint: "/mnt/raw_\u{fffd}fe/dead".to_string(),
+            fstype: "ext4".to_string(),
+        }));
+        assert!(mounts.contains(&SystemMount {
+            mountpoint: "/mnt/raw_\u{fffd}ff/healthy".to_string(),
+            fstype: "ext4".to_string(),
+        }));
+    }
+
+    /// U+FFFD mount fault domains: 2 timeouts on `/mnt/�/dead/a`
+    /// quarantine `/mnt/�/dead/c` (same parsed mount) while
+    /// `/mnt/�/healthy/b` (sibling mount) still admits — the table
+    /// and the keys decode identically.
+    #[tokio::test]
+    async fn replacement_char_mounts_isolate_fault_domains() {
+        use std::path::Path;
+        let text = "40 36 8:1 /data /mnt/\u{fffd}/dead rw,relatime - ext4 /dev/sda1 rw\n\
+            41 36 8:2 /data /mnt/\u{fffd}/healthy rw,relatime - ext4 /dev/sdb1 rw\n";
+        let mounts = parse_mountinfo(text);
+        assert_eq!(mounts.len(), 2);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let hung = AdmissionPlan::for_anchored(Path::new("/mnt/\u{fffd}/dead/a"), &mounts);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &hung,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("/mnt/\u{fffd}/dead/a"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let quarantined = AdmissionPlan::for_anchored(Path::new("/mnt/\u{fffd}/dead/c"), &mounts);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &quarantined,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        let healthy = AdmissionPlan::for_anchored(Path::new("/mnt/\u{fffd}/healthy/b"), &mounts);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &healthy,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
     }
 
     /// Mount-aware emission: true non-virtual mountpoints win over
@@ -2986,10 +5884,690 @@ mod tests {
         }
     }
 
+    /// Nested virtual mounts never inherit enclosing disk
+    /// quarantine.
+    ///
+    /// Case A (narrow blaming): stalls on `/data/ram/dead-{0,1}`
+    /// blame only those exact leaves, so `/data/ram/dead-2`,
+    /// `/data/jobs/0`, `/data/ram/input`, and `/mnt/disk/ram/input`
+    /// all admit and return `Ok` immediately.
+    ///
+    /// Case B (no false quarantine): one stall in `/data/jobs/0`
+    /// (`stalled.domains["/data"] == 1`) leaves `/data/ram/input`
+    /// admitting immediately.
+    ///
+    /// Case C (parent-capacity wait): two transient stalls in
+    /// `/data/jobs/{0,1}` (and the `/mnt/disk` mirror) quarantine
+    /// `/data/jobs/2` stalled-fast, while `/data/ram/input` — never
+    /// 0ms-quarantined — waits cleanly in `admit` with 0 threads
+    /// spawned and completes `Ok(42)` as soon as a worker unwinds.
+    /// Automount keys isolate independently: with `autofs`
+    /// dispatchers at depth-1 (`/net`) and depth-2+ (`/mnt/auto`),
+    /// stalling one key never quarantines its siblings — each key
+    /// binds its own scoped domain.
+    #[tokio::test]
+    async fn autofs_keys_isolate_independently() {
+        use std::path::Path;
+        let mounts = vec![
+            SystemMount {
+                mountpoint: "/net".to_string(),
+                fstype: "autofs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/auto".to_string(),
+                fstype: "autofs".to_string(),
+            },
+        ];
+        for (source, domains) in [
+            ("/net/dead", &["/net/dead"][..]),
+            ("/mnt/auto/a", &["/mnt/auto/a"][..]),
+        ] {
+            let plan = AdmissionPlan::for_anchored(Path::new(source), &mounts);
+            assert_eq!(plan.domains, domains, "{source}");
+            assert!(plan.parent_mounts.is_empty(), "{source}");
+        }
+        for (family, healthy) in [("/net", "/net/healthy"), ("/mnt/auto", "/mnt/auto/healthy")] {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            for n in 0..MAX_STALLED_PER_KEY {
+                let source = format!("{family}/dead-{n}");
+                let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &plan,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&source));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            let probe = AdmissionPlan::for_anchored(Path::new(healthy), &mounts);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &probe,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42, "{healthy}");
+        }
+    }
+
+    /// `/tmp` mounts are never skipped by name: `tmpfs /tmp`
+    /// keeps per-directory isolation (a stalled sibling leaves
+    /// `/tmp/job-1` admitting), while a real disk/NFS `/tmp`
+    /// shares one mount domain cap (two stalled siblings refuse
+    /// `/tmp/job-2` stalled-fast).
+    #[tokio::test]
+    async fn tmp_mount_shares_cap_only_when_non_virtual() {
+        use std::path::Path;
+        // tmpfs: per-dir isolation.
+        {
+            let mounts = vec![SystemMount {
+                mountpoint: "/tmp".to_string(),
+                fstype: "tmpfs".to_string(),
+            }];
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/job-1"), &mounts);
+            assert_eq!(plan.domains, vec!["/tmp/job-1".to_string()]);
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            for n in 0..MAX_STALLED_PER_KEY {
+                let source = format!("/tmp/job-{n}");
+                let stall = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &stall,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&source));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42);
+        }
+        // Real disk: one shared cap.
+        {
+            let mounts = vec![SystemMount {
+                mountpoint: "/tmp".to_string(),
+                fstype: "ext4".to_string(),
+            }];
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/job-1"), &mounts);
+            assert_eq!(plan.domains, vec!["/tmp".to_string()]);
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            for n in 0..MAX_STALLED_PER_KEY {
+                let source = format!("/tmp/job-{n}");
+                let stall = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &stall,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&source));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            let sibling = AdmissionPlan::for_anchored(Path::new("/tmp/job-2"), &mounts);
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &sibling,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("stalled"), "{err}");
+        }
+    }
+
+    /// Stacked mounts resolve topmost-last: an `autofs` trigger
+    /// never shadows its covering filesystem at the same point —
+    /// `autofs`-before-`nfs` at `/mnt/share` shares one domain cap
+    /// (and reports `/mnt/share` in parents beneath nested tmpfs),
+    /// and topmost `tmpfs` over disk scopes inside the boundary.
+    #[tokio::test]
+    async fn stacked_mounts_resolve_topmost_last() {
+        use std::path::Path;
+        // Shape: covering nfs wins over the earlier autofs trigger.
+        let stacked = vec![
+            SystemMount {
+                mountpoint: "/mnt/share".to_string(),
+                fstype: "autofs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/share".to_string(),
+                fstype: "nfs".to_string(),
+            },
+        ];
+        let plan = AdmissionPlan::for_anchored(Path::new("/mnt/share/job-0/input"), &stacked);
+        assert_eq!(plan.domains, vec!["/mnt/share".to_string()]);
+        // Parents: the covering mount (not the trigger) parents the
+        // nested tmpfs path.
+        let nested = vec![
+            SystemMount {
+                mountpoint: "/mnt/share".to_string(),
+                fstype: "autofs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/share".to_string(),
+                fstype: "nfs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/share/ram".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+        ];
+        let scoped = AdmissionPlan::for_anchored(Path::new("/mnt/share/ram/input"), &nested);
+        assert_eq!(scoped.domains, vec!["/mnt/share/ram/input".to_string()]);
+        assert_eq!(scoped.parent_mounts, vec!["/mnt/share".to_string()]);
+        // Topmost tmpfs over an earlier disk mount scopes inside.
+        let covered = vec![
+            SystemMount {
+                mountpoint: "/mnt/scratch".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/scratch".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+        ];
+        let over = AdmissionPlan::for_anchored(Path::new("/mnt/scratch/x"), &covered);
+        assert_eq!(over.domains, vec!["/mnt/scratch/x".to_string()]);
+        // Behavioral: siblings under the covering nfs share one cap.
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        for n in 0..MAX_STALLED_PER_KEY {
+            let source = format!("/mnt/share/job-{n}");
+            let stall = AdmissionPlan::for_anchored(Path::new(&source), &stacked);
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &stall,
+                &sem,
+                std::time::Duration::from_millis(10),
+                move |bc| {
+                    bc.report_prefix(Path::new(&source));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let sibling = AdmissionPlan::for_anchored(Path::new("/mnt/share/job-2"), &stacked);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &sibling,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+    }
+
+    /// A double stall at the shared `/team` parent never
+    /// 0ms-quarantines the nested team paths: both probes wait
+    /// cleanly in `admit` (permits pinned, tasks unfinished, 0
+    /// drained) and complete `Ok` once the flood unwinds.
+    #[tokio::test]
+    async fn parent_flood_leaves_team_flowing() {
+        use std::path::Path;
+        let mounts = vec![
+            SystemMount {
+                mountpoint: "/team".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/team/doe".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+        ];
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let (returned_tx, mut returned_rx) = tokio::sync::mpsc::channel::<()>(2);
+        for n in 0..MAX_STALLED_PER_KEY {
+            // Stalls blame the `/team` disk domain (hangs directly
+            // under it — a hang at the `/team/doe` tmpfs boundary
+            // would scope to `/team/doe` instead).
+            let source = format!("/team/dead-{n}");
+            let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+            let returned_tx = returned_tx.clone();
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_millis(10),
+                move |bc| {
+                    bc.report_prefix(Path::new(&source));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = returned_tx.blocking_send(());
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let mut probes = Vec::new();
+        for n in 0..2 {
+            let source = format!("/team/doe/jobs/{n}");
+            let probe = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+            probes.push(tokio::spawn({
+                let (tracker, sem) = (tracker.clone(), sem.clone());
+                async move {
+                    run_keyed_validation_bounded(
+                        &tracker,
+                        &probe,
+                        &sem,
+                        std::time::Duration::from_secs(30),
+                        |_bc| Ok::<u32, String>(42),
+                    )
+                    .await
+                }
+            }));
+        }
+        // Both probes wait cleanly: 0 spawned threads (permits
+        // pinned), neither task done, 0 drained.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        for probe in &probes {
+            assert!(!probe.is_finished());
+        }
+        assert!(returned_rx.try_recv().is_err());
+        // Real permit drops on unwind recover the pool; both probes
+        // then complete Ok.
+        returned_rx.recv().await.unwrap();
+        returned_rx.recv().await.unwrap();
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+        for probe in probes {
+            assert_eq!(probe.await.unwrap().unwrap(), 42);
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_virtual_mounts_stay_isolated() {
+        use std::path::Path;
+        let mounts = vec![
+            SystemMount {
+                mountpoint: "/data".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/data/ram".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/disk".to_string(),
+                fstype: "ext4".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/disk/ram".to_string(),
+                fstype: "tmpfs".to_string(),
+            },
+        ];
+        for (source, domains, parents) in [
+            ("/data/ram/input", &["/data/ram/input"][..], &["/data"][..]),
+            (
+                "/mnt/disk/ram/input",
+                &["/mnt/disk/ram/input"][..],
+                &["/mnt/disk"][..],
+            ),
+        ] {
+            let plan = AdmissionPlan::for_anchored(Path::new(source), &mounts);
+            assert_eq!(plan.domains, domains, "{source}");
+            assert_eq!(plan.parent_mounts, parents, "{source}");
+        }
+        // Case A: leaf stalls blame leaves only; every sibling and
+        // the nested paths admit immediately.
+        {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            for n in 0..MAX_STALLED_PER_KEY {
+                let source = format!("/data/ram/dead-{n}");
+                let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &plan,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&source));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            for source in [
+                "/data/ram/dead-2",
+                "/data/jobs/0",
+                "/data/ram/input",
+                "/mnt/disk/ram/input",
+            ] {
+                let probe = AdmissionPlan::for_anchored(Path::new(source), &mounts);
+                let ok = run_keyed_validation_bounded(
+                    &tracker,
+                    &probe,
+                    &sem,
+                    std::time::Duration::from_secs(5),
+                    |_bc| Ok::<u32, String>(42),
+                )
+                .await
+                .unwrap();
+                assert_eq!(ok, 42, "{source}");
+            }
+        }
+        // Case B: a single disk stall leaves the nested path
+        // admitting immediately (headroom for one).
+        {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            let stall = AdmissionPlan::for_anchored(Path::new("/data/jobs/0"), &mounts);
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &stall,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("/data/jobs/0"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+            let ram = AdmissionPlan::for_anchored(Path::new("/data/ram/input"), &mounts);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &ram,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42);
+        }
+        // Case C: transient disk stalls quarantine the disk sibling
+        // fast while the nested path waits cleanly (0 spawned
+        // threads) and completes on the first unwind. Mirrored on
+        // both mount families with fresh trackers.
+        for disk in ["/data", "/mnt/disk"] {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            let (returned_tx, mut returned_rx) = tokio::sync::mpsc::channel::<()>(2);
+            for n in 0..MAX_STALLED_PER_KEY {
+                let source = format!("{disk}/jobs/{n}");
+                let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                let returned_tx = returned_tx.clone();
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &plan,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&source));
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let _ = returned_tx.blocking_send(());
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("timed out"), "{err}");
+            }
+            let jobs2 = AdmissionPlan::for_anchored(Path::new(&format!("{disk}/jobs/2")), &mounts);
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &jobs2,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("stalled"), "{err}");
+            let ram_source = format!("{disk}/ram/input");
+            let ram = AdmissionPlan::for_anchored(Path::new(&ram_source), &mounts);
+            let ram_task = tokio::spawn({
+                let (tracker, sem) = (tracker.clone(), sem.clone());
+                async move {
+                    run_keyed_validation_bounded(
+                        &tracker,
+                        &ram,
+                        &sem,
+                        std::time::Duration::from_secs(30),
+                        |_bc| Ok::<u32, String>(42),
+                    )
+                    .await
+                }
+            });
+            // Still waiting (nothing spawned) well before any unwind.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+            // First unwind opens the parent gate: completes Ok.
+            returned_rx.recv().await.unwrap();
+            assert_eq!(ram_task.await.unwrap().unwrap(), 42);
+            returned_rx.recv().await.unwrap();
+            await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+        }
+    }
+
+    /// Parent-mount metadata flood bound: 16 concurrent tenant
+    /// validations through one NFS parent admit exactly 2 workers
+    /// (shared `/data` parent capacity); once both hang at
+    /// `Prefix("/data")` and time out, the remaining waiters
+    /// refuse stalled-fast on wake instead of spawning — 2 global
+    /// permits held, full recovery on worker exit. A single stall
+    /// limits concurrent retries to 1 via the same parent gate.
+    #[tokio::test]
+    async fn keyed_validation_bounds_parent_mount_metadata_flood() {
+        use std::path::Path;
+        let mut mounts = vec![SystemMount {
+            mountpoint: "/data".to_string(),
+            fstype: "nfs".to_string(),
+        }];
+        for n in 0..16 {
+            mounts.push(SystemMount {
+                mountpoint: format!("/data/tenant-{n}"),
+                fstype: "nfs".to_string(),
+            });
+        }
+        let probe = AdmissionPlan::for_anchored(Path::new("/data/tenant-0/volume"), &mounts);
+        assert_eq!(probe.domains, vec!["/data/tenant-0".to_string()]);
+        assert_eq!(probe.parent_mounts, vec!["/data".to_string()]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        // Phase A: the shared parent caps concurrent entries at 2 —
+        // two parked workers, a third waiter expires waiting.
+        let (returned_tx, mut returned_rx) = tokio::sync::mpsc::channel::<()>(16);
+        for n in 0..2 {
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
+            tokio::spawn({
+                let (tracker, sem) = (tracker.clone(), sem.clone());
+                let started = std::sync::Arc::clone(&started);
+                let returned_tx = returned_tx.clone();
+                let source = format!("/data/tenant-{n}/volume");
+                let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+                async move {
+                    run_keyed_validation_bounded(
+                        &tracker,
+                        &plan,
+                        &sem,
+                        std::time::Duration::from_secs(30),
+                        move |_bc| {
+                            started.notify_one();
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let _ = returned_tx.blocking_send(());
+                            Ok::<(), String>(())
+                        },
+                    )
+                    .await
+                }
+            });
+            started.notified().await;
+        }
+        let waiter = AdmissionPlan::for_anchored(Path::new("/data/tenant-2/volume"), &mounts);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &waiter,
+            &sem,
+            std::time::Duration::from_millis(50),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out waiting"), "{err}");
+        returned_rx.recv().await.unwrap();
+        returned_rx.recv().await.unwrap();
+        // Phase B: two hangs at the parent plant the blame; 14
+        // concurrent retries then refuse stalled-fast at 0ms
+        // without spawning, holding exactly 2 permits.
+        for n in 0..MAX_STALLED_PER_KEY {
+            let source = format!("/data/tenant-{n}/volume");
+            let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+            let returned_tx = returned_tx.clone();
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_millis(10),
+                move |bc| {
+                    bc.report_prefix(Path::new("/data"));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = returned_tx.blocking_send(());
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let mut tasks = Vec::new();
+        for n in 2..16 {
+            let (tracker, sem) = (tracker.clone(), sem.clone());
+            let source = format!("/data/tenant-{n}/volume");
+            let plan = AdmissionPlan::for_anchored(Path::new(&source), &mounts);
+            tasks.push(tokio::spawn(async move {
+                run_keyed_validation_bounded(
+                    &tracker,
+                    &plan,
+                    &sem,
+                    std::time::Duration::from_secs(5),
+                    |_bc| Ok::<u32, String>(42),
+                )
+                .await
+                .unwrap_err()
+            }));
+        }
+        for task in tasks {
+            let err = task.await.unwrap();
+            assert!(err.contains("stalled"), "{err}");
+        }
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        // Recovery once both hung workers exit.
+        returned_rx.recv().await.unwrap();
+        returned_rx.recv().await.unwrap();
+        let fresh = AdmissionPlan::for_anchored(Path::new("/data/tenant-0/volume"), &mounts);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &fresh,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+        // Single stall limits concurrent retries to 1 through the
+        // same parent gate.
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let lone = AdmissionPlan::for_anchored(Path::new("/data/tenant-0/volume"), &mounts);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &lone,
+            &sem,
+            std::time::Duration::from_millis(10),
+            |bc| {
+                bc.report_prefix(Path::new("/data"));
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok::<(), String>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let (tracker, sem) = (tracker.clone(), sem.clone());
+            let started = std::sync::Arc::clone(&started);
+            let lone = lone.clone();
+            async move {
+                run_keyed_validation_bounded(
+                    &tracker,
+                    &lone,
+                    &sem,
+                    std::time::Duration::from_secs(30),
+                    move |_bc| {
+                        started.notify_one();
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+            }
+        });
+        started.notified().await;
+        let other = AdmissionPlan::for_anchored(Path::new("/data/tenant-1/volume"), &mounts);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &other,
+            &sem,
+            std::time::Duration::from_millis(50),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out waiting"), "{err}");
+    }
+
     /// Sibling mount isolation: 2 timeouts on `/mnt/dead/x` (plus
-    /// stalled-fast retries) leave `/mnt/cache/x` admitted and
-    /// passing immediately throughout — exact-path blame, never a
-    /// shared-parent quarantine.
     #[tokio::test]
     async fn keyed_validation_isolates_sibling_mounts() {
         use std::path::Path;
@@ -3029,17 +6607,34 @@ mod tests {
             assert_eq!(ok, 42);
         }
         // Exactly the 2 hung threads hold global slots.
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
     }
 
     /// Symlink-following attribution: `/tmp/portal -> /mnt/dead`
-    /// stalling inside `/mnt/dead` blames `/mnt/dead` plus the
-    /// portal link itself (retries of both refuse stalled-fast)
-    /// while `/tmp/healthy` and `/mnt/cache` pass immediately
-    /// throughout. The traced walk reports the real steps; only
-    /// the hang inside the dead target is simulated.
+    /// stalling inside `/mnt/dead` blames `/mnt/dead` only (the
+    /// succeeded portal traversal is never quarantined). Portal
+    /// retries refuse stalled-fast at the `enter_target` gate with
+    /// zero probes landing on `/mnt/dead`; a directly hung link
+    /// probe still refuses in admit; healthy neighbors — including
+    /// a sibling reached THROUGH a live link — pass immediately.
+    /// The traced walk reports the real steps; only the hang
+    /// inside the dead target is simulated.
+    /// On Windows the TempDir portal usually lives under the user
+    /// profile, so the Windows half pins the lexical profile
+    /// refusal then (zero permits held, zero stalls charged);
+    /// allowed scratch (TEMP outside any refused tree) runs the
+    /// full walk instead.
     #[tokio::test]
     async fn keyed_validation_attributes_symlink_hang() {
+        #[cfg(unix)]
+        portal_hang_full_walk().await;
+        #[cfg(windows)]
+        portal_hang_windows().await;
+    }
+
+    /// Full hang/attribution flow: runs on unix always, and on
+    /// Windows whenever TempDir scratch is allowed.
+    async fn portal_hang_full_walk() {
         use std::path::Path;
         let dir = runner_core::test_support::TempDir::new("oci-portal").unwrap();
         let portal = dir.path().join("portal");
@@ -3063,13 +6658,16 @@ mod tests {
                 &sem,
                 std::time::Duration::from_millis(10),
                 move |bc| {
-                    // Real traced walk: prefixes plus the portal
-                    // link land in the breadcrumb...
-                    validate_user_volume_source_traced(&source, |step| match step {
-                        TracedStep::Prefix(prefix) => bc.report_prefix(&prefix),
-                        TracedStep::Link(link) => bc.report_link(&link),
-                    })
-                    .unwrap();
+                    // Real gated walk: prefixes land in the
+                    // breadcrumb, and the revealed target passes
+                    // admission before probing... (once capped,
+                    // later iterations refuse right here).
+                    validate_user_volume_source_traced_gated(
+                        &source,
+                        |step| bc.report_step(&step),
+                        |target| bc.enter_target(target),
+                        cfg!(windows),
+                    )?;
                     // ...then the probe into `/mnt/dead` hangs.
                     bc.report_prefix(std::path::Path::new("/mnt/dead"));
                     std::thread::sleep(std::time::Duration::from_secs(5));
@@ -3085,24 +6683,76 @@ mod tests {
             }
         }
         // Exactly the 2 hung threads hold global slots.
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
-        // The portal spelling and the dead target both refuse
-        // stalled-fast; healthy neighbors pass immediately.
-        for stalled in [
-            AdmissionPlan::for_anchored(&source, &[]),
-            AdmissionPlan::for_anchored(Path::new("/mnt/dead/y"), &[]),
-        ] {
-            let err = run_keyed_validation_bounded(
-                &tracker,
-                &stalled,
-                &sem,
-                std::time::Duration::from_secs(5),
-                |_bc| Ok::<u32, String>(42),
-            )
-            .await
-            .unwrap_err();
-            assert!(err.contains("stalled"), "{err}");
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+        // The dead target refuses stalled-fast in admit.
+        let dead = AdmissionPlan::for_anchored(Path::new("/mnt/dead/y"), &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &dead,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        // The portal spelling retries through the gated walk: the
+        // target gate refuses before a single probe lands on
+        // `/mnt/dead`, leaking no permits.
+        let probed_dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &plan,
+            &sem,
+            std::time::Duration::from_secs(5),
+            {
+                let source = source.clone();
+                let probed_dead = std::sync::Arc::clone(&probed_dead);
+                move |bc| {
+                    validate_user_volume_source_traced_gated(
+                        &source,
+                        |step| {
+                            if let TracedStep::Prefix(prefix) = &step {
+                                if prefix.starts_with("/mnt/dead") {
+                                    probed_dead.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            bc.report_step(&step)
+                        },
+                        |target| bc.enter_target(target),
+                        cfg!(windows),
+                    )?;
+                    Ok::<u32, String>(42)
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        assert!(
+            !probed_dead.load(std::sync::atomic::Ordering::SeqCst),
+            "retry probed the dead target"
+        );
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+        // A directly hung link probe still refuses in admit: cap
+        // the link path itself and the spelling refuses pre-spawn.
+        {
+            let mut stalled = tracker.stalled.lock().unwrap_or_else(|e| e.into_inner());
+            let link = StalledPath::of(&portal);
+            stalled.trie.insert(&link);
+            stalled.trie.insert(&link);
         }
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &plan,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
         for healthy in ["/tmp/healthy", "/mnt/cache/z"] {
             let probe = AdmissionPlan::for_anchored(Path::new(healthy), &[]);
             let ok = run_keyed_validation_bounded(
@@ -3118,6 +6768,146 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    async fn portal_hang_windows() {
+        let dir = runner_core::test_support::TempDir::new("oci-portal").unwrap();
+        if !crate::mounts::temp_scratch_refused_by_policy(dir.path()) {
+            // Allowed scratch: run the full hang/attribution flow.
+            portal_hang_full_walk().await;
+            return;
+        }
+        let portal = dir.path().join("portal");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("/mnt/dead/data", &portal).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("/mnt/dead/data", &portal).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping portal test");
+            return;
+        }
+        let source = portal.join("x");
+        let plan = AdmissionPlan::for_anchored(&source, &[]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        use crate::mounts::check_volume_tree;
+        // TempDir scratch lives under the user profile: the
+        // exact profile rule fires, and the keyed run refuses
+        // fast with zero permits held and zero stalls charged.
+        let rule = check_volume_tree(&source, &source).unwrap_err();
+        assert!(rule.contains("user profiles"), "{rule}");
+        let owned = source.clone();
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &plan,
+            &sem,
+            std::time::Duration::from_millis(10),
+            move |_bc| {
+                validate_user_volume_source_traced_gated(
+                    &owned,
+                    |_| Ok(()),
+                    |_| Ok(()),
+                    cfg!(windows),
+                )?;
+                Ok::<(), String>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("user profiles"), "{err}");
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+    }
+
+    /// Healthy symlink ancestors never quarantine descendant
+    /// siblings: with `<dir>/volumes -> /mnt`, two hangs inside
+    /// `/mnt/dead/job-N` leave `<dir>/volumes/cache` completing
+    /// `Ok` through the live link, while `<dir>/volumes/dead/job-2`
+    /// refuses at 0ms via the target gate.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keyed_validation_healthy_symlink_sibling_unaffected() {
+        use std::path::Path;
+        let dir = runner_core::test_support::TempDir::new("oci-volumes").unwrap();
+        let volumes = dir.path().join("volumes");
+        let made = std::os::unix::fs::symlink("/mnt", &volumes).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping volumes test");
+            return;
+        }
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        for n in 0..MAX_STALLED_PER_KEY {
+            let source = volumes.join(format!("dead/job-{n}"));
+            let plan = AdmissionPlan::for_anchored(&source, &[]);
+            let hung = format!("/mnt/dead/job-{n}");
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_millis(10),
+                move |bc| {
+                    // Real gated walk THROUGH the live link, then
+                    // the probe inside the dead target hangs.
+                    validate_user_volume_source_traced_gated(
+                        &source,
+                        |step| bc.report_step(&step),
+                        |target| bc.enter_target(target),
+                        cfg!(windows),
+                    )
+                    .unwrap();
+                    bc.report_prefix(Path::new(&hung));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        // The healthy sibling completes THROUGH the live link.
+        let healthy_source = volumes.join("cache");
+        let healthy_plan = AdmissionPlan::for_anchored(&healthy_source, &[]);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &healthy_plan,
+            &sem,
+            std::time::Duration::from_secs(5),
+            move |bc| {
+                validate_user_volume_source_traced_gated(
+                    &healthy_source,
+                    |step| bc.report_step(&step),
+                    |target| bc.enter_target(target),
+                    cfg!(windows),
+                )?;
+                Ok::<u32, String>(42)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        // A third dead sibling refuses at the target gate.
+        let dead_source = volumes.join("dead/job-2");
+        let dead_plan = AdmissionPlan::for_anchored(&dead_source, &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &dead_plan,
+            &sem,
+            std::time::Duration::from_secs(5),
+            move |bc| {
+                validate_user_volume_source_traced_gated(
+                    &dead_source,
+                    |step| bc.report_step(&step),
+                    |target| bc.enter_target(target),
+                    cfg!(windows),
+                )?;
+                Ok::<u32, String>(42)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+    }
+
     /// Cancelled validations settle at once: aborting validations
     /// blocked inside `/mnt/dead` releases `/tmp` immediately (a
     /// `/tmp` launch admits without waiting) while each detached
@@ -3129,20 +6919,27 @@ mod tests {
         use std::path::Path;
         let tracker = std::sync::Arc::new(KeyTracker::default());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
-        let plan = AdmissionPlan::for_anchored(Path::new("/tmp/../mnt/dead/x"), &[]);
+        let plan = AdmissionPlan::for_anchored_with(
+            Path::new("/tmp/../mnt/dead/x"),
+            std::sync::Arc::from([]),
+            false,
+            false,
+            false,
+        );
         for _ in 0..2 {
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
             let handle = tokio::spawn({
                 let (tracker, sem, plan) = (tracker.clone(), sem.clone(), plan.clone());
+                let started = std::sync::Arc::clone(&started);
                 async move {
                     run_keyed_validation_bounded(
                         &tracker,
                         &plan,
                         &sem,
                         std::time::Duration::from_secs(30),
-                        |bc| {
+                        move |bc| {
                             bc.report_prefix(std::path::Path::new("/mnt/dead"));
-                            let _ = started_tx.send(());
+                            started.notify_one();
                             std::thread::sleep(std::time::Duration::from_secs(5));
                             Ok::<(), String>(())
                         },
@@ -3152,7 +6949,7 @@ mod tests {
             });
             // Abort only once the worker is inside (spawned and
             // reporting), so the cancel guard settles a live call.
-            started_rx.await.unwrap();
+            started.notified().await;
             handle.abort();
             let _ = handle.await;
         }
@@ -3182,7 +6979,1147 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("stalled"), "{err}");
         // Both detached workers still hold their global slots.
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+    }
+
+    /// Total 2-worker ceiling: one timed-out worker (`stalled =
+    /// 1`) leaves room for exactly one concurrent retry (`1 + 1 =
+    /// 2`) — a second concurrent retry waits out its budget while
+    /// an unrelated path runs unobstructed.
+    #[tokio::test]
+    async fn keyed_validation_caps_active_plus_stalled_per_path() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let half = AdmissionPlan::for_anchored(Path::new("/tmp/halfdead"), &[]);
+        // One timeout parks `stalled = 1` (its worker still sleeps).
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &half,
+            &sem,
+            std::time::Duration::from_millis(10),
+            |_bc| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok::<(), String>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        // First concurrent retry admits (`0 + 1 < 2`).
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let (tracker, sem, half) = (tracker.clone(), sem.clone(), half.clone());
+            let started = std::sync::Arc::clone(&started);
+            async move {
+                run_keyed_validation_bounded(
+                    &tracker,
+                    &half,
+                    &sem,
+                    std::time::Duration::from_secs(30),
+                    move |_bc| {
+                        started.notify_one();
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+            }
+        });
+        started.notified().await;
+        // Second concurrent retry sees `1 + 1 = 2`: waits, expires.
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &half,
+            &sem,
+            std::time::Duration::from_millis(50),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out waiting"), "{err}");
+        // Unrelated path (`matched = 0`, own domain) runs at once.
+        let other = AdmissionPlan::for_anchored(Path::new("/tmp/other"), &[]);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &other,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        // Exactly the timed-out worker + the first retry hold slots.
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+    }
+
+    /// Failed-mount domain bound: 16 sequential hangs inside
+    /// `/mnt/dead/job-N` (each blaming only its own child path)
+    /// spawn exactly 2 workers — further siblings refuse
+    /// stalled-fast on the retained `/mnt/dead` domain charge —
+    /// while traversal companions release immediately,
+    /// `/mnt/cache` stays green, and the domain recovers once
+    /// both workers return. Pinned with mountinfo matches and
+    /// pure depth-2 fallback alike.
+    #[tokio::test]
+    async fn keyed_validation_bounds_failed_mount_domain() {
+        use std::path::Path;
+        let mounts = [
+            SystemMount {
+                mountpoint: "/mnt/dead".to_string(),
+                fstype: "nfs".to_string(),
+            },
+            SystemMount {
+                mountpoint: "/mnt/cache".to_string(),
+                fstype: "xfs".to_string(),
+            },
+        ];
+        for mount_set in [&mounts[..], &[][..]] {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+            let mut returned = Vec::new();
+            for n in 0..16 {
+                let source = format!("/opt/portal/../../mnt/dead/job-{n}");
+                let plan = AdmissionPlan::for_anchored_with(
+                    Path::new(&source),
+                    std::sync::Arc::from(mount_set),
+                    false,
+                    false,
+                    false,
+                );
+                if n == 0 {
+                    assert_eq!(
+                        plan.domains,
+                        vec!["/mnt/dead".to_string(), "/opt/portal".to_string()]
+                    );
+                }
+                let hung = format!("/mnt/dead/job-{n}");
+                let returned_now = std::sync::Arc::new(tokio::sync::Notify::new());
+                if n < MAX_STALLED_PER_KEY {
+                    returned.push(std::sync::Arc::clone(&returned_now));
+                }
+                let err = run_keyed_validation_bounded(
+                    &tracker,
+                    &plan,
+                    &sem,
+                    std::time::Duration::from_millis(10),
+                    move |bc| {
+                        bc.report_prefix(Path::new(&hung));
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        returned_now.notify_one();
+                        Ok::<(), String>(())
+                    },
+                )
+                .await
+                .unwrap_err();
+                if n < MAX_STALLED_PER_KEY {
+                    assert!(err.contains("timed out"), "#{n}: {err}");
+                } else {
+                    assert!(err.contains("stalled"), "#{n}: {err}");
+                }
+            }
+            // Exactly the 2 hung workers hold global slots.
+            assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+            // Traversal companion released immediately.
+            let portal = AdmissionPlan::for_anchored(Path::new("/opt/portal/x"), mount_set);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &portal,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42);
+            // Healthy sibling mount unaffected.
+            let cache = AdmissionPlan::for_anchored(Path::new("/mnt/cache/ok"), mount_set);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &cache,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42);
+            // Both workers return: the domain recovers cleanly.
+            for returned_now in returned {
+                returned_now.notified().await;
+            }
+            let retry = AdmissionPlan::for_anchored(Path::new("/mnt/dead/job-99"), mount_set);
+            let ok = run_keyed_validation_bounded(
+                &tracker,
+                &retry,
+                &sem,
+                std::time::Duration::from_secs(5),
+                |_bc| Ok::<u32, String>(42),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, 42);
+            await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+        }
+    }
+
+    /// Wait (bounded) for detached workers to exit and drop
+    /// their semaphore permits: `Completed` receipt races thread
+    /// exit, so an immediate count can lag by one.
+    async fn await_permits(sem: &std::sync::Arc<tokio::sync::Semaphore>, expected: usize) {
+        let start = std::time::Instant::now();
+        while sem.available_permits() != expected {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "permits stuck at {}, want {expected}",
+                sem.available_permits()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Production-shaped gated validator for the alias tests:
+    /// `with_mount_traced_gated` with breadcrumb step reports and
+    /// `enter_target` admission on every revealed destination.
+    #[cfg(unix)]
+    fn gated_validate_one(volume: &OciVolume, breadcrumb: &Breadcrumb) -> Result<OciMount, String> {
+        let mut spec = OciBundleSpec::new(Vec::new(), Vec::new()).with_mount_traced_gated(
+            &volume.source,
+            &volume.destination,
+            volume.readonly,
+            |step| breadcrumb.report_step(&step),
+            |target| breadcrumb.enter_target(target),
+        )?;
+        spec.mounts
+            .pop()
+            .ok_or_else(|| "volume produced no mount".to_string())
+    }
+
+    /// Plan shape behind uncollapsed admission: lex-first
+    /// collapse reduces `C:\links\..\offline\..\data\x` to
+    /// `c:/data`, while the uncollapsed form preserves every
+    /// intermediate climb (`c:/links`, `c:/offline`) as its own
+    /// domain. Host-independent: pure spelling logic.
+    #[test]
+    fn anchored_plans_preserve_climbs_without_lex_first() {
+        use std::path::Path;
+        let target = Path::new("C:\\links\\..\\offline\\..\\data\\x");
+        let collapsed =
+            AdmissionPlan::for_anchored_with(target, std::sync::Arc::from([]), true, true, false);
+        assert_eq!(collapsed.domains, vec!["c:/data".to_string()]);
+        let preserved =
+            AdmissionPlan::for_anchored_with(target, std::sync::Arc::from([]), false, false, false);
+        assert_eq!(
+            preserved.domains,
+            vec![
+                "c:/data".to_string(),
+                "c:/links".to_string(),
+                "c:/offline".to_string()
+            ]
+        );
+    }
+
+    /// Direct `enter_target` on an uncollapsed `..`-bearing target
+    /// refuses, defers, and charges on the intermediate climb
+    /// (`c:/offline`) — never just the collapsed destination.
+    /// Host-independent (the `..` turning points derive on every
+    /// host); on Windows this is the behavior the lex-first
+    /// collapse used to erase.
+    #[tokio::test]
+    async fn enter_target_preserves_intermediate_climbs() {
+        use std::path::Path;
+        let target = "C:\\links\\..\\offline\\..\\data\\x";
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Capped climb refuses.
+        {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            tracker
+                .stalled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .domains
+                .insert("c:/offline".to_string(), MAX_STALLED_PER_KEY);
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-w0"), &[]);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            let err = bc.enter_target(Path::new(target)).unwrap_err();
+            assert!(
+                matches!(err, TargetHalt::Refused(_)) && format!("{err:?}").contains("c:/offline"),
+                "capped climb must refuse, got {err:?}"
+            );
+            guard.release();
+        }
+        // Busy climb defers with the plan stashed.
+        {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let busy = AdmissionPlan::for_anchored(Path::new("C:\\offline\\x"), &[]);
+            let _held = [
+                tracker
+                    .admit(std::slice::from_ref(&busy), far)
+                    .await
+                    .unwrap(),
+                tracker
+                    .admit(std::slice::from_ref(&busy), far)
+                    .await
+                    .unwrap(),
+            ];
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-w1"), &[]);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            let err = bc.enter_target(Path::new(target)).unwrap_err();
+            assert!(
+                matches!(err, TargetHalt::Deferred),
+                "busy climb must defer, got {err:?}"
+            );
+            assert!(guard.books.lock().unwrap().deferred_target.is_some());
+            guard.release();
+        }
+        // Clear climb proceeds and charges the climb in books.
+        {
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-w2"), &[]);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            bc.enter_target(Path::new(target)).unwrap();
+            match &guard.books.lock().unwrap().mode {
+                BooksMode::Active(domains) => {
+                    assert!(domains.contains(&"c:/offline".to_string()), "{domains:?}");
+                }
+                _ => panic!("expected Active books after proceed"),
+            }
+            guard.release();
+        }
+    }
+
+    /// Entering targets under virtual boundaries never charges
+    /// bare parents or dispatcher prefixes: `/mnt/auto/healthy`
+    /// (`autofs`) and `/tmp/job-1/x` (`tmpfs`) charge only their
+    /// scoped domains — never `/mnt`, `/mnt/auto`, or `/tmp`.
+    #[tokio::test]
+    async fn enter_target_never_charges_bare_boundaries() {
+        use std::path::Path;
+        for (mountpoint, fstype, target, scoped, bare) in [
+            (
+                "/mnt/auto",
+                "autofs",
+                "/mnt/auto/healthy",
+                "/mnt/auto/healthy",
+                &["/mnt", "/mnt/auto"][..],
+            ),
+            ("/tmp", "tmpfs", "/tmp/job-1/x", "/tmp/job-1", &["/tmp"][..]),
+        ] {
+            let mounts = vec![SystemMount {
+                mountpoint: mountpoint.to_string(),
+                fstype: fstype.to_string(),
+            }];
+            let tracker = std::sync::Arc::new(KeyTracker::default());
+            let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let plan = AdmissionPlan::for_anchored(Path::new(target), &mounts);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            bc.enter_target(Path::new(target)).unwrap();
+            match &guard.books.lock().unwrap().mode {
+                BooksMode::Active(domains) => {
+                    assert!(
+                        domains.contains(&scoped.to_string()),
+                        "{target}: {domains:?}"
+                    );
+                    for b in bare {
+                        assert!(!domains.contains(&b.to_string()), "{target}: {domains:?}");
+                    }
+                }
+                _ => panic!("expected Active books for {target}"),
+            }
+            guard.release();
+        }
+    }
+
+    /// Pre-probe target gate verdicts, distinguished directly: a
+    /// capped destination refuses (no defer round-trip), a merely
+    /// busy one defers with the plan stashed, and a clear one
+    /// proceeds with its domains charged into the books.
+    #[tokio::test]
+    async fn enter_target_distinguishes_refuse_defer_proceed() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        // Capped destination: trie + domain both at cap.
+        {
+            let mut stalled = tracker.stalled.lock().unwrap_or_else(|e| e.into_inner());
+            let capped = StalledPath::of(Path::new("/mnt/dead/data"));
+            stalled.trie.insert(&capped);
+            stalled.trie.insert(&capped);
+            stalled
+                .domains
+                .insert("/mnt/dead".to_string(), MAX_STALLED_PER_KEY);
+        }
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-0"), &[]);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        let err = bc.enter_target(Path::new("/mnt/dead/data")).unwrap_err();
+        assert!(
+            matches!(err, TargetHalt::Refused(_)),
+            "capped target must refuse, got {err:?}"
+        );
+        // No stash on refusal.
+        assert!(guard.books.lock().unwrap().deferred_target.is_none());
+        guard.release();
+        // Busy destination: live workers hold both slots, nothing
+        // stalled — defers with the plan stashed.
+        let busy = AdmissionPlan::for_anchored(Path::new("/mnt/busy/x"), &[]);
+        let _held = [
+            tracker
+                .admit(std::slice::from_ref(&busy), far)
+                .await
+                .unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&busy), far)
+                .await
+                .unwrap(),
+        ];
+        let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-1"), &[]);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        let err = bc.enter_target(Path::new("/mnt/busy/x")).unwrap_err();
+        assert!(
+            matches!(err, TargetHalt::Deferred),
+            "busy target must defer, got {err:?}"
+        );
+        assert!(guard.books.lock().unwrap().deferred_target.is_some());
+        guard.release();
+        // Clear destination: proceeds, domains charged in books.
+        let plan = AdmissionPlan::for_anchored(Path::new("/tmp/alias-2"), &[]);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        bc.enter_target(Path::new("/mnt/fresh/data")).unwrap();
+        let books = guard.books.lock().unwrap();
+        let BooksMode::Active(domains) = &books.mode else {
+            panic!("expected Active books, got {:?}", books.mode);
+        };
+        assert!(domains.contains(&"/mnt/fresh".to_string()), "{domains:?}");
+        drop(books);
+        guard.release();
+    }
+
+    /// Settled stragglers fail closed at the target gate: after
+    /// `mark_timeout` or `release` converts the books, `enter_target`
+    /// refuses without touching `active` or stashing a deferred
+    /// plan — never probing the new target uncounted.
+    #[tokio::test]
+    async fn enter_target_refuses_settled_stragglers() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for settle in ["timeout", "release"] {
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/straggler"), &[]);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            match settle {
+                "timeout" => guard.mark_timeout(),
+                _ => guard.release(),
+            }
+            let err = bc.enter_target(Path::new("/mnt/fresh/data")).unwrap_err();
+            assert!(
+                matches!(err, TargetHalt::Refused(_)),
+                "{settle}: settled straggler must refuse, got {err:?}"
+            );
+            let books = guard.books.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(books.deferred_target.is_none(), "{settle}: stashed");
+            drop(books);
+            let active = tracker.active.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(active.is_empty(), "{settle}: charged {active:?}");
+        }
+    }
+
+    /// Settled books reject step reports: `report_step` on a
+    /// timed-out or released guard returns `Refused` without
+    /// touching `hung_prefix` (an `Active` guard records normally).
+    #[tokio::test]
+    async fn report_step_refuses_settled_books() {
+        use std::path::Path;
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for settle in ["timeout", "release"] {
+            let plan = AdmissionPlan::for_anchored(Path::new("/tmp/stepper"), &[]);
+            let guard = tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap();
+            let bc = Breadcrumb {
+                guard: std::sync::Arc::clone(&guard),
+            };
+            // Active books record.
+            bc.report_step(&TracedStep::Prefix(Path::new("/tmp").to_path_buf()))
+                .unwrap();
+            match settle {
+                "timeout" => guard.mark_timeout(),
+                _ => guard.release(),
+            }
+            let err = bc
+                .report_step(&TracedStep::Prefix(Path::new("/tmp/other").to_path_buf()))
+                .unwrap_err();
+            assert!(
+                matches!(err, TargetHalt::Refused(_)),
+                "{settle}: settled books must refuse, got {err:?}"
+            );
+            let books = guard.books.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                books.hung_prefix,
+                Some(StalledPath::of(Path::new("/tmp"))),
+                "{settle}: hung_prefix mutated"
+            );
+        }
+    }
+
+    /// Resumed timed-out walks abort before probing released
+    /// domains: a gated walk parked inside `canon_dir_a` past its
+    /// deadline, once resumed, refuses at the very next step —
+    /// `canon_dir_b` is never probed, blame stays on `canon_dir_a`, and
+    /// concurrent `canon_dir_b` validations complete cleanly bounded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumed_timed_out_walk_aborts_before_released_domains() {
+        use std::path::Path;
+        let dir = runner_core::test_support::TempDir::new("oci-resume").unwrap();
+        let base = crate::mounts::canonical_walk_base(dir.path());
+        let canon_dir_a = base.join("scope_a").join("work");
+        let canon_dir_b = base.join("scope_b").join("work");
+        std::fs::create_dir_all(&canon_dir_a).unwrap();
+        std::fs::create_dir_all(&canon_dir_b).unwrap();
+        let source = canon_dir_a
+            .join("..")
+            .join("..")
+            .join("scope_b")
+            .join("work")
+            .join("target");
+        let plan = AdmissionPlan::for_anchored(&source, &[]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        // Barrier: workers park on the `canon_dir_a` prefix; the test
+        // releases them only after both timeouts land (books
+        // settled, blame live) so exits cannot drain it early.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let probed_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let source = source.clone();
+            let release_rx = std::sync::Arc::clone(&release_rx);
+            let probed_b = std::sync::Arc::clone(&probed_b);
+            let canon_dir_a = canon_dir_a.clone();
+            let canon_dir_b = canon_dir_b.clone();
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &plan,
+                &sem,
+                std::time::Duration::from_millis(100),
+                move |bc| {
+                    validate_user_volume_source_traced_gated(
+                        &source,
+                        |step| {
+                            if let TracedStep::Prefix(prefix) = &step {
+                                if prefix == &canon_dir_a {
+                                    // Recorded while Active, so the
+                                    // timeout blames exactly here;
+                                    // resumed below, the shared gate
+                                    // refuses on settled books.
+                                    bc.report_step(&step)?;
+                                    let _ = release_rx.lock().unwrap().recv();
+                                }
+                                if prefix.starts_with(&canon_dir_b) {
+                                    probed_b.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            bc.report_step(&step)
+                        },
+                        |target| bc.enter_target(target),
+                        cfg!(windows),
+                    )?;
+                    Ok::<u32, String>(42)
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        // Both workers parked and blamed; both permits held.
         assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        // Blame stayed on `canon_dir_a`: its spelling refuses fast.
+        let retry_a = AdmissionPlan::for_anchored(&canon_dir_a, &[]);
+        let err = run_keyed_validation_bounded(
+            &tracker,
+            &retry_a,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+        // Same-domain `canon_dir_b` validations stay cleanly bounded:
+        // refused fast without spawning while blame is live.
+        let lone_b = AdmissionPlan::for_anchored(&canon_dir_b.join("target"), &[]);
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let (tracker, sem, lone_b) = (tracker.clone(), sem.clone(), lone_b.clone());
+            tasks.push(tokio::spawn(async move {
+                run_keyed_validation_bounded(
+                    &tracker,
+                    &lone_b,
+                    &sem,
+                    std::time::Duration::from_secs(5),
+                    |_bc| Ok::<u32, String>(42),
+                )
+                .await
+                .unwrap_err()
+            }));
+        }
+        for task in tasks {
+            let err = task.await.unwrap();
+            assert!(err.contains("stalled"), "{err}");
+        }
+        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        // Unrelated domains are unaffected by the live blame.
+        let elsewhere = AdmissionPlan::for_anchored(Path::new("/opt/elsewhere"), &[]);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &elsewhere,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+        // Release both: each aborts at the very next step and
+        // exits; `canon_dir_b` was never probed by either walk.
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+        assert!(
+            !probed_b.load(std::sync::atomic::Ordering::SeqCst),
+            "resumed walk probed the released domain"
+        );
+        // Drained blame recovers fully: `canon_dir_b` completes cleanly.
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let (tracker, sem, lone_b) = (tracker.clone(), sem.clone(), lone_b.clone());
+            tasks.push(tokio::spawn(async move {
+                run_keyed_validation_bounded(
+                    &tracker,
+                    &lone_b,
+                    &sem,
+                    std::time::Duration::from_secs(5),
+                    |_bc| Ok::<u32, String>(42),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap(), 42);
+        }
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+    }
+
+    /// Fixture for closing-fallback tests: TempDir-backed missing
+    /// tail when scratch is allowed, scratch-free fixed path when
+    /// TempDir classifies refused (Windows profile TEMP). Caller
+    /// holds the TempDir alive.
+    fn fallback_fixture(
+        tag: &str,
+    ) -> (
+        Option<runner_core::test_support::TempDir>,
+        std::path::PathBuf,
+    ) {
+        let dir = runner_core::test_support::TempDir::new(tag).unwrap();
+        if crate::mounts::temp_scratch_refused_by_policy(dir.path()) {
+            let root =
+                std::path::PathBuf::from(format!("C:\\runner-missing-{}-x", std::process::id()));
+            (None, root.join("deep"))
+        } else {
+            let base = crate::mounts::canonical_walk_base(dir.path());
+            std::fs::create_dir(base.join("existing")).unwrap();
+            let source = base.join("existing").join("missing").join("deep");
+            (Some(dir), source)
+        }
+    }
+
+    /// A walk settled mid-flight aborts before the closing fallback
+    /// climbs: settling exactly at the checkpoint makes the first
+    /// ancestor probe refuse — no `canonicalize` runs past settle.
+    #[tokio::test]
+    async fn closing_fallback_aborts_once_settled() {
+        let (_dir, source) = fallback_fixture("oci-settle-fallback");
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let plan = AdmissionPlan::for_anchored(&source, &[]);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        let settler = std::sync::Arc::clone(&guard);
+        let err = validate_user_volume_source_traced_gated(
+            &source,
+            move |step| {
+                let out = bc.report_step(&step);
+                if matches!(step, TracedStep::Checkpoint) {
+                    settler.mark_timeout();
+                }
+                out
+            },
+            |_| Ok(()),
+            cfg!(windows),
+        )
+        .unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        guard.release();
+    }
+
+    /// Active closing fallback retries update `hung_prefix` to each
+    /// ancestor before probing: the recorded probe sequence matches
+    /// the climbed ancestors exactly, and blame lands on the last.
+    #[tokio::test]
+    async fn closing_fallback_updates_hung_prefix_per_ancestor() {
+        let (_dir, source) = fallback_fixture("oci-fallback-blame");
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let plan = AdmissionPlan::for_anchored(&source, &[]);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        let mut probes = Vec::new();
+        validate_user_volume_source_traced_gated(
+            &source,
+            |step| {
+                if let TracedStep::AncestorProbe(p) = &step {
+                    probes.push(p.clone());
+                }
+                bc.report_step(&step)
+            },
+            |_| Ok(()),
+            cfg!(windows),
+        )
+        .unwrap();
+        let expected: Vec<std::path::PathBuf> = source
+            .ancestors()
+            .take(3)
+            .map(|p| p.to_path_buf())
+            .collect();
+        assert_eq!(probes, expected);
+        let books = guard.books.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(books.hung_prefix, Some(StalledPath::of(&expected[2])));
+        drop(books);
+        guard.release();
+    }
+
+    /// One mount table is shared, never recopied: plans
+    /// discovered in a batch point at the same allocation, and
+    /// `enter_target` re-entry (admit books plus deferred plans)
+    /// keeps pointing at it too.
+    #[tokio::test]
+    async fn mount_table_shared_across_plans_and_reentry() {
+        use std::path::{Path, PathBuf};
+        fn vol(source: &str) -> OciVolume {
+            OciVolume {
+                source: PathBuf::from(source),
+                destination: "/data".to_string(),
+                readonly: true,
+            }
+        }
+        // Batch discovery shares one table across plans.
+        let plans = discover_volume_plans(&[vol("/opt/a"), vol("/opt/b")]);
+        assert_eq!(plans.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&plans[0].mounts, &plans[1].mounts));
+        // Re-entry shares it too: admit books plus the deferred
+        // target plan all point at the same table.
+        let mounts: std::sync::Arc<[SystemMount]> = std::sync::Arc::from([SystemMount {
+            mountpoint: "/mnt".to_string(),
+            fstype: "ext4".to_string(),
+        }]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deep = AdmissionPlan::for_anchored_with(
+            Path::new("/mnt/dead/x"),
+            std::sync::Arc::clone(&mounts),
+            false,
+            false,
+            false,
+        );
+        let _held = [
+            tracker
+                .admit(std::slice::from_ref(&deep), far)
+                .await
+                .unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&deep), far)
+                .await
+                .unwrap(),
+        ];
+        let alias = AdmissionPlan::for_anchored_with(
+            Path::new("/tmp/alias-z"),
+            std::sync::Arc::clone(&mounts),
+            false,
+            false,
+            false,
+        );
+        let guard = tracker
+            .admit(std::slice::from_ref(&alias), far)
+            .await
+            .unwrap();
+        {
+            let books = guard.books.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(std::sync::Arc::ptr_eq(&books.mounts, &mounts));
+        }
+        let bc = Breadcrumb {
+            guard: std::sync::Arc::clone(&guard),
+        };
+        let err = bc.enter_target(Path::new("/mnt/dead/x")).unwrap_err();
+        assert!(
+            matches!(err, TargetHalt::Deferred),
+            "busy target must defer, got {err:?}"
+        );
+        {
+            let books = guard.books.lock().unwrap_or_else(|e| e.into_inner());
+            let deferred = books.deferred_target.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&deferred.mounts, &mounts));
+        }
+        guard.release();
+    }
+
+    /// Checkpoint gate: a walk settled after its last probe still
+    /// aborts at the pre-canonicalize checkpoint instead of
+    /// finishing — settled stragglers never touch released
+    /// domains, even with no prefixes left to report.
+    /// On Windows the TempDir file usually lives under the user
+    /// profile, so the Windows half pins the lexical profile
+    /// refusal then (the walk dies before any step runs); allowed
+    /// scratch runs the full settle flow instead.
+    #[tokio::test]
+    async fn checkpoint_refuses_settled_walk_before_canonicalize() {
+        #[cfg(unix)]
+        checkpoint_settle_full_walk().await;
+        #[cfg(windows)]
+        checkpoint_settle_windows().await;
+    }
+
+    /// Full settle flow: runs on unix always, and on Windows
+    /// whenever TempDir scratch is allowed.
+    async fn checkpoint_settle_full_walk() {
+        let dir = runner_core::test_support::TempDir::new("oci-checkpoint").unwrap();
+        let base = crate::mounts::canonical_walk_base(dir.path());
+        let canon_file = base.join("f");
+        std::fs::write(&canon_file, b"x").unwrap();
+        let plan = AdmissionPlan::for_anchored(&canon_file, &[]);
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let guard = tracker
+            .admit(std::slice::from_ref(&plan), far)
+            .await
+            .unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let checkpoints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = std::thread::spawn({
+            let guard = std::sync::Arc::clone(&guard);
+            let checkpoints = std::sync::Arc::clone(&checkpoints);
+            let mut arrived_tx = Some(arrived_tx);
+            move || {
+                let bc = Breadcrumb { guard };
+                validate_user_volume_source_traced_gated(
+                    &canon_file,
+                    |step| {
+                        if matches!(step, TracedStep::Checkpoint) {
+                            checkpoints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let TracedStep::Prefix(prefix) = &step {
+                            if prefix == &canon_file {
+                                bc.report_step(&step).unwrap();
+                                if let Some(tx) = arrived_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                release_rx
+                                    .recv_timeout(std::time::Duration::from_secs(10))
+                                    .expect("park released");
+                                // Resumed past the last probe: skip
+                                // re-reporting so the settle is
+                                // first observed AT the checkpoint.
+                                return Ok(());
+                            }
+                        }
+                        bc.report_step(&step)
+                    },
+                    |_| Ok(()),
+                    cfg!(windows),
+                )
+            }
+        });
+        // Parked past the last probe; settle; resume into refusal.
+        arrived_rx.await.unwrap();
+        guard.mark_timeout();
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        assert_eq!(checkpoints.load(std::sync::atomic::Ordering::SeqCst), 1);
+        guard.release();
+    }
+
+    #[cfg(windows)]
+    async fn checkpoint_settle_windows() {
+        let dir = runner_core::test_support::TempDir::new("oci-checkpoint").unwrap();
+        if !crate::mounts::temp_scratch_refused_by_policy(dir.path()) {
+            // Allowed scratch: run the full settle flow.
+            checkpoint_settle_full_walk().await;
+            return;
+        }
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        use crate::mounts::check_volume_tree;
+        // TempDir scratch lives under the user profile: the
+        // exact profile rule fires, and the walk refuses
+        // lexically before any step runs.
+        let rule = check_volume_tree(&file, &file).unwrap_err();
+        assert!(rule.contains("user profiles"), "{rule}");
+        let err =
+            validate_user_volume_source_traced_gated(&file, |_| Ok(()), |_| Ok(()), cfg!(windows))
+                .unwrap_err();
+        assert!(err.contains("user profiles"), "{err}");
+    }
+
+    /// Fresh unseen aliases into a stalled target refuse fast: 16
+    /// sequential `/tmp/a-N -> /mnt/dead/data` validations after
+    /// the target stalls each fail closed at the pre-probe gate
+    /// with zero extra permits leaked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_aliases_into_stalled_target_refuse_fast() {
+        use std::path::Path;
+        let dir = runner_core::test_support::TempDir::new("oci-alias").unwrap();
+        for n in 0..16 {
+            let made =
+                std::os::unix::fs::symlink("/mnt/dead/data", dir.path().join(format!("a-{n}")))
+                    .is_ok();
+            if !made {
+                eprintln!("no symlink privilege; skipping alias test");
+                return;
+            }
+        }
+        fn vol(source: &std::path::Path) -> OciVolume {
+            OciVolume {
+                source: source.to_path_buf(),
+                destination: "/data".to_string(),
+                readonly: true,
+            }
+        }
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        // Stall the target to the cap first.
+        let dead = AdmissionPlan::for_anchored(Path::new("/mnt/dead/data"), &[]);
+        for _ in 0..MAX_STALLED_PER_KEY {
+            let err = run_keyed_validation_bounded(
+                &tracker,
+                &dead,
+                &sem,
+                std::time::Duration::from_millis(10),
+                |bc| {
+                    bc.report_prefix(Path::new("/mnt/dead/data"));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    Ok::<(), String>(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let start = std::time::Instant::now();
+        for n in 0..16 {
+            let err = validate_volumes_with(
+                &tracker,
+                &sem,
+                std::time::Duration::from_secs(30),
+                vec![vol(&dir.path().join(format!("a-{n}")))],
+                gated_validate_one,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("stalled"), "#{n}: {err}");
+        }
+        // Fast refusals only: far below any hang timescale.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "alias refusals were slow: {:?}",
+            start.elapsed()
+        );
+        // Only the 2 setup workers hold slots: nothing leaked.
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
+    }
+
+    /// Concurrent fresh aliases contend without stalling: 16
+    /// simultaneous `/tmp/burst-N -> /mnt/dead/data` validations
+    /// before any timeout all complete (losers defer and re-run
+    /// merged), `/mnt/cache/x` stays green, and every permit
+    /// returns. Separate TempDirs per alias keep initial domains
+    /// disjoint, so all 16 contend exactly at the target gate.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_aliases_contend_without_stalling() {
+        use std::path::Path;
+        let mut dirs = Vec::new();
+        for n in 0..16 {
+            let dir = runner_core::test_support::TempDir::new("oci-burst").unwrap();
+            let made =
+                std::os::unix::fs::symlink("/mnt/dead/data", dir.path().join(format!("b-{n}")))
+                    .is_ok();
+            if !made {
+                eprintln!("no symlink privilege; skipping burst test");
+                return;
+            }
+            dirs.push(dir);
+        }
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let mut tasks = Vec::new();
+        for (n, dir) in dirs.iter().enumerate() {
+            let (tracker, sem) = (tracker.clone(), sem.clone());
+            let source = dir.path().join(format!("b-{n}"));
+            tasks.push(tokio::spawn(async move {
+                validate_volumes_with(
+                    &tracker,
+                    &sem,
+                    std::time::Duration::from_secs(30),
+                    vec![OciVolume {
+                        source,
+                        destination: "/data".to_string(),
+                        readonly: true,
+                    }],
+                    |volume: &OciVolume, bc: &Breadcrumb| {
+                        let mount = gated_validate_one(volume, bc)?;
+                        // Hold the gate open past the burst so
+                        // overlap (and the Defer path) is certain.
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(mount)
+                    },
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        // Sibling mount never poisoned by the burst.
+        let cache = AdmissionPlan::for_anchored(Path::new("/mnt/cache/x"), &[]);
+        let ok = run_keyed_validation_bounded(
+            &tracker,
+            &cache,
+            &sem,
+            std::time::Duration::from_secs(5),
+            |_bc| Ok::<u32, String>(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
+    }
+
+    /// Healthy portals all complete through contention: 8
+    /// concurrent links into one live target each validate `Ok`
+    /// (deferrals re-run merged instead of refusing), with every
+    /// permit returned. Spoke TempDirs keep initial domains
+    /// disjoint while all eight share the hub target, forcing
+    /// target-gate contention.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_healthy_portals_all_complete() {
+        let hub = runner_core::test_support::TempDir::new("oci-hub").unwrap();
+        let shared = hub.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let mut spokes = Vec::new();
+        for n in 0..8 {
+            let dir = runner_core::test_support::TempDir::new("oci-ok").unwrap();
+            let made =
+                std::os::unix::fs::symlink(&shared, dir.path().join(format!("ok-{n}"))).is_ok();
+            if !made {
+                eprintln!("no symlink privilege; skipping portals test");
+                return;
+            }
+            spokes.push(dir);
+        }
+        let tracker = std::sync::Arc::new(KeyTracker::default());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
+        let mut tasks = Vec::new();
+        for (n, dir) in spokes.iter().enumerate() {
+            let (tracker, sem) = (tracker.clone(), sem.clone());
+            let source = dir.path().join(format!("ok-{n}"));
+            tasks.push(tokio::spawn(async move {
+                validate_volumes_with(
+                    &tracker,
+                    &sem,
+                    std::time::Duration::from_secs(30),
+                    vec![OciVolume {
+                        source,
+                        destination: "/data".to_string(),
+                        readonly: true,
+                    }],
+                    |volume: &OciVolume, bc: &Breadcrumb| {
+                        let mount = gated_validate_one(volume, bc)?;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Ok(mount)
+                    },
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
     }
 
     /// Per-path fault isolation: 16 sequential stalled retries on
@@ -3247,8 +8184,20 @@ mod tests {
         let tracker = std::sync::Arc::new(KeyTracker::default());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
         let plans = [
-            AdmissionPlan::for_anchored(Path::new("/tmp/key0/../../mnt/dead/data"), &[]),
-            AdmissionPlan::for_anchored(Path::new("/tmp/key1/../../mnt/dead/data"), &[]),
+            AdmissionPlan::for_anchored_with(
+                Path::new("/tmp/key0/../../mnt/dead/data"),
+                std::sync::Arc::from([]),
+                false,
+                false,
+                false,
+            ),
+            AdmissionPlan::for_anchored_with(
+                Path::new("/tmp/key1/../../mnt/dead/data"),
+                std::sync::Arc::from([]),
+                false,
+                false,
+                false,
+            ),
         ];
         assert_eq!(plans[0].candidate, plans[1].candidate);
         for (i, plan) in plans.iter().cycle().take(4).enumerate() {
@@ -3272,7 +8221,7 @@ mod tests {
             }
         }
         // Exactly the 2 hung threads hold global slots — no extras.
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
         // Healthy path works throughout.
         let healthy = AdmissionPlan::for_anchored(Path::new("/opt/data/y"), &[]);
         let ok = run_keyed_validation_bounded(
@@ -3329,7 +8278,13 @@ mod tests {
         let tracker = std::sync::Arc::new(KeyTracker::default());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
         // Admission consults every crossed prefix via the trie walk.
-        let plan = AdmissionPlan::for_anchored(Path::new("/mnt/dead/../../tmp/key0"), &[]);
+        let plan = AdmissionPlan::for_anchored_with(
+            Path::new("/mnt/dead/../../tmp/key0"),
+            std::sync::Arc::from([]),
+            false,
+            false,
+            false,
+        );
         assert_eq!(
             plan.domains,
             vec!["/mnt/dead".to_string(), "/tmp/key0".to_string()]
@@ -3356,7 +8311,7 @@ mod tests {
             }
         }
         // Exactly the 2 hung threads hold global slots.
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
         // `/tmp` was never poisoned: paths resolving there (and only
         // there) still admit and succeed immediately.
         for source in ["/tmp/probe", "/opt/probe"] {
@@ -3384,7 +8339,13 @@ mod tests {
         use std::path::Path;
         let tracker = std::sync::Arc::new(KeyTracker::default());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
-        let plan = AdmissionPlan::for_anchored(Path::new("/tmp/../mnt/dead/../../opt/data"), &[]);
+        let plan = AdmissionPlan::for_anchored_with(
+            Path::new("/tmp/../mnt/dead/../../opt/data"),
+            std::sync::Arc::from([]),
+            false,
+            false,
+            false,
+        );
         assert_eq!(
             plan.domains,
             vec![
@@ -3415,7 +8376,7 @@ mod tests {
             }
         }
         // Exactly the 2 hung threads hold global slots.
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT - 2);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT - 2).await;
         // Neither endpoint was poisoned: paths resolving there (and
         // only there) still admit and succeed immediately.
         for source in ["/tmp/probe", "/opt/probe"] {
@@ -3444,8 +8405,14 @@ mod tests {
         let plan = AdmissionPlan::for_anchored(std::path::Path::new("/busy/x"), &[]);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let held = [
-            tracker.admit(&plan, far).await.unwrap(),
-            tracker.admit(&plan, far).await.unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
         ];
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -3484,13 +8451,19 @@ mod tests {
         let plan = AdmissionPlan::for_anchored(std::path::Path::new("/busy/x"), &[]);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let _held = [
-            tracker.admit(&plan, far).await.unwrap(),
-            tracker.admit(&plan, far).await.unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
         ];
         let start = std::time::Instant::now();
         let err = tracker
             .admit(
-                &plan,
+                std::slice::from_ref(&plan),
                 std::time::Instant::now() + std::time::Duration::from_millis(50),
             )
             .await
@@ -3555,11 +8528,18 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_INFLIGHT));
         // Saturate the target domains: any admission attempt would
         // wait and report "timed out waiting", never "exhausted".
-        let plan = AdmissionPlan::for_source(std::path::Path::new("/opt/data"));
+        let plan =
+            AdmissionPlan::for_anchored(std::path::Path::new("/opt/data"), &read_mount_table());
         let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let _held = [
-            tracker.admit(&plan, far).await.unwrap(),
-            tracker.admit(&plan, far).await.unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
+            tracker
+                .admit(std::slice::from_ref(&plan), far)
+                .await
+                .unwrap(),
         ];
         let err = validate_volumes_with(
             &tracker,
@@ -3578,7 +8558,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("budget exhausted"), "{err}");
-        assert_eq!(sem.available_permits(), MAX_TOTAL_INFLIGHT);
+        await_permits(&sem, MAX_TOTAL_INFLIGHT).await;
     }
 
     #[test]
@@ -3696,6 +8676,7 @@ mod tests {
     /// healthy-only launches keep working cleanly afterwards.
     #[tokio::test]
     async fn keyed_volumes_isolate_hung_companions() {
+        let _disc_lock = DISCOVERY_TEST_MUTEX.lock().await;
         use std::path::PathBuf;
         fn vol(source: &str) -> OciVolume {
             OciVolume {
@@ -3745,13 +8726,14 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("stalled"), "{err}");
-        // A sibling path under the same parent is NOT capped by it:
-        // `/mnt/dead/b` hangs on its own rails (exact paths, never
-        // a shared-parent quarantine).
+        // A sibling lookup inside the SAME failed mount domain IS
+        // capped by it: `/mnt/dead/b` refuses stalled-fast instead
+        // of spawning another worker on the dead mount (failed-mount
+        // bound; siblings on other mounts stay isolated).
         let err = validate_volumes_with(&tracker, &sem, budget, vec![vol("/mnt/dead/b")], slow)
             .await
             .unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("stalled"), "{err}");
         // Healthy-only launches work cleanly throughout and after.
         let mounts = validate_volumes_with(&tracker, &sem, budget, vec![vol("/opt/cache")], slow)
             .await

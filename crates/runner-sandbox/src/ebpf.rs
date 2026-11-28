@@ -879,7 +879,8 @@ pub mod nft {
             .open(path)?;
         use std::io::Write;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        // No durability flush: this file is ephemeral (read once by
+        // `nft -f`, then removed), so `sync_all` only stalls.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(())
     }

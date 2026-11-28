@@ -273,6 +273,14 @@ pub(crate) async fn mint_jit(
     }
 }
 
+/// Open the workspace for one dispatch: unique leaves keep
+/// redispatch working after a daemon crash/kill strands the
+/// previous attempt's directory (never adopted, never disturbed).
+fn open_job_workspace(job_tag: &str) -> Result<runner_sandbox::mounts::Workspace, String> {
+    runner_sandbox::mounts::Workspace::create_unique(&format!("job-{job_tag}"))
+        .map_err(|e| format!("workspace: {e}"))
+}
+
 /// Run one worker to completion from a pre-minted JIT blob: validate,
 /// cache the worker package, sandbox, supervise. The single hook for
 /// both local dispatch and peer execution (no duplicated worker path).
@@ -280,7 +288,6 @@ pub(crate) async fn run_worker_with_jit(
     cfg: &WorkerRunConfig,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
-    use runner_sandbox::mounts::Workspace;
     use runner_sandbox::worker::{ensure_cached, run_supervised, WorkerLaunch};
 
     // Fail closed before any download or spawn: strict dispatches
@@ -292,8 +299,7 @@ pub(crate) async fn run_worker_with_jit(
     }
     super::jit::decode_jit_config(&cfg.jit_blob)?;
     let work_dir = ensure_cached(&cfg.worker_version).await?;
-    let workspace = Workspace::create(&format!("job-{}", cfg.job_tag))
-        .map_err(|e| format!("workspace: {e}"))?;
+    let workspace = open_job_workspace(&cfg.job_tag)?;
     let mut launch = WorkerLaunch::new(work_dir, cfg.jit_blob.clone());
     launch.strict = cfg.strict;
     launch.network_egress_filtering = cfg.network_egress_filtering;
@@ -768,6 +774,35 @@ mod tests {
             err.contains("--strict refuses unsandboxed execution"),
             "unexpected error: {err}"
         );
+    }
+
+    // Redispatch after a crash: repeated workspace opens with one
+    // job tag succeed in distinct directories while a surviving
+    // deterministic leaf stays untouched.
+    #[test]
+    fn repeated_job_tag_opens_distinct_workspaces() {
+        use runner_sandbox::mounts::JOB_ROOT_ENV;
+        let dir = runner_core::test_support::TempDir::new("wh-ws").unwrap();
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        let survivor = dir.path().join("job-stable-tag");
+        std::fs::create_dir_all(&survivor).unwrap();
+        std::fs::write(survivor.join("sentinel.txt"), b"survivor").unwrap();
+        let first = open_job_workspace("stable-tag").unwrap();
+        let second = open_job_workspace("stable-tag").unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        assert_ne!(first_path, survivor);
+        assert_ne!(second_path, survivor);
+        assert_ne!(first_path, second_path);
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+        assert_eq!(
+            std::fs::read(survivor.join("sentinel.txt")).unwrap(),
+            b"survivor"
+        );
+        std::env::remove_var(JOB_ROOT_ENV);
     }
 
     #[test]

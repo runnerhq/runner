@@ -47,7 +47,7 @@ pub fn unshare_flags() -> nix::sched::CloneFlags {
 /// Returns `None` for relatively-escaping garbage (`a/../../x`)
 /// and drive-relative Windows paths (`C:foo`) — both refused
 /// outright as hostile-shaped.
-fn lexical_normalize(source: &Path) -> Option<PathBuf> {
+pub(crate) fn lexical_normalize(source: &Path) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::path::Component;
     let mut prefix: Option<OsString> = None;
@@ -106,48 +106,46 @@ fn canonicalize_existing(path: &Path) -> PathBuf {
     canonicalize_existing_with_cwd(path, Path::new("/"))
 }
 
+/// Canonical walk base for traced/breadcrumb test fixtures: the
+/// TempDir root resolved exactly as the walk reports it, so
+/// expected step/link paths compare equal on macOS (where
+/// `/var/...` scratch canonicalizes to `/private/var/...`). On
+/// Windows the walk reports non-verbatim spellings, so a verbatim
+/// canonical form is unwrapped when the fixture root is not.
+#[cfg(test)]
+pub(crate) fn canonical_walk_base(dir: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(windows)]
+    if !is_verbatim_windows(dir) {
+        if let Some(stripped) = canon.to_string_lossy().strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    canon
+}
+
+/// Test-only classifier: whether scratch under `dir` trips the
+/// shared Windows profile/system-tree rule — the exact
+/// precondition for `"user profiles"` refusal assertions
+/// (`check_volume_tree` has a single error message, so `is_err()`
+/// is exact, and TempDir paths never match on unix).
+#[cfg(test)]
+pub(crate) fn temp_scratch_refused_by_policy(dir: &Path) -> bool {
+    check_volume_tree(dir, dir).is_err()
+}
+
 /// [`canonicalize_existing`] with an explicit cwd: the anchor is a
 /// parameter (not read here) so the anchoring logic stays pure and
 /// hermetically testable; the wrapper above supplies the process
 /// cwd. Only consulted for relative paths.
 fn canonicalize_existing_with_cwd(path: &Path, cwd: &Path) -> PathBuf {
-    use std::path::Component;
-    let anchored;
-    let path = if path.is_relative() {
-        anchored = cwd.join(path);
-        anchored.as_path()
-    } else {
-        path
-    };
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::canonicalize(ancestor) {
-            Ok(canonical) => {
-                let mut out = canonical;
-                for part in tail.iter().rev() {
-                    out.push(part);
-                }
-                return out;
-            }
-            Err(_) => {
-                // Preserve every trailing component verbatim —
-                // including `..`, which `file_name()` drops and
-                // whose loss would mis-resolve the tail (a later
-                // lexical pass collapses it against the truth).
-                match ancestor.components().next_back() {
-                    Some(Component::Normal(name)) => tail.push(name.to_os_string()),
-                    Some(Component::ParentDir) => {
-                        tail.push(std::ffi::OsStr::new("..").to_os_string())
-                    }
-                    _ => {}
-                }
-            }
-        }
+    // The probe closure is infallible, so the error arm is
+    // unreachable by construction (and borrows the ancestor —
+    // zero extra allocations on the untraced path).
+    match canonicalize_existing_with_probe(path, cwd, |_| Ok(())) {
+        Ok(path) => path,
+        Err(_) => unreachable!("untraced ancestor probe cannot fail"),
     }
-    path.to_path_buf()
 }
 
 /// Any-drive Windows tree match on the folded form (`d:/windows`,
@@ -195,7 +193,7 @@ fn match_sensitive_root(path: &Path) -> Option<&'static str> {
         return Some("UNC/device paths");
     }
     let stripped = verbatim.unwrap_or(text);
-    let folded = stripped.to_ascii_lowercase().replace('\\', "/");
+    let folded = stripped.to_lowercase().replace('\\', "/");
     let folded_path = Path::new(&folded);
     if folded == "/" {
         return Some("filesystem root (/)");
@@ -285,18 +283,28 @@ pub fn validate_no_sensitive_mount(sources: &[&Path]) -> Result<(), String> {
             ));
         }
         let canonical = canonicalize_existing(source);
-        let canonical_normalized = lexical_normalize(&canonical);
-        if let Some(rule) = match_sensitive_root(&canonical).or_else(|| {
-            canonical_normalized
-                .as_deref()
-                .and_then(match_sensitive_root)
-        }) {
-            return Err(format!(
-                "refusing to mount {}: {} are never mounted into job sandboxes",
-                source.display(),
-                rule
-            ));
-        }
+        check_canonical_sensitive_roots(source, &canonical)?;
+    }
+    Ok(())
+}
+
+/// Canonical phase of the sensitive-root check, shared by
+/// [`validate_no_sensitive_mount`] and the traced user-volume
+/// validator: matches the canonical form and its lexical
+/// normalization, blaming the original `source` spelling with the
+/// exact historical error string.
+fn check_canonical_sensitive_roots(source: &Path, canonical: &Path) -> Result<(), String> {
+    let canonical_normalized = lexical_normalize(canonical);
+    if let Some(rule) = match_sensitive_root(canonical).or_else(|| {
+        canonical_normalized
+            .as_deref()
+            .and_then(match_sensitive_root)
+    }) {
+        return Err(format!(
+            "refusing to mount {}: {} are never mounted into job sandboxes",
+            source.display(),
+            rule
+        ));
     }
     Ok(())
 }
@@ -349,23 +357,91 @@ pub(crate) enum TracedStep {
     Prefix(PathBuf),
     /// Traversing this symlink itself: retries of the link spelling stall alike.
     Link(PathBuf),
+    /// Final gate before the closing canonicalize: settled
+    /// stragglers abort here instead of touching released domains.
+    Checkpoint,
+    /// Closing ancestor fallback about to probe this ancestor: like
+    /// `Prefix` for gating and blame, but counted separately so
+    /// `Prefix`/`Checkpoint` pins stay exact.
+    AncestorProbe(PathBuf),
+}
+
+/// Gate verdict for a freshly revealed symlink target: proceed
+/// into it, refuse the validation, or defer to async re-admission
+/// (the worker exits promptly; the waiter re-runs merged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TargetHalt {
+    Refused(String),
+    Deferred,
 }
 
 /// [`validate_user_volume_source`] with step reporting: `on_step`
 /// fires for each prefix probed and each link traversed while the
-/// alias form resolves. One canonicalization total — the traced
-/// walk IS the alias check, not a pre-pass plus a re-resolve.
-pub(crate) fn validate_user_volume_source_traced<F>(source: &Path, on_step: F) -> Result<(), String>
+/// alias form resolves. Ungated targets (test/simulated paths).
+pub(crate) fn validate_user_volume_source_traced<F>(
+    source: &Path,
+    mut on_step: F,
+) -> Result<(), String>
 where
     F: FnMut(TracedStep),
 {
+    validate_user_volume_source_traced_gated(
+        source,
+        |step| {
+            on_step(step);
+            Ok(())
+        },
+        |_| Ok(()),
+        cfg!(windows),
+    )
+}
+
+/// Gated traced validation: `on_target` runs after every link
+/// splice, before probing any component of the revealed
+/// destination. One canonicalization total — the traced walk IS
+/// the alias check, not a pre-pass plus a re-resolve — and every
+/// filesystem touch happens inside it, so a hang always leaves
+/// breadcrumbs behind (no untraced pre-canonicalization).
+pub(crate) fn validate_user_volume_source_traced_gated<F, G>(
+    source: &Path,
+    on_step: F,
+    on_target: G,
+    win32_lex_first: bool,
+) -> Result<(), String>
+where
+    F: FnMut(TracedStep) -> Result<(), TargetHalt>,
+    G: FnMut(&Path) -> Result<(), TargetHalt>,
+{
+    // Lexical gate first (escape, tree, and sensitive-root
+    // matches): zero I/O, before anything that could dial.
     validate_user_volume_source_lexical(source)?;
-    validate_no_sensitive_mount(&[source])?;
-    // Alias form last: a symlink to a profile canonicalizes to its
-    // verbatim path, tripping exactly like the literal spelling.
-    let canonical = canonicalize_traced(source, on_step);
+    // Single traced resolution, then every canonical check runs on
+    // its output: sensitive roots plus the profile tree, each on
+    // both the canonical and normalized-canonical forms.
+    let canonical = match canonicalize_traced_with(source, on_step, on_target, win32_lex_first) {
+        Ok(canonical) => canonical,
+        Err(TargetHalt::Refused(msg)) => return Err(msg),
+        // Deferred means the books hold the stashed target plan
+        // and the waiter re-runs merged; this message only ever
+        // surfaces if that protocol is broken.
+        Err(TargetHalt::Deferred) => {
+            return Err("volume validation deferred for target admission; re-running".to_string())
+        }
+    };
+    check_canonical_sensitive_roots(source, &canonical)?;
     check_volume_tree(source, &canonical)?;
+    if let Some(normalized) = lexical_normalize(&canonical) {
+        check_volume_tree(source, &normalized)?;
+    }
     Ok(())
+}
+
+/// True for Win32 verbatim paths (`\\?\…` or `//?/…`), whose
+/// components the OS resolver takes literally (no lexical
+/// collapse, no `.`/`..` processing before traversal).
+pub(crate) fn is_verbatim_windows(path: &Path) -> bool {
+    let text = path.as_os_str().to_string_lossy();
+    text.starts_with(r"\\?\") || text.starts_with("//?/")
 }
 
 /// One traversal part: a normal component or a `..` climb.
@@ -398,12 +474,23 @@ fn split_walk_parts(path: &Path) -> (PathBuf, std::collections::VecDeque<WalkPar
 /// (fuel-bounded at 40, the kernel's own `MAXSYMLINKS`). `..`
 /// pops the resolved stack, so climbs past a link resolve against
 /// the truth, not the spelling — exactly like the kernel.
-/// Finishes with one [`canonicalize_existing_with_cwd`] on the
-/// resolved path plus verbatim tail, so Windows `\\?\` and
-/// short-name behavior stays intact.
-fn canonicalize_traced<F>(source: &Path, mut on_step: F) -> PathBuf
+/// Finishes with one [`canonicalize_existing_traced_with_cwd`]
+/// on the resolved path plus verbatim tail (each ancestor probe
+/// gated), so Windows `\\?\` and short-name behavior stays
+/// intact. `on_target` runs right after
+/// every link splice updates the resolved path and remaining
+/// parts, before probing any component of the revealed
+/// destination, so fresh aliases into a stalled target refuse or
+/// defer instead of entering blocking probes.
+fn canonicalize_traced_with<F, G>(
+    source: &Path,
+    mut on_step: F,
+    mut on_target: G,
+    win32_lex_first: bool,
+) -> Result<PathBuf, TargetHalt>
 where
-    F: FnMut(TracedStep),
+    F: FnMut(TracedStep) -> Result<(), TargetHalt>,
+    G: FnMut(&Path) -> Result<(), TargetHalt>,
 {
     let anchored;
     let path = if source.is_relative() {
@@ -417,8 +504,25 @@ where
     } else {
         source
     };
+    // Win32 non-verbatim paths collapse `.`/`..` lexically BEFORE
+    // resolving links/junctions (matching `std::fs::canonicalize`
+    // and the OS resolver); verbatim paths and Unix walk
+    // link-first. Unreachable post-gate: escapes were already
+    // rejected lexically, so fall back to the raw walk on `None`.
+    let lexed;
+    let path = if win32_lex_first && !is_verbatim_windows(path) {
+        match lexical_normalize(path) {
+            Some(normalized) => {
+                lexed = normalized;
+                lexed.as_path()
+            }
+            None => path,
+        }
+    } else {
+        path
+    };
     let (mut resolved, mut parts) = split_walk_parts(path);
-    on_step(TracedStep::Prefix(resolved.clone()));
+    on_step(TracedStep::Prefix(resolved.clone()))?;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let drain_rest = |parts: std::collections::VecDeque<WalkPart>,
                       tail: &mut Vec<std::ffi::OsString>| {
@@ -433,21 +537,29 @@ where
     while let Some(part) = parts.pop_front() {
         match part {
             // Clamped at the anchor: `pop` on a root is a nop.
+            // Reports the climbed-to prefix so a hang in the final
+            // canonicalization leg still blames a walked location.
             WalkPart::Parent => {
                 resolved.pop();
+                on_step(TracedStep::Prefix(resolved.clone()))?;
             }
             WalkPart::Normal(name) => {
                 let probe = resolved.join(&name);
-                on_step(TracedStep::Prefix(probe.clone()));
+                on_step(TracedStep::Prefix(probe.clone()))?;
                 match std::fs::symlink_metadata(&probe) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         if fuel == 0 {
-                            tail.push(name);
-                            drain_rest(parts, &mut tail);
-                            break;
+                            // Fail closed: never let an overlong
+                            // chain fall through to the OS
+                            // canonicalizer with a fresh symlink
+                            // budget past the admission gate.
+                            return Err(TargetHalt::Refused(format!(
+                                "refusing to mount {}: symlink traversal depth exceeded",
+                                source.display()
+                            )));
                         }
                         fuel -= 1;
-                        on_step(TracedStep::Link(probe.clone()));
+                        on_step(TracedStep::Link(probe.clone()))?;
                         match std::fs::read_link(&probe) {
                             Ok(target) => {
                                 if target.is_absolute() {
@@ -461,11 +573,46 @@ where
                                         parts.push_front(part);
                                     }
                                 }
+                                // Gate the revealed destination once
+                                // before probing any of it — a single
+                                // call per splice (firing even when
+                                // `parts` is empty, so root-draining
+                                // splices gate once and deep tails
+                                // stay O(N)). The uncollapsed
+                                // `remaining` path preserves
+                                // intermediate climbs for admission
+                                // (`enter_target` plans without
+                                // lex-first collapse).
+                                let mut remaining = resolved.clone();
+                                for part in &parts {
+                                    match part {
+                                        WalkPart::Normal(name) => remaining.push(name),
+                                        WalkPart::Parent => remaining.push(".."),
+                                    }
+                                }
+                                on_target(&remaining)?;
+                                // A splice that drains the walk (link
+                                // -> /) reports the resolved root so
+                                // hung_prefix never trails behind on
+                                // a succeeded splice.
+                                if parts.is_empty() {
+                                    on_step(TracedStep::Prefix(resolved.clone()))?;
+                                }
                             }
-                            Err(_) => {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                 tail.push(name);
                                 drain_rest(parts, &mut tail);
                                 break;
+                            }
+                            Err(_) => {
+                                // A confirmed symlink that cannot be
+                                // read is hostile or broken — never
+                                // let it fall through ungated.
+                                return Err(TargetHalt::Refused(format!(
+                                    "refusing to mount {}: unreadable symlink {}",
+                                    source.display(),
+                                    probe.display()
+                                )));
                             }
                         }
                     }
@@ -481,20 +628,88 @@ where
             }
         }
     }
+    on_step(TracedStep::Checkpoint)?;
     let mut full = resolved;
     for part in &tail {
         full.push(part);
     }
-    canonicalize_existing_with_cwd(&full, Path::new("/"))
+    canonicalize_existing_traced_with_cwd(&full, Path::new("/"), &mut on_step)
+}
+
+/// [`canonicalize_existing_with_cwd`] with per-ancestor gating: every
+/// `std::fs::canonicalize(ancestor)` attempt reports an
+/// [`TracedStep::AncestorProbe`] first, so settled walks abort before
+/// climbing and blame tracks the probed ancestor. The untraced twin
+/// stays for callers without a breadcrumb.
+fn canonicalize_existing_traced_with_cwd<F>(
+    path: &Path,
+    cwd: &Path,
+    on_step: &mut F,
+) -> Result<PathBuf, TargetHalt>
+where
+    F: FnMut(TracedStep) -> Result<(), TargetHalt>,
+{
+    canonicalize_existing_with_probe(path, cwd, |ancestor| {
+        on_step(TracedStep::AncestorProbe(ancestor.to_path_buf()))
+    })
+}
+
+/// Shared ancestor-climbing core behind both canonicalize twins:
+/// walks `path.ancestors()` deepest-first, invoking `on_probe`
+/// before every `std::fs::canonicalize(ancestor)` attempt and
+/// re-appending the verbatim tail past the first hit.
+fn canonicalize_existing_with_probe(
+    path: &Path,
+    cwd: &Path,
+    mut on_probe: impl FnMut(&Path) -> Result<(), TargetHalt>,
+) -> Result<PathBuf, TargetHalt> {
+    use std::path::Component;
+    let anchored;
+    let path = if path.is_relative() {
+        anchored = cwd.join(path);
+        anchored.as_path()
+    } else {
+        path
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        on_probe(ancestor)?;
+        match std::fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                let mut out = canonical;
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(_) => {
+                // Preserve every trailing component verbatim —
+                // including `..`, which `file_name()` drops and
+                // whose loss would mis-resolve the tail (a later
+                // lexical pass collapses it against the truth).
+                match ancestor.components().next_back() {
+                    Some(Component::Normal(name)) => tail.push(name.to_os_string()),
+                    Some(Component::ParentDir) => {
+                        tail.push(std::ffi::OsStr::new("..").to_os_string())
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Match one volume-source form against the Windows profile/system
 /// trees (any drive, any case, verbatim prefixes unwrapped).
-fn check_volume_tree(source: &Path, form: &Path) -> Result<(), String> {
+pub(crate) fn check_volume_tree(source: &Path, form: &Path) -> Result<(), String> {
     let folded = form
         .as_os_str()
         .to_string_lossy()
-        .to_ascii_lowercase()
+        .to_lowercase()
         .replace('\\', "/");
     // Verbatim `\\?\` unwraps post-fold (`//?/`); anything else
     // keeps its shape (on unix the prefix is inert text).
@@ -712,14 +927,40 @@ fn scrub_file(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
+/// Shared `..` rule for creation and teardown: workspace roots,
+/// bundle parents, and scrub roots fail closed on any parent
+/// reference.
+pub(crate) fn contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Recursively scrub regular files under `root` (best-effort), then remove
 /// the tree. Returns the count of scrubbed files. Symlinks are never
 /// followed or scrubbed — only real files are overwritten — so a
 /// link smuggled into the workspace cannot aim the scrubber at
 /// outside bytes. The root itself gets the same treatment: a root
 /// symlink is unlinked (not traversed), since `read_dir` would
-/// otherwise follow it into outside files.
+/// otherwise follow it into outside files. Trailing separators (or a
+/// trailing `/.`) are normalized away first: the OS resolves
+/// through them, so `symlink_metadata("ws-link/")` reports the
+/// TARGET dir and would bypass the unlink arm entirely.
+/// `..` components fail closed for the same reason: the OS
+/// resolves them through symlinks before any metadata check, so
+/// `ws-link/sub/..` stats as the outside dir.
+///
 pub fn scrub_workspace(root: &Path) -> usize {
+    // Component rebuild strips trailing separators and dots while
+    // naming the same tree (`ws-link/` -> `ws-link`), so the guard
+    // below always sees a root symlink as a symlink. `..`
+    // survives the rebuild and resolves through links, so any
+    // parent reference fails closed here — no metadata, no scrub,
+    // no unlink.
+    let normalized: PathBuf = root.components().collect();
+    if contains_parent_dir(&normalized) {
+        return 0;
+    }
+    let root = normalized.as_path();
     match std::fs::symlink_metadata(root) {
         Err(_) => return 0,
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -769,6 +1010,53 @@ pub fn scrub_workspace(root: &Path) -> usize {
     count
 }
 
+/// Atomically establish ownership of a fresh directory: ancestor
+/// symlinks (e.g. macOS `/var -> /private/var` on scratch roots)
+/// resolve normally while parents are created, but the leaf itself
+/// is created with `create_dir`, which never follows a final
+/// symlink — a pre-planted leaf link (or any pre-existing entry)
+/// fails closed instead of capturing job files or bundles.
+/// Trailing separators/dots normalize away first so the leaf check
+/// cannot be bypassed by spelling.
+pub(crate) fn create_owned_dir(path: &Path) -> io::Result<()> {
+    let normalized: PathBuf = path.components().collect();
+    if let Some(parent) = normalized.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if std::fs::symlink_metadata(&normalized)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use {}: leaf is a symlink, never a workspace root",
+                normalized.display()
+            ),
+        ));
+    }
+    // Atomic: `create_dir` fails on any pre-existing entry without
+    // following it, so even a symlink swapped in after the check
+    // above fails closed here (with the generic message).
+    std::fs::create_dir(&normalized).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "refusing to use {}: workspace roots are created fresh, never reused: {e}",
+                normalized.display()
+            ),
+        )
+    })?;
+    Ok(())
+}
+
+/// Process-wide disambiguator for [`Workspace::create_unique`]
+/// leaves (OS randomness + PID recycle make the nonce alone
+/// near-unique; the sequence closes the loop within one process).
+static WORKSPACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Owned workspace: created on construction, scrubbed + removed on drop.
 pub struct Workspace {
     path: PathBuf,
@@ -778,14 +1066,65 @@ pub struct Workspace {
 impl Workspace {
     /// Create a fresh workspace directory for one job id.
     pub fn create(job_id: &str) -> io::Result<Self> {
-        let path = job_workspace(&sanitize_job_id(job_id));
+        // `sanitize_job_id` maps `/`, `\\`, and `.` to `_`, so only
+        // the empty leaf can still target the job root itself.
+        let leaf = sanitize_job_id(job_id);
+        if leaf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to create workspace: job id sanitizes to an empty path segment",
+            ));
+        }
+        let path = job_workspace(&leaf);
+        // Consistency with `scrub_workspace` (which refuses `..`
+        // roots): a `..` job root must fail here, before creation,
+        // or teardown could never clean what setup built.
+        if contains_parent_dir(&path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to create workspace {}: parent references (..) never escape the job root",
+                    path.display()
+                ),
+            ));
+        }
         validate_no_sensitive_mount(&[&path])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-        std::fs::create_dir_all(&path)?;
+        create_owned_dir(&path)?;
         Ok(Self {
             path,
             scrubbed_files: 0,
         })
+    }
+
+    /// Create a workspace with a unique leaf so redispatch after a
+    /// daemon crash/kill never collides with a surviving directory:
+    /// `{sanitized-prefix}-{nonce:016x}-{seq}` via OS randomness
+    /// plus a process-wide sequence. Retries (up to 4) happen ONLY
+    /// on `AlreadyExists`; symlink/policy refusals propagate
+    /// immediately, and existing directories are never adopted.
+    pub fn create_unique(prefix: &str) -> io::Result<Self> {
+        use rand::RngCore;
+        let base = sanitize_job_id(prefix);
+        if base.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to create workspace: prefix sanitizes to an empty path segment",
+            ));
+        }
+        let nonce = rand::rngs::OsRng.next_u64();
+        let mut last_err = None;
+        for _ in 0..4 {
+            // `Relaxed` suffices: process-local uniqueness only,
+            // never cross-thread synchronization.
+            let seq = WORKSPACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match Self::create(&format!("{base}-{nonce:016x}-{seq}")) {
+                Ok(workspace) => return Ok(workspace),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("retry loop always attempts at least once"))
     }
 
     pub fn path(&self) -> &Path {
@@ -822,6 +1161,12 @@ pub fn sanitize_job_id(job_id: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Serializes `JOB_ROOT_ENV`-mutating tests: the var is
+    /// process-global and `cargo test` runs tests in parallel.
+    /// (Integration binaries are separate processes with their own
+    /// environments, so only in-module mutators share this.)
+    static JOB_ROOT_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sensitive_mounts_are_rejected() {
         assert!(validate_no_sensitive_mount(&[Path::new("/home/linux")]).is_err());
@@ -843,6 +1188,7 @@ mod tests {
 
     #[test]
     fn workspace_lifecycle_scrubs_on_drop() {
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = runner_core::test_support::TempDir::new("ws").unwrap();
         std::env::set_var(JOB_ROOT_ENV, dir.path());
         let secret = {
@@ -854,6 +1200,169 @@ mod tests {
         };
         assert!(!secret.exists());
         std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    #[test]
+    fn workspace_create_rejects_empty_id() {
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = runner_core::test_support::TempDir::new("ws-empty").unwrap();
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        let err = Workspace::create("").err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("empty path segment"));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(leftovers.is_empty(), "orphaned workspaces: {leftovers:?}");
+        std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    /// Redispatch after surviving directories: a pre-existing
+    /// `job-42` dir (crashed daemon's deterministic leaf) and a
+    /// `mem::forget`-surviving previous `create_unique("job-42")`
+    /// dir both stay unadopted and byte-intact while the retry
+    /// lands in a distinct directory that scrubs on drop. Strict
+    /// `create` on the survivor still fails `AlreadyExists`.
+    #[test]
+    fn workspace_create_unique_isolates_surviving_directories() {
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = runner_core::test_support::TempDir::new("ws-unique").unwrap();
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        // Survivor 1: the old deterministic leaf, left behind by a
+        // crash between `create` and `drop`.
+        let legacy = dir.path().join("job-42");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("sentinel.txt"), b"legacy").unwrap();
+        // Strict (non-unique) create on the survivor fails closed.
+        let err = Workspace::create("job-42").err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // Survivor 2: a previous unique workspace leaked without
+        // drop/scrub (crash simulation via `mem::forget`).
+        let leaked = Workspace::create_unique("job-42").unwrap();
+        let leaked_path = leaked.path().to_path_buf();
+        assert_ne!(leaked_path, legacy);
+        std::fs::write(leaked_path.join("sentinel.txt"), b"leaked").unwrap();
+        std::mem::forget(leaked);
+        // The retry lands in a third, distinct directory.
+        let retry_path = {
+            let retry = Workspace::create_unique("job-42").unwrap();
+            assert_ne!(retry.path(), legacy);
+            assert_ne!(retry.path(), leaked_path);
+            assert!(retry.path().starts_with(dir.path()));
+            let retry_path = retry.path().to_path_buf();
+            std::fs::write(retry_path.join("transient.txt"), b"scratch").unwrap();
+            retry_path
+        };
+        // The retry scrubbed on drop; both survivors are intact.
+        assert!(!retry_path.exists());
+        assert_eq!(
+            std::fs::read(legacy.join("sentinel.txt")).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::read(leaked_path.join("sentinel.txt")).unwrap(),
+            b"leaked"
+        );
+        std::env::remove_var(JOB_ROOT_ENV);
+    }
+
+    #[test]
+    fn workspace_create_rejects_dotdot_job_root() {
+        // A `..` job root fails closed before creation (nothing
+        // built, nothing to clean), consistently with the scrub
+        // guard: teardown can never strand what setup refused.
+        let dir = runner_core::test_support::TempDir::new("ws-dotdot").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let root = dir.path().join("sub").join("..").join("jobs");
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(JOB_ROOT_ENV, v),
+                    None => std::env::remove_var(JOB_ROOT_ENV),
+                }
+            }
+        }
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreEnv(std::env::var(JOB_ROOT_ENV).ok());
+        std::env::set_var(JOB_ROOT_ENV, &root);
+        let err = Workspace::create("job-1").err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("(..)"), "{err}");
+        assert!(!dir.path().join("jobs").exists());
+        assert_eq!(scrub_workspace(&root.join("job-1")), 0);
+    }
+
+    #[test]
+    fn workspace_create_refuses_symlink_root() {
+        // A leaf pre-planted as a symlink (even to a non-sensitive
+        // dir) fails closed with an explicit diagnostic: nothing is
+        // created inside the target, and the link itself is left
+        // untouched. Pre-existing real entries fail closed too,
+        // while legitimate ancestor links (the macOS `/var` case)
+        // keep working.
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(JOB_ROOT_ENV, v),
+                    None => std::env::remove_var(JOB_ROOT_ENV),
+                }
+            }
+        }
+        fn mklink(target: &Path, link: &Path) -> bool {
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(target, link).is_ok();
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_dir(target, link).is_ok();
+            made
+        }
+        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreEnv(std::env::var(JOB_ROOT_ENV).ok());
+        let dir = runner_core::test_support::TempDir::new("ws-linkroot").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"untouched").unwrap();
+        // Leaf link at the workspace path itself.
+        if !mklink(&outside, &dir.path().join("job-1")) {
+            eprintln!("no symlink privilege; skipping ws-linkroot test");
+            return;
+        }
+        std::env::set_var(JOB_ROOT_ENV, dir.path());
+        let err = Workspace::create("job-1").err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(std::fs::symlink_metadata(dir.path().join("job-1"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"untouched"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+        assert_eq!(leftovers.len(), 1);
+        // Directory symlinks unlink via `remove_dir` on Windows
+        // (`remove_file` fails there); `remove_file` everywhere else.
+        #[cfg(unix)]
+        std::fs::remove_file(dir.path().join("job-1")).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(dir.path().join("job-1")).unwrap();
+        // Pre-existing real entries fail closed as well.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir_all(taken.join("job-1")).unwrap();
+        std::env::set_var(JOB_ROOT_ENV, &taken);
+        assert!(Workspace::create("job-1").is_err());
+        // Legitimate ancestor links (macOS `/var`) keep working.
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        assert!(mklink(&real, &alias));
+        std::env::set_var(JOB_ROOT_ENV, &alias);
+        let ws = Workspace::create("job-1").unwrap();
+        assert!(ws.path().exists());
+        assert_eq!(
+            std::fs::canonicalize(ws.path()).unwrap(),
+            std::fs::canonicalize(real.join("job-1")).unwrap()
+        );
     }
 
     #[test]
@@ -951,35 +1460,6 @@ mod tests {
         }
     }
 
-    /// End-to-end: the live validator follows the process cwd for
-    /// relative sources. Runs in a forked child (never in the test
-    /// process, whose cwd every other test here shares).
-    #[cfg(unix)]
-    #[test]
-    fn relative_validate_follows_process_cwd_in_child() {
-        use std::os::unix::process::CommandExt;
-        let dir = runner_core::test_support::TempDir::new("cwd-e2e").unwrap();
-        let benign = dir.path().to_path_buf();
-        let mut cmd = std::process::Command::new("true");
-        // SAFETY: the closure only switches cwd and validates.
-        unsafe {
-            cmd.pre_exec(move || {
-                std::env::set_current_dir("/etc").map_err(std::io::Error::other)?;
-                assert!(
-                    validate_no_sensitive_mount(&[Path::new("evil/x")]).is_err(),
-                    "relative path under /etc allowed"
-                );
-                std::env::set_current_dir(&benign).map_err(std::io::Error::other)?;
-                assert!(
-                    validate_no_sensitive_mount(&[Path::new("evil/x")]).is_ok(),
-                    "relative path under scratch refused"
-                );
-                Ok(())
-            });
-        }
-        assert!(cmd.status().expect("spawn true").success());
-    }
-
     #[test]
     fn scrub_never_follows_workspace_symlinks() {
         let dir = runner_core::test_support::TempDir::new("scrub-link").unwrap();
@@ -1014,6 +1494,10 @@ mod tests {
             "\\\\attacker\\share\\x",
             "//attacker/share/x",
             "C:\\Users\\dev",
+            // All-caps adversarial spellings fold before matching.
+            "C:\\WINDOWS\\System32",
+            "C:\\USERS\\ADMIN",
+            "C:/WINDOWS",
             "/etc/passwd",
             "/private",
             "a/../../x",
@@ -1031,6 +1515,22 @@ mod tests {
         }
     }
 
+    /// Explicit profile spellings refuse through the full
+    /// traced validator on every host — TempDir-independent (the
+    /// lexical gate fires pre-I/O, so no filesystem touch is
+    /// needed whatever TEMP holds).
+    #[test]
+    fn explicit_profile_paths_refuse_traced_without_io() {
+        for blocked in [
+            "C:\\Users\\Alice\\x",
+            "C:\\USERS\\ADMIN",
+            "\\\\?\\C:\\Users\\Alice\\x",
+        ] {
+            let err = validate_user_volume_source_traced(Path::new(blocked), |_| {}).unwrap_err();
+            assert!(err.contains("user profiles"), "{blocked}: {err}");
+        }
+    }
+
     #[test]
     fn empty_and_relative_roots_skip_reverse_match() {
         // `starts_with("")` is vacuously true, so the ancestor check
@@ -1043,60 +1543,25 @@ mod tests {
         assert!(match_sensitive_root(Path::new("/private")).is_some());
     }
 
-    /// End-to-end: collapsed-relative sources (`.`, `sub/..`) follow
-    /// the process cwd — allowed under scratch, refused under a
-    /// sensitive root. Forked child on unix (never the test process,
-    /// whose cwd every other test here shares).
-    #[cfg(unix)]
-    #[test]
-    fn relative_dot_follows_process_cwd_in_child() {
-        use std::os::unix::process::CommandExt;
-        let dir = runner_core::test_support::TempDir::new("cwd-dot").unwrap();
-        let benign = dir.path().to_path_buf();
-        let mut cmd = std::process::Command::new("true");
-        // SAFETY: the closure only switches cwd and validates.
-        unsafe {
-            cmd.pre_exec(move || {
-                std::env::set_current_dir(&benign).map_err(std::io::Error::other)?;
-                assert!(
-                    validate_no_sensitive_mount(&[Path::new(".")]).is_ok(),
-                    "dot under scratch refused"
-                );
-                assert!(
-                    SandboxSpec::new(PathBuf::from("sub/..")).is_ok(),
-                    "sub/.. under scratch refused"
-                );
-                std::env::set_current_dir("/etc").map_err(std::io::Error::other)?;
-                assert!(
-                    validate_no_sensitive_mount(&[Path::new(".")]).is_err(),
-                    "dot under /etc allowed"
-                );
-                assert!(
-                    SandboxSpec::new(PathBuf::from("sub/..")).is_err(),
-                    "sub/.. under /etc allowed"
-                );
-                Ok(())
-            });
-        }
-        assert!(cmd.status().expect("spawn true").success());
-    }
-
-    /// Child probe for the Windows cwd-dot test: asserts the `.`
-    /// verdict under the cwd the PARENT sets via `Command::current_dir`
-    /// (the child never mutates its own cwd). `#[ignore]`d so normal
-    /// runs never execute it in-process; a no-op without the marker
-    /// env so standalone `--ignored` runs pass harmlessly. Mirrors the
-    /// Unix forked-cwd test's process isolation on forkless Windows.
-    #[cfg(windows)]
+    /// Child probe for the cwd-verdict test: asserts the
+    /// relative-source verdicts (`evil/x`, `.`, `sub/..`) under the
+    /// cwd the PARENT sets via `Command::current_dir` (the child
+    /// never mutates its own cwd and never runs validators
+    /// post-fork — async-signal-safe on Unix, fork-free on
+    /// Windows). `#[ignore]`d so normal runs never execute it
+    /// in-process; a no-op without the marker env so standalone
+    /// `--ignored` runs pass harmlessly.
     #[ignore]
     #[test]
-    fn cwd_dot_child_probe() {
+    fn cwd_verdict_child_probe() {
         match std::env::var("RUNNER_CWD_PROBE").as_deref() {
             Ok("benign") => {
+                assert!(validate_no_sensitive_mount(&[Path::new("evil/x")]).is_ok());
                 assert!(validate_no_sensitive_mount(&[Path::new(".")]).is_ok());
                 assert!(SandboxSpec::new(PathBuf::from("sub/..")).is_ok());
             }
             Ok("sensitive") => {
+                assert!(validate_no_sensitive_mount(&[Path::new("evil/x")]).is_err());
                 assert!(validate_no_sensitive_mount(&[Path::new(".")]).is_err());
                 assert!(SandboxSpec::new(PathBuf::from("sub/..")).is_err());
             }
@@ -1104,24 +1569,28 @@ mod tests {
         }
     }
 
-    /// Windows counterpart of the forked-cwd test (see above): each
-    /// cwd case runs in a CHILD process spawned with that cwd, so no
-    /// test in this binary ever mutates the process-global cwd (a
-    /// mutex cannot serialize against relative-path tests that do
-    /// not acquire it).
-    #[cfg(windows)]
+    /// End-to-end: relative sources (`evil/x`, `.`, `sub/..`)
+    /// follow the process cwd — allowed under scratch, refused
+    /// under a sensitive root (`/etc` on Unix, `C:\Windows` on
+    /// Windows). Each case runs in a CHILD process spawned with
+    /// that cwd, so no test in this binary ever mutates the
+    /// process-global cwd (a mutex cannot serialize against
+    /// relative-path tests that do not acquire it).
     #[test]
-    fn relative_dot_follows_process_cwd_subprocess() {
+    fn relative_cwd_verdicts_follow_process_cwd_subprocess() {
+        #[cfg(unix)]
+        let sys = Path::new("/etc");
+        #[cfg(windows)]
         let sys = Path::new("C:\\Windows");
         if !sys.exists() {
-            eprintln!("no C:\\Windows; skipping cwd-dot test");
+            eprintln!("no sensitive root; skipping cwd verdict test");
             return;
         }
         let dir = runner_core::test_support::TempDir::new("cwd-dot").unwrap();
         let exe = std::env::current_exe().expect("test binary path");
         for (cwd, probe) in [(dir.path(), "benign"), (sys, "sensitive")] {
             let out = std::process::Command::new(&exe)
-                .arg("mounts::tests::cwd_dot_child_probe")
+                .arg("mounts::tests::cwd_verdict_child_probe")
                 .arg("--exact")
                 .arg("--ignored")
                 .current_dir(cwd)
@@ -1147,9 +1616,10 @@ mod tests {
     #[test]
     fn traced_validation_reports_prefixes_and_links() {
         let dir = runner_core::test_support::TempDir::new("traced").unwrap();
-        let target = dir.path().join("target");
+        let base = canonical_walk_base(dir.path());
+        let target = base.join("target");
         std::fs::create_dir(&target).unwrap();
-        let portal = dir.path().join("portal");
+        let portal = base.join("portal");
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&target, &portal).is_ok();
         #[cfg(windows)]
@@ -1158,33 +1628,44 @@ mod tests {
             eprintln!("no symlink privilege; skipping traced-link test");
             return;
         }
-        let mut steps = Vec::new();
-        validate_user_volume_source_traced(&portal.join("x"), |s| steps.push(s)).unwrap();
-        assert!(matches!(steps.first(), Some(TracedStep::Prefix(_))));
-        let prefix_at: Vec<usize> = steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s, TracedStep::Prefix(p) if p == &portal))
-            .map(|(i, _)| i)
-            .collect();
-        let link_at: Vec<usize> = steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s, TracedStep::Link(p) if p == &portal))
-            .map(|(i, _)| i)
-            .collect();
-        let target_at: Vec<usize> = steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s, TracedStep::Prefix(p) if p == &target))
-            .map(|(i, _)| i)
-            .collect();
-        // The portal is probed, then reported as a link, then the
-        // walk continues inside the target — in that order.
-        assert_eq!(prefix_at.len(), 1);
-        assert_eq!(link_at.len(), 1);
-        assert_eq!(target_at.len(), 1);
-        assert!(prefix_at[0] < link_at[0] && link_at[0] < target_at[0]);
+        // Refusal follows the actual TempDir classification —
+        // not the host: TEMP outside any refused tree runs the
+        // full walk on every host.
+        if temp_scratch_refused_by_policy(dir.path()) {
+            let mut steps = Vec::new();
+            let err = validate_user_volume_source_traced(&portal.join("x"), |s| steps.push(s))
+                .unwrap_err();
+            assert!(err.contains("user profiles"), "{err}");
+            assert!(steps.is_empty());
+        } else {
+            let mut steps = Vec::new();
+            validate_user_volume_source_traced(&portal.join("x"), |s| steps.push(s)).unwrap();
+            assert!(matches!(steps.first(), Some(TracedStep::Prefix(_))));
+            let prefix_at: Vec<usize> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, TracedStep::Prefix(p) if p == &portal))
+                .map(|(i, _)| i)
+                .collect();
+            let link_at: Vec<usize> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, TracedStep::Link(p) if p == &portal))
+                .map(|(i, _)| i)
+                .collect();
+            let target_at: Vec<usize> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, TracedStep::Prefix(p) if p == &target))
+                .map(|(i, _)| i)
+                .collect();
+            // The portal is probed, then reported as a link, then the
+            // walk continues inside the target — in that order.
+            assert_eq!(prefix_at.len(), 1);
+            assert_eq!(link_at.len(), 1);
+            assert_eq!(target_at.len(), 1);
+            assert!(prefix_at[0] < link_at[0] && link_at[0] < target_at[0]);
+        }
         // Canonical parity with the untraced alias form: through
         // the link, past the link with `..`, and link-free.
         for source in [
@@ -1193,12 +1674,367 @@ mod tests {
             target.join("y"),
         ] {
             assert_eq!(
-                canonicalize_traced(&source, |_| {}),
+                canonicalize_traced_with(&source, |_| Ok(()), |_| Ok(()), cfg!(windows)).unwrap(),
                 canonicalize_existing(&source),
                 "{}",
                 source.display()
             );
         }
+    }
+
+    /// Single-pass traced attribution: one walk emits the dead
+    /// prefixes AND the portal link (no untraced pre-pass can hang
+    /// silently first), `..` climbs report their landing prefix,
+    /// and symlink targets into `/etc` still refuse.
+    #[cfg(unix)]
+    #[test]
+    fn traced_walk_reports_dead_prefixes_links_and_climbs() {
+        if !std::path::Path::new("/mnt").exists() {
+            eprintln!("no /mnt; skipping dead-prefix walk test");
+            return;
+        }
+        let dir = runner_core::test_support::TempDir::new("traced-dead").unwrap();
+        let base = canonical_walk_base(dir.path());
+        // Portal to a dead target (dangling is fine — `read_link`
+        // never touches the target).
+        let portal = base.join("portal");
+        let made = std::os::unix::fs::symlink("/mnt/dead/data", &portal).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping portal walk test");
+            return;
+        }
+        let mut steps = Vec::new();
+        validate_user_volume_source_traced(&portal.join("x"), |s| steps.push(s)).unwrap();
+        for want in [
+            TracedStep::Prefix(std::path::PathBuf::from("/mnt")),
+            TracedStep::Prefix(std::path::PathBuf::from("/mnt/dead")),
+            TracedStep::Link(portal.clone()),
+        ] {
+            assert!(steps.contains(&want), "missing {want:?} in {steps:?}");
+        }
+        // Non-existing tail under the dead mount: same prefixes,
+        // no link.
+        let mut tail_steps = Vec::new();
+        validate_user_volume_source_traced(std::path::Path::new("/mnt/dead/job-1/x"), |s| {
+            tail_steps.push(s)
+        })
+        .unwrap();
+        assert!(
+            tail_steps.contains(&TracedStep::Prefix(std::path::PathBuf::from("/mnt/dead"))),
+            "{tail_steps:?}"
+        );
+        assert!(
+            !tail_steps.iter().any(|s| matches!(s, TracedStep::Link(_))),
+            "{tail_steps:?}"
+        );
+        // A `..` climb reports its landing prefix (bites if
+        // `Parent` pops ever go silent again).
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let mut climb_steps = Vec::new();
+        canonicalize_traced_with(
+            &real.join("../real/y"),
+            |s| {
+                climb_steps.push(s);
+                Ok(())
+            },
+            |_| Ok(()),
+            cfg!(windows),
+        )
+        .unwrap();
+        let landings = climb_steps
+            .iter()
+            .filter(|s| matches!(s, TracedStep::Prefix(p) if p == &base))
+            .count();
+        assert_eq!(landings, 2, "{climb_steps:?}");
+        // Alias targets into `/etc` still refuse.
+        let evil = dir.path().join("evil");
+        std::os::unix::fs::symlink("/etc", &evil).unwrap();
+        let err = validate_user_volume_source_traced(&evil.join("x"), |_| {}).unwrap_err();
+        assert!(err.contains("never mounted"), "{err}");
+    }
+
+    /// Win32 vs Unix `..` ordering across symlinks: with
+    /// `jump -> other/dir` and `secret -> /etc` under `vol/`,
+    /// Win32 mode collapses `vol/jump/../secret` lexically FIRST
+    /// while Unix mode follows `jump` first — the destinations
+    /// always diverge; on Unix the Win32 destination lands in
+    /// `/etc` and refuses. Runs on every host; the mode is forced.
+    #[test]
+    fn traced_walk_win32_lex_first_diverges_from_unix() {
+        let dir = runner_core::test_support::TempDir::new("traced-mode").unwrap();
+        let vol = dir.path().join("vol");
+        let other = vol.join("other").join("dir");
+        std::fs::create_dir_all(&other).unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&other, vol.join("jump")).is_ok()
+            && std::os::unix::fs::symlink("/etc", vol.join("secret")).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&other, vol.join("jump")).is_ok()
+            && std::os::windows::fs::symlink_file("/etc", vol.join("secret")).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping lex-first test");
+            return;
+        }
+        let source = vol.join("jump").join("..").join("secret");
+        // Destinations always diverge by mode.
+        let win32 = canonicalize_traced_with(&source, |_| Ok(()), |_| Ok(()), true).unwrap();
+        assert!(
+            win32.to_string_lossy().ends_with("etc"),
+            "win32 resolved to {}",
+            win32.display()
+        );
+        let unix = canonicalize_traced_with(&source, |_| Ok(()), |_| Ok(()), false).unwrap();
+        assert_ne!(win32, unix);
+        if temp_scratch_refused_by_policy(dir.path()) {
+            // TempDir scratch lives under a refused tree, so the
+            // lexical gate refuses in both modes before the walk
+            // can run; the lex-first divergence itself is pinned by
+            // canonicalize above, and profile-alias refusal by the
+            // win32 e2e test below.
+            for win32_mode in [true, false] {
+                let err = validate_user_volume_source_traced_gated(
+                    &source,
+                    |_| Ok(()),
+                    |_| Ok(()),
+                    win32_mode,
+                )
+                .unwrap_err();
+                assert!(err.contains("user profiles"), "{err}");
+            }
+        } else if cfg!(windows) {
+            // Allowed TempDir on Windows: the POSIX `/etc` target
+            // splices relatively, so both modes complete benignly
+            // here; refusal shape stays pinned by the e2e test.
+            validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), true)
+                .unwrap();
+            validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), false)
+                .unwrap();
+        } else {
+            // Unix: Win32 destination lands in `/etc` and refuses;
+            // Unix destination (`other/secret`) is allowed.
+            let err =
+                validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), true)
+                    .unwrap_err();
+            assert!(err.contains("never mounted"), "{err}");
+            validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), false)
+                .unwrap();
+        }
+    }
+
+    /// Windows end-to-end: `vol\jump\..\secret` with
+    /// `jump -> vol\other\dir` and `secret -> C:\Users\...`
+    /// resolves lex-first into the profile tree and refuses —
+    /// never into `other\secret` past the link.
+    #[cfg(windows)]
+    #[test]
+    fn traced_walk_win32_mode_refuses_profile_alias() {
+        let dir = runner_core::test_support::TempDir::new("traced-win32").unwrap();
+        let vol = dir.path().join("vol");
+        let other = vol.join("other").join("dir");
+        std::fs::create_dir_all(&other).unwrap();
+        let made = std::os::windows::fs::symlink_dir(&other, vol.join("jump")).is_ok()
+            && std::os::windows::fs::symlink_file("C:\\Users\\Alice", vol.join("secret")).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping win32 e2e test");
+            return;
+        }
+        let source = vol.join("jump").join("..").join("secret");
+        // Production wrapper computes the mode: lex-first on
+        // Windows for this non-verbatim path. Refusal holds under
+        // any TEMP: lexically under a refused tree, via the profile
+        // alias itself on allowed scratch.
+        let err = validate_user_volume_source_traced(&source, |_| {}).unwrap_err();
+        assert!(err.contains("user profiles"), "{err}");
+        let canonical = canonicalize_traced_with(&source, |_| Ok(()), |_| Ok(()), true).unwrap();
+        let text = canonical.to_string_lossy();
+        assert!(text.contains("Users"), "{text}");
+        assert!(!text.contains("other"), "{text}");
+        if temp_scratch_refused_by_policy(dir.path()) {
+            // TempDir scratch lives under a refused tree: unix mode
+            // refuses at the lexical gate too, before any mode
+            // distinction can apply.
+            let err =
+                validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), false)
+                    .unwrap_err();
+            assert!(err.contains("user profiles"), "{err}");
+        } else {
+            // Allowed scratch: unix mode resolves past the link to
+            // benign `other\secret` and allows it.
+            validate_user_volume_source_traced_gated(&source, |_| Ok(()), |_| Ok(()), false)
+                .unwrap();
+        }
+    }
+
+    /// A splice that drains the walk (link -> `/`) reports the
+    /// resolved root right after gating, so hung_prefix never
+    /// trails behind on a succeeded splice.
+    #[cfg(unix)]
+    #[test]
+    fn traced_walk_reports_resolved_root_after_draining_splice() {
+        let dir = runner_core::test_support::TempDir::new("traced-rootlink").unwrap();
+        let base = canonical_walk_base(dir.path());
+        let canon_rlink = base.join("rlink");
+        let made = std::os::unix::fs::symlink("/", &canon_rlink).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping root-splice test");
+            return;
+        }
+        let mut steps = Vec::new();
+        let canonical = canonicalize_traced_with(
+            &canon_rlink,
+            |s| {
+                steps.push(s);
+                Ok(())
+            },
+            |_| Ok(()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(canonical, std::path::PathBuf::from("/"));
+        let link_at = steps
+            .iter()
+            .position(|s| matches!(s, TracedStep::Link(p) if p == &canon_rlink))
+            .expect("link step");
+        let roots_after = steps[link_at..]
+            .iter()
+            .filter(|s| matches!(s, TracedStep::Prefix(p) if p == std::path::Path::new("/")))
+            .count();
+        assert_eq!(roots_after, 1, "{steps:?}");
+    }
+
+    /// Post-splice admission fires exactly once per splice with
+    /// the uncollapsed `remaining` path: `portal ->
+    /// ../offline/../data` gates `links/../offline/../data/x`
+    /// (intermediate climbs preserved for `enter_target`, which
+    /// plans without lex-first collapse).
+    #[test]
+    fn post_splice_gating_covers_intermediate_climbs() {
+        let dir = runner_core::test_support::TempDir::new("splice-gate").unwrap();
+        let base = canonical_walk_base(dir.path());
+        for d in ["links", "offline", "data"] {
+            std::fs::create_dir(base.join(d)).unwrap();
+        }
+        let portal = base.join("links").join("portal");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("../offline/../data", &portal).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("../offline/../data", &portal).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping splice-gate test");
+            return;
+        }
+        let mut gated = Vec::new();
+        canonicalize_traced_with(
+            &portal.join("x"),
+            |_| Ok(()),
+            |t| {
+                gated.push(t.to_path_buf());
+                Ok(())
+            },
+            cfg!(windows),
+        )
+        .unwrap();
+        assert_eq!(
+            gated,
+            vec![base
+                .join("links")
+                .join("..")
+                .join("offline")
+                .join("..")
+                .join("data")
+                .join("x")],
+            "{gated:?}"
+        );
+    }
+
+    /// Symlink fuel fails closed: a 41-link chain refuses with
+    /// "symlink traversal depth exceeded" at `fuel == 0` without
+    /// resolving (or gating) the 41st link, while a 40-link chain
+    /// under the cap resolves cleanly.
+    #[test]
+    fn traced_walk_fuel_exhaustion_fails_closed() {
+        let dir = runner_core::test_support::TempDir::new("traced-fuel").unwrap();
+        // Canonical base: ancestor links (macOS `/var`) must not
+        // consume walk fuel before the fixture chain does.
+        let base = canonical_walk_base(dir.path());
+        let mut made = true;
+        for n in 1..=41 {
+            let target = if n == 41 {
+                "end".to_string()
+            } else {
+                format!("l{}", n + 1)
+            };
+            #[cfg(unix)]
+            let ok = std::os::unix::fs::symlink(&target, dir.path().join(format!("l{n}"))).is_ok();
+            #[cfg(windows)]
+            let ok = std::os::windows::fs::symlink_file(&target, dir.path().join(format!("l{n}")))
+                .is_ok();
+            made = made && ok;
+        }
+        if !made {
+            eprintln!("no symlink privilege; skipping fuel test");
+            return;
+        }
+        // 41 links: refused, 41st never resolved or gated.
+        let mut gates = 0usize;
+        let mut steps = Vec::new();
+        let err = canonicalize_traced_with(
+            &base.join("l1"),
+            |s| {
+                steps.push(s);
+                Ok(())
+            },
+            |_| {
+                gates += 1;
+                Ok(())
+            },
+            false,
+        )
+        .unwrap_err();
+        match err {
+            TargetHalt::Refused(msg) => assert!(msg.contains("symlink traversal depth exceeded")),
+            TargetHalt::Deferred => panic!("fuel exhaustion must refuse, not defer"),
+        }
+        assert_eq!(gates, 40);
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, TracedStep::Link(p) if p.ends_with("l41"))),
+            "41st link followed: {steps:?}"
+        );
+        // TempDir scratch under a refused tree trips the lexical
+        // gate before fuel can; everywhere else the validator
+        // reports fuel exhaustion.
+        let err = validate_user_volume_source_traced_gated(
+            &base.join("l1"),
+            |_| Ok(()),
+            |_| Ok(()),
+            false,
+        )
+        .unwrap_err();
+        if temp_scratch_refused_by_policy(&base) {
+            assert!(err.contains("user profiles"), "{err}");
+        } else {
+            assert!(err.contains("symlink traversal depth exceeded"), "{err}");
+        }
+        // 40 links: under the cap, resolves cleanly.
+        for n in 1..=40 {
+            let target = if n == 40 {
+                "end".to_string()
+            } else {
+                format!("m{}", n + 1)
+            };
+            #[cfg(unix)]
+            let ok = std::os::unix::fs::symlink(&target, dir.path().join(format!("m{n}"))).is_ok();
+            #[cfg(windows)]
+            let ok = std::os::windows::fs::symlink_file(&target, dir.path().join(format!("m{n}")))
+                .is_ok();
+            assert!(ok, "symlink creation must succeed here");
+        }
+        let canonical =
+            canonicalize_traced_with(&base.join("m1"), |_| Ok(()), |_| Ok(()), false).unwrap();
+        assert!(canonical.ends_with("end"), "{}", canonical.display());
     }
 
     #[test]
@@ -1223,5 +2059,75 @@ mod tests {
             std::fs::read(outside.join("sentinel.txt")).unwrap(),
             b"untouched"
         );
+    }
+
+    #[test]
+    fn scrub_trailing_slash_symlink_root_stays_unlinked() {
+        // Trailing separators (or `/.`) make the OS report a root
+        // symlink as its TARGET dir — without normalization the
+        // unlink arm never fires and outside bytes get scrubbed.
+        let dir = runner_core::test_support::TempDir::new("scrub-trailing").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"untouched").unwrap();
+        for spelling in [0, 1] {
+            let root = dir.path().join(format!("ws-link-{spelling}"));
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(&outside, &root).is_ok();
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_dir(&outside, &root).is_ok();
+            if !made {
+                eprintln!("no symlink privilege; skipping scrub-trailing test");
+                return;
+            }
+            let spelled = if spelling == 0 {
+                root.join("")
+            } else {
+                root.join(".")
+            };
+            assert_eq!(scrub_workspace(&spelled), 0);
+            assert!(std::fs::symlink_metadata(&root).is_err());
+            assert_eq!(
+                std::fs::read(outside.join("sentinel.txt")).unwrap(),
+                b"untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_dotdot_symlink_root_fails_closed() {
+        // `..` resolves through symlinks before any metadata check,
+        // so `ws-link/sub/..` stats as the outside dir itself — any
+        // parent reference fails closed (count 0, link preserved,
+        // outside bytes intact). A real dir with `..` fails closed
+        // the same way: nothing scrubbed, tree intact.
+        let dir = runner_core::test_support::TempDir::new("scrub-dotdot").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"untouched").unwrap();
+        let root = dir.path().join("ws-link");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &root).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&outside, &root).is_ok();
+        if !made {
+            eprintln!("no symlink privilege; skipping scrub-dotdot test");
+            return;
+        }
+        assert_eq!(scrub_workspace(&root.join("sub").join("..")), 0);
+        assert!(std::fs::symlink_metadata(&root).is_ok());
+        assert_eq!(
+            std::fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"untouched"
+        );
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("sentinel.txt"), b"untouched").unwrap();
+        assert_eq!(scrub_workspace(&real.join("sub").join("..")), 0);
+        assert_eq!(
+            std::fs::read(real.join("sentinel.txt")).unwrap(),
+            b"untouched"
+        );
+        assert!(real.join("sub").is_dir());
     }
 }
