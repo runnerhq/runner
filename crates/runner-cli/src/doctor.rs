@@ -300,6 +300,34 @@ fn check_container_runtime(probe: &Result<std::path::PathBuf, String>) -> Check 
     }
 }
 
+/// OCI container device report, pure over gathered outcomes (the
+/// caller discovers CDI specs and verifies `/dev/kvm`): how many
+/// GPU specs are available and whether KVM containers can
+/// isolate. Missing pieces warn (strict launches refuse them).
+fn check_container_devices(cdi_specs: &Result<usize, String>, kvm_verified: bool) -> Check {
+    match (cdi_specs, kvm_verified) {
+        (Ok(count), true) => Check::pass(
+            "container-devices",
+            format!("{count} CDI specs, /dev/kvm char 10:232 verified"),
+        ),
+        (Ok(count), false) => Check::warn(
+            "container-devices",
+            format!(
+                "{count} CDI specs, /dev/kvm unavailable (KVM containers refuse under --strict)"
+            ),
+        ),
+        (Err(_), true) => Check::warn(
+            "container-devices",
+            "/dev/kvm verified, CDI specs unreadable (GPU containers refuse under --strict)"
+                .to_string(),
+        ),
+        (Err(_), false) => Check::warn(
+            "container-devices",
+            "no CDI specs, no /dev/kvm (GPU/KVM containers refuse under --strict)".to_string(),
+        ),
+    }
+}
+
 async fn check_daemon() -> Check {
     check_daemon_at(&runner_core::ipc::resolve_sock_path()).await
 }
@@ -1062,6 +1090,23 @@ pub async fn run_all(
         check_container_runtime(&runner_sandbox::oci::probe_oci_runtime(
             config.sandbox.container.runtime_path.as_deref(),
         )),
+        check_container_devices(
+            &runner_sandbox::oci::cdi::discover_cdi_specs(
+                &config
+                    .sandbox
+                    .container
+                    .cdi_dirs
+                    .clone()
+                    .unwrap_or_else(|| {
+                        runner_sandbox::oci::cdi::DEFAULT_CDI_DIRS
+                            .iter()
+                            .map(std::path::PathBuf::from)
+                            .collect()
+                    }),
+            )
+            .map(|specs| specs.len()),
+            runner_sandbox::oci::cdi::verify_kvm_node().is_ok(),
+        ),
         check_swarm(config),
         check_swarm_bus(),
         check_storage(config),
@@ -1622,6 +1667,37 @@ mod tests {
         assert_eq!(json["checks"][0]["status"], "pass");
         assert_eq!(json["checks"][0]["name"], "container");
         assert_eq!(json["checks"][1]["status"], "warn");
+    }
+
+    #[test]
+    fn container_devices_check_covers_cdi_and_kvm() {
+        let full = check_container_devices(&Ok(2), true);
+        assert_eq!(full.name, "container-devices");
+        assert!(matches!(full.status, Status::Pass));
+        assert!(full.detail.contains("2 CDI specs"), "{}", full.detail);
+        assert!(full.detail.contains("10:232"), "{}", full.detail);
+        let no_kvm = check_container_devices(&Ok(1), false);
+        assert!(matches!(no_kvm.status, Status::Warn));
+        assert!(
+            no_kvm.detail.contains("/dev/kvm unavailable"),
+            "{}",
+            no_kvm.detail
+        );
+        let no_cdi: Result<usize, String> = Err("unreadable".to_string());
+        let no_cdi = check_container_devices(&no_cdi, true);
+        assert!(matches!(no_cdi.status, Status::Warn));
+        assert!(
+            no_cdi.detail.contains("CDI specs unreadable"),
+            "{}",
+            no_cdi.detail
+        );
+        let neither = check_container_devices(&Err("unreadable".to_string()), false);
+        assert!(matches!(neither.status, Status::Warn));
+        assert!(
+            neither.detail.contains("no CDI specs"),
+            "{}",
+            neither.detail
+        );
     }
 
     #[test]

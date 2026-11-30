@@ -421,6 +421,9 @@ pub struct SandboxContainerProfile {
     pub default_image: Option<String>,
     #[serde(default)]
     pub no_network: Option<bool>,
+    /// CDI spec search roots (default: `/etc/cdi`, `/var/run/cdi`).
+    #[serde(default)]
+    pub cdi_dirs: Option<Vec<PathBuf>>,
 }
 
 /// Intuitive security knobs.
@@ -512,6 +515,9 @@ impl RunnerProfile {
                     }
                     if let Some(no_network) = container.no_network {
                         config.sandbox.container.no_network = no_network;
+                    }
+                    if let Some(dirs) = &container.cdi_dirs {
+                        config.sandbox.container.cdi_dirs = Some(dirs.clone());
                     }
                 }
             }
@@ -991,6 +997,9 @@ pub struct SandboxContainerConfig {
     /// hermetic/test environments).
     #[serde(default = "default_auto_pull_true")]
     pub auto_pull: bool,
+    /// CDI spec search roots (default: `/etc/cdi`, `/var/run/cdi`).
+    #[serde(default)]
+    pub cdi_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Default for SandboxContainerConfig {
@@ -1001,6 +1010,7 @@ impl Default for SandboxContainerConfig {
             no_network: false,
             cache_dir: None,
             auto_pull: true,
+            cdi_dirs: None,
         }
     }
 }
@@ -1275,6 +1285,15 @@ mod tests {
             Some(PathBuf::from("/var/cache/runner/layers"))
         );
         assert!(!SandboxContainerConfig::default().no_network);
+        // CDI search roots: default none, explicit list sticks.
+        assert_eq!(SandboxContainerConfig::default().cdi_dirs, None);
+        let config: RunnerConfig =
+            toml::from_str("[sandbox.container]\ncdi_dirs = [\"/etc/cdi\", \"/srv/cdi\"]\n")
+                .unwrap();
+        assert_eq!(
+            config.sandbox.container.cdi_dirs,
+            Some(vec![PathBuf::from("/etc/cdi"), PathBuf::from("/srv/cdi")])
+        );
         // Profile layer accepts the container driver too.
         let mut config = RunnerConfig::default();
         let profile = RunnerProfile {
@@ -1287,6 +1306,24 @@ mod tests {
         let warnings = profile.apply_to(&mut config);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(config.sandbox.driver, "container");
+        // Profile layer merges CDI search roots.
+        let mut config = RunnerConfig::default();
+        let profile = RunnerProfile {
+            sandbox: Some(SandboxProfile {
+                container: Some(SandboxContainerProfile {
+                    cdi_dirs: Some(vec![PathBuf::from("/srv/cdi")]),
+                    ..SandboxContainerProfile::default()
+                }),
+                ..SandboxProfile::default()
+            }),
+            ..RunnerProfile::default()
+        };
+        let warnings = profile.apply_to(&mut config);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            config.sandbox.container.cdi_dirs,
+            Some(vec![PathBuf::from("/srv/cdi")])
+        );
     }
 
     #[test]

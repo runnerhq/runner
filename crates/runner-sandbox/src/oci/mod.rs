@@ -3,6 +3,7 @@
 //! ([`registry`] resolves references to verified layer descriptors).
 
 pub mod cache;
+pub mod cdi;
 pub mod download;
 pub mod gc;
 pub mod nfd;
@@ -228,6 +229,38 @@ pub struct OciLinuxPids {
     pub limit: Option<i64>,
 }
 
+/// OCI `linux.devices[]` entry: a host device node exposed into
+/// the container (runtime-spec `linux.device`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciLinuxDevice {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub device_type: String,
+    pub major: i64,
+    pub minor: i64,
+    #[serde(rename = "fileMode", skip_serializing_if = "Option::is_none")]
+    pub file_mode: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+}
+
+/// OCI `linux.resources.devices[]` cgroup rule: `allow: false`
+/// with no type/major/minor denies everything; per-device allows
+/// carry exact type, major, minor, and access.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciLinuxDeviceCgroup {
+    pub allow: bool,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor: Option<i64>,
+    pub access: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OciLinuxResources {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,6 +269,8 @@ pub struct OciLinuxResources {
     pub memory: Option<OciLinuxMemory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pids: Option<OciLinuxPids>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<OciLinuxDeviceCgroup>,
 }
 
 /// Default fork-bomb ceiling for launched containers (mirrors
@@ -249,6 +284,8 @@ pub struct OciLinux {
     pub uid_mappings: Vec<OciIdMapping>,
     #[serde(rename = "gidMappings", default, skip_serializing_if = "Vec::is_empty")]
     pub gid_mappings: Vec<OciIdMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<OciLinuxDevice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<OciLinuxResources>,
 }
@@ -346,6 +383,7 @@ impl OciBundleSpec {
                     host_id: gid,
                     size: 1,
                 }],
+                devices: Vec::new(),
                 resources: None,
             },
         }
@@ -471,11 +509,12 @@ impl OciBundleSpec {
                 i64::MAX as u64
             ));
         }
-        let pids = self
+        let (pids, devices) = self
             .linux
             .resources
             .as_ref()
-            .and_then(|resources| resources.pids.clone());
+            .map(|resources| (resources.pids.clone(), resources.devices.clone()))
+            .unwrap_or((None, Vec::new()));
         self.linux.resources = Some(OciLinuxResources {
             cpu: Some(OciLinuxCpu {
                 weight: Some(cpu_weight),
@@ -484,6 +523,7 @@ impl OciBundleSpec {
                 limit: Some(memory_max_bytes as i64),
             }),
             pids,
+            devices,
         });
         Ok(self)
     }
@@ -502,8 +542,82 @@ impl OciBundleSpec {
             cpu: None,
             memory: None,
             pids: None,
+            devices: Vec::new(),
         });
         resources.pids = Some(OciLinuxPids { limit: Some(limit) });
+        Ok(self)
+    }
+
+    /// Expose verified host devices: appends `linux.devices[]`
+    /// entries plus cgroup rules with a leading default-deny
+    /// (`allow: false, access: "rwm"`) followed by one exact allow
+    /// per device (type, major, minor, access). Empty input is a
+    /// no-op (serialization stays byte-identical without devices);
+    /// repeated calls extend without duplicating the deny rule.
+    /// Merges with existing cpu/memory/pids limits, so call order
+    /// against [`with_limits`](Self::with_limits) never matters.
+    pub fn with_devices(
+        mut self,
+        devices: &[OciLinuxDevice],
+        access: &str,
+    ) -> Result<Self, String> {
+        if devices.is_empty() {
+            return Ok(self);
+        }
+        if access.trim().is_empty() || !access.bytes().all(|b| matches!(b, b'r' | b'w' | b'm')) {
+            return Err(format!(
+                "container device access must be a non-empty r/w/m combination, got '{access}'"
+            ));
+        }
+        for device in devices {
+            if device.path.trim().is_empty() || !device.path.starts_with('/') {
+                return Err(format!(
+                    "container device path must be absolute, got '{}'",
+                    device.path
+                ));
+            }
+            if device.device_type != "c" && device.device_type != "b" {
+                return Err(format!(
+                    "container device type must be 'c' or 'b', got '{}'",
+                    device.device_type
+                ));
+            }
+            if device.major < 0 || device.minor < 0 {
+                return Err(format!(
+                    "container device major/minor must be non-negative, got {}:{}",
+                    device.major, device.minor
+                ));
+            }
+        }
+        let resources = self.linux.resources.get_or_insert(OciLinuxResources {
+            cpu: None,
+            memory: None,
+            pids: None,
+            devices: Vec::new(),
+        });
+        // Leading default-deny, exactly once across calls.
+        if resources.devices.iter().all(|rule| rule.allow) {
+            resources.devices.insert(
+                0,
+                OciLinuxDeviceCgroup {
+                    allow: false,
+                    device_type: None,
+                    major: None,
+                    minor: None,
+                    access: "rwm".to_string(),
+                },
+            );
+        }
+        for device in devices {
+            resources.devices.push(OciLinuxDeviceCgroup {
+                allow: true,
+                device_type: Some(device.device_type.clone()),
+                major: Some(device.major),
+                minor: Some(device.minor),
+                access: access.to_string(),
+            });
+            self.linux.devices.push(device.clone());
+        }
         Ok(self)
     }
 
@@ -828,6 +942,20 @@ pub struct ContainerLaunch {
     /// Storage GC policy for pre-pull eviction (`None` skips the
     /// hook: hermetic tests; production resolves from config).
     pub gc_policy: Option<gc::GcPolicy>,
+    /// Requested CDI GPU device IDs (`kind=name`, bare names,
+    /// or `all`; empty requests no GPU).
+    pub gpus: Vec<String>,
+    /// Request `/dev/kvm` exposure (verified char 10:232).
+    pub kvm: bool,
+    /// KVM node override (`None` uses `/dev/kvm`; hermetic tests
+    /// point here at a `TempDir`).
+    pub kvm_path: Option<PathBuf>,
+    /// Strict device isolation: refuse launch unless every
+    /// requested GPU/KVM device verifies (non-strict warns and
+    /// proceeds unisolated).
+    pub strict_devices: bool,
+    /// CDI spec search roots (`None` uses [`cdi::DEFAULT_CDI_DIRS`]).
+    pub cdi_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Default for ContainerLaunch {
@@ -844,6 +972,11 @@ impl Default for ContainerLaunch {
             auto_pull: false,
             layer_cache_dir: None,
             gc_policy: None,
+            gpus: Vec::new(),
+            kvm: false,
+            kvm_path: None,
+            strict_devices: false,
+            cdi_dirs: None,
         }
     }
 }
@@ -2989,6 +3122,95 @@ async fn validate_volumes_bounded(volumes: Vec<OciVolume>) -> Result<Vec<OciMoun
     .await
 }
 
+/// Verified devices for one launch (CDI GPUs plus optional
+/// KVM): OCI device entries, CDI bind mounts, and CDI env.
+#[derive(Debug)]
+struct LaunchDevices {
+    devices: Vec<OciLinuxDevice>,
+    mounts: Vec<OciMount>,
+    env: Vec<String>,
+}
+
+/// Resolve + verify the launch's requested devices. Strict
+/// refuses unverifiable GPU/KVM requests; non-strict warns and
+/// returns what verified (possibly nothing — documented, never
+/// silent). Pure I/O, no side effects: safe before any setup.
+fn resolve_launch_devices(launch: &ContainerLaunch) -> Result<LaunchDevices, String> {
+    let mut out = LaunchDevices {
+        devices: Vec::new(),
+        mounts: Vec::new(),
+        env: Vec::new(),
+    };
+    if !launch.gpus.is_empty() {
+        let dirs = launch.cdi_dirs.clone().unwrap_or_else(|| {
+            cdi::DEFAULT_CDI_DIRS
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect()
+        });
+        let selected = cdi::discover_cdi_specs(&dirs)
+            .and_then(|specs| cdi::select_requested(&specs, &launch.gpus));
+        match selected {
+            Ok(selection) => {
+                out.devices.extend(selection.devices);
+                out.mounts.extend(selection.mounts);
+                out.env.extend(selection.env);
+            }
+            Err(e) => {
+                if launch.strict_devices {
+                    return Err(format!(
+                        "strict device isolation: GPU verification failed: {e}"
+                    ));
+                }
+                eprintln!(
+                    "runner: GPU verification failed ({e}); proceeding unisolated (non-strict)"
+                );
+            }
+        }
+    }
+    if launch.kvm {
+        let verified = match launch.kvm_path.as_deref() {
+            Some(path) => cdi::verify_kvm_node_at(path),
+            None => cdi::verify_kvm_node(),
+        };
+        match verified {
+            Ok(device) => out.devices.push(device),
+            Err(e) => {
+                if launch.strict_devices {
+                    return Err(format!(
+                        "strict device isolation: KVM verification failed: {e}"
+                    ));
+                }
+                eprintln!(
+                    "runner: KVM verification failed ({e}); proceeding unisolated (non-strict)"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Merge CDI env into the spec env exactly once: `KEY=value`
+/// pairs keyed on the first `=` (malformed entries fail closed);
+/// CDI values replace existing keys (device selection is
+/// authoritative). Callers pass placement env via `launch.env`;
+/// the sandbox never strips or re-derives it (no double filter).
+fn merge_env_once(spec_env: &mut Vec<String>, cdi_env: Vec<String>) -> Result<(), String> {
+    for entry in cdi_env {
+        let Some((key, _)) = entry.split_once('=') else {
+            return Err(format!("CDI env entry without '=': '{entry}'"));
+        };
+        match spec_env
+            .iter()
+            .position(|existing| existing.split_once('=').is_some_and(|(k, _)| k == key))
+        {
+            Some(at) => spec_env[at] = entry,
+            None => spec_env.push(entry),
+        }
+    }
+    Ok(())
+}
+
 /// Validate, probe, assemble, and spawn one container (shared by the
 /// streaming and captured paths). Pure validations run before any
 /// side effect; each fallible setup step tears down on failure.
@@ -3016,6 +3238,16 @@ async fn launch_container(
         let mounts = validate_volumes_bounded(launch.volumes.clone()).await?;
         spec.mounts.extend(mounts);
     }
+    // Device isolation before any side effect: CDI GPUs and KVM
+    // resolve + verify here so failures refuse with no bundle and
+    // no spawn. Strict refuses unverifiable requests; non-strict
+    // warns and proceeds unisolated (documented, never silent).
+    let devices = resolve_launch_devices(launch)?;
+    if !devices.devices.is_empty() {
+        spec = spec.with_devices(&devices.devices, "rwm")?;
+    }
+    spec.mounts.extend(devices.mounts);
+    merge_env_once(&mut spec.process.env, devices.env)?;
     spec = spec.with_offline_network(launch.no_network);
     spec.annotations
         .insert("org.runner.image".to_string(), launch.image.clone());
@@ -3439,6 +3671,241 @@ mod tests {
         assert!(base.clone().with_limits(10001, 1024).is_err());
         assert!(base.clone().with_limits(100, 0).is_err());
         assert!(base.with_limits(100, 1024).is_ok());
+    }
+
+    fn test_device(path: &str, device_type: &str, major: i64, minor: i64) -> OciLinuxDevice {
+        OciLinuxDevice {
+            path: path.to_string(),
+            device_type: device_type.to_string(),
+            major,
+            minor,
+            file_mode: None,
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[test]
+    fn devices_emit_deny_first_with_exact_allows() {
+        let spec = OciBundleSpec::new(vec!["x".to_string()], vec![])
+            .with_devices(
+                &[
+                    test_device("/dev/nvidia0", "c", 195, 0),
+                    test_device("/dev/kvm", "c", 10, 232),
+                ],
+                "rwm",
+            )
+            .unwrap();
+        assert_eq!(spec.linux.devices.len(), 2);
+        let rules = &spec.linux.resources.as_ref().unwrap().devices;
+        assert_eq!(rules.len(), 3);
+        // Leading default-deny carries no type/major/minor.
+        assert!(!rules[0].allow);
+        assert_eq!(rules[0].device_type, None);
+        assert_eq!(rules[0].major, None);
+        assert_eq!(rules[0].access, "rwm");
+        // Exact per-device allows follow in order.
+        assert!(rules[1].allow);
+        assert_eq!(rules[1].device_type.as_deref(), Some("c"));
+        assert_eq!((rules[1].major, rules[1].minor), (Some(195), Some(0)));
+        assert!(rules[2].allow);
+        assert_eq!((rules[2].major, rules[2].minor), (Some(10), Some(232)));
+        // Serialized shape: deny first, camel-free keys.
+        let json = spec.to_json().unwrap();
+        let devices = &json["linux"]["resources"]["devices"];
+        assert_eq!(devices[0]["allow"], false);
+        assert_eq!(devices[0]["access"], "rwm");
+        assert!(devices[0].get("type").is_none());
+        assert_eq!(devices[1]["type"], "c");
+        assert_eq!(devices[1]["major"], 195);
+    }
+
+    #[test]
+    fn devices_empty_is_noop_and_repeatable() {
+        let base = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let before = base.clone().to_json().unwrap();
+        // Empty input: byte-identical serialization (no devices
+        // keys appear at all).
+        let same = base.clone().with_devices(&[], "rwm").unwrap();
+        assert_eq!(same.to_json().unwrap(), before);
+        assert!(same.linux.resources.is_none());
+        // Repeated calls extend with a single shared deny.
+        let twice = base
+            .with_devices(&[test_device("/dev/a", "c", 1, 1)], "rwm")
+            .unwrap()
+            .with_devices(&[test_device("/dev/b", "c", 1, 2)], "rwm")
+            .unwrap();
+        let rules = &twice.linux.resources.as_ref().unwrap().devices;
+        assert_eq!(rules.len(), 3);
+        assert!(!rules[0].allow);
+        assert_eq!(twice.linux.devices.len(), 2);
+    }
+
+    #[test]
+    fn devices_reject_garbage() {
+        let base = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let good = test_device("/dev/a", "c", 1, 1);
+        assert!(base
+            .clone()
+            .with_devices(std::slice::from_ref(&good), "")
+            .is_err());
+        assert!(base
+            .clone()
+            .with_devices(std::slice::from_ref(&good), "rwx")
+            .is_err());
+        assert!(base
+            .clone()
+            .with_devices(&[test_device("relative", "c", 1, 1)], "rwm")
+            .is_err());
+        assert!(base
+            .clone()
+            .with_devices(&[test_device("/dev/a", "x", 1, 1)], "rwm")
+            .is_err());
+        assert!(base
+            .clone()
+            .with_devices(&[test_device("/dev/a", "c", -1, 1)], "rwm")
+            .is_err());
+        assert!(base.with_devices(&[good], "rwm").is_ok());
+    }
+
+    #[test]
+    fn devices_merge_with_limits_in_either_order() {
+        let device = test_device("/dev/a", "c", 1, 1);
+        let forward = OciBundleSpec::new(vec!["x".to_string()], vec![])
+            .with_limits(100, 1024)
+            .unwrap()
+            .with_devices(std::slice::from_ref(&device), "rwm")
+            .unwrap();
+        let resources = forward.linux.resources.as_ref().unwrap();
+        assert!(resources.cpu.is_some());
+        assert_eq!(resources.devices.len(), 2);
+        let reverse = OciBundleSpec::new(vec!["x".to_string()], vec![])
+            .with_devices(&[device], "rwm")
+            .unwrap()
+            .with_limits(100, 1024)
+            .unwrap();
+        let resources = reverse.linux.resources.as_ref().unwrap();
+        assert!(resources.cpu.is_some());
+        assert_eq!(resources.devices.len(), 2);
+    }
+
+    #[test]
+    fn merge_env_once_replaces_appends_and_rejects_malformed() {
+        let mut env = vec!["KEEP=1".to_string(), "CUDA_VISIBLE_DEVICES=old".to_string()];
+        merge_env_once(
+            &mut env,
+            vec![
+                "CUDA_VISIBLE_DEVICES=0".to_string(),
+                "NVIDIA_DRIVER_CAPABILITIES=all".to_string(),
+            ],
+        )
+        .unwrap();
+        // CDI wins on collision, appends otherwise, single pass.
+        assert_eq!(
+            env,
+            vec![
+                "KEEP=1".to_string(),
+                "CUDA_VISIBLE_DEVICES=0".to_string(),
+                "NVIDIA_DRIVER_CAPABILITIES=all".to_string(),
+            ]
+        );
+        assert!(merge_env_once(&mut env, vec!["NOEQUALS".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resolve_launch_devices_strict_refuses_unverified_gpus() {
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-empty").unwrap();
+        let launch = ContainerLaunch {
+            gpus: vec!["nvidia.com/gpu=0".to_string()],
+            cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+            strict_devices: true,
+            ..ContainerLaunch::default()
+        };
+        let err = resolve_launch_devices(&launch).unwrap_err();
+        assert!(err.contains("strict device isolation"), "{err}");
+        // Non-strict warns and returns nothing verified.
+        let launch = ContainerLaunch {
+            strict_devices: false,
+            ..launch
+        };
+        let resolved = resolve_launch_devices(&launch).unwrap();
+        assert!(resolved.devices.is_empty());
+        assert!(resolved.mounts.is_empty());
+        assert!(resolved.env.is_empty());
+    }
+
+    #[test]
+    fn resolve_launch_devices_kvm_honors_override_and_strict() {
+        let dir = runner_core::test_support::TempDir::new("oci-kvm-missing").unwrap();
+        let missing = dir.path().join("kvm");
+        // Missing node + strict refuses deterministically on every
+        // platform (no /dev/kvm dependence).
+        let launch = ContainerLaunch {
+            kvm: true,
+            kvm_path: Some(missing),
+            strict_devices: true,
+            ..ContainerLaunch::default()
+        };
+        let err = resolve_launch_devices(&launch).unwrap_err();
+        assert!(err.contains("strict device isolation"), "{err}");
+        assert!(err.contains("KVM"), "{err}");
+        // Non-strict warns and returns nothing verified.
+        let launch = ContainerLaunch {
+            strict_devices: false,
+            ..launch
+        };
+        let resolved = resolve_launch_devices(&launch).unwrap();
+        assert!(resolved.devices.is_empty());
+    }
+
+    #[test]
+    fn resolve_launch_devices_merges_cdi_selection() {
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-sel").unwrap();
+        std::fs::write(
+            dir.path().join("nvidia.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {
+                    "env": ["NVIDIA_VISIBLE_DEVICES=0"],
+                    "mounts": [{"hostPath": "/workspace/cdi-libs", "path": "/libs"}]}}]}"#,
+        )
+        .unwrap();
+        let launch = ContainerLaunch {
+            gpus: vec!["nvidia.com/gpu=0".to_string()],
+            cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+            ..ContainerLaunch::default()
+        };
+        let resolved = resolve_launch_devices(&launch).unwrap();
+        assert!(resolved.devices.is_empty());
+        assert_eq!(resolved.env, vec!["NVIDIA_VISIBLE_DEVICES=0".to_string()]);
+        assert_eq!(resolved.mounts.len(), 1);
+        assert_eq!(resolved.mounts[0].destination, "/libs");
+        assert_eq!(resolved.mounts[0].options, vec!["rbind".to_string()]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_launch_devices_verifies_device_nodes() {
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-nodes").unwrap();
+        std::fs::write(
+            dir.path().join("nvidia.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"deviceNodes": [
+                    {"path": "/dev/nvidia0", "hostPath": "/dev/null",
+                     "type": "c", "major": 1, "minor": 3}]}}]}"#,
+        )
+        .unwrap();
+        let launch = ContainerLaunch {
+            gpus: vec!["all".to_string()],
+            cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+            ..ContainerLaunch::default()
+        };
+        let resolved = resolve_launch_devices(&launch).unwrap();
+        assert_eq!(resolved.devices.len(), 1);
+        assert_eq!(resolved.devices[0].path, "/dev/nvidia0");
+        assert_eq!(
+            (resolved.devices[0].major, resolved.devices[0].minor),
+            (1, 3)
+        );
     }
 
     #[test]

@@ -110,6 +110,11 @@ impl CliAgentTools {
             gc_policy: Some(runner_sandbox::oci::gc::GcPolicy::from_config(
                 &self.config.storage.gc,
             )),
+            gpus: Vec::new(),
+            kvm: false,
+            kvm_path: None,
+            strict_devices: false,
+            cdi_dirs: self.config.sandbox.container.cdi_dirs.clone(),
         };
         let start = Instant::now();
         match execute_container_captured(launch).await {

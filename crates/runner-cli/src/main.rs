@@ -1804,6 +1804,11 @@ async fn cmd_exec_container(
         gc_policy: Some(runner_sandbox::oci::gc::GcPolicy::from_config(
             &config.storage.gc,
         )),
+        gpus: Vec::new(),
+        kvm: false,
+        kvm_path: None,
+        strict_devices: false,
+        cdi_dirs: config.sandbox.container.cdi_dirs.clone(),
     };
     let engine = SandboxEngine::new(SandboxDriver::Container).with_container_launch(launch);
     match engine.execute(command, timeout).await {
