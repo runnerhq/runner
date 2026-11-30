@@ -407,8 +407,11 @@ pub async fn poll_gitlab_once(
         return 0;
     };
     state.write().await.record_forge_poll("gitlab", 1, None);
-    let flying = state.read().await.in_flight_jobs();
-    if crate::github::webhooks::already_in_flight(&flying, "gitlab", &job.id) {
+    let guard = state.read().await;
+    let flying = guard.in_flight_jobs();
+    let pending = guard.pending_peer_offers().clone();
+    drop(guard);
+    if crate::github::webhooks::already_in_flight(&flying, &pending, "gitlab", &job.id) {
         // Drop the duplicate server-side claim; the original execution
         // owns completion reporting.
         provider.pending.lock().await.take();
@@ -484,6 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_job_against_stub() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
         let (base, server) = crate::test_stub::serve_once(204, "No Content", &[], "");
         let client = GitlabClient::new(base);
         assert!(client

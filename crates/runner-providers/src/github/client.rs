@@ -4,6 +4,11 @@
 pub const API_BASE: &str = "https://api.github.com";
 /// Required on every call: GitHub rejects API requests without a UA (403).
 pub const USER_AGENT: &str = concat!("runner/", env!("CARGO_PKG_VERSION"));
+/// Connect timeout for API calls: unreachable hosts fail fast
+/// instead of hanging the poll loop.
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Whole-request timeout for API calls.
+const REQUEST_TIMEOUT_SECS: u64 = 30;
 
 /// Token scope verdict for JIT issuance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +48,19 @@ pub struct GithubClient {
     http: reqwest::Client,
 }
 
+/// Shared HTTP client builder: versioned UA plus connect and
+/// request timeouts. Returned unbuilt so tests can chain
+/// `.no_proxy()`; production builds it directly.
+fn http_client_builder(
+    connect_timeout: std::time::Duration,
+    request_timeout: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+}
+
 impl GithubClient {
     /// Build a client. The token must have `administration:write`
     /// (classic PAT with `repo` scope / `admin:org`, or fine-grained PAT
@@ -52,10 +70,12 @@ impl GithubClient {
         if token.trim().is_empty() {
             return Err("github token must not be empty".to_string());
         }
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| format!("failed to build http client: {e}"))?;
+        let http = http_client_builder(
+            std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        )
+        .build()
+        .map_err(|e| format!("failed to build http client: {e}"))?;
         Ok(Self {
             base_url: API_BASE.to_string(),
             token,
@@ -156,6 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn whoami_reports_login_and_rejects_401() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
         let (base, server) = crate::test_stub::serve_once(200, "OK", &[], r#"{"login":"octo"}"#);
         let client = GithubClient::new("tok").unwrap().with_base_url(base);
         assert_eq!(client.whoami().await.unwrap(), "octo");
@@ -167,8 +188,74 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Stalled loopback sockets fail through the request timeout
+    /// (production 10s connect / 30s request asserted below):
+    /// the client waits the full budget, never hangs, and never
+    /// consults env proxies for the request.
+    #[tokio::test]
+    async fn client_request_timeout_bounds_stalled_sockets() {
+        assert_eq!(CONNECT_TIMEOUT_SECS, 10);
+        assert_eq!(REQUEST_TIMEOUT_SECS, 30);
+        // Shared with every loopback-stub test: the bogus proxy
+        // below must never overlap a sibling stub request.
+        let _proxy_lock = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        // Bogus proxy env: the request must still fail with a
+        // timeout (not a proxy error), proving `.no_proxy()`.
+        let saved_http = std::env::var("HTTP_PROXY").ok();
+        let saved_https = std::env::var("HTTPS_PROXY").ok();
+        let saved_lower_http = std::env::var("http_proxy").ok();
+        let saved_lower_https = std::env::var("https_proxy").ok();
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9/");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9/");
+        std::env::set_var("http_proxy", "http://127.0.0.1:9/");
+        std::env::set_var("https_proxy", "http://127.0.0.1:9/");
+        // Stalled socket: accepts and holds forever without a byte.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _held = listener.accept();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        let http = http_client_builder(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .no_proxy()
+        .build()
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = http.get(format!("http://{addr}/")).send().await;
+        let elapsed = started.elapsed();
+        // Restore proxy env before asserting (a failure must not
+        // leak the bogus proxy into sibling tests).
+        for (key, saved) in [
+            ("HTTP_PROXY", saved_http),
+            ("HTTPS_PROXY", saved_https),
+            ("http_proxy", saved_lower_http),
+            ("https_proxy", saved_lower_https),
+        ] {
+            match saved {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let err = result.expect_err("stalled socket unexpectedly answered");
+        assert!(err.is_timeout(), "expected timeout, got: {err}");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1),
+            "returned before the budget burned ({}ms)",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(6),
+            "hung past its timeout ({}ms)",
+            elapsed.as_millis()
+        );
+    }
+
     #[tokio::test]
     async fn scope_verdict_reads_advertised_header() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
         let (base, server) =
             crate::test_stub::serve_once(200, "OK", &[("x-oauth-scopes", "repo, gist")], "{}");
         let client = GithubClient::new("tok").unwrap().with_base_url(base);

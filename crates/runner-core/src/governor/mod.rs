@@ -9,5 +9,6 @@ pub mod psi;
 pub mod supervisor;
 pub mod thermal;
 pub mod topology;
+pub mod vram;
 #[cfg(windows)]
 pub mod windows;

@@ -597,18 +597,31 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
         payload.name,
         &keys.public_b64[..8.min(keys.public_b64.len())]
     );
+    // Local accelerator sense: the initial record advertises real
+    // hardware (refreshed every announce round); the donor VRAM cap
+    // stays operator-owned (`None` until configured).
+    let caps = runner_core::governor::vram::detect_host_capabilities();
     let record = PeerRecord {
         node_id: node_id.clone(),
         public_key: keys.public_b64.clone(),
         endpoint: None,
         max_cores: payload.max_cores,
         max_ram_mb: payload.max_ram_mb,
+        // No donor cap exists yet at join time, so nothing is
+        // advertised (the announce loop re-clamps once the
+        // operator configures one).
+        max_vram_mb: runner_core::governor::vram::clamp_advertised_vram(
+            None,
+            caps.advertisable_vram_mb(),
+        ),
+        capabilities: caps.capabilities,
         status: "joining".to_string(),
     };
     let mut config = RunnerConfig::load_or_default();
     config.donor = Some(DonorConfig {
         max_cores: payload.max_cores,
         max_ram_mb: payload.max_ram_mb,
+        max_vram_mb: None,
     });
     if !config.peers.iter().any(|p| p.node_id == node_id) {
         config.peers.push(record.clone());

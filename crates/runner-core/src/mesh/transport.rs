@@ -275,7 +275,7 @@ struct Pump {
     tx: PeerTransport,
     sessions: BTreeMap<String, SessionEntry>,
     addr_to_node: HashMap<SocketAddr, String>,
-    waiters: HashMap<u64, Waiter>,
+    waiters: HashMap<(String, u64), Waiter>,
     stun_pending: Vec<StunPending>,
 }
 
@@ -381,7 +381,7 @@ impl Pump {
                     return;
                 }
                 self.waiters.insert(
-                    offer.job_id,
+                    (node_id.clone(), offer.job_id),
                     Waiter {
                         reply: Some(reply),
                         deadline: Instant::now() + timeout,
@@ -534,7 +534,10 @@ impl Pump {
                 self.adopt(src, node_id);
                 match decode_message(&packet) {
                     Ok(PeerMessage::JobAccept(accept)) => {
-                        if let Some(waiter) = self.waiters.remove(&accept.job_id) {
+                        // Keyed by sender AND job: one peer's accept
+                        // can never resolve another peer's waiter.
+                        let key = (node_id.to_string(), accept.job_id);
+                        if let Some(waiter) = self.waiters.remove(&key) {
                             if let Some(reply) = waiter.reply {
                                 let _ = reply.send(Ok(accept));
                             }
@@ -615,19 +618,21 @@ impl Pump {
         // Expire offer waiters (the handle side also times out; the
         // second completion is silently dropped by the oneshot).
         let mut expired = Vec::new();
-        self.waiters.retain(|job_id, waiter| {
+        self.waiters.retain(|(node_id, job_id), waiter| {
             if waiter.deadline <= now {
-                expired.push(*job_id);
+                expired.push((node_id.clone(), *job_id));
                 if let Some(reply) = waiter.reply.take() {
-                    let _ = reply.send(Err(format!("offer accept timed out for job {job_id}")));
+                    let _ = reply.send(Err(format!(
+                        "offer accept timed out for job {job_id} on {node_id}"
+                    )));
                 }
                 false
             } else {
                 true
             }
         });
-        for job_id in expired {
-            eprintln!("runner: dropped expired offer waiter for job {job_id}");
+        for (node_id, job_id) in expired {
+            eprintln!("runner: dropped expired offer waiter for job {job_id} on {node_id}");
         }
     }
 }
@@ -681,6 +686,12 @@ mod tests {
     }
 
     async fn spawn_recorder() -> (PeerTransport, Arc<Recorder>, SocketAddr) {
+        spawn_recorder_with(test_keys()).await
+    }
+
+    async fn spawn_recorder_with(
+        keys: super::super::peer::Keypair,
+    ) -> (PeerTransport, Arc<Recorder>, SocketAddr) {
         let recorder = Arc::new(Recorder {
             announces: std::sync::Mutex::new(Vec::new()),
             messages: std::sync::Mutex::new(Vec::new()),
@@ -688,7 +699,7 @@ mod tests {
         let tx = PeerTransport::spawn(
             TransportConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
-                keys: test_keys(),
+                keys,
             },
             recorder.clone(),
         )
@@ -729,6 +740,8 @@ mod tests {
             listen_port: 40001,
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: None,
+            capabilities: vec![],
             reflexive: None,
             lan: None,
         };
@@ -776,5 +789,94 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn accepts_resolve_only_their_own_peer_waiter() {
+        use super::super::proto::{JobAccept, JobOffer, PeerMessage, PROTO_TAG};
+        // Three live transports; A offers the SAME job id to B and C.
+        let keys_a = test_keys();
+        let (tx_a, _, addr_a) = spawn_recorder_with(keys_a.clone()).await;
+        let keys_b = test_keys();
+        let (tx_b, _, addr_b) = spawn_recorder_with(keys_b.clone()).await;
+        let keys_c = test_keys();
+        let (tx_c, _, addr_c) = spawn_recorder_with(keys_c.clone()).await;
+        tx_a.add_session("b", &keys_b.public_b64, addr_b)
+            .await
+            .unwrap();
+        tx_a.add_session("c", &keys_c.public_b64, addr_c)
+            .await
+            .unwrap();
+        tx_b.add_session("a", &keys_a.public_b64, addr_a)
+            .await
+            .unwrap();
+        tx_c.add_session("a", &keys_a.public_b64, addr_a)
+            .await
+            .unwrap();
+        tx_a.initiate("b").await.unwrap();
+        tx_a.initiate("c").await.unwrap();
+        let offer = JobOffer {
+            proto: PROTO_TAG.to_string(),
+            provider: "github".to_string(),
+            job_id: 42,
+            run_id: 100,
+            name: "t".to_string(),
+            labels: vec![],
+            jit_blob: "B".to_string(),
+            worker_version: "2.338.2".to_string(),
+            timeout_secs: 60,
+            repo: None,
+        };
+        let (tx_a_b, tx_a_c) = (tx_a.clone(), tx_a.clone());
+        let (offer_b, offer_c) = (offer.clone(), offer);
+        let handle_b =
+            tokio::spawn(async move { tx_a_b.offer("b", offer_b, Duration::from_secs(10)).await });
+        let handle_c =
+            tokio::spawn(async move { tx_a_c.offer("c", offer_c, Duration::from_secs(10)).await });
+        // Both waiters must exist before any accept flies (offer
+        // payloads and accepts queue behind the handshake anyway).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // B accepts: only B's waiter resolves.
+        tx_b.send(
+            "a",
+            PeerMessage::JobAccept(JobAccept {
+                proto: PROTO_TAG.to_string(),
+                job_id: 42,
+                accepted: true,
+                reason: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let accept_b = tokio::time::timeout(Duration::from_secs(10), handle_b)
+            .await
+            .expect("join b")
+            .expect("b unanswered")
+            .expect("b offer failed");
+        assert!(accept_b.accepted);
+        // C's waiter is untouched by B's accept (with job-id-only
+        // keying it would already hold B's accept — or B's offer
+        // would have errored on eviction). The pause lets a
+        // wrongly-resolved C task wake before the assertion.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!handle_c.is_finished(), "c resolved from b's accept");
+        // C accepts: its own waiter resolves.
+        tx_c.send(
+            "a",
+            PeerMessage::JobAccept(JobAccept {
+                proto: PROTO_TAG.to_string(),
+                job_id: 42,
+                accepted: true,
+                reason: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let accept_c = tokio::time::timeout(Duration::from_secs(10), handle_c)
+            .await
+            .expect("join c")
+            .expect("c unanswered")
+            .expect("c offer failed");
+        assert!(accept_c.accepted);
     }
 }

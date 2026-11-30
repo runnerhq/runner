@@ -226,6 +226,48 @@ fn check_kvm() -> Check {
     }
 }
 
+/// Read-only accelerator report (routing telemetry only — never
+/// enforcement): VRAM totals plus capability tokens, or unknown.
+fn check_gpu() -> Check {
+    let caps = runner_core::governor::vram::detect_host_capabilities();
+    gpu_verdict(&caps)
+}
+
+/// Pure GPU verdict over sensed capabilities: known totals show
+/// free/total, totals without host-free (macOS) say so plainly
+/// instead of echoing total/total, and bare tokens show alone.
+fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
+    use runner_core::governor::vram::HostCapabilities;
+    let tokens = |caps: &HostCapabilities| {
+        if caps.capabilities.is_empty() {
+            "generic".to_string()
+        } else {
+            caps.capabilities.join(",")
+        }
+    };
+    match (caps.vram_mb, caps.vram_free_mb) {
+        (Some(total), Some(free)) => Check::pass(
+            "gpu",
+            format!("VRAM {free}/{total} MB free ({})", tokens(caps)),
+        ),
+        (Some(total), None) => Check::pass(
+            "gpu",
+            format!(
+                "VRAM {total} MB total, host free unknown ({})",
+                tokens(caps)
+            ),
+        ),
+        (None, _) if caps.capabilities.is_empty() => Check::warn(
+            "gpu",
+            "no accelerator sensed; GPU jobs route elsewhere".to_string(),
+        ),
+        (None, _) => Check::pass(
+            "gpu",
+            format!("no VRAM reading ({})", caps.capabilities.join(",")),
+        ),
+    }
+}
+
 fn check_ebpf() -> Check {
     if runner_sandbox::ebpf::probe_ebpf() {
         Check::pass(
@@ -1015,6 +1057,7 @@ pub async fn run_all(
         check_cgroup(),
         check_userns(),
         check_kvm(),
+        check_gpu(),
         check_ebpf(),
         check_container_runtime(&runner_sandbox::oci::probe_oci_runtime(
             config.sandbox.container.runtime_path.as_deref(),
@@ -1093,6 +1136,49 @@ pub fn render_json(checks: &[Check]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_verdict_covers_known_and_unknown_free() {
+        use runner_core::governor::vram::HostCapabilities;
+        // Known free: free/total line.
+        let check = gpu_verdict(&HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        });
+        assert_eq!(check.name, "gpu");
+        assert!(matches!(check.status, Status::Pass));
+        assert!(check.detail.contains("20000/24576"), "{}", check.detail);
+        // Total without host free (macOS): says unknown, never
+        // echoes total/total.
+        let check = gpu_verdict(&HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: None,
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "metal".to_string()],
+        });
+        assert!(matches!(check.status, Status::Pass));
+        assert!(check.detail.contains("unknown"), "{}", check.detail);
+        assert!(!check.detail.contains("24576/24576"), "{}", check.detail);
+        // Bare tokens without readings.
+        let check = gpu_verdict(&HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["kvm".to_string()],
+        });
+        assert!(check.detail.contains("no VRAM reading"), "{}", check.detail);
+        // Nothing at all: warn.
+        let check = gpu_verdict(&HostCapabilities::default());
+        assert!(matches!(check.status, Status::Warn));
+    }
 
     #[test]
     fn kernel_releases_parse() {

@@ -78,10 +78,14 @@ pub struct MeshConfig {
 }
 
 /// Donor caps applied when this host serves foreign jobs.
+/// `max_vram_mb` is optional (absent = unsensed/uncapped legacy
+/// configs still parse).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DonorConfig {
     pub max_cores: u32,
     pub max_ram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vram_mb: Option<u64>,
 }
 
 /// Persisted WAN peer record (written by `runner join`).
@@ -93,6 +97,10 @@ pub struct PeerRecord {
     pub endpoint: Option<String>,
     pub max_cores: u32,
     pub max_ram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vram_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     #[serde(default = "default_peer_status")]
     pub status: String,
 }
@@ -1148,6 +1156,26 @@ impl RunnerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_donor_and_peer_records_parse_without_vram() {
+        // Pre-v2.18.0 documents (no vram/capability keys) parse
+        // with `None`/empty; serializing omits the keys again.
+        let donor: DonorConfig =
+            serde_json::from_str(r#"{"max_cores":4,"max_ram_mb":8192}"#).unwrap();
+        assert_eq!(donor.max_vram_mb, None);
+        let text = serde_json::to_string(&donor).unwrap();
+        assert!(!text.contains("vram"), "{text}");
+        let peer: PeerRecord = serde_json::from_str(
+            r#"{"node_id":"n1","public_key":"k","max_cores":4,"max_ram_mb":8192}"#,
+        )
+        .unwrap();
+        assert_eq!(peer.max_vram_mb, None);
+        assert!(peer.capabilities.is_empty());
+        let text = serde_json::to_string(&peer).unwrap();
+        assert!(!text.contains("vram"), "{text}");
+        assert!(!text.contains("capabilities"), "{text}");
+    }
 
     #[test]
     fn save_to_round_trip_is_private() {

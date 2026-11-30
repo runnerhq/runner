@@ -253,6 +253,9 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
                     pubkey_b64: record.public_key.clone(),
                     max_cores: record.max_cores,
                     max_ram_mb: record.max_ram_mb,
+                    max_vram_mb: record.max_vram_mb,
+                    capabilities: record.capabilities.clone(),
+                    donor_vram_cap: config.donor.as_ref().and_then(|d| d.max_vram_mb),
                     listen_port: port,
                 };
                 tokio::spawn(announce_loop(
@@ -277,6 +280,11 @@ struct AnnounceIdentity {
     pubkey_b64: String,
     max_cores: u32,
     max_ram_mb: u64,
+    max_vram_mb: Option<u64>,
+    capabilities: Vec<String>,
+    /// Operator donor VRAM cap (frozen at spawn; restart picks up
+    /// edits). `None` advertises no VRAM until configured.
+    donor_vram_cap: Option<u64>,
     listen_port: u16,
 }
 
@@ -323,7 +331,7 @@ async fn announce_loop(
     coordinator: String,
     pubkey: String,
     token: String,
-    me: AnnounceIdentity,
+    mut me: AnnounceIdentity,
     stun_servers: Vec<std::net::SocketAddr>,
 ) {
     use runner_core::mesh::proto::JoinAnnounce;
@@ -357,6 +365,19 @@ async fn announce_loop(
             last_addr = Some(addr);
         }
         let (reflexive, lan) = join_candidates(&tx, &stun_servers, addr, me.listen_port).await;
+        // Fresh sensing every round (GPU hotplug, VRAM drift, KVM
+        // appearance): only the operator cap stays frozen. Bounded
+        // and off the runtime thread, so slow drivers never stall
+        // announces or bypass the shared probe cap.
+        let host = runner_core::governor::vram::detect_host_capabilities_bounded(
+            runner_core::governor::vram::probe_semaphore(),
+        )
+        .await;
+        me.max_vram_mb = runner_core::governor::vram::clamp_advertised_vram(
+            me.donor_vram_cap,
+            host.advertisable_vram_mb(),
+        );
+        me.capabilities = host.capabilities;
         let announce = JoinAnnounce {
             proto: runner_core::mesh::proto::PROTO_TAG.to_string(),
             node_id: me.node_id.clone(),
@@ -365,6 +386,8 @@ async fn announce_loop(
             listen_port: me.listen_port,
             max_cores: me.max_cores,
             max_ram_mb: me.max_ram_mb,
+            max_vram_mb: me.max_vram_mb,
+            capabilities: me.capabilities.clone(),
             reflexive,
             lan,
         };

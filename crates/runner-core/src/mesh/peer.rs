@@ -225,6 +225,8 @@ pub fn peer_max_jobs(max_cores: u32, max_ram_mb: u64) -> u32 {
 
 /// Parse per-job hardware minimums from workflow labels (`cpu-N`,
 /// `ram-Ngb` per spec §5.2). Malformed entries impose no requirement.
+/// (Legacy lenient shape; [`parse_job_requirements`] is the strict
+/// superset for routing and admission.)
 pub fn parse_job_minimums(labels: &[String]) -> (f64, u64) {
     let mut cores = 0.0f64;
     let mut ram_mb = 0u64;
@@ -243,6 +245,146 @@ pub fn parse_job_minimums(labels: &[String]) -> (f64, u64) {
         }
     }
     (cores, ram_mb)
+}
+
+/// Structured job hardware requirements: numeric floors plus
+/// must-have capability tokens.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobRequirements {
+    pub min_cores: f64,
+    pub min_ram_mb: u64,
+    /// 0 = no accelerator need (plain CPU job).
+    pub min_vram_mb: u64,
+    /// Required tokens, subset of `gpu/cuda/metal/rocm/kvm`.
+    pub capabilities: Vec<String>,
+}
+
+impl JobRequirements {
+    /// True when `host` fits this job: every required token
+    /// present and VRAM at or above the floor (`None` host VRAM
+    /// only satisfies a zero floor — GPU jobs fail closed on
+    /// unknown VRAM, CPU jobs never notice it).
+    /// True when the job needs an accelerator: a VRAM floor or
+    /// any non-`kvm` capability token. CPU-only and KVM-only jobs
+    /// are exempt from all VRAM gating.
+    pub fn requires_accelerator(&self) -> bool {
+        self.min_vram_mb > 0 || self.capabilities.iter().any(|t| t != "kvm")
+    }
+
+    /// VRAM floor for authorization: the declared minimum, or 1MB
+    /// for capability-only accelerator jobs (a bare `gpu` label
+    /// must not match a zero-VRAM host).
+    pub fn effective_min_vram_mb(&self) -> u64 {
+        if self.requires_accelerator() {
+            self.min_vram_mb.max(1)
+        } else {
+            0
+        }
+    }
+
+    /// Donor-quota charge for authorization: dual-vendor jobs pin
+    /// a full floor on TWO cards, so they charge 2x against the
+    /// cross-device donor cap; everything else charges its floor.
+    pub fn donor_quota_vram_mb(&self) -> u64 {
+        let needed = self.effective_min_vram_mb();
+        let dual = self.capabilities.iter().any(|t| t == "cuda")
+            && self.capabilities.iter().any(|t| t == "rocm");
+        if dual {
+            needed.saturating_mul(2)
+        } else {
+            needed
+        }
+    }
+
+    pub fn satisfied_by(&self, host: &crate::governor::vram::HostCapabilities) -> bool {
+        if !self
+            .capabilities
+            .iter()
+            .all(|token| host.capabilities.iter().any(|have| have == token))
+        {
+            return false;
+        }
+        let need = self.effective_min_vram_mb();
+        // Zero floors (CPU/KVM-only) never need a device; anything
+        // else must pin at least one eligible card.
+        if need == 0 {
+            return true;
+        }
+        !host.pick_devices(&self.capabilities, need).is_empty()
+    }
+}
+
+/// Parse labels into [`JobRequirements`]: `cpu-N`, `ram-Ngb`,
+/// `gpu`, `cuda`, `metal`, `rocm`, `kvm`, bare `vram` (any VRAM),
+/// and `vram-Ngb`/`vram-Nmb`. Standard scheduling labels
+/// (`self-hosted`, `linux`, `macos`, `windows`, `x64`, `arm64`,
+/// `runner`, anything unrecognized) never block; malformed
+/// resource tokens (`vram-0`, `vram-bad`, unknown `gpu-*`
+/// suffixes) fail closed.
+pub fn parse_job_requirements(labels: &[String]) -> Result<JobRequirements, String> {
+    const KNOWN_GPU_SUFFIXES: [&str; 4] = ["gpu", "cuda", "metal", "rocm"];
+    let mut req = JobRequirements::default();
+    for label in labels {
+        let text = label.trim().to_ascii_lowercase();
+        if let Some(n) = text.strip_prefix("cpu-") {
+            if let Ok(v) = n.parse::<f64>() {
+                if v > 0.0 {
+                    req.min_cores = req.min_cores.max(v);
+                }
+            }
+            continue;
+        }
+        if let Some(n) = text.strip_prefix("ram-").and_then(|s| s.strip_suffix("gb")) {
+            if let Ok(gb) = n.parse::<u64>() {
+                req.min_ram_mb = req.min_ram_mb.max(gb.saturating_mul(1024));
+            }
+            continue;
+        }
+        if text == "vram" {
+            req.min_vram_mb = req.min_vram_mb.max(1);
+            require_token(&mut req.capabilities, "gpu");
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("vram-") {
+            let mb = if let Some(n) = rest.strip_suffix("gb") {
+                n.parse::<u64>()
+                    .map(|gb| gb.saturating_mul(1024))
+                    .map_err(|_| format!("malformed vram label: '{label}'"))?
+            } else if let Some(n) = rest.strip_suffix("mb") {
+                n.parse::<u64>()
+                    .map_err(|_| format!("malformed vram label: '{label}'"))?
+            } else {
+                return Err(format!("malformed vram label: '{label}'"));
+            };
+            if mb == 0 {
+                return Err(format!("malformed vram label: '{label}'"));
+            }
+            req.min_vram_mb = req.min_vram_mb.max(mb);
+            require_token(&mut req.capabilities, "gpu");
+            continue;
+        }
+        if text == "kvm" {
+            require_token(&mut req.capabilities, "kvm");
+            continue;
+        }
+        if KNOWN_GPU_SUFFIXES.contains(&text.as_str()) {
+            require_token(&mut req.capabilities, text.as_str());
+            continue;
+        }
+        if text.starts_with("gpu-") {
+            return Err(format!("unknown gpu capability: '{label}'"));
+        }
+        // Anything else (standard scheduling labels, team tags,
+        // unknown spellings) never blocks routing.
+    }
+    Ok(req)
+}
+
+/// Push a capability token once (deduped, order-stable).
+fn require_token(tokens: &mut Vec<String>, token: &str) {
+    if !tokens.iter().any(|t| t == token) {
+        tokens.push(token.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +439,220 @@ mod tests {
         );
         assert_eq!(peer_max_jobs(4, 8192), 2);
         assert_eq!(peer_max_jobs(64, 1_000_000), 42);
+    }
+
+    #[test]
+    fn label_requirements_parse_gpu_vram_kvm() {
+        use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let cuda_sample = || {
+            vec![VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(20000),
+            }]
+        };
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Full requirement: floors plus deduped tokens.
+        let req = parse_job_requirements(&labels(&[
+            "self-hosted",
+            "linux",
+            "x64",
+            "runner",
+            "cpu-4",
+            "ram-8gb",
+            "gpu",
+            "cuda",
+            "vram-24gb",
+            "kvm",
+        ]))
+        .unwrap();
+        assert_eq!(req.min_cores, 4.0);
+        assert_eq!(req.min_ram_mb, 8192);
+        assert_eq!(req.min_vram_mb, 24576);
+        assert_eq!(req.capabilities, vec!["gpu", "cuda", "kvm"]);
+        // Suffix units, bare vram, case-insensitivity, max-wins.
+        let req = parse_job_requirements(&labels(&["VRAM-512MB", "vram-2gb", "ROCM"])).unwrap();
+        assert_eq!(req.min_vram_mb, 2048);
+        assert_eq!(req.capabilities, vec!["gpu", "rocm"]);
+        let req = parse_job_requirements(&labels(&["vram"])).unwrap();
+        assert_eq!(req.min_vram_mb, 1);
+        // Malformed resource tokens fail closed.
+        for bad in [
+            "vram-0", "vram-0gb", "vram-bad", "vram-8", "gpu-tpu", "gpu-",
+        ] {
+            assert!(
+                parse_job_requirements(&labels(&[bad])).is_err(),
+                "{bad} must fail closed"
+            );
+        }
+        // Unknown scheduling labels never block.
+        let req = parse_job_requirements(&labels(&["ubuntu-latest", "team-foo"])).unwrap();
+        assert_eq!(req, JobRequirements::default());
+        // Host satisfaction: tokens subset + VRAM floor; unknown
+        // host VRAM only satisfies a zero floor.
+        let host = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: cuda_sample(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let gpu_job = parse_job_requirements(&labels(&["gpu", "vram-8gb"])).unwrap();
+        assert!(gpu_job.satisfied_by(&host));
+        let cpu_job = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        assert!(cpu_job.satisfied_by(&host));
+        assert!(cpu_job.satisfied_by(&HostCapabilities::default()));
+        assert!(!gpu_job.satisfied_by(&HostCapabilities::default()));
+        let rocm_job = parse_job_requirements(&labels(&["rocm"])).unwrap();
+        assert!(!rocm_job.satisfied_by(&host));
+        let big_job = parse_job_requirements(&labels(&["vram-48gb"])).unwrap();
+        assert!(!big_job.satisfied_by(&host));
+        // Backpressure parity: plenty total, too little free.
+        let tight = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(1024),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string()],
+        };
+        assert!(!gpu_job.satisfied_by(&tight));
+        assert!(cpu_job.satisfied_by(&tight));
+        // Accelerator detection: vram floors and non-kvm tokens
+        // need hardware; cpu-only and kvm-only jobs never do.
+        assert!(gpu_job.requires_accelerator());
+        assert!(!cpu_job.requires_accelerator());
+        let kvm_job = parse_job_requirements(&labels(&["kvm"])).unwrap();
+        assert!(!kvm_job.requires_accelerator());
+        assert_eq!(gpu_job.effective_min_vram_mb(), 8192);
+        let bare_gpu = parse_job_requirements(&labels(&["gpu"])).unwrap();
+        assert!(bare_gpu.requires_accelerator());
+        assert_eq!(bare_gpu.effective_min_vram_mb(), 1);
+        assert_eq!(cpu_job.effective_min_vram_mb(), 0);
+        // Bare-gpu jobs refuse zero-VRAM hosts (the 1MB floor).
+        let no_vram = HostCapabilities {
+            vram_mb: Some(0),
+            vram_free_mb: Some(0),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string()],
+        };
+        assert!(!bare_gpu.satisfied_by(&no_vram));
+        // Total-known-free-unknown (macOS proxy) satisfies.
+        let proxied = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: None,
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "metal".to_string()],
+        };
+        let metal_job = parse_job_requirements(&labels(&["metal", "vram-8gb"])).unwrap();
+        assert!(metal_job.satisfied_by(&proxied));
+    }
+
+    #[test]
+    fn vendor_jobs_authorize_against_their_own_vram() {
+        use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Mixed box: 8GB NVIDIA + 24GB AMD (32GB aggregate).
+        let mixed = HostCapabilities {
+            vram_mb: Some(32768),
+            vram_free_mb: Some(28672),
+            cuda_devices: vec![VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 8192,
+                free_mb: Some(8192),
+            }],
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 24576,
+                free_mb: Some(20480),
+            }],
+            rocm_ordinals: vec!["card0".to_string()],
+            capabilities: vec!["gpu".to_string(), "cuda".to_string(), "rocm".to_string()],
+        };
+        let cuda_big = parse_job_requirements(&labels(&["cuda", "vram-16gb"])).unwrap();
+        let rocm_big = parse_job_requirements(&labels(&["rocm", "vram-16gb"])).unwrap();
+        assert!(!cuda_big.satisfied_by(&mixed));
+        assert!(rocm_big.satisfied_by(&mixed));
+        // cuda token with unsensed cuda VRAM (broken NVML beside an
+        // AMD sample) fails closed despite the fat aggregate.
+        let cuda_blind = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20480),
+            cuda_devices: Vec::new(),
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 24576,
+                free_mb: Some(20480),
+            }],
+            rocm_ordinals: vec!["card0".to_string()],
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        assert!(!cuda_big.satisfied_by(&cuda_blind));
+        // Backpressure still bites per vendor: plenty of cuda
+        // total, too little cuda free.
+        let cuda_tight = HostCapabilities {
+            cuda_devices: vec![VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(1024),
+            }],
+            ..mixed.clone()
+        };
+        let cuda_small = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        assert!(!cuda_small.satisfied_by(&cuda_tight));
+        // CPU jobs never notice any of it.
+        let cpu_job = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        assert!(cpu_job.satisfied_by(&mixed));
+        assert!(cpu_job.satisfied_by(&cuda_blind));
+    }
+
+    #[test]
+    fn donor_quota_doubles_for_dual_vendor_jobs() {
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let dual = parse_job_requirements(&labels(&["cuda", "rocm", "vram-8gb"])).unwrap();
+        assert_eq!(dual.effective_min_vram_mb(), 8192);
+        assert_eq!(dual.donor_quota_vram_mb(), 16384);
+        let single = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        assert_eq!(single.donor_quota_vram_mb(), 8192);
+        let cpu = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        assert_eq!(cpu.donor_quota_vram_mb(), 0);
+    }
+
+    #[test]
+    fn two_small_cards_refuse_oversized_bare_gpu_job() {
+        use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Two 8GB cards (16GB aggregate): a bare 12GB job fits no
+        // single card, so the Shared fallback stays shut.
+        let host = HostCapabilities {
+            vram_mb: Some(16384),
+            vram_free_mb: Some(16384),
+            cuda_devices: vec![
+                VramSample {
+                    id: DeviceId::Cuda(0),
+                    total_mb: 8192,
+                    free_mb: Some(8192),
+                },
+                VramSample {
+                    id: DeviceId::Cuda(1),
+                    total_mb: 8192,
+                    free_mb: Some(8192),
+                },
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let big = parse_job_requirements(&labels(&["gpu", "vram-12gb"])).unwrap();
+        assert!(!big.satisfied_by(&host));
+        // ...while an 8GB job still pins one card.
+        let fits = parse_job_requirements(&labels(&["gpu", "vram-8gb"])).unwrap();
+        assert!(fits.satisfied_by(&host));
     }
 
     #[test]

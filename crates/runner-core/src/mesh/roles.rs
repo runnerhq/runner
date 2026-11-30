@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use super::invite::{InviteAuthority, InvitePayload};
-use super::peer::parse_job_minimums;
+use super::peer::parse_job_requirements;
 use super::proto::{
     JobAccept, JobOffer, JobResult, JoinAccept, JoinAnnounce, PeerMessage, PROTO_TAG,
 };
@@ -28,6 +28,29 @@ pub trait PeerExecutor: Send + Sync {
         &'a self,
         offer: &'a JobOffer,
     ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>>;
+
+    /// Execute with GPU identity sinks for VRAM hold attribution
+    /// (default: unattributed, as before — stubs inherit this).
+    fn execute_with_pid<'a>(
+        &'a self,
+        offer: &'a JobOffer,
+        sinks: Option<crate::governor::vram::SpawnPidSinks>,
+    ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
+        let _ = sinks;
+        self.execute(offer)
+    }
+
+    /// Execute with GPU placement env for the child (default:
+    /// unpinned, as before — stubs inherit this).
+    fn execute_with_env<'a>(
+        &'a self,
+        offer: &'a JobOffer,
+        sinks: Option<crate::governor::vram::SpawnPidSinks>,
+        gpu_env: Vec<(String, String)>,
+    ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
+        let _ = gpu_env;
+        self.execute_with_pid(offer, sinks)
+    }
 }
 
 /// Coordinator side: verifies joins, activates peers, applies results.
@@ -162,6 +185,10 @@ impl PeerHandler for CoordinatorRole {
                 endpoint: Some(endpoint.to_string()),
                 max_cores: payload.max_cores,
                 max_ram_mb: payload.max_ram_mb,
+                // Peer-claimed routing hints (invites carry no VRAM):
+                // matching uses them, enforcement re-senses live.
+                max_vram_mb: announce.max_vram_mb,
+                capabilities: announce.capabilities.clone(),
                 status: "joining".to_string(),
             };
             self.state.write().await.add_peer(record.clone());
@@ -243,12 +270,26 @@ pub struct PeerRole {
     state: SharedState,
 }
 
+/// Combined donor-admission budget: measure + probe + reserve
+/// must complete inside 4s, strictly below the coordinator's
+/// 5s offer timeout (see `OFFER_TIMEOUT_SECS`), so a slow donor
+/// refuses instead of wedging the offer.
+pub const DONOR_ADMISSION_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
 impl PeerRole {
     pub fn new(executor: Arc<dyn PeerExecutor>, state: SharedState) -> Self {
         Self { executor, state }
     }
 
-    async fn accept(tx: &PeerTransport, node_id: &str, job_id: u64, accepted: bool, reason: &str) {
+    /// Reply to one offer; true when the reply was sent. A failed
+    /// accept-send rolls the reservation back at the call site.
+    async fn accept(
+        tx: &PeerTransport,
+        node_id: &str,
+        job_id: u64,
+        accepted: bool,
+        reason: &str,
+    ) -> bool {
         let msg = PeerMessage::JobAccept(JobAccept {
             proto: PROTO_TAG.to_string(),
             job_id,
@@ -257,8 +298,93 @@ impl PeerRole {
         });
         if let Err(e) = tx.send(node_id, msg).await {
             eprintln!("runner: accept reply to {node_id} failed: {e}");
+            return false;
         }
+        true
     }
+}
+
+/// Undo a committed admission whose accept reply never sent:
+/// release the hold (or slot-only reserve) and drop the job row
+/// so no worker runs untracked. Pure state op for table tests.
+fn rollback_admission(
+    guard: &mut crate::governor::supervisor::SupervisorState,
+    held: Option<u64>,
+    provider: &str,
+    id: &str,
+) {
+    match held {
+        Some(hold) => guard.release_gpu_hold(hold),
+        None => guard.release_slot_reservation(),
+    }
+    guard.job_finished(provider, id);
+}
+
+/// Pure donor-ceiling fit: cores/RAM floors plus the donor VRAM
+/// quota (dual-vendor jobs charge 2x) against the operator
+/// triple, with zero hardware cost (shared by the cheap
+/// prefilter and full admission so the two cannot drift).
+fn donor_ceiling_fits(donor: (u32, u64, Option<u64>), req: &super::peer::JobRequirements) -> bool {
+    let (cores, ram, vram) = donor;
+    f64::from(cores) >= req.min_cores
+        && ram >= req.min_ram_mb
+        && vram.unwrap_or(0) >= req.donor_quota_vram_mb()
+}
+
+/// Pure capacity fit: donor ceilings plus live host sensing
+/// against job requirements. GPU jobs need donor VRAM, sensed
+/// VRAM, matching tokens, AND free-VRAM headroom; CPU jobs
+/// (zero VRAM floor, no tokens) pass on cores/RAM alone even
+/// with fully unknown accelerators.
+fn offer_fits_capacity(
+    donor: (u32, u64, Option<u64>),
+    host: &crate::governor::vram::HostCapabilities,
+    req: &super::peer::JobRequirements,
+) -> bool {
+    // Satisfied_by covers tokens, totals, and free-VRAM
+    // backpressure; the donor triple adds the operator ceilings.
+    donor_ceiling_fits(donor, req) && req.satisfied_by(host)
+}
+
+/// Zero-hardware-cost admission prefilter: rejects non-donors,
+/// duplicates, cooling jobs, full slots, exhausted donor VRAM
+/// quota, and donor-ceiling mismatches before any probe runs.
+/// Returns the refusal reason, or `None` when a probe is
+/// warranted. Sound: every refusal here implies the write-locked
+/// admission below refuses too, and admission re-verifies
+/// everything after the probe.
+fn admission_prefilter(
+    donor: Option<(u32, u64, Option<u64>)>,
+    slots_free: u32,
+    already_running: bool,
+    cooling: bool,
+    donor_reserved_vram_mb: u64,
+    req: &super::peer::JobRequirements,
+) -> Option<&'static str> {
+    let triple = match donor {
+        Some(triple) => triple,
+        None => return Some("not a donor"),
+    };
+    if already_running {
+        return Some("already running");
+    }
+    if cooling {
+        return Some("recently cancelled");
+    }
+    if slots_free == 0 {
+        return Some("no free slots");
+    }
+    if !donor_ceiling_fits(triple, req) {
+        return Some("below donor minimums");
+    }
+    // Committed donor quota binds before any probe, for offers that
+    // fit the ceiling but not the currently free quota (CPU jobs,
+    // with zero need, always pass through; dual-vendor charges 2x).
+    let quota = req.donor_quota_vram_mb();
+    if quota > 0 && triple.2.unwrap_or(0).saturating_sub(donor_reserved_vram_mb) < quota {
+        return Some("no free slots");
+    }
+    None
 }
 
 impl PeerHandler for PeerRole {
@@ -294,6 +420,7 @@ impl PeerHandler for PeerRole {
         msg: PeerMessage,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         let node_id = node_id.to_string();
+        let received_at = std::time::Instant::now();
         Box::pin(async move {
             let PeerMessage::JobOffer(offer) = msg else {
                 if let PeerMessage::JoinAccept(accept) = msg {
@@ -305,10 +432,75 @@ impl PeerHandler for PeerRole {
                 return;
             };
             let id = offer.job_id.to_string();
-            // Donor + capacity gates under one write lock.
+            // Strict requirements parse up front: malformed
+            // resource tokens refuse without touching donor state.
+            let req = match parse_job_requirements(&offer.labels) {
+                Ok(req) => req,
+                Err(reason) => {
+                    Self::accept(tx, &node_id, offer.job_id, false, &reason).await;
+                    return;
+                }
+            };
+            // VRAM to hold from commit to completion (0 for CPU).
+            let needed = req.effective_min_vram_mb();
+            // Cheap gates first, under a read lock: flooded offers
+            // die here at zero hardware cost, before any probe.
+            let early = {
+                let guard = self.state.read().await;
+                admission_prefilter(
+                    guard.donor_caps(),
+                    guard.last_slots.saturating_sub(guard.in_flight()),
+                    guard
+                        .in_flight_jobs()
+                        .iter()
+                        .any(|j| j.provider == "wan" && j.id == id),
+                    guard.is_cancelled_cooling("wan", &id),
+                    guard.donor_reserved_vram_mb(),
+                    &req,
+                )
+            };
+            if let Some(reason) = early {
+                Self::accept(tx, &node_id, offer.job_id, false, reason).await;
+                return;
+            }
+            // Hardware work off-lock, budgeted inside the 4s
+            // admission deadline: settle FIRST so new allocations
+            // between settle and probe cannot double-credit
+            // against a stale `free_mb` sample, then probe under
+            // whatever budget remains (CPU/KVM-only jobs skip
+            // both: ceilings and the driver-free KVM probe decide
+            // them alone).
+            let settled = if req.requires_accelerator() {
+                let snapshot = self.state.read().await.hold_measure_snapshot();
+                crate::governor::vram::measure_holds_bounded_with_timeout(
+                    crate::governor::vram::probe_semaphore(),
+                    snapshot,
+                    DONOR_ADMISSION_BUDGET.saturating_sub(received_at.elapsed()),
+                )
+                .await
+            } else {
+                None
+            };
+            let host = if req.requires_accelerator() {
+                crate::governor::vram::detect_host_capabilities_bounded_with_timeout(
+                    crate::governor::vram::probe_semaphore(),
+                    DONOR_ADMISSION_BUDGET.saturating_sub(received_at.elapsed()),
+                )
+                .await
+            } else if req.capabilities.iter().any(|t| t == "kvm") {
+                crate::governor::vram::detect_kvm_capability()
+            } else {
+                crate::governor::vram::HostCapabilities::default()
+            };
+            // Donor + capacity gates under one write lock (full
+            // re-verification: state may have moved under the probe).
+            // The admission deadline aborts first: slow work past
+            // 4s refuses instead of wedging the 5s offer.
             let decision = {
                 let mut guard = self.state.write().await;
-                if !guard.is_donor() {
+                if received_at.elapsed() >= DONOR_ADMISSION_BUDGET {
+                    Err("admission deadline exceeded".to_string())
+                } else if !guard.is_donor() {
                     Err("not a donor".to_string())
                 } else if guard
                     .in_flight_jobs()
@@ -319,24 +511,62 @@ impl PeerHandler for PeerRole {
                 } else if guard.is_cancelled_cooling("wan", &id) {
                     Err("recently cancelled".to_string())
                 } else {
-                    let (min_cores, min_ram) = parse_job_minimums(&offer.labels);
-                    let caps_ok = guard.donor_caps().is_some_and(|(cores, ram)| {
-                        f64::from(cores) >= min_cores && ram >= min_ram
-                    });
+                    let caps_ok = guard
+                        .donor_caps()
+                        .is_some_and(|triple| offer_fits_capacity(triple, &host, &req));
                     if !caps_ok {
                         Err("below donor minimums".to_string())
-                    } else if !guard.try_reserve_slot() {
-                        Err("no free slots".to_string())
+                    } else if needed == 0 {
+                        // CPU/KVM-only: slot-only reserve, never
+                        // touching GPU holds.
+                        if !guard.try_reserve_slot() {
+                            Err("no free slots".to_string())
+                        } else {
+                            guard.job_started("wan", &id, &offer.name);
+                            Ok((None, None, Vec::new()))
+                        }
                     } else {
-                        guard.job_started("wan", &id, &offer.name);
-                        Ok(())
+                        // Donor quota + per-device availability,
+                        // pinned atomically (the reserve is atomic
+                        // with the slot under this same lock).
+                        let cap = guard
+                            .donor_caps()
+                            .and_then(|(_, _, vram)| vram)
+                            .unwrap_or(0);
+                        // Settle first, then pick on the settled
+                        // view (mirrors the coordinator): raw picks
+                        // would pin the committed card and refuse
+                        // instead of placing onto an idle sibling.
+                        guard.apply_settled_holds(settled.as_deref());
+                        let (picks, gpu_env) = host.placed_picks(
+                            &guard.device_liabilities(),
+                            &req.capabilities,
+                            needed,
+                        );
+                        let sinks = crate::governor::vram::SpawnPidSinks::new();
+                        match guard.try_reserve_gpu_donor_slot(&picks, needed, cap, &sinks) {
+                            Some(hold) => {
+                                guard.job_started("wan", &id, &offer.name);
+                                Ok((Some(hold), Some(sinks), gpu_env))
+                            }
+                            None => Err("no free slots".to_string()),
+                        }
                     }
                 }
             };
             match decision {
-                Err(reason) => Self::accept(tx, &node_id, offer.job_id, false, &reason).await,
-                Ok(()) => {
-                    Self::accept(tx, &node_id, offer.job_id, true, "").await;
+                Err(reason) => {
+                    Self::accept(tx, &node_id, offer.job_id, false, &reason).await;
+                }
+                Ok((held, sinks, gpu_env)) => {
+                    if !Self::accept(tx, &node_id, offer.job_id, true, "").await {
+                        eprintln!(
+                            "runner: accept reply to {node_id} failed; rolling back admission"
+                        );
+                        let mut guard = self.state.write().await;
+                        rollback_admission(&mut guard, held, "wan", &id);
+                        return;
+                    }
                     let (executor, state, tx, offer) = (
                         Arc::clone(&self.executor),
                         self.state.clone(),
@@ -344,9 +574,12 @@ impl PeerHandler for PeerRole {
                         offer.clone(),
                     );
                     tokio::spawn(async move {
-                        let result = executor.execute(&offer).await;
+                        let result = executor.execute_with_env(&offer, sinks, gpu_env).await;
                         let mut guard = state.write().await;
-                        guard.release_slot_reservation();
+                        match held {
+                            Some(hold) => guard.release_gpu_hold(hold),
+                            None => guard.release_slot_reservation(),
+                        }
                         guard.job_finished(&result.provider, &result.job_id.to_string());
                         drop(guard);
                         if let Err(e) = tx
@@ -410,5 +643,411 @@ impl PeerHandler for MeshRoles {
                 _ => {}
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offer_fits_capacity;
+    use crate::governor::vram::HostCapabilities;
+    use crate::mesh::peer::{parse_job_requirements, JobRequirements};
+
+    fn labels(ls: &[&str]) -> Vec<String> {
+        ls.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn gpu_host() -> HostCapabilities {
+        HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: vec![crate::governor::vram::VramSample {
+                id: crate::governor::vram::DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(20000),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        }
+    }
+
+    #[test]
+    fn admission_matrix_covers_cpu_gpu_and_backpressure() {
+        let donor = (16u32, 65536u64, Some(24576u64));
+        // Plain CPU job fits anywhere with cores/RAM.
+        let cpu = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        assert!(offer_fits_capacity(donor, &gpu_host(), &cpu));
+        assert!(offer_fits_capacity(
+            donor,
+            &HostCapabilities::default(),
+            &cpu
+        ));
+        assert_eq!(
+            cpu,
+            JobRequirements {
+                min_cores: 2.0,
+                ..JobRequirements::default()
+            }
+        );
+        // GPU job fits a capable donor, refused without VRAM,
+        // tokens, or donor cap.
+        let gpu = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        assert!(offer_fits_capacity(donor, &gpu_host(), &gpu));
+        assert!(!offer_fits_capacity(
+            donor,
+            &HostCapabilities::default(),
+            &gpu
+        ));
+        let no_cap_donor = (16u32, 65536u64, None);
+        assert!(!offer_fits_capacity(no_cap_donor, &gpu_host(), &gpu));
+        // Free-VRAM backpressure: plenty total, little free.
+        let tight = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(1024),
+            cuda_devices: vec![crate::governor::vram::VramSample {
+                id: crate::governor::vram::DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(1024),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        assert!(!offer_fits_capacity(donor, &tight, &gpu));
+        // Wrong vendor refuses despite VRAM.
+        let rocm_job = parse_job_requirements(&labels(&["rocm"])).unwrap();
+        assert!(!offer_fits_capacity(donor, &gpu_host(), &rocm_job));
+        // Cores/RAM floors still bind.
+        let big = parse_job_requirements(&labels(&["cpu-64", "vram-1gb"])).unwrap();
+        assert!(!offer_fits_capacity(donor, &gpu_host(), &big));
+        // Vendor mismatch refuses despite donor VRAM and matching
+        // tokens: cuda memory never authorizes a rocm job.
+        let rocm_big = parse_job_requirements(&labels(&["rocm", "vram-8gb"])).unwrap();
+        let cuda_only = HostCapabilities {
+            capabilities: vec!["gpu".to_string(), "cuda".to_string(), "rocm".to_string()],
+            ..gpu_host()
+        };
+        assert!(!offer_fits_capacity(donor, &cuda_only, &rocm_big));
+    }
+
+    #[test]
+    fn prefilter_refuses_cheaply_and_passes_cleanly() {
+        use super::admission_prefilter;
+        let donor = Some((16u32, 65536u64, Some(24576u64)));
+        let cpu = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        let gpu = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        // Clean offers pass (probe warranted).
+        assert_eq!(admission_prefilter(donor, 4, false, false, 0, &cpu), None);
+        assert_eq!(admission_prefilter(donor, 4, false, false, 0, &gpu), None);
+        // Each cheap gate refuses with the admission reason.
+        assert_eq!(
+            admission_prefilter(None, 4, false, false, 0, &cpu),
+            Some("not a donor")
+        );
+        assert_eq!(
+            admission_prefilter(donor, 4, true, false, 0, &cpu),
+            Some("already running")
+        );
+        assert_eq!(
+            admission_prefilter(donor, 4, false, true, 0, &cpu),
+            Some("recently cancelled")
+        );
+        assert_eq!(
+            admission_prefilter(donor, 0, false, false, 0, &cpu),
+            Some("no free slots")
+        );
+        // Committed donor quota binds before any probe: 20GB of a
+        // 24GB donor cap is gone, so an 8GB GPU offer refuses...
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 20480, &gpu),
+            Some("no free slots")
+        );
+        // ...while a fitting offer and CPU jobs still pass.
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 4096, &gpu),
+            None
+        );
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 24576, &cpu),
+            None
+        );
+        // Donor ceilings bind without hardware: oversized cores,
+        // RAM, and VRAM each refuse.
+        let big_cores = parse_job_requirements(&labels(&["cpu-64"])).unwrap();
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 0, &big_cores),
+            Some("below donor minimums")
+        );
+        let big_ram = parse_job_requirements(&labels(&["ram-256gb"])).unwrap();
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 0, &big_ram),
+            Some("below donor minimums")
+        );
+        let big_vram = parse_job_requirements(&labels(&["vram-48gb"])).unwrap();
+        assert_eq!(
+            admission_prefilter(donor, 4, false, false, 0, &big_vram),
+            Some("below donor minimums")
+        );
+        let no_cap_donor = Some((16u32, 65536u64, None));
+        assert_eq!(
+            admission_prefilter(no_cap_donor, 4, false, false, 0, &gpu),
+            Some("below donor minimums")
+        );
+        // ...while CPU jobs pass a VRAM-less donor.
+        assert_eq!(
+            admission_prefilter(no_cap_donor, 4, false, false, 0, &cpu),
+            None
+        );
+    }
+
+    /// Handler double for the transport side of admission tests
+    /// (replies to unknown sessions fail closed inside `send`).
+    struct NullHandler;
+
+    impl super::super::transport::PeerHandler for NullHandler {
+        fn on_announce<'a>(
+            &'a self,
+            _tx: &'a super::super::transport::PeerTransport,
+            _announce: super::super::proto::JoinAnnounce,
+            _src: std::net::SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {})
+        }
+
+        fn on_established<'a>(
+            &'a self,
+            _tx: &'a super::super::transport::PeerTransport,
+            _node_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {})
+        }
+
+        fn on_message<'a>(
+            &'a self,
+            _tx: &'a super::super::transport::PeerTransport,
+            _node_id: &'a str,
+            _msg: super::super::proto::PeerMessage,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {})
+        }
+    }
+
+    struct CountingExecutor {
+        ran: std::sync::Mutex<u32>,
+    }
+
+    impl super::PeerExecutor for CountingExecutor {
+        fn execute<'a>(
+            &'a self,
+            offer: &'a super::super::proto::JobOffer,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = super::super::proto::JobResult> + Send + 'a>,
+        > {
+            *self.ran.lock().unwrap() += 1;
+            let (provider, job_id) = (offer.provider.clone(), offer.job_id);
+            Box::pin(async move {
+                super::super::proto::JobResult {
+                    proto: super::super::proto::PROTO_TAG.to_string(),
+                    provider,
+                    job_id,
+                    exit_code: Some(0),
+                    killed: false,
+                }
+            })
+        }
+    }
+
+    /// CPU offers run end to end through slot-only reserves: the
+    /// job executes exactly once and no GPU hold ever exists.
+    #[tokio::test]
+    async fn cpu_offer_creates_no_gpu_hold() {
+        use crate::config::{DonorConfig, RunnerConfig};
+        use crate::governor::supervisor::new_shared_state;
+        use crate::mesh::transport::PeerHandler;
+        let state = new_shared_state();
+        state.write().await.seed_from_config(&RunnerConfig {
+            donor: Some(DonorConfig {
+                max_cores: 4,
+                max_ram_mb: 8192,
+                max_vram_mb: None,
+            }),
+            ..RunnerConfig::default()
+        });
+        let executor = std::sync::Arc::new(CountingExecutor {
+            ran: std::sync::Mutex::new(0),
+        });
+        let role = super::PeerRole::new(executor.clone(), state.clone());
+        let keys = super::super::peer::generate_keypair();
+        let tx = super::super::transport::PeerTransport::spawn(
+            super::super::transport::TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: keys.clone(),
+            },
+            std::sync::Arc::new(NullHandler),
+        )
+        .await
+        .unwrap();
+        // Registered (pre-handshake) sessions queue sends
+        // successfully; without this the accept reply fails and
+        // the admission rolls back (see below).
+        tx.add_session("coord", &keys.public_b64, "127.0.0.1:9".parse().unwrap())
+            .await
+            .unwrap();
+        role.on_message(
+            &tx,
+            "coord",
+            super::super::proto::PeerMessage::JobOffer(super::super::proto::JobOffer {
+                proto: super::super::proto::PROTO_TAG.to_string(),
+                provider: "wan".to_string(),
+                job_id: 7,
+                run_id: 100,
+                name: "cpu-job".to_string(),
+                labels: vec!["cpu-2".to_string()],
+                jit_blob: "BLOB".to_string(),
+                worker_version: "2.338.2".to_string(),
+                timeout_secs: 60,
+                repo: None,
+            }),
+        )
+        .await;
+        // Completion runs detached: poll for the release, then pin
+        // slot-only accounting (no holds, no VRAM committed).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let guard = state.read().await;
+            if guard.in_flight_jobs().is_empty() && guard.in_flight() == 0 {
+                break;
+            }
+            drop(guard);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cpu completion never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(*executor.ran.lock().unwrap(), 1);
+        let guard = state.read().await;
+        assert_eq!(guard.committed_vram_mb(), 0);
+        assert!(guard.device_liabilities().is_empty());
+    }
+
+    #[test]
+    fn prefilter_charges_dual_vendor_quota_before_probing() {
+        use super::super::peer::parse_job_requirements;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let donor = Some((16u32, 65536u64, Some(8192u64)));
+        // Single-vendor 8GB fits the 8GB quota...
+        let single = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        assert_eq!(
+            super::admission_prefilter(donor, 4, false, false, 0, &single),
+            None
+        );
+        // ...while a dual-vendor 8GB floor charges 16GB and refuses.
+        let dual = parse_job_requirements(&labels(&["cuda", "rocm", "vram-8gb"])).unwrap();
+        assert_eq!(
+            super::admission_prefilter(donor, 4, false, false, 0, &dual),
+            Some("below donor minimums")
+        );
+        // Reserved quota binds the same way: a 16GB cap with 8GB
+        // already committed refuses another dual 8GB floor.
+        let roomy = Some((16u32, 65536u64, Some(16384u64)));
+        assert_eq!(
+            super::admission_prefilter(roomy, 4, false, false, 8192, &dual),
+            Some("no free slots")
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_admission_releases_hold_slot_and_job_row() {
+        use crate::governor::supervisor::new_shared_state;
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        // GPU hold rollback: allocations, slot, and job row freed.
+        let state = new_shared_state();
+        let hold = {
+            let mut guard = state.write().await;
+            guard.last_slots = 8;
+            let pick = DevicePick {
+                device_id: DeviceId::Cuda(0),
+                total_mb: 16384,
+                live_free_mb: 16384,
+            };
+            let hold = guard
+                .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+                .expect("seed hold fits");
+            guard.job_started("wan", "7", "gpu-job");
+            hold
+        };
+        {
+            let mut guard = state.write().await;
+            super::rollback_admission(&mut guard, Some(hold), "wan", "7");
+        }
+        let guard = state.read().await;
+        assert_eq!(guard.committed_vram_mb(), 0);
+        assert_eq!(guard.in_flight(), 0);
+        assert!(guard.in_flight_jobs().is_empty());
+        // Slot-only rollback: no hold id, same release.
+        drop(guard);
+        {
+            let mut guard = state.write().await;
+            assert!(guard.try_reserve_slot());
+            guard.job_started("wan", "8", "cpu-job");
+            super::rollback_admission(&mut guard, None, "wan", "8");
+            assert_eq!(guard.in_flight(), 0);
+            assert!(guard.in_flight_jobs().is_empty());
+        }
+    }
+
+    /// Accept-send failure rolls the admission back: an unknown
+    /// session runs nothing and leaks no slot or job row.
+    #[tokio::test]
+    async fn unknown_session_rolls_back_without_executing() {
+        use crate::config::{DonorConfig, RunnerConfig};
+        use crate::governor::supervisor::new_shared_state;
+        use crate::mesh::transport::PeerHandler;
+        let state = new_shared_state();
+        state.write().await.seed_from_config(&RunnerConfig {
+            donor: Some(DonorConfig {
+                max_cores: 4,
+                max_ram_mb: 8192,
+                max_vram_mb: None,
+            }),
+            ..RunnerConfig::default()
+        });
+        let executor = std::sync::Arc::new(CountingExecutor {
+            ran: std::sync::Mutex::new(0),
+        });
+        let role = super::PeerRole::new(executor.clone(), state.clone());
+        let tx = super::super::transport::PeerTransport::spawn(
+            super::super::transport::TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: super::super::peer::generate_keypair(),
+            },
+            std::sync::Arc::new(NullHandler),
+        )
+        .await
+        .unwrap();
+        // No session for "ghost": the accept reply fails closed.
+        role.on_message(
+            &tx,
+            "ghost",
+            super::super::proto::PeerMessage::JobOffer(super::super::proto::JobOffer {
+                proto: super::super::proto::PROTO_TAG.to_string(),
+                provider: "wan".to_string(),
+                job_id: 9,
+                run_id: 100,
+                name: "cpu-job".to_string(),
+                labels: vec!["cpu-2".to_string()],
+                jit_blob: "BLOB".to_string(),
+                worker_version: "2.338.2".to_string(),
+                timeout_secs: 60,
+                repo: None,
+            }),
+        )
+        .await;
+        assert_eq!(*executor.ran.lock().unwrap(), 0);
+        let guard = state.read().await;
+        assert_eq!(guard.in_flight(), 0);
+        assert_eq!(guard.committed_vram_mb(), 0);
+        assert!(guard.in_flight_jobs().is_empty());
     }
 }

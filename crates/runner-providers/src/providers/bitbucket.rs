@@ -532,8 +532,11 @@ pub async fn poll_bitbucket_once(
         return 0;
     };
     state.write().await.record_forge_poll("bitbucket", 1, None);
-    let flying = state.read().await.in_flight_jobs();
-    if crate::github::webhooks::already_in_flight(&flying, "bitbucket", &job.id) {
+    let guard = state.read().await;
+    let flying = guard.in_flight_jobs();
+    let pending = guard.pending_peer_offers().clone();
+    drop(guard);
+    if crate::github::webhooks::already_in_flight(&flying, &pending, "bitbucket", &job.id) {
         // Drop the duplicate claim; the original execution owns
         // completion reporting.
         provider.pending.lock().await.take();
@@ -618,6 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn credentials_grant_against_stub() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
         let (base, server) = crate::test_stub::serve_once(
             200,
             "OK",

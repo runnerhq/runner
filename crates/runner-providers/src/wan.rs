@@ -42,11 +42,24 @@ pub async fn dispatch_to_peer(
             offer.job_id, accept.reason
         ));
     }
+    // Atomic commit under one write lock: a cancel that landed
+    // mid-offer aborts instead of tracking a dead job, and the
+    // pending offer swaps for the job row + lease with no window
+    // where neither (or both) exists.
     let mut guard = state.write().await;
-    guard.job_started(&offer.provider, &offer.job_id.to_string(), &offer.name);
+    let job_id = offer.job_id.to_string();
+    if guard.is_cancelled_cooling(&offer.provider, &job_id) {
+        guard.remove_pending_offer(&offer.provider, &job_id);
+        return Err(format!(
+            "peer {node_id} job {} cancelled during offer",
+            offer.job_id
+        ));
+    }
+    guard.remove_pending_offer(&offer.provider, &job_id);
+    guard.job_started(&offer.provider, &job_id, &offer.name);
     guard.add_peer_lease(
         &offer.provider,
-        &offer.job_id.to_string(),
+        &job_id,
         node_id.to_string(),
         std::time::Instant::now() + lease,
     );
@@ -86,12 +99,37 @@ impl WorkerExecutor {
             state,
         }
     }
-}
 
-impl PeerExecutor for WorkerExecutor {
-    fn execute<'a>(
+    /// Assemble the worker config for one offer (pure assembly,
+    /// so placement-env forwarding unit-tests without spawning).
+    fn run_config(
+        &self,
+        offer: &JobOffer,
+        cache: Option<(String, String)>,
+        timeout: Duration,
+        pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+        gpu_env: Vec<(String, String)>,
+    ) -> WorkerRunConfig {
+        WorkerRunConfig {
+            worker_version: self.worker_version.clone(),
+            jit_blob: offer.jit_blob.clone(),
+            job_tag: format!("peer-{}", offer.job_id),
+            job_name: offer.name.clone(),
+            sandboxed: self.sandboxed,
+            strict: self.strict,
+            network_egress_filtering: self.network_egress_filtering,
+            cache,
+            timeout,
+            pid_sinks,
+            gpu_env,
+        }
+    }
+
+    fn execute_inner<'a>(
         &'a self,
         offer: &'a JobOffer,
+        pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+        gpu_env: Vec<(String, String)>,
     ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
         Box::pin(async move {
             let timeout = Duration::from_secs(offer.timeout_secs.max(1)).min(self.timeout_cap);
@@ -111,17 +149,7 @@ impl PeerExecutor for WorkerExecutor {
                     _ => None,
                 }
             };
-            let cfg = WorkerRunConfig {
-                worker_version: self.worker_version.clone(),
-                jit_blob: offer.jit_blob.clone(),
-                job_tag: format!("peer-{}", offer.job_id),
-                job_name: offer.name.clone(),
-                sandboxed: self.sandboxed,
-                strict: self.strict,
-                network_egress_filtering: self.network_egress_filtering,
-                cache,
-                timeout,
-            };
+            let cfg = self.run_config(offer, cache, timeout, pid_sinks, gpu_env);
             match run_worker_with_jit(&cfg, Some(&self.slice)).await {
                 Ok(outcome) => JobResult {
                     proto: PROTO_TAG.to_string(),
@@ -145,5 +173,83 @@ impl PeerExecutor for WorkerExecutor {
                 }
             }
         })
+    }
+}
+
+impl PeerExecutor for WorkerExecutor {
+    fn execute<'a>(
+        &'a self,
+        offer: &'a JobOffer,
+    ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
+        self.execute_with_pid(offer, None)
+    }
+
+    fn execute_with_pid<'a>(
+        &'a self,
+        offer: &'a JobOffer,
+        pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+    ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
+        self.execute_inner(offer, pid_sinks, Vec::new())
+    }
+
+    fn execute_with_env<'a>(
+        &'a self,
+        offer: &'a JobOffer,
+        pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+        gpu_env: Vec<(String, String)>,
+    ) -> Pin<Box<dyn std::future::Future<Output = JobResult> + Send + 'a>> {
+        self.execute_inner(offer, pid_sinks, gpu_env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_config_carries_gpu_placement_env() {
+        let exec = WorkerExecutor::new(
+            "2.338.2".to_string(),
+            false,
+            false,
+            false,
+            Duration::from_secs(60),
+            CgroupSlice::system_default(),
+            runner_core::governor::supervisor::new_shared_state(),
+        );
+        let offer = JobOffer {
+            proto: PROTO_TAG.to_string(),
+            provider: "wan".to_string(),
+            job_id: 7,
+            run_id: 100,
+            name: "gpu-job".to_string(),
+            labels: vec!["cuda".to_string()],
+            jit_blob: "BLOB".to_string(),
+            worker_version: "2.338.2".to_string(),
+            timeout_secs: 60,
+            repo: None,
+        };
+        let cfg = exec.run_config(
+            &offer,
+            None,
+            Duration::from_secs(60),
+            None,
+            vec![("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string())],
+        );
+        assert_eq!(
+            cfg.gpu_env,
+            vec![("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string())]
+        );
+        assert_eq!(cfg.job_tag, "peer-7");
+        // Empty env stays empty (CPU path unchanged).
+        let plain = exec.run_config(&offer, None, Duration::from_secs(60), None, Vec::new());
+        assert!(plain.gpu_env.is_empty());
+    }
+
+    #[test]
+    fn donor_budget_sits_below_offer_timeout() {
+        use runner_core::mesh::roles::DONOR_ADMISSION_BUDGET;
+        assert_eq!(DONOR_ADMISSION_BUDGET, Duration::from_secs(4));
+        assert!(DONOR_ADMISSION_BUDGET < Duration::from_secs(OFFER_TIMEOUT_SECS));
     }
 }

@@ -51,10 +51,16 @@ async fn spawn_with_cloud_cap_attaches_pool_without_panic() {
 #[tokio::test]
 async fn consecutive_polls_dispatch_each_job_once() {
     let state = new_shared_state();
+    let pending = state.read().await.pending_peer_offers().clone();
     // Poll 1 observes jobs 7 and 8; both dispatch and get recorded.
     for (id, name) in [(7u64, "a"), (8u64, "b")] {
         let flying = state.read().await.in_flight_jobs();
-        assert!(!already_in_flight(&flying, "github", &id.to_string()));
+        assert!(!already_in_flight(
+            &flying,
+            &pending,
+            "github",
+            &id.to_string()
+        ));
         state
             .write()
             .await
@@ -62,14 +68,25 @@ async fn consecutive_polls_dispatch_each_job_once() {
     }
     // Poll 2 observes the same queued ids: all skip, zero re-dispatch.
     let flying = state.read().await.in_flight_jobs();
-    assert!(already_in_flight(&flying, "github", "7"));
-    assert!(already_in_flight(&flying, "github", "8"));
+    assert!(already_in_flight(&flying, &pending, "github", "7"));
+    assert!(already_in_flight(&flying, &pending, "github", "8"));
     assert_eq!(flying.len(), 2);
     // Same ids from another forge are different jobs.
-    assert!(!already_in_flight(&flying, "gitlab", "7"));
+    assert!(!already_in_flight(&flying, &pending, "gitlab", "7"));
     // Completion releases the id for future runs.
     state.write().await.job_finished("github", "7");
     let flying = state.read().await.in_flight_jobs();
-    assert!(!already_in_flight(&flying, "github", "7"));
-    assert!(already_in_flight(&flying, "github", "8"));
+    assert!(!already_in_flight(&flying, &pending, "github", "7"));
+    assert!(already_in_flight(&flying, &pending, "github", "8"));
+    // Pending offers dedup too: job 9 pre-commit blocks re-dispatch,
+    // and settling it clears the block.
+    state
+        .write()
+        .await
+        .add_pending_offer("github", "9", "peer1".to_string());
+    let pending = state.read().await.pending_peer_offers().clone();
+    assert!(already_in_flight(&flying, &pending, "github", "9"));
+    state.write().await.remove_pending_offer("github", "9");
+    let pending = state.read().await.pending_peer_offers().clone();
+    assert!(!already_in_flight(&flying, &pending, "github", "9"));
 }

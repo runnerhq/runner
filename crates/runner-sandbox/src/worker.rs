@@ -896,6 +896,10 @@ pub struct WorkerLaunch {
     pub network_egress_filtering: bool,
     /// Extra environment for the child (e.g. cache endpoint injection).
     pub env: Vec<(String, String)>,
+    /// GPU identity sinks for VRAM hold attribution (`None`
+    /// disables): filled right after spawn with the worker root
+    /// PID (and the per-job object handle on Windows).
+    pub spawn_pids: Option<runner_core::governor::vram::SpawnPidSinks>,
 }
 
 impl WorkerLaunch {
@@ -907,6 +911,7 @@ impl WorkerLaunch {
             strict: false,
             network_egress_filtering: false,
             env: Vec::new(),
+            spawn_pids: None,
         }
     }
 
@@ -1042,6 +1047,25 @@ fn worker_app_path(work_dir: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Clears the shared job-object slot when supervision ends so a
+/// dead job's object is never measured again (in-flight
+/// measurements hold their own clone and are unaffected).
+#[cfg(windows)]
+struct ClearJobSinkOnExit {
+    sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+}
+
+#[cfg(windows)]
+impl Drop for ClearJobSinkOnExit {
+    fn drop(&mut self) {
+        if let Some(sinks) = self.sinks.as_ref() {
+            if let Ok(mut slot) = sinks.job_object.lock() {
+                *slot = None;
+            }
+        }
+    }
+}
+
 /// completion. Kills the child on timeout. Never freezes: a stuck worker
 /// is killed, never suspended mid-test.
 pub async fn run_supervised(
@@ -1086,6 +1110,9 @@ pub async fn run_supervised(
     )
     .map_err(io::Error::other)?;
     let mut child = spawn_with_busy_retry(&mut cmd).await?;
+    if let (Some(pid), Some(sinks)) = (child.id(), launch.spawn_pids.as_ref()) {
+        sinks.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
+    }
     if let (Some(pid), Some(slice)) = (child.id(), slice) {
         attach_to_slice(slice, pid);
     }
@@ -1096,8 +1123,26 @@ pub async fn run_supervised(
     // Per-job fork-bomb cap first (held across supervision), then
     // the existing daemon-job assignment (nesting forms when
     // allowed; refusal logs and continues as before).
+    // The cap lives in an `Arc` shared with the attribution sinks:
+    // measurement clones it per query, so the object outlives any
+    // concurrent syscall by construction. The guard below clears
+    // the shared slot on every exit path past this point, so a
+    // dead job's object is never measured again.
     #[cfg(windows)]
-    let _per_job_cap = child.id().and_then(constrain_child_forks);
+    let _per_job_cap: Option<std::sync::Arc<runner_core::governor::windows::JobObject>> = child
+        .id()
+        .and_then(constrain_child_forks)
+        .map(std::sync::Arc::new);
+    #[cfg(windows)]
+    let _clear_job_sink = ClearJobSinkOnExit {
+        sinks: launch.spawn_pids.clone(),
+    };
+    #[cfg(windows)]
+    if let (Some(cap), Some(sinks)) = (_per_job_cap.as_ref(), launch.spawn_pids.as_ref()) {
+        if let Ok(mut slot) = sinks.job_object.lock() {
+            *slot = Some(std::sync::Arc::clone(cap));
+        }
+    }
     // Automatic containment in the daemon job; a refusal (rare:
     // nesting covers CI-agent jobs) logs and continues governed-direct.
     #[cfg(windows)]

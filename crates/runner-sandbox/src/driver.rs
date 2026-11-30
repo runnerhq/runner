@@ -72,6 +72,7 @@ pub struct SandboxEngine {
     strict: bool,
     network_egress_filtering: bool,
     container: crate::oci::ContainerLaunch,
+    cgroup: Option<runner_core::governor::cgroup::CgroupSlice>,
 }
 
 impl SandboxEngine {
@@ -83,6 +84,7 @@ impl SandboxEngine {
             strict: false,
             network_egress_filtering: false,
             container: crate::oci::ContainerLaunch::default(),
+            cgroup: None,
         }
     }
 
@@ -118,6 +120,14 @@ impl SandboxEngine {
         self
     }
 
+    /// Pin the cgroup slice process-tier children join (`None`
+    /// resolves the system default at spawn; tests inject a fake
+    /// root instead of mutating process-global env).
+    pub fn with_cgroup_slice(mut self, slice: runner_core::governor::cgroup::CgroupSlice) -> Self {
+        self.cgroup = Some(slice);
+        self
+    }
+
     pub fn driver(&self) -> SandboxDriver {
         self.driver
     }
@@ -140,6 +150,7 @@ impl SandboxEngine {
                     Arc::new(runner_core::governor::darwin::DarwinQos),
                     self.strict,
                     self.network_egress_filtering,
+                    self.cgroup.as_ref(),
                 )
                 .await
             }
@@ -224,12 +235,14 @@ async fn spawn_with_transient_retry(
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn execute_process(
     command: &[String],
     timeout: Duration,
     qos: Arc<dyn QosBackend>,
     strict: bool,
     network_egress_filtering: bool,
+    cgroup: Option<&runner_core::governor::cgroup::CgroupSlice>,
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("no command to execute".to_string());
@@ -294,10 +307,17 @@ async fn execute_process(
     // runner.slice actually enter it.
     #[cfg(unix)]
     {
-        let slice = runner_core::governor::cgroup::CgroupSlice::system_default();
-        crate::worker::constrain_slice_forks(&slice);
+        let system;
+        let slice = match cgroup {
+            Some(slice) => slice,
+            None => {
+                system = runner_core::governor::cgroup::CgroupSlice::system_default();
+                &system
+            }
+        };
+        crate::worker::constrain_slice_forks(slice);
         if let Some(pid) = child.id() {
-            crate::worker::attach_to_slice(&slice, pid);
+            crate::worker::attach_to_slice(slice, pid);
         }
     }
     #[cfg(windows)]
@@ -396,21 +416,21 @@ mod tests {
         assert!(engine.execute(&[], Duration::from_secs(5)).await.is_err());
     }
 
-    /// Process-tier spawns apply the fork-bomb ceiling to the
-    /// system slice (fake cgroup root via env override).
+    /// Process-tier spawns apply the fork-bomb ceiling and join
+    /// the injected slice (no env mutation: parallel tests can
+    /// never observe or disturb this fixture).
     #[cfg(unix)]
     #[tokio::test]
     async fn process_tier_constrains_system_slice_pids() {
-        use runner_core::governor::cgroup::CGROUP_ROOT_ENV;
         let dir = runner_core::test_support::TempDir::new("driver-pids").unwrap();
-        std::fs::create_dir_all(dir.path().join("runner.slice")).unwrap();
-        std::env::set_var(CGROUP_ROOT_ENV, dir.path());
-        let engine = SandboxEngine::new(SandboxDriver::Process);
+        let slice_dir = dir.path().join("runner.slice");
+        std::fs::create_dir_all(&slice_dir).unwrap();
+        let slice = runner_core::governor::cgroup::CgroupSlice::new(slice_dir);
+        let engine = SandboxEngine::new(SandboxDriver::Process).with_cgroup_slice(slice);
         engine
             .execute(&exit_zero_argv(), Duration::from_secs(30))
             .await
             .unwrap();
-        std::env::remove_var(CGROUP_ROOT_ENV);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("runner.slice").join("pids.max")).unwrap(),
             "512"
@@ -487,6 +507,7 @@ mod tests {
             mock,
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -505,6 +526,7 @@ mod tests {
             failing,
             false,
             false,
+            None,
         )
         .await
         .unwrap();

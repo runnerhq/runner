@@ -75,6 +75,7 @@ fn donor_config() -> runner::config::RunnerConfig {
         donor: Some(DonorConfig {
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: None,
         }),
         ..runner::config::RunnerConfig::default()
     }
@@ -297,6 +298,8 @@ async fn selection_prefers_lan_only_on_same_subnet() {
         listen_port: 40001,
         max_cores: 4,
         max_ram_mb: 8192,
+        max_vram_mb: None,
+        capabilities: Vec::new(),
         reflexive: None,
         lan: lan.map(str::to_string),
     };
@@ -401,6 +404,8 @@ async fn coordinator_honors_lan_candidate_on_loopback() {
         listen_port: lan.port(),
         max_cores: 4,
         max_ram_mb: 8192,
+        max_vram_mb: None,
+        capabilities: Vec::new(),
         reflexive: None,
         lan: Some(lan.to_string()),
     });
@@ -430,6 +435,8 @@ async fn coordinator_rejects_malformed_candidates() {
         listen_port: 40001,
         max_cores: 4,
         max_ram_mb: 8192,
+        max_vram_mb: None,
+        capabilities: Vec::new(),
         reflexive: Some("not-an-addr".to_string()),
         lan: None,
     });
@@ -508,6 +515,8 @@ async fn join_accept_reaches_peer_after_establishment() {
                 listen_port: peer_addr.port(),
                 max_cores: 4,
                 max_ram_mb: 8192,
+                max_vram_mb: None,
+                capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
             },
@@ -561,6 +570,8 @@ async fn run_nat_flow(mode: NatMode) -> (SocketAddr, SocketAddr) {
                 listen_port: 40001,
                 max_cores: 4,
                 max_ram_mb: 8192,
+                max_vram_mb: None,
+                capabilities: Vec::new(),
                 reflexive: Some(reflexive.to_string()),
                 lan: None,
             },

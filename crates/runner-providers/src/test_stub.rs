@@ -8,6 +8,11 @@ use std::net::TcpListener;
 /// Serve one fixed response; returns the base URL (no trailing path).
 /// `headers` are extra `Name: value` lines (status line + content-length
 /// are automatic).
+/// Serializes proxy-env-mutating tests against every loopback
+/// stub in this binary: a test that sets bogus proxy env must
+/// never overlap a stub request.
+pub static PROXY_ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn serve_once(
     status: u16,
     reason: &'static str,

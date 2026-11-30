@@ -8,7 +8,10 @@
 //! timers and TCP keepalives survive critical pressure on trickle CPU.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,7 @@ use super::psi::{PressureLevel, PsiSnapshot};
 #[cfg(unix)]
 use super::topology::detect_slots;
 use super::topology::{JOB_MIN_CORES, JOB_MIN_MEM_MB};
+use super::vram::{DeviceId, DevicePick, SpawnPidSinks};
 use crate::cache::server::CacheServerState;
 use crate::cache::CacheStore;
 use crate::config::{PeerRecord, RunnerConfig};
@@ -132,6 +136,56 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// One pinned device allocation inside a VRAM hold: the card,
+/// the floor it covers, and the attributed usage measured so
+/// far (latest observation wins — freed memory stays
+/// conservatively charged, never optimistically released).
+#[derive(Debug, Clone)]
+pub struct DeviceAllocation {
+    pub device_id: DeviceId,
+    pub needed_mb: u64,
+    pub measured_mb: u64,
+}
+
+impl DeviceAllocation {
+    /// Remaining unmeasured liability on this device.
+    pub fn liability_mb(&self) -> u64 {
+        self.needed_mb.saturating_sub(self.measured_mb)
+    }
+}
+
+/// One committed GPU job's VRAM hold: explicitly pinned device
+/// allocation(s) plus the worker identity sinks used to settle
+/// attributed usage. Releasing by hold id removes exactly this
+/// job's pins, never a survivor's.
+#[derive(Debug, Clone)]
+pub struct VramHold {
+    pub id: u64,
+    pub is_donor: bool,
+    pub allocations: Vec<DeviceAllocation>,
+    pub root_pid: Arc<AtomicU32>,
+    #[cfg(windows)]
+    pub job_object: Arc<Mutex<Option<Arc<super::windows::JobObject>>>>,
+}
+
+/// One WAN offer in flight (pre-commit tracking): the job is
+/// being offered around the fleet by a detached retry task.
+/// Separate from committed jobs with no 64-cap eviction —
+/// dropping dedup here would double-dispatch — and pruned by
+/// TTL when tasks die without settling.
+#[derive(Debug, Clone)]
+pub struct PendingPeerOffer {
+    /// Current offer target (updated on each retry attempt).
+    pub node_id: String,
+    /// When the offer task started (TTL sweep anchor).
+    pub started: Instant,
+}
+
+/// How long a pending offer survives without settling before the
+/// sweeper drops it (tasks normally settle in seconds; this only
+/// bounds orphans).
+pub const PENDING_OFFER_TTL: Duration = Duration::from_secs(300);
+
 /// Mutable daemon state shared across governor, MCP, and IPC tasks.
 #[derive(Debug)]
 pub struct SupervisorState {
@@ -161,7 +215,25 @@ pub struct SupervisorState {
     cloud_pool: Option<CloudPool>,
     cloud_spend_cap: f64,
     cache: Option<CacheServerState>,
-    donor_caps: Option<(u32, u64)>,
+    donor_caps: Option<(u32, u64, Option<u64>)>,
+    /// Committed GPU VRAM holds by hold id (see
+    /// [`try_reserve_gpu_slot`](Self::try_reserve_gpu_slot)).
+    vram_holds: HashMap<u64, VramHold>,
+    /// Next VRAM hold id (starts at 1; 0 is never issued).
+    next_hold_id: u64,
+    /// WAN offers in flight by `(provider, job_id)` (see
+    /// [`PendingPeerOffer`]).
+    pending_peer_offers: HashMap<(String, String), PendingPeerOffer>,
+    /// Tried/failed WAN peers by `(provider, job_id)`, stamped
+    /// when saved: the next poll skips them instead of replaying
+    /// a timed-out prefix (TTL-pruned, cleared on placement).
+    tried_peer_exclusions: HashMap<(String, String), (Vec<String>, Instant)>,
+    /// Monotonic settlement generation: bumped by every
+    /// [`settle_gpu_hold`](Self::settle_gpu_hold) that lands on a
+    /// live hold, so detached telemetry readers can detect a race
+    /// between sampling and reading (`measured_mb` + seq read
+    /// twice, second read trusted only if seq is unchanged).
+    settlement_seq: u64,
     next_reservation: u64,
     in_flight: u32,
     jobs: Vec<InFlightJob>,
@@ -217,6 +289,11 @@ impl SupervisorState {
             cloud_spend_cap: 0.0,
             cache: None,
             donor_caps: None,
+            vram_holds: HashMap::new(),
+            next_hold_id: 1,
+            pending_peer_offers: HashMap::new(),
+            tried_peer_exclusions: HashMap::new(),
+            settlement_seq: 0,
             next_reservation: 1,
             in_flight: 0,
             jobs: Vec::new(),
@@ -304,7 +381,7 @@ impl SupervisorState {
             self.peers.insert(peer.node_id.clone(), peer.clone());
         }
         if let Some(donor) = &config.donor {
-            self.donor_caps = Some((donor.max_cores, donor.max_ram_mb));
+            self.donor_caps = Some((donor.max_cores, donor.max_ram_mb, donor.max_vram_mb));
         }
         if config.governor.warn_cpu_psi > 0.0
             && config.governor.crit_cpu_psi > config.governor.warn_cpu_psi
@@ -592,7 +669,7 @@ impl SupervisorState {
     /// Clamp slots to donor caps when this host serves foreign jobs.
     pub fn clamp_slots(&self, slots: u32) -> u32 {
         self.donor_caps
-            .map_or(slots, |(cores, ram)| apply_donor_caps(slots, cores, ram))
+            .map_or(slots, |(cores, ram, _)| apply_donor_caps(slots, cores, ram))
     }
 
     /// Local jobs currently executing.
@@ -612,11 +689,242 @@ impl SupervisorState {
     /// Check-and-increment under a single write lock so concurrent
     /// forge loops can never over-dispatch a constrained host.
     pub fn try_reserve_slot(&mut self) -> bool {
-        if self.in_flight < self.last_slots {
-            self.in_flight += 1;
-            true
-        } else {
-            false
+        // Slot-only: CPU reserves never touch VRAM pools (no
+        // telemetry, so no baseline to corrupt).
+        if self.in_flight >= self.last_slots {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    /// Total VRAM committed across all holds (floors, not
+    /// liabilities — measurement never shrinks the commit).
+    pub fn committed_vram_mb(&self) -> u64 {
+        self.vram_holds
+            .values()
+            .flat_map(|hold| hold.allocations.iter().map(|alloc| alloc.needed_mb))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// VRAM committed by donor holds across all devices (the
+    /// operator donor cap bounds this total; admission prefilters
+    /// foreign offers against it without probing hardware).
+    pub fn donor_reserved_vram_mb(&self) -> u64 {
+        self.vram_holds
+            .values()
+            .filter(|hold| hold.is_donor)
+            .flat_map(|hold| hold.allocations.iter().map(|alloc| alloc.needed_mb))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Remaining unmeasured liability per device, summed across
+    /// holds — the route-time capping input.
+    pub fn device_liabilities(&self) -> HashMap<DeviceId, u64> {
+        let mut out: HashMap<DeviceId, u64> = HashMap::new();
+        for hold in self.vram_holds.values() {
+            for alloc in &hold.allocations {
+                out.entry(alloc.device_id.clone())
+                    .and_modify(|sum| *sum = sum.saturating_add(alloc.liability_mb()))
+                    .or_insert_with(|| alloc.liability_mb());
+            }
+        }
+        out
+    }
+
+    /// Liability currently pinned to one device.
+    fn device_liability(&self, device: &DeviceId) -> u64 {
+        self.vram_holds
+            .values()
+            .flat_map(|hold| &hold.allocations)
+            .filter(|alloc| &alloc.device_id == device)
+            .map(|alloc| alloc.liability_mb())
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Apply fresh per-device measurements to one hold (unknown
+    /// ids no-op): each allocation's measured usage becomes the
+    /// latest observation for its device, so attributed Runner
+    /// usage settles exactly the hold that produced it.
+    pub fn settle_gpu_hold(&mut self, hold_id: u64, measured: &[(DeviceId, u64)]) {
+        let Some(hold) = self.vram_holds.get_mut(&hold_id) else {
+            return;
+        };
+        for alloc in &mut hold.allocations {
+            alloc.measured_mb = measured
+                .iter()
+                .find(|(id, _)| *id == alloc.device_id)
+                .map(|(_, mb)| *mb)
+                .unwrap_or(0);
+        }
+        self.settlement_seq = self.settlement_seq.wrapping_add(1);
+    }
+
+    /// Current settlement generation (see `settlement_seq`).
+    pub fn settlement_seq(&self) -> u64 {
+        self.settlement_seq
+    }
+
+    /// Seq-guarded liability read for detached telemetry
+    /// consumers: `(liabilities, seq)` sampled together under
+    /// the caller's lock. A reader that samples, computes
+    /// off-lock, then re-checks [`settlement_seq`](Self::settlement_seq)
+    /// before acting detects a settle that landed
+    /// mid-computation and can re-read instead of acting on
+    /// stale telemetry. (In-process reserve paths re-verify
+    /// live state under the write lock, so this is attestation
+    /// plus protocol, not a behavior gate.)
+    pub fn seq_guarded_liabilities(&self) -> (HashMap<DeviceId, u64>, u64) {
+        (self.device_liabilities(), self.settlement_seq)
+    }
+
+    /// Measurement inputs for every live hold, cloned for a
+    /// detached settle pass (read-side only — callers measure
+    /// off-lock, then apply under the write lock).
+    pub fn hold_measure_snapshot(&self) -> Vec<super::vram::HoldMeasureTarget> {
+        self.vram_holds
+            .values()
+            .map(|hold| super::vram::HoldMeasureTarget {
+                id: hold.id,
+                sinks: SpawnPidSinks {
+                    pid: Arc::clone(&hold.root_pid),
+                    #[cfg(windows)]
+                    job_object: Arc::clone(&hold.job_object),
+                },
+            })
+            .collect()
+    }
+
+    /// Apply a detached batch measurement: 100% in-memory, no
+    /// syscalls, no drivers. Reset-first: every live hold's
+    /// measured usage zeroes BEFORE entries apply, so a missing
+    /// batch (`None`: saturation, timeout) or a dead worker
+    /// (`None` entry) can never preserve stale credit against
+    /// fresh telemetry. The generation bumps once iff the reset
+    /// changed any hold, plus once per settled hold below.
+    /// Unknown ids (released mid-scan) no-op, so a stale
+    /// snapshot can never corrupt live holds.
+    pub fn apply_settled_holds(&mut self, settled: Option<&[super::vram::SettledEntry]>) {
+        let mut reset_any = false;
+        for hold in self.vram_holds.values_mut() {
+            for alloc in &mut hold.allocations {
+                if alloc.measured_mb != 0 {
+                    alloc.measured_mb = 0;
+                    reset_any = true;
+                }
+            }
+        }
+        if reset_any {
+            self.settlement_seq = self.settlement_seq.wrapping_add(1);
+        }
+        let Some(settled) = settled else {
+            return;
+        };
+        for (id, measured) in settled {
+            match measured {
+                Some(map) => {
+                    let measured: Vec<(DeviceId, u64)> =
+                        map.iter().map(|(id, mb)| (id.clone(), *mb)).collect();
+                    self.settle_gpu_hold(*id, &measured);
+                }
+                None => self.settle_gpu_hold(*id, &[]),
+            }
+        }
+    }
+
+    /// Atomically reserve a job-count slot plus a GPU VRAM hold
+    /// pinning these picked devices (each covering `needed_mb`).
+    /// Own jobs are not donor-capped. Returns the hold id, or
+    /// `None` when slots, headroom, or picks run out. CPU jobs
+    /// use [`try_reserve_slot`](Self::try_reserve_slot) instead.
+    pub fn try_reserve_gpu_slot(
+        &mut self,
+        picks: &[DevicePick],
+        needed_mb: u64,
+        sinks: &SpawnPidSinks,
+    ) -> Option<u64> {
+        self.try_reserve_gpu_hold(false, picks, needed_mb, 0, sinks)
+    }
+
+    /// Atomically reserve a job-count slot plus a donor GPU VRAM
+    /// hold against the foreign `donor_cap_mb` quota (bounding
+    /// the cross-device donor total; local jobs never consume
+    /// it). Returns the hold id, or `None` when slots, quota,
+    /// headroom, or picks run out.
+    pub fn try_reserve_gpu_donor_slot(
+        &mut self,
+        picks: &[DevicePick],
+        needed_mb: u64,
+        donor_cap_mb: u64,
+        sinks: &SpawnPidSinks,
+    ) -> Option<u64> {
+        self.try_reserve_gpu_hold(true, picks, needed_mb, donor_cap_mb, sinks)
+    }
+
+    fn try_reserve_gpu_hold(
+        &mut self,
+        is_donor: bool,
+        picks: &[DevicePick],
+        needed_mb: u64,
+        donor_cap_mb: u64,
+        sinks: &SpawnPidSinks,
+    ) -> Option<u64> {
+        if picks.is_empty() || needed_mb == 0 {
+            return None;
+        }
+        if self.in_flight >= self.last_slots {
+            return None;
+        }
+        // Pure in-memory: callers settle via snapshot/measure/apply
+        // before taking this lock (measurement never runs here).
+        // Dual-vendor holds pin a full floor per card, so they
+        // charge every pick against the cross-device donor quota.
+        let quota_need = needed_mb.saturating_mul(picks.len() as u64);
+        if is_donor && donor_cap_mb.saturating_sub(self.donor_reserved_vram_mb()) < quota_need {
+            return None;
+        }
+        // Every picked device must cover the floor net of its own
+        // pinned liability (dual-vendor pins atomically or not at
+        // all — this check runs before any hold exists).
+        for pick in picks {
+            if pick
+                .live_free_mb
+                .saturating_sub(self.device_liability(&pick.device_id))
+                < needed_mb
+            {
+                return None;
+            }
+        }
+        self.in_flight += 1;
+        let id = self.next_hold_id;
+        self.next_hold_id = self.next_hold_id.saturating_add(1);
+        self.vram_holds.insert(
+            id,
+            VramHold {
+                id,
+                is_donor,
+                allocations: picks
+                    .iter()
+                    .map(|pick| DeviceAllocation {
+                        device_id: pick.device_id.clone(),
+                        needed_mb,
+                        measured_mb: 0,
+                    })
+                    .collect(),
+                root_pid: std::sync::Arc::clone(&sinks.pid),
+                #[cfg(windows)]
+                job_object: std::sync::Arc::clone(&sinks.job_object),
+            },
+        );
+        Some(id)
+    }
+
+    /// Release a GPU VRAM hold by id, freeing exactly its pinned
+    /// allocations (unknown ids no-op without touching slots, so
+    /// double-release can never corrupt the count).
+    pub fn release_gpu_hold(&mut self, hold_id: u64) {
+        if self.vram_holds.remove(&hold_id).is_some() {
+            self.in_flight = self.in_flight.saturating_sub(1);
         }
     }
 
@@ -640,15 +948,19 @@ impl SupervisorState {
         while self.jobs.len() > MAX_TRACKED_JOBS {
             self.jobs.remove(0);
         }
+        self.clear_tried_exclusions(provider, id);
     }
 
     /// Drop a finished job from the registry (caller's forge only).
     pub fn job_finished(&mut self, provider: &str, id: &str) {
         self.jobs.retain(|j| j.provider != provider || j.id != id);
+        self.clear_tried_exclusions(provider, id);
     }
 
     /// Administratively cancel every tracked job with `id`, across
-    /// providers: drops the records and releases their peer leases.
+    /// providers: drops the records, releases their peer leases,
+    /// and drops their pending offers (detached retry tasks notice
+    /// the cooldown at their next gate and abandon).
     /// The daemon tracks dispatches, not worker processes, so a
     /// remote worker may still run to completion — cancellation
     /// stops coordinator tracking, not remote execution. Returns
@@ -663,6 +975,14 @@ impl SupervisorState {
                 true
             }
         });
+        self.pending_peer_offers.retain(|(provider, job_id), _| {
+            if job_id == id {
+                providers.push(provider.clone());
+                false
+            } else {
+                true
+            }
+        });
         for provider in &providers {
             self.release_peer_lease(provider, id);
         }
@@ -672,6 +992,7 @@ impl SupervisorState {
         for provider in &providers {
             self.note_cancelled(provider, id, now);
         }
+        self.tried_peer_exclusions.retain(|(_, i), _| i != id);
         providers
     }
 
@@ -713,8 +1034,9 @@ impl SupervisorState {
         self.donor_caps.is_some()
     }
 
-    /// Donated capacity ceilings, when this host is a donor.
-    pub fn donor_caps(&self) -> Option<(u32, u64)> {
+    /// Donated capacity ceilings (cores, ram, vram), when this
+    /// host is a donor.
+    pub fn donor_caps(&self) -> Option<(u32, u64, Option<u64>)> {
         self.donor_caps
     }
 
@@ -724,7 +1046,106 @@ impl SupervisorState {
         for lease in self.peer_leases.values() {
             *load.entry(lease.node_id.clone()).or_insert(0) += 1;
         }
+        // In-flight offers count too (they hold no lease yet but
+        // will land on their current target).
+        for pending in self.pending_peer_offers.values() {
+            *load.entry(pending.node_id.clone()).or_insert(0) += 1;
+        }
         load
+    }
+
+    /// Record a WAN offer dispatched to the fleet (pre-commit
+    /// tracking; the retry task settles it on terminal).
+    pub fn add_pending_offer(&mut self, provider: &str, id: &str, node_id: String) {
+        self.pending_peer_offers.insert(
+            (provider.to_string(), id.to_string()),
+            PendingPeerOffer {
+                node_id,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    /// Retarget a pending offer after a decline (no-op if settled).
+    pub fn retarget_pending_offer(&mut self, provider: &str, id: &str, node_id: String) {
+        if let Some(pending) = self
+            .pending_peer_offers
+            .get_mut(&(provider.to_string(), id.to_string()))
+        {
+            pending.node_id = node_id;
+        }
+    }
+
+    /// Drop a settled pending offer (accept / cloud / wait / cancel).
+    pub fn remove_pending_offer(&mut self, provider: &str, id: &str) {
+        self.pending_peer_offers
+            .remove(&(provider.to_string(), id.to_string()));
+    }
+
+    /// Persist tried/failed peers for one job (merged, stamped
+    /// now): the next poll skips them instead of replaying a
+    /// timed-out prefix.
+    pub fn save_tried_exclusions(&mut self, provider: &str, id: &str, peers: &[String]) {
+        let entry = self
+            .tried_peer_exclusions
+            .entry((provider.to_string(), id.to_string()))
+            .or_insert_with(|| (Vec::new(), Instant::now()));
+        for peer in peers {
+            if !entry.0.contains(peer) {
+                entry.0.push(peer.clone());
+            }
+        }
+        entry.1 = Instant::now();
+    }
+
+    /// Saved tried peers for one job (empty when none or
+    /// TTL-expired; the sweep drops expired entries).
+    pub fn tried_exclusions(&self, provider: &str, id: &str) -> Vec<String> {
+        self.tried_peer_exclusions
+            .get(&(provider.to_string(), id.to_string()))
+            .filter(|(_, stamped)| stamped.elapsed() < PENDING_OFFER_TTL)
+            .map(|(peers, _)| peers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clear tried peers for one job (placement, cancel, finish,
+    /// or full-fleet wraparound re-probe).
+    pub fn clear_tried_exclusions(&mut self, provider: &str, id: &str) {
+        self.tried_peer_exclusions
+            .remove(&(provider.to_string(), id.to_string()));
+    }
+
+    /// Prune tried-exclusion entries older than
+    /// [`PENDING_OFFER_TTL`]; returns the pruned count.
+    pub fn prune_tried_exclusions(&mut self, now: Instant) -> usize {
+        let before = self.tried_peer_exclusions.len();
+        self.tried_peer_exclusions
+            .retain(|_, (_, stamped)| now.duration_since(*stamped) < PENDING_OFFER_TTL);
+        before - self.tried_peer_exclusions.len()
+    }
+
+    /// WAN offers currently in flight (for dedup checks).
+    pub fn peer_leases(&self) -> &HashMap<(String, String), PeerLease> {
+        &self.peer_leases
+    }
+
+    pub fn pending_peer_offers(&self) -> &HashMap<(String, String), PendingPeerOffer> {
+        &self.pending_peer_offers
+    }
+
+    /// Prune offers older than [`PENDING_OFFER_TTL`] (orphaned
+    /// tasks); returns `(provider, id, node_id)` for logging.
+    pub fn prune_expired_pending_offers(&mut self, now: Instant) -> Vec<(String, String, String)> {
+        let mut pruned = Vec::new();
+        self.pending_peer_offers.retain(|(provider, id), offer| {
+            if now.duration_since(offer.started) >= PENDING_OFFER_TTL {
+                pruned.push((provider.clone(), id.clone(), offer.node_id.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        pruned
     }
 
     /// Record a peer-dispatched job lease.
@@ -1509,6 +1930,521 @@ mod tests {
         assert_eq!(state.in_flight_jobs().len(), 1);
         state.job_finished("github", "42");
         assert!(state.in_flight_jobs().is_empty());
+    }
+
+    #[test]
+    fn vram_holds_saturate_per_device() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        use std::sync::{Arc, Barrier, Mutex};
+        let pick = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        // Deterministic core: 12GB + 12GB cannot both hold one
+        // 16GB card, and release-by-id reopens headroom.
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 12288, &SpawnPidSinks::new())
+            .expect("first hold fits");
+        assert_ne!(hold, 0);
+        assert!(state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 12288, &SpawnPidSinks::new())
+            .is_none());
+        // CPU jobs (slot-only) still commit under saturation.
+        assert!(state.try_reserve_slot());
+        state.release_gpu_hold(hold);
+        assert!(state
+            .try_reserve_gpu_slot(&[pick], 12288, &SpawnPidSinks::new())
+            .is_some());
+        // Headroom binds independently: 4GB live never covers 12GB.
+        let mut tight = SupervisorState::new();
+        tight.last_slots = 8;
+        let thin = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 65536,
+            live_free_mb: 4096,
+        };
+        assert!(tight
+            .try_reserve_gpu_slot(&[thin], 12288, &SpawnPidSinks::new())
+            .is_none());
+        // Empty picks and zero floors refuse defensively.
+        assert!(tight
+            .try_reserve_gpu_slot(&[], 12288, &SpawnPidSinks::new())
+            .is_none());
+
+        // Contention companion: barrier-forced overlap; exactly one
+        // winner regardless of interleaving.
+        let state = Arc::new(Mutex::new({
+            let mut state = SupervisorState::new();
+            state.last_slots = 8;
+            state
+        }));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (state, barrier) = (Arc::clone(&state), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let pick = DevicePick {
+                        device_id: DeviceId::Cuda(0),
+                        total_mb: 16384,
+                        live_free_mb: 16384,
+                    };
+                    state
+                        .lock()
+                        .unwrap()
+                        .try_reserve_gpu_slot(&[pick], 12288, &SpawnPidSinks::new())
+                        .is_some()
+                })
+            })
+            .collect();
+        let wins = handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(wins, 1);
+    }
+
+    #[test]
+    fn vram_holds_isolate_devices_under_one_donor_cap() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let rocm = DevicePick {
+            device_id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 24576,
+            live_free_mb: 24576,
+        };
+        let cuda = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 8192,
+            live_free_mb: 8192,
+        };
+        // 16GB ROCm donor hold (24GB donor cap)...
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let rocm_hold = state
+            .try_reserve_gpu_donor_slot(&[rocm], 16384, 24576, &SpawnPidSinks::new())
+            .expect("rocm hold fits");
+        // ...leaves the 8GB CUDA card fully usable for donors.
+        let cuda_hold = state
+            .try_reserve_gpu_donor_slot(&[cuda], 8192, 24576, &SpawnPidSinks::new())
+            .expect("cuda hold fits");
+        // Donor quota bounds the cross-device total (24GB of 24GB):
+        // headroom is ample, but quota refuses.
+        let rocm_top_up = DevicePick {
+            device_id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 24576,
+            live_free_mb: 24576,
+        };
+        assert!(state
+            .try_reserve_gpu_donor_slot(&[rocm_top_up], 4096, 24576, &SpawnPidSinks::new())
+            .is_none());
+        // Liabilities pin per device; each hold releases by id.
+        let liabilities = state.device_liabilities();
+        assert_eq!(liabilities.get(&DeviceId::Cuda(0)).copied(), Some(8192));
+        assert_eq!(
+            liabilities
+                .get(&DeviceId::Rocm("card0".to_string()))
+                .copied(),
+            Some(16384)
+        );
+        assert_eq!(state.donor_reserved_vram_mb(), 24576);
+        state.release_gpu_hold(rocm_hold);
+        assert_eq!(state.committed_vram_mb(), 8192);
+        state.release_gpu_hold(cuda_hold);
+        assert_eq!(state.committed_vram_mb(), 0);
+        // Unknown ids release idempotently without touching slots.
+        let flights = state.in_flight();
+        state.release_gpu_hold(9999);
+        assert_eq!(state.in_flight(), flights);
+        // Local holds never consume donor quota (the scalar stays
+        // zero), though shared hardware still binds headroom.
+        let cuda_local = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 8192,
+            live_free_mb: 8192,
+        };
+        assert!(state
+            .try_reserve_gpu_slot(&[cuda_local], 8192, &SpawnPidSinks::new())
+            .is_some());
+        assert_eq!(state.donor_reserved_vram_mb(), 0);
+    }
+
+    #[test]
+    fn dual_vendor_donor_hold_charges_both_cards_against_cap() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let cuda = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 8192,
+            live_free_mb: 8192,
+        };
+        let rocm = DevicePick {
+            device_id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 24576,
+            live_free_mb: 24576,
+        };
+        // An 8192 MB dual-vendor floor charges 16384 MB of quota:
+        // an 8192 cap refuses it despite per-device headroom...
+        let mut tight = SupervisorState::new();
+        tight.last_slots = 8;
+        assert!(tight
+            .try_reserve_gpu_donor_slot(
+                &[cuda.clone(), rocm.clone()],
+                8192,
+                8192,
+                &SpawnPidSinks::new()
+            )
+            .is_none());
+        // ...while a 16384 cap admits it and records both legs.
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_donor_slot(&[cuda, rocm], 8192, 16384, &SpawnPidSinks::new())
+            .expect("dual hold fits quota");
+        assert_eq!(state.donor_reserved_vram_mb(), 16384);
+        state.release_gpu_hold(hold);
+        assert_eq!(state.donor_reserved_vram_mb(), 0);
+    }
+
+    #[test]
+    fn settle_attributes_usage_to_only_its_hold() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let card = DeviceId::Cuda(0);
+        let pick = DevicePick {
+            device_id: card.clone(),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        // Two 8GB pending holds on one 16GB card.
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let a = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+            .expect("hold A fits");
+        let b = state
+            .try_reserve_gpu_slot(&[pick], 8192, &SpawnPidSinks::new())
+            .expect("hold B fits");
+        // External allocation is invisible to attribution: settling
+        // A with an empty measurement keeps A fully charged...
+        state.settle_gpu_hold(a, &[]);
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(16384));
+        // ...while A's measured 8GB settles ONLY A (B stays charged).
+        state.settle_gpu_hold(a, &[(card.clone(), 8192)]);
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(8192));
+        // Releasing pending job B frees its 8GB immediately even
+        // though A survives with its own allocation.
+        state.release_gpu_hold(b);
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(0));
+        // Unknown holds settle idempotently.
+        state.settle_gpu_hold(9999, &[(card, 1)]);
+    }
+
+    #[test]
+    fn settlement_seq_bumps_only_on_live_holds() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let card = DeviceId::Cuda(0);
+        let pick = DevicePick {
+            device_id: card.clone(),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        assert_eq!(state.settlement_seq(), 0);
+        // Unknown holds no-op WITHOUT bumping the generation.
+        state.settle_gpu_hold(9999, &[(card.clone(), 1)]);
+        assert_eq!(state.settlement_seq(), 0);
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+            .expect("hold fits");
+        state.settle_gpu_hold(hold, &[(card.clone(), 8192)]);
+        assert_eq!(state.settlement_seq(), 1);
+        state.settle_gpu_hold(hold, &[(card.clone(), 4096)]);
+        assert_eq!(state.settlement_seq(), 2);
+    }
+
+    #[test]
+    fn apply_none_zeroes_stale_measured_usage() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        use std::collections::HashMap;
+        let card = DeviceId::Cuda(0);
+        let pick = DevicePick {
+            device_id: card.clone(),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+            .expect("hold fits");
+        // Settle 8GB of attributed usage, then the worker dies: a
+        // None batch entry must zero the measurement (liability
+        // returns to the full fail-closed charge) rather than leave
+        // stale telemetry on the books.
+        let mut first = HashMap::new();
+        first.insert(card.clone(), 8192u64);
+        state.apply_settled_holds(Some(&[(hold, Some(first))]));
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(0));
+        state.apply_settled_holds(Some(&[(hold, None)]));
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(8192));
+        // Unknown ids still no-op under the Option signature.
+        state.apply_settled_holds(Some(&[(9999, None)]));
+    }
+
+    #[test]
+    fn missing_batch_resets_settled_credit_and_refuses_overcommit() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let card = DeviceId::Cuda(0);
+        let pick = DevicePick {
+            device_id: card.clone(),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 12288, &SpawnPidSinks::new())
+            .expect("first hold fits");
+        // Settle the full 12GB: liability drops to zero while the
+        // credit stands...
+        state.settle_gpu_hold(hold, &[(card.clone(), 12288)]);
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(0));
+        // ...but a missing batch (saturation/timeout) resets the
+        // credit instead of preserving it: liability returns to
+        // the full 12GB charge, so a second 12GB reserve on the
+        // 16GB card refuses instead of over-committing.
+        state.apply_settled_holds(None);
+        assert_eq!(state.device_liabilities().get(&card).copied(), Some(12288));
+        assert!(state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 12288, &SpawnPidSinks::new())
+            .is_none());
+    }
+
+    #[test]
+    fn seq_guarded_liabilities_samples_seq_with_map() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let card = DeviceId::Cuda(0);
+        let pick = DevicePick {
+            device_id: card.clone(),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+            .expect("hold fits");
+        // Sample, settle off-sample (the race), re-check: the seq
+        // moved, so the first sample reads stale.
+        let (before, seq_before) = state.seq_guarded_liabilities();
+        assert_eq!(before.get(&card).copied(), Some(8192));
+        assert_eq!(seq_before, 0);
+        state.settle_gpu_hold(hold, &[(card.clone(), 8192)]);
+        assert_eq!(state.settlement_seq(), 1);
+        let (after, seq_after) = state.seq_guarded_liabilities();
+        assert_eq!(after.get(&card).copied(), Some(0));
+        assert_eq!(seq_after, 1);
+    }
+
+    #[test]
+    fn dual_vendor_holds_pin_and_release_both_devices() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let cuda = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 8192,
+            live_free_mb: 8192,
+        };
+        let rocm = DevicePick {
+            device_id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 24576,
+            live_free_mb: 20480,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        // Both sides pin atomically under one hold id.
+        let hold = state
+            .try_reserve_gpu_slot(&[cuda, rocm], 8192, &SpawnPidSinks::new())
+            .expect("dual hold fits");
+        let liabilities = state.device_liabilities();
+        assert_eq!(liabilities.get(&DeviceId::Cuda(0)).copied(), Some(8192));
+        assert_eq!(
+            liabilities
+                .get(&DeviceId::Rocm("card0".to_string()))
+                .copied(),
+            Some(8192)
+        );
+        // One undersized side fails the whole pick (no partial hold).
+        let small = DevicePick {
+            device_id: DeviceId::Cuda(1),
+            total_mb: 4096,
+            live_free_mb: 4096,
+        };
+        let big = DevicePick {
+            device_id: DeviceId::Rocm("card1".to_string()),
+            total_mb: 24576,
+            live_free_mb: 24576,
+        };
+        assert!(state
+            .try_reserve_gpu_slot(&[small, big], 8192, &SpawnPidSinks::new())
+            .is_none());
+        // Release frees both together.
+        state.release_gpu_hold(hold);
+        assert!(state.device_liabilities().values().all(|owed| *owed == 0));
+        assert_eq!(state.committed_vram_mb(), 0);
+    }
+
+    #[test]
+    fn cpu_slots_never_touch_gpu_holds() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        // A Shared (Metal) hold with a live worker...
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let shared = DevicePick {
+            device_id: DeviceId::Shared,
+            total_mb: 24576,
+            live_free_mb: 24576,
+        };
+        let hold = state
+            .try_reserve_gpu_slot(&[shared], 8192, &SpawnPidSinks::new())
+            .expect("shared hold fits");
+        // ...is undisturbed by any number of CPU slot cycles.
+        for _ in 0..4 {
+            assert!(state.try_reserve_slot());
+        }
+        for _ in 0..4 {
+            state.release_slot_reservation();
+        }
+        assert_eq!(
+            state.device_liabilities().get(&DeviceId::Shared).copied(),
+            Some(8192)
+        );
+        assert_eq!(state.committed_vram_mb(), 8192);
+        state.release_gpu_hold(hold);
+        assert_eq!(state.committed_vram_mb(), 0);
+    }
+
+    #[test]
+    fn reserve_never_settles_and_apply_is_stale_safe() {
+        use crate::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        // A hold with a LIVE worker pid (this process) and
+        // injected measurements...
+        let sinks = SpawnPidSinks::new();
+        sinks
+            .pid
+            .store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+        let pick = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let hold = state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &sinks)
+            .expect("first hold fits");
+        state.settle_gpu_hold(hold, &[(DeviceId::Cuda(0), 8192)]);
+        // ...keeps its measurements across a neighboring reserve:
+        // reserves are pure and never re-measure (a settle inside
+        // the reserve path would wipe this to live-observed 0).
+        let pick2 = DevicePick {
+            device_id: DeviceId::Cuda(0),
+            total_mb: 16384,
+            live_free_mb: 16384,
+        };
+        assert!(state
+            .try_reserve_gpu_slot(std::slice::from_ref(&pick2), 8192, &SpawnPidSinks::new())
+            .is_some());
+        assert_eq!(
+            state.device_liabilities().get(&DeviceId::Cuda(0)).copied(),
+            Some(8192)
+        );
+        // Batch apply is stale-safe: unknown ids no-op, known ids
+        // overwrite by device.
+        let mut settled = std::collections::HashMap::new();
+        settled.insert(DeviceId::Cuda(0), 4096u64);
+        state.apply_settled_holds(Some(&[
+            (9999, Some(settled.clone())),
+            (hold, Some(settled)),
+        ]));
+        assert_eq!(
+            state.device_liabilities().get(&DeviceId::Cuda(0)).copied(),
+            Some(12288)
+        );
+    }
+
+    #[test]
+    fn pending_offers_dedup_cancel_and_prune() {
+        // Not capped at MAX_TRACKED_JOBS: 70 pending offers all stick.
+        let mut state = SupervisorState::new();
+        for id in 0..70u32 {
+            state.add_pending_offer("github", &id.to_string(), "peer1".to_string());
+        }
+        assert_eq!(state.pending_peer_offers().len(), 70);
+        // Pending offers count toward peer load...
+        state.add_peer_lease(
+            "github",
+            "8",
+            "peer2".to_string(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        let load = state.peer_load();
+        assert_eq!(load.get("peer1").copied(), Some(70));
+        assert_eq!(load.get("peer2").copied(), Some(1));
+        // ...and retarget on retry.
+        state.retarget_pending_offer("github", "7", "peer2".to_string());
+        let load = state.peer_load();
+        assert_eq!(load.get("peer1").copied(), Some(69));
+        assert_eq!(load.get("peer2").copied(), Some(2));
+        // Cancel drops pending offers with the job rows...
+        state.job_started("github", "7", "job7");
+        assert_eq!(state.job_cancel("7"), vec!["github".to_string()]);
+        assert!(!state
+            .pending_peer_offers()
+            .contains_key(&("github".to_string(), "7".to_string())));
+        // ...and TTL prunes orphans (far-future clock, no sleeping).
+        let pruned = state.prune_expired_pending_offers(
+            Instant::now() + PENDING_OFFER_TTL + Duration::from_secs(1),
+        );
+        assert_eq!(pruned.len(), 69);
+        assert!(state.pending_peer_offers().is_empty());
+    }
+
+    #[test]
+    fn tried_exclusions_save_skip_ttl_and_clear() {
+        let mut state = SupervisorState::new();
+        // Save merges and dedups across waves.
+        state.save_tried_exclusions("github", "7", &["p1".to_string(), "p2".to_string()]);
+        state.save_tried_exclusions("github", "7", &["p2".to_string(), "p3".to_string()]);
+        assert_eq!(
+            state.tried_exclusions("github", "7"),
+            vec!["p1".to_string(), "p2".to_string(), "p3".to_string()]
+        );
+        // Other jobs and providers are isolated.
+        assert!(state.tried_exclusions("github", "8").is_empty());
+        assert!(state.tried_exclusions("gitlab", "7").is_empty());
+        // Placement, finish, and cancel clear.
+        state.job_started("github", "7", "job7");
+        assert!(state.tried_exclusions("github", "7").is_empty());
+        state.save_tried_exclusions("github", "7", &["p1".to_string()]);
+        state.job_finished("github", "7");
+        assert!(state.tried_exclusions("github", "7").is_empty());
+        state.save_tried_exclusions("github", "7", &["p1".to_string()]);
+        state.save_tried_exclusions("gitlab", "7", &["p9".to_string()]);
+        state.job_cancel("7");
+        assert!(state.tried_exclusions("github", "7").is_empty());
+        assert!(state.tried_exclusions("gitlab", "7").is_empty());
+        // TTL expiry reads empty and prunes (far-future clock).
+        state.save_tried_exclusions("github", "7", &["p1".to_string()]);
+        assert_eq!(
+            state.prune_tried_exclusions(
+                Instant::now() + PENDING_OFFER_TTL + Duration::from_secs(1)
+            ),
+            1
+        );
+        assert!(state.tried_exclusions("github", "7").is_empty());
     }
 
     #[test]

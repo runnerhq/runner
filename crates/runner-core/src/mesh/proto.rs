@@ -39,6 +39,10 @@ pub struct JoinAnnounce {
     pub max_cores: u32,
     pub max_ram_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vram_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflexive: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<String>,
@@ -255,6 +259,8 @@ mod tests {
             listen_port: 40001,
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             reflexive: Some("198.51.100.7:45001".to_string()),
             lan: Some("192.168.1.10:40001".to_string()),
         });
@@ -287,6 +293,46 @@ mod tests {
         let text = String::from_utf8(plain).unwrap();
         assert!(!text.contains("reflexive"), "{text}");
         assert!(!text.contains("\"lan\""), "{text}");
+    }
+
+    #[test]
+    fn v18_announce_without_vram_caps_still_parses() {
+        // A pre-v2.18.0 announce (no vram/capability keys) must parse
+        // with both defaulting empty.
+        let old = br#"{"kind":"JoinAnnounce","proto":"wan1","node_id":"bob","pubkey_b64":"KEY","token":"runner1.e30.sig","listen_port":40001,"max_cores":4,"max_ram_mb":8192}"#;
+        let decoded = decode_plaintext(old).unwrap();
+        assert_eq!(decoded.max_vram_mb, None);
+        assert!(decoded.capabilities.is_empty());
+
+        // Serializing without them omits the keys entirely (old
+        // coordinators accept these announces byte-for-byte; set
+        // values are one-directional by design, like reflexive/lan).
+        let plain = encode_plaintext(&PeerMessage::JoinAnnounce(decoded)).unwrap();
+        let text = String::from_utf8(plain).unwrap();
+        assert!(!text.contains("vram"), "{text}");
+        assert!(!text.contains("capabilities"), "{text}");
+
+        // Set values round-trip through the wire encoding.
+        let full = PeerMessage::JoinAnnounce(JoinAnnounce {
+            proto: PROTO_TAG.to_string(),
+            node_id: "gpu1".to_string(),
+            pubkey_b64: "KEY".to_string(),
+            token: "runner1.e30.sig".to_string(),
+            listen_port: 40001,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            reflexive: None,
+            lan: None,
+        });
+        let bytes = encode_plaintext(&full).unwrap();
+        let back = decode_plaintext(&bytes).unwrap();
+        assert_eq!(back.max_vram_mb, Some(24576));
+        assert_eq!(
+            back.capabilities,
+            vec!["gpu".to_string(), "cuda".to_string()]
+        );
     }
 
     #[test]

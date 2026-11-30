@@ -170,23 +170,47 @@ pub enum RouteDecision {
 /// and their in-flight load is below their cap-derived max.
 /// `cloud_provider` is the resolved burst target (`None` when no cloud
 /// provider is configured); routing never hardcodes a provider name.
+/// Route one job: local slots win only when this host fits the
+/// full requirement (closing the accelerator blind-spot — a GPU
+/// job never lands on a VRAM-less coordinator); otherwise the
+/// Peers minus tried/failed exclusions: the single choke
+/// point for initial routes and lost-race re-routes, so a
+/// timed-out silent prefix is never replayed while untried
+/// capacity remains. Pure for table tests.
+fn filtered_route_peers(
+    peers: &[runner_core::config::PeerRecord],
+    exclusions: &[String],
+) -> Vec<runner_core::config::PeerRecord> {
+    peers
+        .iter()
+        .filter(|p| !exclusions.iter().any(|id| id == &p.node_id))
+        .cloned()
+        .collect()
+}
+
+/// first fitting active peer, else cloud burst, else wait.
 pub fn route_job(
     local_slots_free: u32,
+    host: &runner_core::governor::vram::HostCapabilities,
     peers: &[runner_core::config::PeerRecord],
     drained: &std::collections::HashMap<String, String>,
     peer_load: &std::collections::HashMap<String, u32>,
-    job_min_cores: f64,
-    job_min_ram_mb: u64,
+    req: &runner_core::mesh::peer::JobRequirements,
     cloud_provider: Option<&str>,
 ) -> RouteDecision {
-    if local_slots_free > 0 {
+    if local_slots_free > 0 && req.satisfied_by(host) {
         return RouteDecision::Local;
     }
     if let Some(peer) = peers.iter().find(|p| {
         p.status == "active"
             && !drained.contains_key(&p.node_id)
-            && f64::from(p.max_cores) >= job_min_cores
-            && p.max_ram_mb >= job_min_ram_mb
+            && f64::from(p.max_cores) >= req.min_cores
+            && p.max_ram_mb >= req.min_ram_mb
+            && p.max_vram_mb.unwrap_or(0) >= req.effective_min_vram_mb()
+            && req
+                .capabilities
+                .iter()
+                .all(|token| p.capabilities.iter().any(|have| have == token))
             && peer_load.get(&p.node_id).copied().unwrap_or(0)
                 < runner_core::mesh::peer::peer_max_jobs(p.max_cores, p.max_ram_mb)
     }) {
@@ -194,12 +218,109 @@ pub fn route_job(
             node_id: peer.node_id.clone(),
         };
     }
-    if let Some(provider) = cloud_provider {
-        return RouteDecision::Cloud {
-            provider: provider.to_string(),
-        };
+    // Cloud pools provision CPU-only instances: accelerator and
+    // KVM jobs wait for capable capacity instead of bursting
+    // somewhere they cannot run.
+    let needs_metal = req.requires_accelerator() || req.capabilities.iter().any(|t| t == "kvm");
+    if !needs_metal {
+        if let Some(provider) = cloud_provider {
+            return RouteDecision::Cloud {
+                provider: provider.to_string(),
+            };
+        }
     }
     RouteDecision::Wait
+}
+
+/// Cap on concurrent detached WAN retry tasks (silent peers
+/// must never pile tasks without bound).
+static WAN_RETRY_GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+/// Clone the shared WAN-retry concurrency gate.
+fn wan_retry_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::clone(
+        WAN_RETRY_GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8))),
+    )
+}
+
+/// Whole-task deadline for one detached WAN retry loop (mint +
+/// all attempts): expiry drops the pending offer so the next
+/// poll retries cleanly.
+const WAN_RETRY_TASK_TIMEOUT_SECS: u64 = 30;
+
+/// Live retry inputs in one read lock. Read FRESH before every
+/// use: a 5s offer burn makes any older snapshot stale (peers
+/// join, drains land, cancels arrive, liabilities shift).
+struct RetryInputs {
+    cooling: bool,
+    drained: HashMap<String, String>,
+    peers: Vec<runner_core::config::PeerRecord>,
+    load: HashMap<String, u32>,
+    liabilities: HashMap<runner_core::governor::vram::DeviceId, u64>,
+}
+
+async fn read_retry_inputs(
+    state: &runner_core::governor::supervisor::SharedState,
+    job_id: &str,
+) -> RetryInputs {
+    let guard = state.read().await;
+    RetryInputs {
+        cooling: guard.is_cancelled_cooling("github", job_id),
+        drained: guard.drained_nodes(),
+        peers: guard.peers(),
+        load: guard.peer_load(),
+        liabilities: guard.device_liabilities(),
+    }
+}
+
+/// Next step after one peer declines (or its handoff fails).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeclineAction {
+    /// Offer the next eligible peer.
+    RetryPeer { node_id: String },
+    /// Fleet exhausted: burst to cloud.
+    Cloud { provider: String },
+    /// Fleet exhausted with nowhere to burst: leave queued.
+    Wait,
+}
+
+/// Pure decline-retry step: record the failed peer, re-route over
+/// the remainder through the injected `route` (production passes
+/// [`route_job`] over the live fleet; tests inject the same call
+/// over scripted fleets), and map the outcome. `Local` is
+/// unreachable — callers exclude it before retrying (zero slots
+/// after a lost race, unsatisfiable host otherwise) — and maps to
+/// `Wait` defensively.
+fn decline_next_action(
+    failed: &str,
+    excluded: &mut Vec<String>,
+    peers: &[runner_core::config::PeerRecord],
+    route: impl FnOnce(&[runner_core::config::PeerRecord]) -> RouteDecision,
+) -> DeclineAction {
+    excluded.push(failed.to_string());
+    reroute_over_remaining(excluded, peers, route)
+}
+
+/// Re-route over the not-yet-excluded fleet without recording a
+/// new failure: the shared-fault path (mint/transport down) still
+/// falls through to Cloud/Wait, but the engaged peer — which did
+/// nothing wrong — stays eligible.
+fn reroute_over_remaining(
+    excluded: &[String],
+    peers: &[runner_core::config::PeerRecord],
+    route: impl FnOnce(&[runner_core::config::PeerRecord]) -> RouteDecision,
+) -> DeclineAction {
+    let remaining: Vec<runner_core::config::PeerRecord> = peers
+        .iter()
+        .filter(|peer| !excluded.iter().any(|id| id == &peer.node_id))
+        .cloned()
+        .collect();
+    match route(&remaining) {
+        RouteDecision::WanPeer { node_id } => DeclineAction::RetryPeer { node_id },
+        RouteDecision::Cloud { provider } => DeclineAction::Cloud { provider },
+        _ => DeclineAction::Wait,
+    }
 }
 
 /// True when the queued job is already tracked as in flight (a prior
@@ -210,12 +331,17 @@ pub fn route_job(
 /// many polls observe it queued.
 pub fn already_in_flight(
     in_flight: &[runner_core::governor::supervisor::InFlightJob],
+    pending: &std::collections::HashMap<
+        (String, String),
+        runner_core::governor::supervisor::PendingPeerOffer,
+    >,
     provider: &str,
     job_id: &str,
 ) -> bool {
     in_flight
         .iter()
         .any(|j| j.provider == provider && j.id == job_id)
+        || pending.contains_key(&(provider.to_string(), job_id.to_string()))
 }
 
 /// JIT issuance scope for local dispatches.
@@ -259,6 +385,12 @@ pub(crate) struct WorkerRunConfig {
     pub network_egress_filtering: bool,
     pub cache: Option<(String, String)>,
     pub timeout: Duration,
+    /// GPU identity sinks for VRAM hold attribution (`None`
+    /// disables — CPU jobs never attribute).
+    pub pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+    /// GPU placement pins for the child (`CUDA_VISIBLE_DEVICES`
+    /// / `ROCR_VISIBLE_DEVICES`; empty for CPU/KVM jobs).
+    pub gpu_env: Vec<(String, String)>,
 }
 
 /// Mint one JIT config for a job (shared by local + peer dispatch).
@@ -273,6 +405,46 @@ pub(crate) async fn mint_jit(
     }
 }
 
+/// Monotonic mint sequence: every JIT runner name embeds a fresh
+/// value, so retries never collide on occupied registrations
+/// (GitHub HTTP 409). Process-local; uniqueness only needs
+/// `Relaxed`.
+static JIT_NAME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unique JIT runner name: `{prefix}-{run_id}-{job_id}-{seq}`,
+/// head-truncated to GitHub's 64-char limit while always keeping
+/// the `-{seq}` suffix that carries uniqueness. Pure so naming
+/// unit-tests without minting.
+fn jit_runner_name(prefix: &str, run_id: u64, job_id: u64, seq: u64) -> String {
+    let suffix = format!("-{seq}");
+    let mut stem = format!("{prefix}-{run_id}-{job_id}");
+    let max_stem = 64usize.saturating_sub(suffix.len());
+    while stem.len() > max_stem {
+        stem.pop();
+    }
+    stem.push_str(&suffix);
+    stem
+}
+
+/// JIT worker labels for one job: `self-hosted` + `runner` plus
+/// the job's own unique non-empty labels (case-insensitive
+/// dedup), so registered workers match GPU/KVM queued jobs.
+/// Pure so label selection unit-tests without minting.
+fn jit_labels_for_job(job_labels: &[String]) -> Vec<String> {
+    let mut out = vec!["self-hosted".to_string(), "runner".to_string()];
+    for label in job_labels {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.iter().any(|seen| seen.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
 /// Open the workspace for one dispatch: unique leaves keep
 /// redispatch working after a daemon crash/kill strands the
 /// previous attempt's directory (never adopted, never disturbed).
@@ -284,6 +456,20 @@ fn open_job_workspace(job_tag: &str) -> Result<runner_sandbox::mounts::Workspace
 /// Run one worker to completion from a pre-minted JIT blob: validate,
 /// cache the worker package, sandbox, supervise. The single hook for
 /// both local dispatch and peer execution (no duplicated worker path).
+/// Extra child env for one launch: LAN cache endpoint plus GPU
+/// placement pins, in stable order. Pure for table tests.
+fn launch_env_for(
+    cache: &Option<(String, String)>,
+    gpu_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some((url, token)) = cache.as_ref() {
+        env.extend(runner_core::cache::server::worker_env(url, token));
+    }
+    env.extend(gpu_env.iter().cloned());
+    env
+}
+
 pub(crate) async fn run_worker_with_jit(
     cfg: &WorkerRunConfig,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
@@ -303,17 +489,16 @@ pub(crate) async fn run_worker_with_jit(
     let mut launch = WorkerLaunch::new(work_dir, cfg.jit_blob.clone());
     launch.strict = cfg.strict;
     launch.network_egress_filtering = cfg.network_egress_filtering;
+    launch.spawn_pids = cfg.pid_sinks.clone();
     if cfg.sandboxed {
         let spec = workspace.sandbox_spec()?;
         launch = launch.sandboxed(spec);
     }
-    // Transparent LAN cache: no cache_url means the proxy failed to
-    // bind at boot, and the worker falls back to upstream caching.
-    // WAN peers never receive the coordinator's LAN cache endpoint.
-    if let Some((url, token)) = cfg.cache.as_ref() {
-        for (key, value) in runner_core::cache::server::worker_env(url, token) {
-            launch = launch.env(key, value);
-        }
+    // Extra child env: LAN cache endpoint (no cache_url means the
+    // proxy failed to bind at boot) plus GPU placement pins. WAN
+    // peers never receive the coordinator's LAN cache endpoint.
+    for (key, value) in launch_env_for(&cfg.cache, &cfg.gpu_env) {
+        launch = launch.env(key, value);
     }
     eprintln!(
         "runner: dispatching job {} ({}) sandboxed={}",
@@ -336,11 +521,18 @@ pub async fn dispatch_local(
     job: &QueuedJob,
     ctx: &DispatchContext,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
+    pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
+    gpu_env: Vec<(String, String)>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
     let req = JitRequest {
-        name: format!("runner-{}-{}", job.run_id, job.id),
+        name: jit_runner_name(
+            "runner",
+            job.run_id,
+            job.id,
+            JIT_NAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ),
         runner_group_id: ctx.runner_group_id,
-        labels: vec!["self-hosted".to_string(), "runner".to_string()],
+        labels: jit_labels_for_job(&job.labels),
         work_folder: "_work".to_string(),
     };
     let jit = mint_jit(&ctx.github, &ctx.scope, &req).await?;
@@ -367,6 +559,8 @@ pub async fn dispatch_local(
             network_egress_filtering: ctx.network_egress_filtering,
             cache,
             timeout: ctx.timeout,
+            pid_sinks,
+            gpu_env,
         },
         slice,
     )
@@ -497,6 +691,101 @@ async fn sweep_stale_workspaces() {
 /// Idle-workspace sweep cadence inside the coordinator loop.
 const WORKSPACE_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// Settle GPU holds once per coordinator poll cycle and return
+/// refreshed per-device liabilities plus the settlement
+/// generation they were read at: snapshot under a read lock, one
+/// bounded detached scan off-lock, then a pure in-memory apply
+/// plus a fresh seq-guarded liability read under one write lock.
+/// The host_cache arm calls this BEFORE probing, so routing nets
+/// current (not stale) liabilities against fresh telemetry.
+async fn settle_cycle_holds(
+    state: &runner_core::governor::supervisor::SharedState,
+) -> (
+    std::collections::HashMap<runner_core::governor::vram::DeviceId, u64>,
+    u64,
+) {
+    let snapshot = state.read().await.hold_measure_snapshot();
+    let settled = runner_core::governor::vram::measure_holds_bounded(
+        runner_core::governor::vram::probe_semaphore(),
+        snapshot,
+    )
+    .await;
+    let mut guard = state.write().await;
+    guard.apply_settled_holds(settled.as_deref());
+    guard.seq_guarded_liabilities()
+}
+
+/// Settle + probe refresh for drifted views: settle the cycle for
+/// fresh liabilities, then re-probe hardware for fresh telemetry,
+/// returning `(liabilities, host, seq)` with the attested
+/// generation. Used by the host_cache drift arm and the reserve
+/// seq-retry so neither ever pairs fresh liabilities with a stale
+/// probe.
+async fn resettle_and_reprobe(
+    state: &runner_core::governor::supervisor::SharedState,
+) -> (
+    std::collections::HashMap<runner_core::governor::vram::DeviceId, u64>,
+    runner_core::governor::vram::HostCapabilities,
+    u64,
+) {
+    let (liabilities, seq) = settle_cycle_holds(state).await;
+    let host = runner_core::governor::vram::detect_host_capabilities_bounded(
+        runner_core::governor::vram::probe_semaphore(),
+    )
+    .await;
+    (liabilities, host, seq)
+}
+
+/// Round-robin poll start: rotate the queued jobs so dispatch
+/// begins at the cursor job (head-of-line fairness across
+/// polls). `None` starts at the head; a vanished cursor falls
+/// back to the first job with a greater id, else the head (queue
+/// membership shifts must never strand the cursor). Pure so
+/// rotation unit-tests without a queue.
+fn rotate_jobs_for_fairness(jobs: &mut [QueuedJob], cursor_job_id: Option<u64>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let Some(cursor) = cursor_job_id else {
+        return;
+    };
+    let index = jobs
+        .iter()
+        .position(|job| job.id == cursor)
+        .or_else(|| jobs.iter().position(|job| job.id > cursor))
+        .unwrap_or(0);
+    jobs.rotate_left(index);
+}
+
+/// Saturation capture: the first job skipped on a saturated
+/// retry gate pins the next poll's cursor; later skips in the
+/// same poll leave the earliest pinned. Pure so capture
+/// unit-tests without a gate.
+fn note_saturated(next_cursor: &mut Option<u64>, job_id: u64) {
+    next_cursor.get_or_insert(job_id);
+}
+
+/// True when a settle landed after this cycle's settle: the
+/// job's snapshot generation moved past the cycle generation,
+/// so the coordinator re-settles before routing on the drifted
+/// view. `None` (no settle yet this cycle) never drifts.
+fn cycle_settle_drifted(snapshot_seq: u64, cycle_seq: Option<u64>) -> bool {
+    cycle_seq.is_some_and(|s| s != snapshot_seq)
+}
+
+/// True when a probed host carries real readings (VRAM, tokens,
+/// or per-device samples): only cacheable probes enter the
+/// per-cycle `host_cache`. Degraded probes (saturation, stalls,
+/// unknown hardware) stay out, so the next accelerator job
+/// re-probes instead of routing a whole cycle on unknown.
+/// Pure so the cache gate unit-tests without hardware.
+fn cacheable_host(host: &runner_core::governor::vram::HostCapabilities) -> bool {
+    host.vram_mb.is_some()
+        || !host.capabilities.is_empty()
+        || !host.cuda_devices.is_empty()
+        || !host.rocm_devices.is_empty()
+}
+
 pub async fn run_coordinator(
     poller: QueuePoller,
     dispatch: Option<DispatchContext>,
@@ -514,6 +803,12 @@ pub async fn run_coordinator(
     // hourly — always off-executor, always best-effort.
     sweep_stale_workspaces().await;
     let mut last_sweep = Instant::now();
+    // Round-robin poll cursor (job ID): each poll starts
+    // dispatch at the first job skipped on saturation, so a
+    // stuck head job cannot starve the tail forever — and a
+    // skipped suffix stays pinned at the front until permits
+    // actually open up. `None` starts at the queue head.
+    let mut fairness_cursor: Option<u64> = None;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(poller.interval()) => {},
@@ -525,7 +820,7 @@ pub async fn run_coordinator(
             last_sweep = Instant::now();
             sweep_stale_workspaces().await;
         }
-        let jobs = match poller.poll_once().await {
+        let mut jobs = match poller.poll_once().await {
             Ok(jobs) => jobs,
             Err(e) => {
                 eprintln!("runner: queue poll failed: {e}");
@@ -533,6 +828,11 @@ pub async fn run_coordinator(
                 continue;
             }
         };
+        rotate_jobs_for_fairness(&mut jobs, fairness_cursor);
+        // Fresh capture each poll: only a saturation skip below
+        // pins the next cursor, so an unsaturated poll resets to
+        // the head.
+        let mut next_cursor: Option<u64> = None;
         {
             let mut guard = state.write().await;
             guard.set_queue_depth(jobs.len() as u32);
@@ -543,20 +843,53 @@ pub async fn run_coordinator(
             for (provider, id, node) in guard.release_expired_leases(Instant::now()) {
                 eprintln!("runner: peer lease expired for {provider}/{id} on {node}; re-queueing");
             }
+            for (provider, id, node) in guard.prune_expired_pending_offers(Instant::now()) {
+                eprintln!(
+                    "runner: pending peer offer expired for {provider}/{id} on {node}; re-queueing"
+                );
+            }
+            let pruned = guard.prune_tried_exclusions(Instant::now());
+            if pruned > 0 {
+                eprintln!("runner: pruned {pruned} expired tried-peer exclusions");
+            }
         }
+        // Host capabilities, probed lazily at most once per poll
+        // cycle (only when some job needs accelerator/VRAM/KVM
+        // checks); CPU-only cycles never touch hardware. Paired
+        // with the settlement generation sampled after the settle
+        // and before the probe: a snapshot that moved past it
+        // drops the entry and re-settles PLUS re-probes instead
+        // of pairing fresh liabilities with a stale probe.
+        let mut host_cache: Option<(runner_core::governor::vram::HostCapabilities, u64)> = None;
         for job in jobs {
-            let (free, peers, drained, flying, peer_load, cooling) = {
+            let (
+                mut free,
+                peers,
+                drained,
+                flying,
+                pending,
+                peer_load,
+                cooling,
+                mut liabilities,
+                settle_seq,
+                exclusions,
+            ) = {
                 let guard = state.read().await;
+                let (liabilities, seq) = guard.seq_guarded_liabilities();
                 (
                     guard.last_slots.saturating_sub(guard.in_flight()),
                     guard.peers(),
                     guard.drained_nodes(),
                     guard.in_flight_jobs(),
+                    guard.pending_peer_offers().clone(),
                     guard.peer_load(),
                     guard.is_cancelled_cooling("github", &job.id.to_string()),
+                    liabilities,
+                    seq,
+                    guard.tried_exclusions("github", &job.id.to_string()),
                 )
             };
-            if already_in_flight(&flying, "github", &job.id.to_string()) {
+            if already_in_flight(&flying, &pending, "github", &job.id.to_string()) {
                 eprintln!(
                     "runner: job {} ({}) already in flight; skipping re-dispatch",
                     job.id, job.name
@@ -571,29 +904,213 @@ pub async fn run_coordinator(
                 continue;
             }
             let cloud_provider = cloud.as_ref().and_then(|pool| pool.preferred_provider());
-            let (min_cores, min_ram) = runner_core::mesh::peer::parse_job_minimums(&job.labels);
-            match route_job(
+            let req = match runner_core::mesh::peer::parse_job_requirements(&job.labels) {
+                Ok(req) => req,
+                Err(reason) => {
+                    eprintln!(
+                        "runner: job {} ({}) has {reason}; skipping re-dispatch",
+                        job.id, job.name
+                    );
+                    continue;
+                }
+            };
+            let (mut host, mut host_seq) = if req.requires_accelerator() {
+                match host_cache.clone() {
+                    Some((host, cached_seq)) => {
+                        // Later accelerator job: a settle that
+                        // landed after the cached probe (donor
+                        // activity on shared state) drops the
+                        // cache and re-settles PLUS re-probes —
+                        // fresh liabilities must never pair with
+                        // a stale probe.
+                        if cycle_settle_drifted(settle_seq, Some(cached_seq)) {
+                            let (fresh, host, fresh_seq) = resettle_and_reprobe(&state).await;
+                            liabilities = fresh;
+                            if cacheable_host(&host) {
+                                host_cache = Some((host.clone(), fresh_seq));
+                            } else {
+                                host_cache = None;
+                            }
+                            (host, fresh_seq)
+                        } else {
+                            (host, cached_seq)
+                        }
+                    }
+                    None => {
+                        // First accelerator job of the cycle: settle
+                        // holds BEFORE probing, so route_host nets
+                        // current (not stale) liabilities against
+                        // fresh telemetry — unsettled liabilities
+                        // would double-count allocated VRAM and
+                        // deflect Local jobs to peers forever.
+                        // Bounded probe: saturation and stalls degrade
+                        // to unknown (GPU jobs then route to peers or
+                        // wait) without wedging queue polling.
+                        let (fresh, host, fresh_seq) = resettle_and_reprobe(&state).await;
+                        liabilities = fresh;
+                        // Cache only probes with real readings: a
+                        // degraded (unknown) probe must never pin
+                        // the whole cycle — the next accelerator
+                        // job re-probes instead.
+                        if cacheable_host(&host) {
+                            host_cache = Some((host.clone(), fresh_seq));
+                        }
+                        (host, fresh_seq)
+                    }
+                }
+            } else if req.capabilities.iter().any(|token| token == "kvm") {
+                // KVM-only jobs never initialize GPU drivers.
+                (
+                    runner_core::governor::vram::detect_kvm_capability(),
+                    settle_seq,
+                )
+            } else {
+                (
+                    runner_core::governor::vram::HostCapabilities::default(),
+                    settle_seq,
+                )
+            };
+            // Routing sees per-device headroom net of live hold
+            // liabilities; the reserve below re-anchors picks to
+            // raw telemetry, so steady-state allocated jobs are
+            // never double-charged.
+            let route_host = host.with_committed_vram_holds(&liabilities);
+            // Two-attempt budget: the initial route, plus one re-route
+            // with local excluded when the local reserve loses its
+            // race — idle GPU peers still win over Cloud/Wait.
+            // Skip peers a timed-out retry already tried: without
+            // this, every poll replays the same silent prefix.
+            let route_peers = filtered_route_peers(&peers, &exclusions);
+            let mut decision = route_job(
                 free,
-                &peers,
+                &route_host,
+                &route_peers,
                 &drained,
                 &peer_load,
-                min_cores,
-                min_ram,
+                &req,
                 cloud_provider.as_deref(),
-            ) {
-                RouteDecision::Local => {
+            );
+            for _ in 0..2 {
+                if let RouteDecision::Local = decision {
                     eprintln!("runner: job {} ({}) routed local", job.id, job.name);
                     if let Some(ctx) = dispatch.clone() {
                         // Atomic reserve at dispatch: another forge may
                         // have taken the last slot since routing read it.
-                        // Losing the race degrades to Wait (next poll).
-                        if !state.write().await.try_reserve_slot() {
-                            eprintln!(
-                                "runner: job {} ({}) lost slot race; waiting for capacity",
-                                job.id, job.name
+                        // Losing the race re-routes with local excluded
+                        // (peers still eligible) instead of waiting.
+                        // CPU/KVM-only jobs take slot-only reserves and
+                        // never touch GPU holds; GPU jobs pin the
+                        // routed devices (picked on the capped view,
+                        // re-anchored to raw telemetry).
+                        let needed = req.effective_min_vram_mb();
+                        let sinks =
+                            (needed > 0).then(runner_core::governor::vram::SpawnPidSinks::new);
+                        let (held, gpu_env) = if needed == 0 {
+                            if !state.write().await.try_reserve_slot() {
+                                eprintln!(
+                                    "runner: job {} ({}) lost slot race; re-routing to peers",
+                                    job.id, job.name
+                                );
+                                free = 0;
+                                let route_peers = filtered_route_peers(&peers, &exclusions);
+                                decision = route_job(
+                                    free,
+                                    &route_host,
+                                    &route_peers,
+                                    &drained,
+                                    &peer_load,
+                                    &req,
+                                    cloud_provider.as_deref(),
+                                );
+                                debug_assert!(
+                                    !matches!(decision, RouteDecision::Local),
+                                    "zero-slot route returned Local"
+                                );
+                                continue;
+                            }
+                            (None, Vec::new())
+                        } else {
+                            let mut route_host = route_host.clone();
+                            let mut picks = host.reanchor_picks(
+                                &route_host.pick_devices(&req.capabilities, needed),
                             );
-                            continue;
-                        }
+                            let mut gpu_env = host.placement_env(&picks);
+                            // Seq-guarded reserve: picks pin pre-lock
+                            // live_free_mb, so a settle landing between
+                            // the probe and this lock would
+                            // over-commit. Drift drops the lock,
+                            // refreshes settle+probe, and retries
+                            // once; still drifting (or vanished
+                            // headroom) fails closed to peer re-route.
+                            let mut refreshed = false;
+                            let held = loop {
+                                let mut guard = state.write().await;
+                                if guard.settlement_seq() == host_seq {
+                                    break guard.try_reserve_gpu_slot(
+                                        &picks,
+                                        needed,
+                                        sinks.as_ref().expect("gpu reserve needs sinks"),
+                                    );
+                                }
+                                drop(guard);
+                                if refreshed {
+                                    eprintln!(
+                                        "runner: job {} ({}) reserve still drifting; re-routing to peers",
+                                        job.id, job.name
+                                    );
+                                    break None;
+                                }
+                                refreshed = true;
+                                eprintln!(
+                                    "runner: job {} ({}) reserve drifted; refreshing settle+probe",
+                                    job.id, job.name
+                                );
+                                let (fresh, new_host, fresh_seq) =
+                                    resettle_and_reprobe(&state).await;
+                                liabilities = fresh;
+                                host = new_host;
+                                host_seq = fresh_seq;
+                                if cacheable_host(&host) {
+                                    host_cache = Some((host.clone(), fresh_seq));
+                                } else {
+                                    host_cache = None;
+                                }
+                                route_host = host.with_committed_vram_holds(&liabilities);
+                                picks = host.reanchor_picks(
+                                    &route_host.pick_devices(&req.capabilities, needed),
+                                );
+                                gpu_env = host.placement_env(&picks);
+                                if picks.is_empty() {
+                                    break None;
+                                }
+                            };
+                            let Some(id) = held else {
+                                eprintln!(
+                                    "runner: job {} ({}) lost slot race; re-routing to peers",
+                                    job.id, job.name
+                                );
+                                // Local stays excluded for the rest of this
+                                // job (including decline-retry): stale
+                                // slots would route Local into the wait arm.
+                                free = 0;
+                                let route_peers = filtered_route_peers(&peers, &exclusions);
+                                decision = route_job(
+                                    free,
+                                    &route_host,
+                                    &route_peers,
+                                    &drained,
+                                    &peer_load,
+                                    &req,
+                                    cloud_provider.as_deref(),
+                                );
+                                debug_assert!(
+                                    !matches!(decision, RouteDecision::Local),
+                                    "zero-slot route returned Local"
+                                );
+                                continue;
+                            };
+                            (Some(id), gpu_env)
+                        };
                         let state = state.clone();
                         let slice = slice.clone();
                         let job = job.clone();
@@ -604,94 +1121,442 @@ pub async fn run_coordinator(
                             .await
                             .job_started("github", &job_id, &job.name);
                         tokio::spawn(async move {
-                            let result = dispatch_local(&job, &ctx, Some(&slice)).await;
+                            let result =
+                                dispatch_local(&job, &ctx, Some(&slice), sinks, gpu_env).await;
                             if let Err(e) = result {
                                 eprintln!("runner: local dispatch failed: {e}");
                             }
                             let mut guard = state.write().await;
-                            guard.in_flight_dec();
+                            match held {
+                                Some(hold) => guard.release_gpu_hold(hold),
+                                None => guard.release_slot_reservation(),
+                            }
                             guard.job_finished("github", &job_id);
                         });
                     }
+                    break;
                 }
-                RouteDecision::WanPeer { node_id } => {
-                    // Any handoff failure (decline, timeout, transport
-                    // down) falls back to cloud-or-wait in this same
-                    // tick. Peers are excluded from the recompute so
-                    // the fallback cannot loop back here.
-                    match try_peer_dispatch(&job, &node_id, dispatch.as_ref(), &state).await {
-                        Ok(()) => {}
-                        Err(e) => {
+                match decision {
+                    RouteDecision::WanPeer { node_id } => {
+                        // Non-blocking handoff under a shared task cap:
+                        // JIT minting plus 5s peer offer timeouts run
+                        // detached so silent peers never stall queue
+                        // polling or lease expiry. Saturation skips
+                        // the spawn entirely (nothing marked, so the
+                        // next poll retries cleanly).
+                        let Ok(permit) = wan_retry_gate().try_acquire_owned() else {
                             eprintln!(
-                                "runner: job {} ({}) peer {node_id} handoff failed ({e}); falling back",
+                                "runner: job {} ({}) wan retry saturated; re-queueing",
                                 job.id, job.name
                             );
-                            match route_job(
-                                free,
-                                &[],
-                                &drained,
-                                &HashMap::new(),
-                                0.0,
-                                0,
-                                cloud_provider.as_deref(),
-                            ) {
-                                RouteDecision::Cloud { provider } => {
-                                    burst_cloud(&job, &provider, &cloud, auto, &state).await;
-                                }
-                                _ => {
-                                    eprintln!(
-                                        "runner: job {} ({}) waiting for capacity",
-                                        job.id, job.name
-                                    )
-                                }
-                            }
+                            // Pin the skipped suffix at the front
+                            // until permits open up (first skip
+                            // wins; see `note_saturated`).
+                            note_saturated(&mut next_cursor, job.id);
+                            break;
+                        };
+                        let job_id = job.id.to_string();
+                        // Spawn and pre-commit tracking share one
+                        // write lock with NO await between: the
+                        // spawned task cannot settle before its
+                        // pending entry exists.
+                        {
+                            let mut guard = state.write().await;
+                            // Seed from the last timed-out prefix so
+                            // this wave neither replays it inside
+                            // the loop nor loses it on timeout-drop.
+                            let task = WanRetryTask {
+                                job: job.clone(),
+                                job_id: job_id.clone(),
+                                target: node_id.clone(),
+                                dispatch: dispatch.clone(),
+                                state: state.clone(),
+                                req: req.clone(),
+                                host: host.clone(),
+                                cloud: cloud.clone(),
+                                provider: cloud_provider.clone(),
+                                auto,
+                                attempts: peers.len().saturating_add(1),
+                                tried: std::sync::Arc::new(std::sync::Mutex::new(
+                                    guard.tried_exclusions("github", &job_id),
+                                )),
+                                permit,
+                                task_timeout: std::time::Duration::from_secs(
+                                    WAN_RETRY_TASK_TIMEOUT_SECS,
+                                ),
+                            };
+                            tokio::spawn(run_wan_retry_loop(task));
+                            guard.add_pending_offer("github", &job_id, node_id.clone());
                         }
                     }
+                    RouteDecision::Cloud { provider } => {
+                        eprintln!(
+                            "runner: job {} ({}) routed to cloud {provider}",
+                            job.id, job.name
+                        );
+                        burst_cloud(&job, &provider, &cloud, auto, &state).await;
+                    }
+                    _ => {
+                        eprintln!("runner: job {} ({}) waiting for capacity", job.id, job.name);
+                        // Full-fleet wraparound: the saved prefix
+                        // bought nothing, so clear it and re-probe
+                        // fresh next poll (recovered peers must
+                        // never stay blacklisted).
+                        state
+                            .write()
+                            .await
+                            .clear_tried_exclusions("github", &job.id.to_string());
+                    }
                 }
-                RouteDecision::Cloud { provider } => {
-                    eprintln!(
-                        "runner: job {} ({}) routed to cloud {provider}",
-                        job.id, job.name
-                    );
-                    burst_cloud(&job, &provider, &cloud, auto, &state).await;
-                }
-                RouteDecision::Wait => {
-                    eprintln!("runner: job {} ({}) waiting for capacity", job.id, job.name);
-                }
+                break;
             }
+            // Any skipped suffix stays pinned at the front until
+            // permits open up; an unsaturated poll resets to None
+            // (queue head).
+            fairness_cursor = next_cursor;
         }
         // Scale-to-zero runs in the standalone watchdog task
         // (`spawn_cloud_watchdog`), independent of this loop.
     }
 }
 
-/// Dispatch one job to a WAN peer: mint JIT, offer, await accept,
-/// record the in-flight entry + lease. Requires auto-dispatch and a
-/// live transport, preserving log-only mode when either is off.
-async fn try_peer_dispatch(
+/// Peer dispatch failure, split by phase so the retry loop
+/// attributes structurally (no message sniffing): prepare-phase
+/// faults (gates, mint, decode) are shared-infrastructure
+/// failures — retrying other peers is pointless; send-phase
+/// faults belong to the engaged peer alone; deadline expiry
+/// before an offer starts exits the loop (tried saved, pending
+/// dropped) without blaming any peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerDispatchError {
+    Shared(String),
+    Peer(String),
+    Deadline,
+}
+
+/// One detached WAN retry task: everything the decline-retry
+/// loop needs, owned. The whole-task deadline is injected (not
+/// read from the global) so timeout behavior unit-tests with a
+/// zero deadline and no transport.
+struct WanRetryTask {
+    job: QueuedJob,
+    job_id: String,
+    target: String,
+    dispatch: Option<DispatchContext>,
+    state: runner_core::governor::supervisor::SharedState,
+    req: runner_core::mesh::peer::JobRequirements,
+    host: runner_core::governor::vram::HostCapabilities,
+    cloud: Option<runner_core::mesh::cloud::CloudPool>,
+    provider: Option<String>,
+    auto: bool,
+    attempts: usize,
+    tried: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    task_timeout: std::time::Duration,
+}
+
+/// Detached WAN decline-retry loop: offer the target, and on each
+/// failed handoff exclude peer faults (shared faults re-route
+/// without excluding) and try the remainder, Cloud, or Wait. The
+/// whole-task deadline drops the pending offer so the next poll
+/// retries cleanly; the backstop settles every other exit. Runs
+/// detached (no outer cancellation): the caller spawns and never
+/// aborts, so deadline exits always run the drop path and sends
+/// already in flight always run to completion.
+async fn run_wan_retry_loop(mut task: WanRetryTask) {
+    let _permit = task.permit;
+    let tried_inner = std::sync::Arc::clone(&task.tried);
+    // Deadline, not a timeout wrapper: expiry is checked at loop
+    // points only, so an offer already sent always runs to
+    // completion under its own accept timeout.
+    let deadline = std::time::Instant::now() + task.task_timeout;
+    // Decline-retry: each failed handoff
+    // excludes its peer and re-routes
+    // over the remainder, so one
+    // decliner never burns the whole
+    // fleet. Bounded by the peer count
+    // (each failure excludes at least
+    // one peer); Cloud/Wait end the
+    // loop early.
+    let mut target = std::mem::take(&mut task.target);
+    let mut excluded: Vec<String> = tried_inner.lock().unwrap().clone();
+    let mut live = read_retry_inputs(&task.state, &task.job_id).await;
+    if std::time::Instant::now() >= deadline {
+        deadline_exit(&task.state, &task.job, &task.job_id, &tried_inner).await;
+        return;
+    }
+    for _ in 0..task.attempts {
+        // Gate on live state: cancelled jobs
+        // abandon, drained targets skip
+        // without an offer.
+        if live.cooling {
+            eprintln!(
+                "runner: job {} ({}) cancelled; abandoning wan retry",
+                task.job.id, task.job.name
+            );
+            task.state
+                .write()
+                .await
+                .remove_pending_offer("github", &task.job_id);
+            break;
+        }
+        // Deadline re-check before each attempt: expiry exits
+        // without starting an offer, so no peer is blamed.
+        if std::time::Instant::now() >= deadline {
+            deadline_exit(&task.state, &task.job, &task.job_id, &tried_inner).await;
+            break;
+        }
+        let drained = live.drained.contains_key(&target);
+        let attempt = if drained {
+            Err(PeerDispatchError::Peer(format!(
+                "peer {target} drained; skipping"
+            )))
+        } else {
+            try_peer_dispatch(
+                &task.job,
+                &target,
+                task.dispatch.as_ref(),
+                &task.state,
+                deadline,
+            )
+            .await
+        };
+        match attempt {
+            // Accept swaps pending for the
+            // job row + lease atomically
+            // inside dispatch.
+            Ok(()) => break,
+            Err(PeerDispatchError::Deadline) => {
+                deadline_exit(&task.state, &task.job, &task.job_id, &tried_inner).await;
+                break;
+            }
+            Err(PeerDispatchError::Shared(msg)) => {
+                eprintln!(
+                    "runner: job {} ({}) peer {target} handoff failed ({msg}); shared fault, no peer retry",
+                    task.job.id, task.job.name
+                );
+                // Shared faults never retry peers: one
+                // Cloud-vs-Wait evaluation over an empty
+                // fleet, then break. Tried/excluded peers
+                // stay untouched (no peer did anything wrong).
+                live = read_retry_inputs(&task.state, &task.job_id).await;
+                let route_host = task.host.with_committed_vram_holds(&live.liabilities);
+                match route_job(
+                    0,
+                    &route_host,
+                    &[],
+                    &live.drained,
+                    &live.load,
+                    &task.req,
+                    task.provider.as_deref(),
+                ) {
+                    RouteDecision::Cloud { provider } => {
+                        burst_cloud(&task.job, &provider, &task.cloud, task.auto, &task.state)
+                            .await;
+                    }
+                    _ => {
+                        eprintln!(
+                            "runner: job {} ({}) waiting for capacity",
+                            task.job.id, task.job.name
+                        );
+                        task.state
+                            .write()
+                            .await
+                            .remove_pending_offer("github", &task.job_id);
+                    }
+                }
+                break;
+            }
+            Err(PeerDispatchError::Peer(msg)) => {
+                eprintln!(
+                    "runner: job {} ({}) peer {target} handoff failed ({msg}); excluding and retrying",
+                    task.job.id, task.job.name
+                );
+                // Record only started offers: drained skips
+                // never touched the peer.
+                if !drained {
+                    let mut tried = tried_inner.lock().unwrap();
+                    if !tried.contains(&target) {
+                        tried.push(target.clone());
+                    }
+                }
+                // Re-read: the 5s burn above
+                // made the gate snapshot
+                // stale (peers join, drains
+                // land, cancels arrive).
+                live = read_retry_inputs(&task.state, &task.job_id).await;
+                if live.cooling {
+                    eprintln!(
+                        "runner: job {} ({}) cancelled; abandoning wan retry",
+                        task.job.id, task.job.name
+                    );
+                    task.state
+                        .write()
+                        .await
+                        .remove_pending_offer("github", &task.job_id);
+                    break;
+                }
+                let route_host = task.host.with_committed_vram_holds(&live.liabilities);
+                // Recomputes exclude local with a
+                // literal 0: the captured slot
+                // snapshot plus a mid-offer
+                // freed GPU would otherwise
+                // return Local and strand the
+                // remaining peers and Cloud.
+                let route = |remaining: &[runner_core::config::PeerRecord]| {
+                    route_job(
+                        0,
+                        &route_host,
+                        remaining,
+                        &live.drained,
+                        &live.load,
+                        &task.req,
+                        task.provider.as_deref(),
+                    )
+                };
+                match decline_next_action(&target, &mut excluded, &live.peers, route) {
+                    DeclineAction::RetryPeer { node_id: next } => {
+                        target = next.clone();
+                        task.state.write().await.retarget_pending_offer(
+                            "github",
+                            &task.job_id,
+                            next,
+                        );
+                    }
+                    DeclineAction::Cloud { provider } => {
+                        // Ownership transfers wholesale:
+                        // burst_cloud keeps the pending
+                        // offer live through spend/cap
+                        // reads and swaps it for the job
+                        // row atomically under one lock.
+                        burst_cloud(&task.job, &provider, &task.cloud, task.auto, &task.state)
+                            .await;
+                        break;
+                    }
+                    DeclineAction::Wait => {
+                        eprintln!(
+                            "runner: job {} ({}) waiting for capacity",
+                            task.job.id, task.job.name
+                        );
+                        // Fleet exhausted mid-task:
+                        // wraparound-clear tried peers
+                        // so the next poll re-probes
+                        // (recovered peers included).
+                        let mut guard = task.state.write().await;
+                        guard.remove_pending_offer("github", &task.job_id);
+                        guard.clear_tried_exclusions("github", &task.job_id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Every exit settles the pending
+    // offer: a fleet that grows
+    // mid-retry could otherwise
+    // exhaust the attempt bound with
+    // peers still untried, stranding
+    // the entry until TTL (removal
+    // is idempotent, so terminals
+    // above simply no-op here).
+    // Fallthrough with an exhausted
+    // fleet also clears tried peers
+    // (wraparound re-probe). This
+    // backstop rarely fires: genuine
+    // exhaustion breaks via the Wait
+    // arm above; reaching here with
+    // untried peers means the fleet
+    // grew, so exclusions stand.
+    let exhausted = task
+        .state
+        .read()
+        .await
+        .peers()
+        .iter()
+        .all(|p| excluded.iter().any(|id| id == &p.node_id));
+    {
+        let mut guard = task.state.write().await;
+        guard.remove_pending_offer("github", &task.job_id);
+        if exhausted {
+            guard.clear_tried_exclusions("github", &task.job_id);
+        }
+    }
+}
+
+/// Deadline exit: save the tried prefix for the next poll and
+/// drop the pending offer. Shared by every expiry check; never
+/// blames a peer an offer never started toward. Takes fields, not
+/// the task: the task is partially moved (permit) by the time any
+/// check fires.
+async fn deadline_exit(
+    state: &runner_core::governor::supervisor::SharedState,
     job: &QueuedJob,
-    node_id: &str,
+    job_id: &str,
+    tried: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    eprintln!(
+        "runner: job {} ({}) wan retry timed out; dropping pending offer",
+        job.id, job.name
+    );
+    let prefix = tried.lock().unwrap().clone();
+    let mut guard = state.write().await;
+    guard.save_tried_exclusions("github", job_id, &prefix);
+    guard.remove_pending_offer("github", job_id);
+}
+
+/// A peer offer ready to send: gates passed, JIT minted and
+/// decoded, envelope built. Sending runs to completion under
+/// its own offer timeout — never cancelled by the task
+/// deadline mid-flight.
+struct PreparedPeerOffer {
+    tx: runner_core::mesh::transport::PeerTransport,
+    offer: runner_core::mesh::proto::JobOffer,
+    lease: std::time::Duration,
+}
+
+/// Prepare one peer offer without sending: gates, deadline-bounded
+/// mint, decode, envelope. Only the mint consults the deadline
+/// (via `remaining`); everything else is local and instant.
+/// Separated from the send so mint/deadline behavior unit-tests
+/// without a transport.
+async fn prepare_peer_offer(
+    job: &QueuedJob,
     dispatch: Option<&DispatchContext>,
     state: &runner_core::governor::supervisor::SharedState,
-) -> Result<(), String> {
-    let ctx = dispatch.ok_or("auto-dispatch off")?;
+    remaining: std::time::Duration,
+) -> Result<PreparedPeerOffer, PeerDispatchError> {
+    use PeerDispatchError::{Deadline, Shared};
+    let ctx = dispatch.ok_or_else(|| Shared("auto-dispatch off".to_string()))?;
     let tx = state
         .read()
         .await
         .peer_transport()
-        .ok_or("peer transport off")?;
+        .ok_or_else(|| Shared("peer transport off".to_string()))?;
+    if remaining.is_zero() {
+        return Err(Deadline);
+    }
     let req = JitRequest {
-        name: format!("runner-peer-{}-{}", job.run_id, job.id),
+        name: jit_runner_name(
+            "runner-peer",
+            job.run_id,
+            job.id,
+            JIT_NAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ),
         runner_group_id: ctx.runner_group_id,
-        labels: vec!["self-hosted".to_string(), "runner".to_string()],
+        labels: jit_labels_for_job(&job.labels),
         work_folder: "_work".to_string(),
     };
-    let jit = mint_jit(&ctx.github, &ctx.scope, &req).await?;
-    super::jit::decode_jit_config(&jit.encoded_jit_config)?;
-    crate::wan::dispatch_to_peer(
-        &tx,
-        state,
-        runner_core::mesh::proto::JobOffer {
+    // Only the mint is deadline-bounded: a slow forge fails the
+    // attempt without ever touching the peer.
+    let jit = match tokio::time::timeout(remaining, mint_jit(&ctx.github, &ctx.scope, &req)).await {
+        Ok(Ok(jit)) => jit,
+        Ok(Err(e)) => return Err(Shared(e)),
+        Err(_) => return Err(Deadline),
+    };
+    super::jit::decode_jit_config(&jit.encoded_jit_config).map_err(Shared)?;
+    Ok(PreparedPeerOffer {
+        tx,
+        offer: runner_core::mesh::proto::JobOffer {
             proto: runner_core::mesh::proto::PROTO_TAG.to_string(),
             provider: "github".to_string(),
             job_id: job.id,
@@ -703,14 +1568,40 @@ async fn try_peer_dispatch(
             timeout_secs: ctx.timeout.as_secs().max(1),
             repo: ctx.repo_slug.clone(),
         },
-        ctx.timeout,
-        node_id,
-    )
-    .await
+        lease: ctx.timeout,
+    })
+}
+
+/// Dispatch one job to a WAN peer: prepare, re-check the
+/// deadline, then send. Requires auto-dispatch and a live
+/// transport, preserving log-only mode when either is off. Once
+/// the offer sends, its own 5s accept timeout runs to
+/// completion — the task deadline never cancels it mid-flight,
+/// so an accept landing just past the deadline still commits.
+async fn try_peer_dispatch(
+    job: &QueuedJob,
+    node_id: &str,
+    dispatch: Option<&DispatchContext>,
+    state: &runner_core::governor::supervisor::SharedState,
+    deadline: std::time::Instant,
+) -> Result<(), PeerDispatchError> {
+    use PeerDispatchError::{Deadline, Peer};
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let prepared = prepare_peer_offer(job, dispatch, state, remaining).await?;
+    // Re-check after the mint: a deadline that expired mid-mint
+    // exits before the offer — never blame the peer.
+    if std::time::Instant::now() >= deadline {
+        return Err(Deadline);
+    }
+    crate::wan::dispatch_to_peer(&prepared.tx, state, prepared.offer, prepared.lease, node_id)
+        .await
+        .map_err(Peer)
 }
 
 /// Cloud burst for one job: hard budget stop, dedup record, async
 /// provision. Shared by the Cloud route and the WAN-peer fallback.
+/// Budget stops and disabled auto-dispatch refuse without leaving
+/// a dedup record, so the next poll retries cleanly.
 async fn burst_cloud(
     job: &QueuedJob,
     provider: &str,
@@ -718,60 +1609,610 @@ async fn burst_cloud(
     auto: bool,
     state: &runner_core::governor::supervisor::SharedState,
 ) {
-    if let (Some(pool), true) = (cloud.clone(), auto) {
-        // Hard budget stop: refuse new spend once the
-        // ledgered month total reaches the cap. A ledger
-        // read failure also refuses (fail closed).
-        let spend = pool.month_spend();
-        let cap = state.read().await.cloud_spend_cap();
-        if !spend_within_cap(spend.clone(), cap) {
-            match spend {
-                Ok(usd) => eprintln!(
-                    "runner: budget stop: month spend ${usd:.2} reached cap ${cap:.2}; job {} waits",
-                    job.id
-                ),
-                Err(e) => eprintln!(
-                    "runner: budget stop: spend ledger unreadable ({e}); refusing cloud burst for job {} until fixed",
-                    job.id
-                ),
-            }
+    // Pending-offer ownership: every refusal below clears the
+    // caller's pending entry plus its tried peers under lock
+    // (idempotent, so the direct-Cloud route without either is
+    // unaffected).
+    let (Some(pool), true) = (cloud.clone(), auto) else {
+        let mut guard = state.write().await;
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.clear_tried_exclusions("github", &job.id.to_string());
+        return;
+    };
+    // Hard budget stop: refuse new spend once the ledgered
+    // month total reaches the cap. A ledger read failure also
+    // refuses (fail closed). Pending stays live through these
+    // reads; only the swap below settles it.
+    let spend = pool.month_spend();
+    let cap = state.read().await.cloud_spend_cap();
+    if !spend_within_cap(spend.clone(), cap) {
+        match spend {
+            Ok(usd) => eprintln!(
+                "runner: budget stop: month spend ${usd:.2} reached cap ${cap:.2}; job {} waits",
+                job.id
+            ),
+            Err(e) => eprintln!(
+                "runner: budget stop: spend ledger unreadable ({e}); refusing cloud burst for job {} until fixed",
+                job.id
+            ),
+        }
+        let mut guard = state.write().await;
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.clear_tried_exclusions("github", &job.id.to_string());
+        return;
+    }
+    // Track the cloud dispatch so later polls dedup against
+    // it. Cloud entries persist (remote jobs report no
+    // completion signal) and roll off via the tracked-jobs
+    // cap. One lock swaps pending for the job row after
+    // re-checking cooling and duplicates: a cancel (or a racing
+    // placement) landing after the caller's check must not
+    // spend, and must not strand the pending entry.
+    {
+        let mut guard = state.write().await;
+        if guard.is_cancelled_cooling("github", &job.id.to_string()) {
+            eprintln!(
+                "runner: job {} ({}) cancelled; abandoning cloud burst",
+                job.id, job.name
+            );
+            guard.remove_pending_offer("github", &job.id.to_string());
             return;
         }
-        // Track the cloud dispatch so later polls dedup
-        // against it. Cloud entries persist (remote jobs
-        // report no completion signal) and roll off via
-        // the tracked-jobs cap.
-        state
-            .write()
-            .await
-            .job_started("github", &job.id.to_string(), &job.name);
-        let state = state.clone();
-        let pool = pool.clone();
-        let job_id = job.id.to_string();
-        let run_id = job.run_id;
-        let numeric_id = job.id;
-        let provider = provider.to_string();
-        tokio::spawn(async move {
-            let name = format!("runner-ci-{run_id}-{numeric_id}");
-            match pool.provision(&provider, &name).await {
-                Ok(node) => {
-                    eprintln!("runner: cloud node {} up for job {numeric_id}", node.id);
-                    state.write().await.add_cloud_node(node);
-                }
-                Err(e) => {
-                    // Release the dedup record so the next
-                    // tick retries instead of deadlocking.
-                    eprintln!("runner: cloud burst failed: {e}");
-                    state.write().await.job_finished("github", &job_id);
-                }
-            }
-        });
+        if guard
+            .in_flight_jobs()
+            .iter()
+            .any(|j| j.provider == "github" && j.id == job.id.to_string())
+        {
+            eprintln!(
+                "runner: job {} ({}) already placed; abandoning duplicate cloud burst",
+                job.id, job.name
+            );
+            guard.remove_pending_offer("github", &job.id.to_string());
+            return;
+        }
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.job_started("github", &job.id.to_string(), &job.name);
     }
+    let state = state.clone();
+    let pool = pool.clone();
+    let job_id = job.id.to_string();
+    let run_id = job.run_id;
+    let numeric_id = job.id;
+    let provider = provider.to_string();
+    tokio::spawn(async move {
+        let name = format!("runner-ci-{run_id}-{numeric_id}");
+        match pool.provision(&provider, &name).await {
+            Ok(node) => {
+                eprintln!("runner: cloud node {} up for job {numeric_id}", node.id);
+                state.write().await.add_cloud_node(node);
+            }
+            Err(e) => {
+                // Release the dedup record so the next
+                // tick retries instead of deadlocking.
+                eprintln!("runner: cloud burst failed: {e}");
+                state.write().await.job_finished("github", &job_id);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_rotation_round_robins_start_offset() {
+        let job = |id: u64| QueuedJob {
+            id,
+            run_id: 1,
+            name: String::new(),
+            labels: Vec::new(),
+        };
+        let ids = |jobs: &[QueuedJob]| jobs.iter().map(|j| j.id).collect::<Vec<_>>();
+        // No cursor starts at the head; an exact cursor rotates
+        // to its job.
+        let mut jobs = vec![job(1), job(2), job(3)];
+        rotate_jobs_for_fairness(&mut jobs, None);
+        assert_eq!(ids(&jobs), vec![1, 2, 3]);
+        rotate_jobs_for_fairness(&mut jobs, Some(2));
+        assert_eq!(ids(&jobs), vec![2, 3, 1]);
+        // Vanished cursor falls back to the first greater id...
+        let mut jobs = vec![job(1), job(3), job(4)];
+        rotate_jobs_for_fairness(&mut jobs, Some(2));
+        assert_eq!(ids(&jobs), vec![3, 4, 1]);
+        // ...else the head; empty never panics.
+        rotate_jobs_for_fairness(&mut jobs, Some(9));
+        assert_eq!(ids(&jobs), vec![3, 4, 1]);
+        let mut empty: Vec<QueuedJob> = Vec::new();
+        rotate_jobs_for_fairness(&mut empty, Some(2));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn saturation_cursor_pins_first_skipped_job() {
+        // First skip in a poll wins; later skips leave the
+        // earliest pinned.
+        let mut next = None;
+        note_saturated(&mut next, 7);
+        assert_eq!(next, Some(7));
+        note_saturated(&mut next, 9);
+        assert_eq!(next, Some(7));
+    }
+
+    #[test]
+    fn drift_check_only_fires_past_cycle_seq() {
+        assert!(!cycle_settle_drifted(3, None));
+        assert!(!cycle_settle_drifted(3, Some(3)));
+        assert!(cycle_settle_drifted(4, Some(3)));
+    }
+
+    #[test]
+    fn cache_gate_rejects_degraded_probes() {
+        use runner_core::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        // Unknown (degraded) probes never enter the cache.
+        assert!(!cacheable_host(&HostCapabilities::default()));
+        // Any single real reading caches: VRAM, tokens, or a
+        // per-device sample of either vendor.
+        assert!(cacheable_host(&HostCapabilities {
+            vram_mb: Some(8192),
+            ..HostCapabilities::default()
+        }));
+        assert!(cacheable_host(&HostCapabilities {
+            capabilities: vec!["gpu".to_string()],
+            ..HostCapabilities::default()
+        }));
+        assert!(cacheable_host(&HostCapabilities {
+            cuda_devices: vec![VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 8192,
+                free_mb: Some(8192),
+            }],
+            ..HostCapabilities::default()
+        }));
+        assert!(cacheable_host(&HostCapabilities {
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 8192,
+                free_mb: Some(8192),
+            }],
+            ..HostCapabilities::default()
+        }));
+    }
+
+    #[test]
+    fn jit_labels_carry_job_labels_deduped() {
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // GPU/KVM job labels pass through so the registered
+        // worker matches queued jobs.
+        assert_eq!(
+            jit_labels_for_job(&labels(&["self-hosted", "gpu", "cuda", "vram-8gb"])),
+            labels(&["self-hosted", "runner", "gpu", "cuda", "vram-8gb"])
+        );
+        // Case-insensitive dedup, empties dropped.
+        assert_eq!(
+            jit_labels_for_job(&labels(&["Runner", "GPU", "gpu", "", "  "])),
+            labels(&["self-hosted", "runner", "GPU"])
+        );
+        assert_eq!(jit_labels_for_job(&[]), labels(&["self-hosted", "runner"]));
+    }
+
+    #[test]
+    fn jit_runner_names_are_unique_within_64_chars() {
+        // Same job, successive seqs: distinct names.
+        let first = jit_runner_name("runner-peer", 100, 7, 41);
+        let second = jit_runner_name("runner-peer", 100, 7, 42);
+        assert_eq!(first, "runner-peer-100-7-41");
+        assert_ne!(first, second);
+        // Absurd ids truncate the head but keep the full -{seq}
+        // suffix inside 64 chars.
+        let long = jit_runner_name("runner-peer", u64::MAX, u64::MAX, u64::MAX);
+        assert!(long.len() <= 64, "{long}");
+        assert!(long.ends_with(&format!("-{}", u64::MAX)), "{long}");
+        assert_ne!(
+            long,
+            jit_runner_name("runner-peer", u64::MAX, u64::MAX, u64::MAX - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_cycle_returns_seq_attested_liabilities() {
+        use runner_core::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let state = new_shared_state();
+        let card = DeviceId::Cuda(0);
+        {
+            let mut guard = state.write().await;
+            guard.last_slots = 8;
+            let pick = DevicePick {
+                device_id: card.clone(),
+                total_mb: 16384,
+                live_free_mb: 16384,
+            };
+            guard
+                .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+                .expect("seed hold fits");
+        }
+        // Unspawned pid-0 sinks read dead on Linux: the cycle
+        // resets the hold (full fail-closed charge) and bumps the
+        // generation it attests. Other platforms measure nothing,
+        // so the hold is untouched and the seq stays zero — but
+        // the pending charge reads the same either way.
+        let (liabilities, seq) = settle_cycle_holds(&state).await;
+        assert_eq!(liabilities.get(&card).copied(), Some(8192));
+        if cfg!(target_os = "linux") {
+            assert_eq!(seq, 1);
+        } else {
+            assert_eq!(seq, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn resettle_and_reprobe_returns_attested_fresh_pair() {
+        use runner_core::governor::vram::{DeviceId, DevicePick, SpawnPidSinks};
+        let state = new_shared_state();
+        let card = DeviceId::Cuda(0);
+        {
+            let mut guard = state.write().await;
+            guard.last_slots = 8;
+            let pick = DevicePick {
+                device_id: card.clone(),
+                total_mb: 16384,
+                live_free_mb: 16384,
+            };
+            guard
+                .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+                .expect("seed hold fits");
+        }
+        // Settle + probe in one helper: liabilities carry the full
+        // fail-closed charge, and the returned generation matches
+        // the live state — the probe provably followed the settle
+        // it attests (hardware-independent: no GPU assertions).
+        let (liabilities, _host, seq) = resettle_and_reprobe(&state).await;
+        assert_eq!(liabilities.get(&card).copied(), Some(8192));
+        assert_eq!(seq, state.read().await.settlement_seq());
+    }
+
+    #[tokio::test]
+    async fn retry_loop_timeout_drops_pending_and_saves_prefix() {
+        use runner_core::governor::vram::HostCapabilities;
+        use runner_core::mesh::peer::JobRequirements;
+        let state = new_shared_state();
+        state
+            .write()
+            .await
+            .add_pending_offer("github", "9", "gpu1".to_string());
+        let task = WanRetryTask {
+            job: QueuedJob {
+                id: 9,
+                run_id: 1,
+                name: "timeout-test".to_string(),
+                labels: Vec::new(),
+            },
+            job_id: "9".to_string(),
+            target: "gpu1".to_string(),
+            dispatch: None,
+            state: state.clone(),
+            req: JobRequirements::default(),
+            host: HostCapabilities::default(),
+            cloud: None,
+            provider: None,
+            auto: false,
+            attempts: 3,
+            tried: std::sync::Arc::new(std::sync::Mutex::new(vec!["gpu0".to_string()])),
+            permit: wan_retry_gate().try_acquire_owned().unwrap(),
+            task_timeout: std::time::Duration::ZERO,
+        };
+        // Hold the write lock while the loop starts: its first
+        // read pends, so the zero deadline deterministically wins
+        // (no transport, no timing — contention alone forces it).
+        // The timeout arm then waits on the same lock; dropping it
+        // lets the drop path run to completion.
+        let held = state.write().await;
+        let handle = tokio::spawn(run_wan_retry_loop(task));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        handle.await.unwrap();
+        let guard = state.read().await;
+        assert!(!guard
+            .pending_peer_offers()
+            .contains_key(&("github".to_string(), "9".to_string())));
+        assert_eq!(
+            guard.tried_exclusions("github", "9"),
+            vec!["gpu0".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_loop_expired_deadline_exits_before_send() {
+        use runner_core::governor::vram::HostCapabilities;
+        use runner_core::mesh::peer::JobRequirements;
+        let state = new_shared_state();
+        state
+            .write()
+            .await
+            .add_pending_offer("github", "11", "gpu1".to_string());
+        let task = WanRetryTask {
+            job: QueuedJob {
+                id: 11,
+                run_id: 1,
+                name: "expired-test".to_string(),
+                labels: Vec::new(),
+            },
+            job_id: "11".to_string(),
+            target: "gpu1".to_string(),
+            dispatch: None,
+            state: state.clone(),
+            req: JobRequirements::default(),
+            host: HostCapabilities::default(),
+            cloud: None,
+            provider: None,
+            auto: false,
+            attempts: 3,
+            tried: std::sync::Arc::new(std::sync::Mutex::new(vec!["gpu0".to_string()])),
+            permit: wan_retry_gate().try_acquire_owned().unwrap(),
+            task_timeout: std::time::Duration::ZERO,
+        };
+        // Unlocked state, zero deadline: the first check exits
+        // before any attempt — no transport, no mint, no blame.
+        run_wan_retry_loop(task).await;
+        let guard = state.read().await;
+        assert!(!guard
+            .pending_peer_offers()
+            .contains_key(&("github".to_string(), "11".to_string())));
+        assert_eq!(
+            guard.tried_exclusions("github", "11"),
+            vec!["gpu0".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_loop_shared_fault_skips_peers_and_breaks() {
+        use runner_core::governor::vram::HostCapabilities;
+        use runner_core::mesh::peer::JobRequirements;
+        let state = new_shared_state();
+        state
+            .write()
+            .await
+            .add_pending_offer("github", "14", "gpu1".to_string());
+        let tried_seed = std::sync::Arc::new(std::sync::Mutex::new(vec!["gpu0".to_string()]));
+        let task = WanRetryTask {
+            job: QueuedJob {
+                id: 14,
+                run_id: 1,
+                name: "shared-test".to_string(),
+                labels: Vec::new(),
+            },
+            job_id: "14".to_string(),
+            target: "gpu1".to_string(),
+            dispatch: None,
+            state: state.clone(),
+            req: JobRequirements::default(),
+            host: HostCapabilities::default(),
+            cloud: None,
+            provider: None,
+            auto: false,
+            attempts: 5,
+            tried: std::sync::Arc::clone(&tried_seed),
+            permit: wan_retry_gate().try_acquire_owned().unwrap(),
+            task_timeout: std::time::Duration::from_secs(30),
+        };
+        // No dispatch: the first attempt fails Shared, which never
+        // retries peers — one Cloud-vs-Wait evaluation (Wait: no
+        // cloud configured), pending cleared, tried untouched, no
+        // job row.
+        run_wan_retry_loop(task).await;
+        let guard = state.read().await;
+        assert!(!guard
+            .pending_peer_offers()
+            .contains_key(&("github".to_string(), "14".to_string())));
+        assert!(guard.tried_exclusions("github", "14").is_empty());
+        assert_eq!(*tried_seed.lock().unwrap(), vec!["gpu0".to_string()]);
+        assert!(guard.in_flight_jobs().is_empty());
+    }
+
+    /// Executor that never finishes: the peer accepts (admission
+    /// verdict) but the result never arrives, so the committed
+    /// job row + lease stay put for assertions without racing
+    /// result delivery.
+    struct HangingExecutor;
+
+    impl runner_core::mesh::roles::PeerExecutor for HangingExecutor {
+        fn execute<'a>(
+            &'a self,
+            _offer: &'a runner_core::mesh::proto::JobOffer,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = runner_core::mesh::proto::JobResult> + Send + 'a>,
+        > {
+            Box::pin(
+                async move { std::future::pending::<runner_core::mesh::proto::JobResult>().await },
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_loop_slow_accept_commits_past_deadline() {
+        use runner_core::mesh::peer::generate_keypair;
+        use runner_core::mesh::proto::PROTO_TAG;
+        use runner_core::mesh::roles::{CoordinatorRole, PeerRole};
+        use runner_core::mesh::transport::{PeerTransport, TransportConfig};
+        use std::sync::Arc;
+        // Loopback pair with real roles (mirrors the
+        // test_wan_dispatch harness): the peer accepts for real,
+        // delayed past the task deadline by a held write lock.
+        let coord_state = new_shared_state();
+        let coord_role = Arc::new(CoordinatorRole::new(
+            runner_core::mesh::invite::InviteAuthority::new(vec![7u8; 32]).unwrap(),
+            coord_state.clone(),
+            None,
+        ));
+        let coord_keys = generate_keypair();
+        let coord_tx = PeerTransport::spawn(
+            TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: coord_keys.clone(),
+            },
+            coord_role,
+        )
+        .await
+        .unwrap();
+        let coord_addr = coord_tx.local_addr();
+        coord_state
+            .write()
+            .await
+            .set_peer_transport(coord_tx.clone());
+        let peer_state = new_shared_state();
+        peer_state
+            .write()
+            .await
+            .seed_from_config(&runner_core::config::RunnerConfig {
+                donor: Some(runner_core::config::DonorConfig {
+                    max_cores: 4,
+                    max_ram_mb: 8192,
+                    max_vram_mb: None,
+                }),
+                ..runner_core::config::RunnerConfig::default()
+            });
+        let peer_role = Arc::new(PeerRole::new(Arc::new(HangingExecutor), peer_state.clone()));
+        let peer_keys = generate_keypair();
+        let peer_tx = PeerTransport::spawn(
+            TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: peer_keys.clone(),
+            },
+            peer_role,
+        )
+        .await
+        .unwrap();
+        let peer_addr = peer_tx.local_addr();
+        let token = runner_core::mesh::invite::InviteAuthority::new(vec![7u8; 32])
+            .unwrap()
+            .mint(&runner_core::mesh::invite::InviteToken {
+                role: runner_core::mesh::invite::InviteRole::Donor,
+                caps: runner_core::mesh::invite::InviteCaps {
+                    max_cores: 4,
+                    max_ram_mb: 8192,
+                },
+                ttl_secs: 3600,
+                name: "bob".to_string(),
+            })
+            .unwrap();
+        peer_tx
+            .add_session("coordinator", &coord_keys.public_b64, coord_addr)
+            .await
+            .unwrap();
+        peer_tx
+            .announce(
+                coord_addr,
+                runner_core::mesh::proto::JoinAnnounce {
+                    proto: PROTO_TAG.to_string(),
+                    node_id: "bob".to_string(),
+                    pubkey_b64: peer_keys.public_b64,
+                    token,
+                    listen_port: peer_addr.port(),
+                    max_cores: 4,
+                    max_ram_mb: 8192,
+                    max_vram_mb: None,
+                    capabilities: Vec::new(),
+                    reflexive: None,
+                    lan: None,
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..250 {
+            let peers = coord_state.read().await.peers();
+            if peers
+                .iter()
+                .any(|p| p.node_id == "bob" && p.status == "active")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            coord_state
+                .read()
+                .await
+                .peers()
+                .iter()
+                .any(|p| p.node_id == "bob" && p.status == "active"),
+            "peer never activated"
+        );
+        // Instant mint stub: the only slow leg is the peer accept.
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (base, server) = crate::test_stub::serve_once(
+            200,
+            "OK",
+            &[],
+            r#"{"runner":{"id":7,"name":"r"},"encoded_jit_config":"YmxvYg=="}"#,
+        );
+        let github = super::super::client::GithubClient::new("tok")
+            .unwrap()
+            .with_base_url(base);
+        coord_state
+            .write()
+            .await
+            .add_pending_offer("github", "12", "bob".to_string());
+        let task = WanRetryTask {
+            job: QueuedJob {
+                id: 12,
+                run_id: 1,
+                name: "slow-accept".to_string(),
+                labels: Vec::new(),
+            },
+            job_id: "12".to_string(),
+            target: "bob".to_string(),
+            dispatch: Some(DispatchContext {
+                github,
+                scope: JitScope::Org {
+                    org: "o".to_string(),
+                },
+                runner_group_id: 1,
+                worker_version: "2.338.2".to_string(),
+                sandboxed: false,
+                strict: false,
+                network_egress_filtering: false,
+                timeout: std::time::Duration::from_secs(5),
+                cache_url: None,
+                cache_token: None,
+                repo_slug: None,
+            }),
+            state: coord_state.clone(),
+            req: runner_core::mesh::peer::JobRequirements::default(),
+            host: runner_core::governor::vram::HostCapabilities::default(),
+            cloud: None,
+            provider: None,
+            auto: false,
+            attempts: 3,
+            tried: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            permit: wan_retry_gate().try_acquire_owned().unwrap(),
+            task_timeout: std::time::Duration::from_millis(100),
+        };
+        // Hold the peer write lock while the loop runs: admission
+        // pends on it, so the accept lands ~300ms in — past the
+        // 100ms deadline — yet still commits (no wrapper cancels
+        // the in-flight send).
+        let held = peer_state.write().await;
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(run_wan_retry_loop(task));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(held);
+        handle.await.unwrap();
+        server.join().unwrap();
+        // The loop outlived its own deadline and still committed:
+        // job row + lease present, pending settled.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        let guard = coord_state.read().await;
+        assert!(guard
+            .in_flight_jobs()
+            .iter()
+            .any(|j| j.provider == "github" && j.id == "12"));
+        assert!(guard
+            .peer_leases()
+            .contains_key(&("github".to_string(), "12".to_string())));
+        assert!(!guard
+            .pending_peer_offers()
+            .contains_key(&("github".to_string(), "12".to_string())));
+    }
 
     /// Serializes `JOB_ROOT_ENV`-mutating tests (mirrors the
     /// mounts-tests mutex; this binary is a separate process).
@@ -806,6 +2247,8 @@ mod tests {
             network_egress_filtering: false,
             cache: None,
             timeout: Duration::from_secs(5),
+            pid_sinks: None,
+            gpu_env: Vec::new(),
         };
         let err = run_worker_with_jit(&cfg, None)
             .await
@@ -1006,6 +2449,23 @@ mod tests {
         assert_eq!(jobs[0].id, 1);
     }
 
+    use runner_core::governor::vram::HostCapabilities;
+    use runner_core::mesh::peer::JobRequirements;
+
+    /// CPU-only host (no accelerators): plain jobs fit, GPU jobs don't.
+    fn plain_host() -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    /// Bare numeric requirements (no capabilities).
+    fn req(cores: f64, ram: u64) -> JobRequirements {
+        JobRequirements {
+            min_cores: cores,
+            min_ram_mb: ram,
+            ..JobRequirements::default()
+        }
+    }
+
     #[test]
     fn routing_prefers_local_then_peer_then_cloud() {
         use std::collections::HashMap;
@@ -1015,21 +2475,31 @@ mod tests {
             endpoint: None,
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
             status: "active".to_string(),
         };
         let no_load = HashMap::new();
         assert_eq!(
-            route_job(1, &[], &HashMap::new(), &no_load, 0.0, 0, None),
+            route_job(
+                1,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &no_load,
+                &req(0.0, 0),
+                None
+            ),
             RouteDecision::Local
         );
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 std::slice::from_ref(&peer),
                 &HashMap::new(),
                 &no_load,
-                0.0,
-                0,
+                &req(0.0, 0),
                 None
             ),
             RouteDecision::WanPeer {
@@ -1039,11 +2509,11 @@ mod tests {
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 &[],
                 &HashMap::new(),
                 &no_load,
-                0.0,
-                0,
+                &req(0.0, 0),
                 Some("digitalocean")
             ),
             RouteDecision::Cloud {
@@ -1051,7 +2521,15 @@ mod tests {
             }
         );
         assert_eq!(
-            route_job(0, &[], &HashMap::new(), &no_load, 0.0, 0, None),
+            route_job(
+                0,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &no_load,
+                &req(0.0, 0),
+                None
+            ),
             RouteDecision::Wait
         );
         let mut drained = HashMap::new();
@@ -1059,11 +2537,11 @@ mod tests {
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 std::slice::from_ref(&peer),
                 &drained,
                 &no_load,
-                0.0,
-                0,
+                &req(0.0, 0),
                 None
             ),
             RouteDecision::Wait
@@ -1080,6 +2558,8 @@ mod tests {
             endpoint: None,
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
             status: "active".to_string(),
         };
         let peers = std::slice::from_ref(&peer);
@@ -1087,7 +2567,15 @@ mod tests {
         let idle: HashMap<String, u32> = HashMap::new();
         // Job minimums above caps fall through to cloud.
         assert_eq!(
-            route_job(0, peers, &drained, &idle, 64.0, 0, Some("digitalocean")),
+            route_job(
+                0,
+                &plain_host(),
+                peers,
+                &drained,
+                &idle,
+                &req(64.0, 0),
+                Some("digitalocean")
+            ),
             RouteDecision::Cloud {
                 provider: "digitalocean".to_string()
             }
@@ -1095,11 +2583,11 @@ mod tests {
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 peers,
                 &drained,
                 &idle,
-                0.0,
-                1_000_000,
+                &req(0.0, 1_000_000),
                 Some("digitalocean")
             ),
             RouteDecision::Cloud {
@@ -1108,7 +2596,15 @@ mod tests {
         );
         // Minimums within caps still route to the peer.
         assert_eq!(
-            route_job(0, peers, &drained, &idle, 2.0, 4096, None),
+            route_job(
+                0,
+                &plain_host(),
+                peers,
+                &drained,
+                &idle,
+                &req(2.0, 4096),
+                None
+            ),
             RouteDecision::WanPeer {
                 node_id: "n1".to_string()
             }
@@ -1117,12 +2613,12 @@ mod tests {
         let mut load = HashMap::new();
         load.insert("n1".to_string(), 2u32);
         assert_eq!(
-            route_job(0, peers, &drained, &load, 0.0, 0, None),
+            route_job(0, &plain_host(), peers, &drained, &load, &req(0.0, 0), None),
             RouteDecision::Wait
         );
         load.insert("n1".to_string(), 1u32);
         assert_eq!(
-            route_job(0, peers, &drained, &load, 0.0, 0, None),
+            route_job(0, &plain_host(), peers, &drained, &load, &req(0.0, 0), None),
             RouteDecision::WanPeer {
                 node_id: "n1".to_string()
             }
@@ -1141,6 +2637,8 @@ mod tests {
             endpoint: None,
             max_cores: 4,
             max_ram_mb: 8192,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
             status: "joining".to_string(),
         };
         let peers = std::slice::from_ref(&joining);
@@ -1148,11 +2646,11 @@ mod tests {
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 peers,
                 &HashMap::new(),
                 &empty,
-                0.0,
-                0,
+                &req(0.0, 0),
                 Some("digitalocean")
             ),
             RouteDecision::Cloud {
@@ -1160,15 +2658,820 @@ mod tests {
             }
         );
         assert_eq!(
-            route_job(0, peers, &HashMap::new(), &empty, 0.0, 0, None),
+            route_job(
+                0,
+                &plain_host(),
+                peers,
+                &HashMap::new(),
+                &empty,
+                &req(0.0, 0),
+                None
+            ),
             RouteDecision::Wait
         );
         // Peer-excluded recompute (the WAN fallback path) can never
         // loop back to a peer.
         assert_eq!(
-            route_job(0, &[], &HashMap::new(), &empty, 0.0, 0, Some("render")),
+            route_job(
+                0,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &empty,
+                &req(0.0, 0),
+                Some("render")
+            ),
             RouteDecision::Cloud {
                 provider: "render".to_string()
+            }
+        );
+    }
+
+    /// GPU-aware routing: a GPU job skips a VRAM-less local host
+    /// (blind-spot closed) and lands on a fitting peer; peers
+    /// missing VRAM or capabilities never match.
+    #[test]
+    fn routing_matches_gpu_jobs_to_capable_hosts() {
+        use runner_core::governor::vram::HostCapabilities;
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        let gpu_host = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: vec![runner_core::governor::vram::VramSample {
+                id: runner_core::governor::vram::DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(20000),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let gpu_peer = runner_core::config::PeerRecord {
+            node_id: "gpu1".to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let cpu_peer = runner_core::config::PeerRecord {
+            node_id: "cpu1".to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 64,
+            max_ram_mb: 262144,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            status: "active".to_string(),
+        };
+        let no_load = HashMap::new();
+        // Blind-spot closed: free local slots but no VRAM -> peer.
+        assert_eq!(
+            route_job(
+                4,
+                &plain_host(),
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &no_load,
+                &gpu_req,
+                None
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu1".to_string()
+            }
+        );
+        // Fitting local host takes it.
+        assert_eq!(
+            route_job(
+                4,
+                &gpu_host,
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &no_load,
+                &gpu_req,
+                None
+            ),
+            RouteDecision::Local
+        );
+        // Huge-iron CPU peer never takes a GPU job; CPU-only
+        // clouds are no fallback either, so it waits.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                std::slice::from_ref(&cpu_peer),
+                &HashMap::new(),
+                &no_load,
+                &gpu_req,
+                Some("nebius")
+            ),
+            RouteDecision::Wait
+        );
+        // Plain CPU jobs still land locally with free slots.
+        assert_eq!(
+            route_job(
+                2,
+                &plain_host(),
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &no_load,
+                &cpu_req,
+                None
+            ),
+            RouteDecision::Local
+        );
+    }
+
+    /// Local-race fallback: re-routing with zero local slots (the
+    /// lost-reserve path) still tries idle GPU peers before Cloud.
+    /// Cycle settle refreshes liabilities before routing: a
+    /// partially-measured hold must route on settled (not stale)
+    /// accounting, or allocated VRAM double-counts and Local
+    /// deflects forever. The canned settlement stands in for
+    /// hardware measurement (uncontrollable in tests); the helper
+    /// pins the settle -> refresh -> route chain the fix adds.
+    #[tokio::test]
+    async fn cycle_settle_refreshes_liabilities_before_route() {
+        use runner_core::governor::vram::{
+            DeviceId, DevicePick, HostCapabilities, SpawnPidSinks, VramSample,
+        };
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let card = DeviceId::Cuda(0);
+        // One 16GB CUDA card, 2GB allocated by our hold (floor
+        // 8GB, measured 2GB: 6GB may still materialize).
+        let state = new_shared_state();
+        let hold = {
+            let mut guard = state.write().await;
+            guard.last_slots = 8;
+            let pick = DevicePick {
+                device_id: card.clone(),
+                total_mb: 16384,
+                live_free_mb: 16384,
+            };
+            guard
+                .try_reserve_gpu_slot(std::slice::from_ref(&pick), 8192, &SpawnPidSinks::new())
+                .expect("seed hold fits")
+        };
+        state
+            .write()
+            .await
+            .settle_gpu_hold(hold, &[(card.clone(), 2048)]);
+        let host = HostCapabilities {
+            vram_mb: Some(16384),
+            vram_free_mb: Some(14336),
+            cuda_devices: vec![VramSample {
+                id: card.clone(),
+                total_mb: 16384,
+                free_mb: Some(14336),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let job8 = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        // Stale view (pre-fix ordering): live minus the full 8GB
+        // floor leaves 6GB, so the 8GB job deflects to Wait.
+        let stale: HashMap<DeviceId, u64> = [(card.clone(), 8192)].into_iter().collect();
+        let stale_host = host.with_committed_vram_holds(&stale);
+        assert!(!job8.satisfied_by(&stale_host));
+        assert_eq!(
+            route_job(
+                4,
+                &stale_host,
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &job8,
+                None
+            ),
+            RouteDecision::Wait
+        );
+        // Reset view: the cycle zeroes the direct settle back to
+        // full charge on every platform (pid-0 sinks read dead on
+        // Linux; other platforms measure nothing, so the batch
+        // resets unconditionally), and the job deflects.
+        let (refreshed, refreshed_seq) = settle_cycle_holds(&state).await;
+        assert_eq!(refreshed.get(&card).copied(), Some(8192));
+        // Direct settle (1) + reset-change bump (1) everywhere;
+        // Linux additionally settles the dead entry (+1).
+        if cfg!(target_os = "linux") {
+            assert_eq!(refreshed_seq, 3);
+        } else {
+            assert_eq!(refreshed_seq, 2);
+        }
+        let routed = host.with_committed_vram_holds(&refreshed);
+        assert!(!job8.satisfied_by(&routed));
+        assert_eq!(
+            route_job(
+                4,
+                &routed,
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &job8,
+                None
+            ),
+            RouteDecision::Wait
+        );
+    }
+
+    /// Exclusion filtering skips tried peers and passes through
+    /// untouched with no exclusions; filtered slices route onward
+    /// to the next eligible peer (or Wait when all are tried).
+    #[test]
+    fn filtered_route_peers_skips_tried_prefix() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
+            node_id: node_id.to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
+        let ids = |peers: &[runner_core::config::PeerRecord]| {
+            peers.iter().map(|p| p.node_id.clone()).collect::<Vec<_>>()
+        };
+        // No exclusions: untouched, order preserved.
+        assert_eq!(
+            ids(&filtered_route_peers(&fleet, &[])),
+            vec!["gpu1".to_string(), "gpu2".to_string()]
+        );
+        // Saved prefix skipped; unknown ids never match.
+        assert_eq!(
+            ids(&filtered_route_peers(&fleet, &["gpu1".to_string()])),
+            vec!["gpu2".to_string()]
+        );
+        assert_eq!(
+            ids(&filtered_route_peers(&fleet, &["ghost".to_string()])),
+            vec!["gpu1".to_string(), "gpu2".to_string()]
+        );
+        assert!(filtered_route_peers(&fleet, &["gpu1".to_string(), "gpu2".to_string()]).is_empty());
+        // Composition: the filtered slice routes onward (next
+        // peer) or wraps to Wait when all are tried.
+        let route = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &plain_host(),
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            route(&filtered_route_peers(&fleet, &["gpu1".to_string()])),
+            RouteDecision::WanPeer {
+                node_id: "gpu2".to_string()
+            }
+        );
+        assert_eq!(
+            route(&filtered_route_peers(
+                &fleet,
+                &["gpu1".to_string(), "gpu2".to_string()]
+            )),
+            RouteDecision::Wait
+        );
+    }
+
+    #[test]
+    fn local_race_reroute_prefers_peers_over_cloud() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let gpu_peer = runner_core::config::PeerRecord {
+            node_id: "gpu1".to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        // Zero local slots with an idle peer: the re-route still
+        // tries the peer instead of Cloud/Wait.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius")
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu1".to_string()
+            }
+        );
+        // Zero slots without peers: GPU jobs wait (cloud pools are
+        // CPU-only, never a GPU fallback).
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius")
+            ),
+            RouteDecision::Wait
+        );
+    }
+
+    /// Decline-retry fallback: excluding a decliner re-routes to the
+    /// next eligible peer; an exhausted fleet falls back to Cloud
+    /// for CPU jobs and Wait for GPU jobs.
+    #[test]
+    fn decline_retry_walks_remaining_peers_then_cloud_or_wait() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
+            node_id: node_id.to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
+        // Full fleet: the first eligible peer wins.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &fleet,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                None
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu1".to_string()
+            }
+        );
+        // gpu1 declined (excluded from the recompute): gpu2 next.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &fleet[1..],
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                None
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu2".to_string()
+            }
+        );
+        // Fleet exhausted: GPU jobs wait even with cloud offered...
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius")
+            ),
+            RouteDecision::Wait
+        );
+        // ...while CPU jobs burst to cloud.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &cpu_req,
+                Some("nebius")
+            ),
+            RouteDecision::Cloud {
+                provider: "nebius".to_string()
+            }
+        );
+    }
+
+    /// Committed VRAM nets route-time headroom: a host whose
+    /// headroom is fully committed deflects GPU jobs to peers
+    /// instead of routing local and losing the reserve race.
+    #[test]
+    fn committed_vram_deflects_route_time_local() {
+        use runner_core::governor::vram::{DeviceId, HostCapabilities};
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let gpu_peer = runner_core::config::PeerRecord {
+            node_id: "gpu1".to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fresh = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: vec![runner_core::governor::vram::VramSample {
+                id: runner_core::governor::vram::DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(20000),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        // Uncommitted host takes it locally.
+        assert_eq!(
+            route_job(
+                4,
+                &fresh.with_committed_vram_holds(&HashMap::new()),
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                None
+            ),
+            RouteDecision::Local
+        );
+        // 20GB of hold liability on cuda:0: min(20000 live,
+        // 24576 - 20000) = 4576MB sits below the 8GB floor, so
+        // the peer wins.
+        let liabilities: HashMap<DeviceId, u64> =
+            [(DeviceId::Cuda(0), 20000)].into_iter().collect();
+        assert_eq!(
+            route_job(
+                4,
+                &fresh.with_committed_vram_holds(&liabilities),
+                std::slice::from_ref(&gpu_peer),
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                None
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu1".to_string()
+            }
+        );
+    }
+
+    /// Per-card holds route around siblings: an 8GB hold pinned
+    /// to cuda:0 leaves cuda:1 fully routable for bare and
+    /// cuda-specific 8GB jobs alike.
+    #[test]
+    fn card_hold_keeps_sibling_card_routable() {
+        use runner_core::governor::vram::{DeviceId, HostCapabilities};
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let bare = parse_job_requirements(&labels(&["gpu", "vram-8gb"])).unwrap();
+        let cuda = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        let host = HostCapabilities {
+            vram_mb: Some(16384),
+            vram_free_mb: Some(16384),
+            cuda_devices: vec![
+                runner_core::governor::vram::VramSample {
+                    id: DeviceId::Cuda(0),
+                    total_mb: 8192,
+                    free_mb: Some(8192),
+                },
+                runner_core::governor::vram::VramSample {
+                    id: DeviceId::Cuda(1),
+                    total_mb: 8192,
+                    free_mb: Some(8192),
+                },
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let liabilities: HashMap<DeviceId, u64> = [(DeviceId::Cuda(0), 8192)].into_iter().collect();
+        let capped = host.with_committed_vram_holds(&liabilities);
+        assert_eq!(capped.cuda_devices[0].free_mb, Some(0));
+        assert_eq!(capped.cuda_devices[1].free_mb, Some(8192));
+        for req in [&bare, &cuda] {
+            assert_eq!(
+                route_job(4, &capped, &[], &HashMap::new(), &HashMap::new(), req, None),
+                RouteDecision::Local
+            );
+        }
+    }
+
+    /// Steady-state pairing: a settled 12GB job already allocated
+    /// (live 4GB on 16GB) leaves a fitting 4GB second job routable
+    /// AND reservable — neither leg double-charges the commit.
+    #[test]
+    fn steady_state_allocated_job_still_routes_and_reserves() {
+        use runner_core::governor::supervisor::SupervisorState;
+        use runner_core::governor::vram::{DeviceId, HostCapabilities, SpawnPidSinks};
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let req = parse_job_requirements(&labels(&["cuda", "vram-4gb"])).unwrap();
+        let big = parse_job_requirements(&labels(&["cuda", "vram-12gb"])).unwrap();
+        let host = HostCapabilities {
+            vram_mb: Some(16384),
+            vram_free_mb: Some(4096),
+            cuda_devices: vec![runner_core::governor::vram::VramSample {
+                id: runner_core::governor::vram::DeviceId::Cuda(0),
+                total_mb: 16384,
+                free_mb: Some(4096),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        // Route leg: the settled 12GB hold carries zero liability,
+        // so live minus liability leaves the 4GB job routable and
+        // Local wins...
+        let settled: HashMap<DeviceId, u64> = [(DeviceId::Cuda(0), 0)].into_iter().collect();
+        assert_eq!(
+            route_job(
+                4,
+                &host.with_committed_vram_holds(&settled),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &req,
+                None
+            ),
+            RouteDecision::Local
+        );
+        // ...while the same hold UNSETTLED (12GB liability against
+        // 4GB live) double-counts to zero and deflects to Wait.
+        let stale: HashMap<DeviceId, u64> = [(DeviceId::Cuda(0), 12288)].into_iter().collect();
+        assert_eq!(
+            route_job(
+                4,
+                &host.with_committed_vram_holds(&stale),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &req,
+                None
+            ),
+            RouteDecision::Wait
+        );
+        // Reserve leg: the first job holds 12GB and its attributed
+        // 12GB settles the hold, so the fitting 4GB commits beside
+        // the running job.
+        let full = HostCapabilities {
+            vram_mb: Some(16384),
+            vram_free_mb: Some(16384),
+            cuda_devices: vec![runner_core::governor::vram::VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 16384,
+                free_mb: Some(16384),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        let first = full.pick_devices(&big.capabilities, 12288);
+        let hold = state
+            .try_reserve_gpu_slot(&first, 12288, &SpawnPidSinks::new())
+            .expect("first hold fits");
+        state.settle_gpu_hold(hold, &[(DeviceId::Cuda(0), 12288)]);
+        let second = host.pick_devices(&req.capabilities, 4096);
+        assert!(state
+            .try_reserve_gpu_slot(&second, 4096, &SpawnPidSinks::new())
+            .is_some());
+    }
+
+    /// Decline state machine end to end through the real router:
+    /// local-race re-route picks peer1, its decline retries peer2,
+    /// and the second decline exhausts the fleet (Cloud for CPU,
+    /// Wait for GPU).
+    #[test]
+    fn decline_state_machine_walks_fleet_then_cloud_or_wait() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
+            node_id: node_id.to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
+        // Local-race re-route (zero slots): peer1 wins.
+        assert_eq!(
+            route_job(
+                0,
+                &plain_host(),
+                &fleet,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                None
+            ),
+            RouteDecision::WanPeer {
+                node_id: "gpu1".to_string()
+            }
+        );
+        // Peer1 declines: peer2 is next (zero slots stay excluded,
+        // so Local can never win the recompute).
+        let mut excluded = Vec::new();
+        let route_gpu = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &plain_host(),
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu1", &mut excluded, &fleet, route_gpu),
+            DeclineAction::RetryPeer {
+                node_id: "gpu2".to_string()
+            }
+        );
+        // Peer2 declines: fleet exhausted, GPU jobs wait (cloud is
+        // CPU-only) while CPU jobs burst.
+        let route_gpu = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &plain_host(),
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu2", &mut excluded, &fleet, route_gpu),
+            DeclineAction::Wait
+        );
+        let route_cpu = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &plain_host(),
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &cpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu2", &mut excluded.clone(), &fleet, route_cpu),
+            DeclineAction::Cloud {
+                provider: "nebius".to_string()
+            }
+        );
+    }
+
+    /// Drained peers never win a recompute: with gpu1 declined and
+    /// gpu2 drained, a GPU job waits (cloud is CPU-only) instead
+    /// of offering the drained node.
+    #[test]
+    fn decline_skips_drained_peers() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
+            node_id: node_id.to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
+        let drained: HashMap<String, String> = [("gpu2".to_string(), "test".to_string())]
+            .into_iter()
+            .collect();
+        let mut excluded = vec!["gpu1".to_string()];
+        let route = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &plain_host(),
+                remaining,
+                &drained,
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu1", &mut excluded, &fleet, route),
+            DeclineAction::Wait
+        );
+    }
+
+    /// Retry recomputes must exclude local with zero slots: when
+    /// the host satisfies the job, a stale slot snapshot routes
+    /// `Local` (which maps to `Wait`, stranding peers and Cloud),
+    /// while zero slots keep trying the fleet.
+    #[test]
+    fn decline_recompute_excludes_local_with_zero_slots() {
+        use runner_core::governor::vram::HostCapabilities;
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
+            node_id: node_id.to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 16,
+            max_ram_mb: 65536,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            status: "active".to_string(),
+        };
+        let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
+        let host = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: vec![runner_core::governor::vram::VramSample {
+                id: runner_core::governor::vram::DeviceId::Cuda(0),
+                total_mb: 24576,
+                free_mb: Some(20000),
+            }],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        // Stale slots + satisfying host: Local wins the recompute
+        // and collapses to Wait (the trap production avoids).
+        let mut excluded = Vec::new();
+        let stale = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                4,
+                &host,
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu1", &mut excluded, &fleet, stale),
+            DeclineAction::Wait
+        );
+        // Zero slots: the remaining peer is tried instead.
+        let mut excluded = Vec::new();
+        let fresh = |remaining: &[runner_core::config::PeerRecord]| {
+            route_job(
+                0,
+                &host,
+                remaining,
+                &HashMap::new(),
+                &HashMap::new(),
+                &gpu_req,
+                Some("nebius"),
+            )
+        };
+        assert_eq!(
+            decline_next_action("gpu1", &mut excluded, &fleet, fresh),
+            DeclineAction::RetryPeer {
+                node_id: "gpu2".to_string()
             }
         );
     }
@@ -1181,11 +3484,11 @@ mod tests {
         assert_eq!(
             route_job(
                 0,
+                &plain_host(),
                 &[],
                 &HashMap::new(),
                 &HashMap::new(),
-                0.0,
-                0,
+                &req(0.0, 0),
                 Some("render")
             ),
             RouteDecision::Cloud {
@@ -1194,21 +3497,207 @@ mod tests {
         );
     }
 
+    /// A cancel landing after the caller's check must not spend:
+    /// `burst_cloud` re-checks cooling under its own write lock
+    /// and leaves no dedup record behind.
+    #[tokio::test]
+    async fn burst_cloud_refuses_cancelled_jobs() {
+        use runner_core::governor::supervisor::SupervisorState;
+        use runner_core::mesh::cloud::CloudPool;
+        let mut state = SupervisorState::default();
+        state.set_cloud_pool(CloudPool::from_clients(None, None), 100.0);
+        state.job_started("github", "7", "doomed");
+        state.job_cancel("7");
+        let job = QueuedJob {
+            id: 7,
+            run_id: 100,
+            name: "doomed".to_string(),
+            labels: vec!["cpu-2".to_string()],
+        };
+        let cloud = Some(CloudPool::from_clients(None, None));
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(state));
+        burst_cloud(&job, "nebius", &cloud, true, &state).await;
+        let guard = state.read().await;
+        assert!(guard.in_flight_jobs().is_empty());
+        assert!(guard.cloud_nodes().is_empty());
+    }
+
+    #[test]
+    fn launch_env_merges_cache_and_gpu_placement() {
+        // Cache endpoint plus GPU pins, in stable order.
+        let cache = Some(("https://cache.invalid".to_string(), "tok".to_string()));
+        let gpu = vec![("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string())];
+        let mut expected = Vec::new();
+        expected.extend(runner_core::cache::server::worker_env(
+            &cache.as_ref().unwrap().0,
+            &cache.as_ref().unwrap().1,
+        ));
+        expected.extend(gpu.clone());
+        assert_eq!(launch_env_for(&cache, &gpu), expected);
+        // GPU-only and empty inputs stay minimal.
+        assert_eq!(
+            launch_env_for(&None, &[("A".to_string(), "B".to_string())]),
+            vec![("A".to_string(), "B".to_string())]
+        );
+        assert!(launch_env_for(&None, &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn burst_cloud_clears_pending_when_disabled_or_stopped() {
+        use runner_core::governor::supervisor::SupervisorState;
+        use runner_core::mesh::cloud::CloudPool;
+        let job = QueuedJob {
+            id: 7,
+            run_id: 100,
+            name: "cpu-job".to_string(),
+            labels: vec!["cpu-2".to_string()],
+        };
+        // No pool: disabled path clears the pending entry and
+        // tried peers, then refuses.
+        let mut state = SupervisorState::default();
+        state.add_pending_offer("github", "7", "gpu1".to_string());
+        state.save_tried_exclusions("github", "7", &["gpu1".to_string()]);
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(state));
+        burst_cloud(&job, "nebius", &None, true, &state).await;
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+        assert!(guard.tried_exclusions("github", "7").is_empty());
+        assert!(guard.in_flight_jobs().is_empty());
+        drop(guard);
+        // Disabled auto-dispatch with a pool configured: same cleanup.
+        let mut inner = SupervisorState::default();
+        inner.set_cloud_pool(CloudPool::from_clients(None, None), 100.0);
+        inner.add_pending_offer("github", "7", "gpu1".to_string());
+        inner.save_tried_exclusions("github", "7", &["gpu1".to_string()]);
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
+        let cloud = Some(CloudPool::from_clients(None, None));
+        burst_cloud(&job, "nebius", &cloud, false, &state).await;
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+        assert!(guard.tried_exclusions("github", "7").is_empty());
+        assert!(guard.in_flight_jobs().is_empty());
+        drop(guard);
+        // Zero cap: budget stop clears pending and tried peers,
+        // then refuses spend.
+        let mut inner = SupervisorState::default();
+        inner.set_cloud_pool(CloudPool::from_clients(None, None), 0.0);
+        inner.add_pending_offer("github", "7", "gpu1".to_string());
+        inner.save_tried_exclusions("github", "7", &["gpu1".to_string()]);
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
+        burst_cloud(&job, "nebius", &cloud, true, &state).await;
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+        assert!(guard.tried_exclusions("github", "7").is_empty());
+        assert!(guard.in_flight_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn burst_cloud_clears_pending_on_cooling_and_duplicates() {
+        use runner_core::governor::supervisor::SupervisorState;
+        use runner_core::mesh::cloud::CloudPool;
+        let job = |id: u64| QueuedJob {
+            id,
+            run_id: 100,
+            name: "cpu-job".to_string(),
+            labels: vec!["cpu-2".to_string()],
+        };
+        let cloud = Some(CloudPool::from_clients(None, None));
+        // Cooling refusal clears pending without starting.
+        let mut inner = SupervisorState::default();
+        inner.set_cloud_pool(CloudPool::from_clients(None, None), 100.0);
+        inner.job_started("github", "7", "doomed");
+        inner.job_cancel("7");
+        inner.add_pending_offer("github", "7", "gpu1".to_string());
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
+        burst_cloud(&job(7), "nebius", &cloud, true, &state).await;
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+        assert!(guard.in_flight_jobs().is_empty());
+        drop(guard);
+        // Duplicate refusal (already placed): pending cleared,
+        // still exactly one job row, no double start.
+        let mut inner = SupervisorState::default();
+        inner.set_cloud_pool(CloudPool::from_clients(None, None), 100.0);
+        inner.job_started("github", "8", "placed");
+        inner.add_pending_offer("github", "8", "gpu2".to_string());
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
+        burst_cloud(&job(8), "nebius", &cloud, true, &state).await;
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+        assert_eq!(guard.in_flight_jobs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn burst_cloud_swaps_pending_for_job_row() {
+        use runner_core::governor::supervisor::SupervisorState;
+        use runner_core::mesh::cloud::CloudPool;
+        let mut inner = SupervisorState::default();
+        inner.set_cloud_pool(CloudPool::from_clients(None, None), 100.0);
+        inner.add_pending_offer("github", "7", "gpu1".to_string());
+        let job = QueuedJob {
+            id: 7,
+            run_id: 100,
+            name: "cpu-job".to_string(),
+            labels: vec!["cpu-2".to_string()],
+        };
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
+        let cloud = Some(CloudPool::from_clients(None, None));
+        burst_cloud(&job, "nebius", &cloud, true, &state).await;
+        // The swap is synchronous; the detached provision fails
+        // closed (no clients) without disturbing it.
+        let guard = state.read().await;
+        assert!(guard.pending_peer_offers().is_empty());
+    }
+
     #[test]
     fn consecutive_polls_dispatch_once() {
         use runner_core::governor::supervisor::SupervisorState;
+        let pending = |state: &SupervisorState| state.pending_peer_offers().clone();
         // Poll 1 observes the job, dispatches, and records it.
         let mut state = SupervisorState::default();
-        assert!(!already_in_flight(&state.in_flight_jobs(), "github", "42"));
+        assert!(!already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "github",
+            "42"
+        ));
         state.job_started("github", "42", "ci");
         // Poll 2 observes the same queued job id: skip, no re-dispatch.
-        assert!(already_in_flight(&state.in_flight_jobs(), "github", "42"));
+        assert!(already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "github",
+            "42"
+        ));
         // A different job still dispatches.
-        assert!(!already_in_flight(&state.in_flight_jobs(), "github", "43"));
+        assert!(!already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "github",
+            "43"
+        ));
         // Same numeric id from another forge is a different job.
-        assert!(!already_in_flight(&state.in_flight_jobs(), "gitlab", "42"));
+        assert!(!already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "gitlab",
+            "42"
+        ));
         // Completion releases the id for future runs.
         state.job_finished("github", "42");
-        assert!(!already_in_flight(&state.in_flight_jobs(), "github", "42"));
+        assert!(!already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "github",
+            "42"
+        ));
+        // Pre-commit pending offers dedup the same way.
+        state.add_pending_offer("github", "44", "peer1".to_string());
+        assert!(already_in_flight(
+            &state.in_flight_jobs(),
+            &pending(&state),
+            "github",
+            "44"
+        ));
     }
 }

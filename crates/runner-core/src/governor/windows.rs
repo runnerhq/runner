@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Threading::{
 /// One Windows Job Object, closed on drop. Handles are never leaked:
 /// every constructor funnels through [`JobObject::create`], and
 /// `Drop` is the only closer.
+#[derive(Debug)]
 pub struct JobObject {
     handle: OwnedHandle,
 }
@@ -71,6 +72,66 @@ impl JobObject {
     /// owns that through `OwnedHandle`).
     fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle() as _
+    }
+
+    /// PIDs currently assigned to this job (empty on any
+    /// failure). The info list carries a flex PID array, so the
+    /// buffer grows until every assigned process fits (bounded
+    /// retries). Callers hold the `JobObject` (usually via `Arc`)
+    /// across the call, so the handle cannot close mid-query.
+    pub fn process_ids(&self) -> Vec<u32> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        let header_words = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+            .div_ceil(std::mem::size_of::<usize>());
+        let mut cap: usize = 64;
+        for _ in 0..4 {
+            // Aligned word buffer: the header cast below needs
+            // `usize` alignment, and PID slots are pointer-width
+            // (`ULONG_PTR`).
+            let mut buf = vec![0usize; header_words + cap];
+            let mut returned = 0u32;
+            // SAFETY: buffer sized for the header plus `cap` PID
+            // slots; failure (including a dead handle) fails open.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle.as_raw_handle() as HANDLE,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    (buf.len() * std::mem::size_of::<usize>()) as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: no arguments; reads the calling
+                // thread's last error. Runs before any other
+                // call (the header peek below is plain memory).
+                let err = unsafe { GetLastError() };
+                if err != ERROR_MORE_DATA {
+                    return Vec::new();
+                }
+                // SAFETY: aligned; zeroed-or-partial content is
+                // only ever used for sizing (zeros fall through
+                // to doubling).
+                let assigned = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) }
+                    .NumberOfAssignedProcesses as usize;
+                cap = retry_growth(assigned, cap);
+                continue;
+            }
+            // SAFETY: aligned; the header is fully inside the
+            // buffer on success.
+            let header = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+            let listed = header.NumberOfProcessIdsInList as usize;
+            let assigned = header.NumberOfAssignedProcesses as usize;
+            if listed < assigned {
+                cap = retry_growth(assigned, cap);
+                continue;
+            }
+            return parse_process_id_list(&buf, cap);
+        }
+        Vec::new()
     }
 
     /// Apply extended limits, replacing any previous set.
@@ -266,6 +327,45 @@ impl JobObject {
 // No manual `Drop`: `OwnedHandle` closes the job handle exactly
 // once, so handles are never leaked and never double-closed.
 
+/// Parse PIDs from an aligned query buffer: the header counts
+/// plus at most `cap` pointer-width slots, clamped again to the
+/// buffer's byte capacity so a racy kernel count can never
+/// over-read. Pure (no syscalls) for table tests. Short buffers
+/// (under a full header) parse as empty.
+fn parse_process_id_list(buf: &[usize], cap: usize) -> Vec<u32> {
+    use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST;
+    if std::mem::size_of_val(buf) < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
+        return Vec::new();
+    }
+    // SAFETY: aligned and header-sized by the guard above; the
+    // slot read below is clamped to byte capacity.
+    let header = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+    let listed = header.NumberOfProcessIdsInList as usize;
+    let pid_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let byte_cap =
+        std::mem::size_of_val(buf).saturating_sub(pid_offset) / std::mem::size_of::<usize>();
+    let count = listed.min(cap).min(byte_cap);
+    // SAFETY: `count` slots fit the buffer by the clamp above.
+    let slots = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!(header.ProcessIdList) as *const usize,
+            count,
+        )
+    };
+    slots.iter().map(|pid| *pid as u32).collect()
+}
+
+/// Next PID-slot capacity after an undersized query: the
+/// kernel's assigned count when populated (at least doubling),
+/// else plain doubling. Pure for table tests.
+fn retry_growth(assigned: usize, cap: usize) -> usize {
+    if assigned == 0 {
+        cap.saturating_mul(2)
+    } else {
+        assigned.max(cap.saturating_mul(2))
+    }
+}
+
 pub(crate) fn last_error(op: &str) -> io::Error {
     // SAFETY: no arguments; reads the calling thread's last error.
     let code = unsafe { GetLastError() };
@@ -440,6 +540,53 @@ pub fn probe_jobs() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fake query buffer: header counts plus `slots` PIDs laid
+    /// out exactly like the kernel's `ULONG_PTR` tail (Windows is
+    /// little-endian on every supported target).
+    fn pid_list_words(assigned: u32, listed: u32, slots: &[usize]) -> Vec<usize> {
+        let mut buf = vec![assigned as usize | ((listed as usize) << 32)];
+        buf.extend_from_slice(slots);
+        buf
+    }
+
+    #[test]
+    fn pid_list_parse_clamps_to_cap_and_byte_capacity() {
+        // Empty list parses empty.
+        assert!(parse_process_id_list(&pid_list_words(0, 0, &[]), 64).is_empty());
+        // Exact fit returns every PID.
+        assert_eq!(
+            parse_process_id_list(&pid_list_words(3, 3, &[11, 22, 33]), 64),
+            vec![11, 22, 33]
+        );
+        // Listed beyond `cap` clamps to `cap`.
+        assert_eq!(
+            parse_process_id_list(&pid_list_words(3, 3, &[11, 22, 33]), 2),
+            vec![11, 22]
+        );
+        // Listed beyond byte capacity clamps to the buffer (a racy
+        // kernel count can never over-read).
+        assert_eq!(
+            parse_process_id_list(&pid_list_words(9, 9, &[11]), 64),
+            vec![11]
+        );
+        // `ULONG_PTR` slots truncate to PID width.
+        assert_eq!(
+            parse_process_id_list(&pid_list_words(1, 1, &[0x1_0000_0002]), 64),
+            vec![2]
+        );
+        // Short buffers (under a full header) parse as empty.
+        assert!(parse_process_id_list(&[0usize], 64).is_empty());
+        assert!(parse_process_id_list(&[] as &[usize], 64).is_empty());
+    }
+
+    #[test]
+    fn retry_growth_uses_assigned_count_or_doubles() {
+        assert_eq!(retry_growth(0, 64), 128);
+        assert_eq!(retry_growth(100, 64), 128);
+        assert_eq!(retry_growth(500, 64), 500);
+        assert_eq!(retry_growth(0, 0), 0);
+    }
 
     #[test]
     fn job_create_and_close_round_trip() {
