@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +267,15 @@ pub trait AgentTools: Send + Sync + std::fmt::Debug {
     async fn ci_status(&self) -> Result<serde_json::Value, ToolError>;
     /// Live daemon fleet topology (same shape as the local report).
     async fn fleet_topology(&self) -> Result<serde_json::Value, ToolError>;
+    /// Capture, restore, list, or remove a workspace snapshot.
+    /// The default walks the tree on the blocking pool, matching
+    /// `runner snapshot`. Overrides skip the disk entirely (fuzz).
+    async fn snapshot(&self, args: &RunnerSnapshotArgs) -> Result<serde_json::Value, ToolError> {
+        let owned = args.clone();
+        tokio::task::spawn_blocking(move || runner_snapshot_blocking(&owned))
+            .await
+            .map_err(|e| ToolError::internal(format!("snapshot task failed: {e}")))?
+    }
 }
 
 /// Placeholder impl used until the host wires the real agent tools.
@@ -904,7 +913,7 @@ pub async fn execute_tool(
         }
         TOOL_RUNNER_SNAPSHOT => {
             let args: RunnerSnapshotArgs = parse_args(args)?;
-            runner_snapshot(&args, ctx).await
+            ctx.agent.snapshot(&args).await
         }
         _ => Err(ToolError {
             code: -32601,
@@ -1017,19 +1026,6 @@ fn snapshot_error(e: crate::fs::snapshot::SnapshotError) -> ToolError {
     }
 }
 
-async fn runner_snapshot(
-    args: &RunnerSnapshotArgs,
-    _ctx: &ToolContext,
-) -> Result<serde_json::Value, ToolError> {
-    // Snapshot capture/restore walks whole trees synchronously;
-    // offload to the blocking pool so tokio workers never stall
-    // behind a large workspace operation.
-    let owned = args.clone();
-    tokio::task::spawn_blocking(move || runner_snapshot_blocking(&owned))
-        .await
-        .map_err(|e| ToolError::internal(format!("snapshot task failed: {e}")))?
-}
-
 fn runner_snapshot_blocking(args: &RunnerSnapshotArgs) -> Result<serde_json::Value, ToolError> {
     use crate::fs::snapshot::{discover_repo_root, WorkspaceSnapshots};
 
@@ -1096,15 +1092,13 @@ async fn throttle_runner(
             )));
         }
     };
-    if args.duration_minutes == 0 {
-        return Err(ToolError::invalid_params("duration_minutes must be > 0"));
-    }
+    let duration =
+        crate::governor::supervisor::SupervisorState::throttle_duration(args.duration_minutes)
+            .map_err(ToolError::invalid_params)?;
     let mut state = ctx.state.write().await;
-    state.set_throttle(
-        weight,
-        Duration::from_secs(args.duration_minutes * 60),
-        Instant::now(),
-    );
+    state
+        .set_throttle(weight, duration, Instant::now())
+        .map_err(ToolError::invalid_params)?;
     Ok(serde_json::json!({
         "level": args.level,
         "cpu_weight": weight,
@@ -1751,6 +1745,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["approved"], false);
+    }
+
+    #[tokio::test]
+    async fn throttle_rejects_overflowing_duration_minutes() {
+        let ctx = ctx();
+        let overflow = serde_json::json!({
+            "level": "warning",
+            "duration_minutes": u64::MAX,
+        });
+        let err = execute_tool(TOOL_THROTTLE_RUNNER, Some(&overflow), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(
+            err.message.contains("overflows the seconds range"),
+            "{}",
+            err.message
+        );
+        let over_cap = serde_json::json!({
+            "level": "critical",
+            "duration_minutes": (crate::mcp::reservation::ReservationLimits::default()
+                .max_duration_secs
+                / 60)
+                + 1,
+        });
+        let err = execute_tool(TOOL_THROTTLE_RUNNER, Some(&over_cap), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("exceeds max"), "{}", err.message);
+        let ok = execute_tool(
+            TOOL_THROTTLE_RUNNER,
+            Some(&serde_json::json!({ "level": "warning", "duration_minutes": 1 })),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["duration_minutes"], 1);
+        assert_eq!(ok["cpu_weight"], crate::governor::cgroup::WEIGHT_WARNING);
     }
 
     #[tokio::test]

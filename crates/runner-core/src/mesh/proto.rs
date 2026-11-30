@@ -132,7 +132,7 @@ pub(crate) fn wrap_ipv4(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Strip and strictly validate the framing header.
-pub(crate) fn unwrap_ipv4(frame: &[u8]) -> Result<Vec<u8>, String> {
+pub fn unwrap_ipv4(frame: &[u8]) -> Result<Vec<u8>, String> {
     if frame.len() < FRAME_HEADER_LEN {
         return Err(format!("frame too short: {} bytes", frame.len()));
     }

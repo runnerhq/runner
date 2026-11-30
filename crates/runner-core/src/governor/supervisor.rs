@@ -580,11 +580,39 @@ impl SupervisorState {
         clamp_slots_for_reserved(slots, cores, ram_mb)
     }
 
-    pub fn set_throttle(&mut self, weight: u32, duration: Duration, now: Instant) {
-        self.throttle = Some(ThrottleOverride {
-            weight,
-            expires_at: now + duration,
-        });
+    /// Seconds in one minute, capped at the reservation hold ceiling
+    /// ([`crate::mcp::reservation::ReservationLimits::default`]).
+    /// `checked_mul` rejects a `duration_minutes` whose seconds
+    /// conversion does not fit in `u64`. The cap rejects values that
+    /// fit in `u64` but would still overflow [`Instant`] addition.
+    pub fn throttle_duration(minutes: u64) -> Result<Duration, String> {
+        if minutes == 0 {
+            return Err("duration_minutes must be > 0".to_string());
+        }
+        let secs = minutes
+            .checked_mul(60)
+            .ok_or_else(|| "duration_minutes overflows the seconds range".to_string())?;
+        let max = crate::mcp::reservation::ReservationLimits::default().max_duration_secs;
+        if secs > max {
+            return Err(format!("duration_secs {secs} exceeds max {max}"));
+        }
+        Ok(Duration::from_secs(secs))
+    }
+
+    /// Install a weight override. Fails closed when `now + duration`
+    /// does not fit in [`Instant`] (a multi-century duration would
+    /// otherwise abort the process).
+    pub fn set_throttle(
+        &mut self,
+        weight: u32,
+        duration: Duration,
+        now: Instant,
+    ) -> Result<(), String> {
+        let expires_at = now
+            .checked_add(duration)
+            .ok_or_else(|| "throttle duration exceeds the clock range".to_string())?;
+        self.throttle = Some(ThrottleOverride { weight, expires_at });
+        Ok(())
     }
 
     pub fn throttle_weight(&self, now: Instant) -> Option<u32> {
@@ -2599,7 +2627,9 @@ mod tests {
     fn override_takes_stricter_weight() {
         let mut state = SupervisorState::new();
         let now = Instant::now();
-        state.set_throttle(25, Duration::from_secs(60), now);
+        state
+            .set_throttle(25, Duration::from_secs(60), now)
+            .unwrap();
         // Override forces 25 even when pressure is normal ...
         assert_eq!(tick_weight(&state, &snapshot_with(5.0, 1.0, 1.0), now), 25);
         // ... but critical pressure still wins over a warning override.
@@ -2627,7 +2657,9 @@ mod tests {
             1
         );
         let mut throttled = SupervisorState::new();
-        throttled.set_throttle(25, Duration::from_secs(60), now);
+        throttled
+            .set_throttle(25, Duration::from_secs(60), now)
+            .unwrap();
         assert_eq!(
             tick_weight_windows(&throttled, &snapshot_with(10.0, 10.0, 0.0), now),
             5

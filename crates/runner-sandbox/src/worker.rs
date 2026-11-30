@@ -312,15 +312,12 @@ fn ps_quote(path: &Path) -> String {
 /// ZIP structural ceilings for the preflight read itself (the
 /// central directory is untrusted input — never slurp it whole).
 /// 64MB covers ~1M entries; EOCD + comment tail is 64KB + 22B.
-#[cfg(any(windows, test))]
 const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(any(windows, test))]
 const ZIP_EOCD_TAIL_BYTES: u64 = 66 * 1024;
 
 /// Parsed end-of-central-directory: entry count plus the central
 /// directory's file range. Multi-disk and ZIP64 archives refuse
 /// outright (worker packages are neither).
-#[cfg(any(windows, test))]
 struct ZipEocd {
     entries: u64,
     cd_offset: u64,
@@ -329,14 +326,12 @@ struct ZipEocd {
 
 /// Preflight verdict: accepted central-directory totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(windows, test))]
-struct ZipPreflight {
+pub struct ZipPreflight {
     entries: u64,
     compressed: u64,
     uncompressed: u64,
 }
 
-#[cfg(any(windows, test))]
 fn zip_u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
     bytes
         .get(at..at + 2)
@@ -345,7 +340,6 @@ fn zip_u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
         .ok_or_else(|| "worker package: truncated zip structure".to_string())
 }
 
-#[cfg(any(windows, test))]
 fn zip_u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
     bytes
         .get(at..at + 4)
@@ -358,7 +352,6 @@ fn zip_u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
 /// signature wins: comments may embed the magic) and validate its
 /// shape. `tail` MUST be the file's last `min(total_len, 66KB)`
 /// bytes (both callers slice exactly that); pure over bytes.
-#[cfg(any(windows, test))]
 fn find_zip_eocd(tail: &[u8], total_len: u64) -> Result<ZipEocd, String> {
     const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
     const EOCD_LEN: usize = 22;
@@ -403,7 +396,6 @@ fn find_zip_eocd(tail: &[u8], total_len: u64) -> Result<ZipEocd, String> {
 /// Metering sink for Deflate verification: counts decoded
 /// output and fails the stream the moment the running ratio
 /// trips, so bombs abort mid-decode instead of after.
-#[cfg(any(windows, test))]
 struct RatioMeter {
     out_this_entry: u64,
     comp_total: u64,
@@ -413,7 +405,6 @@ struct RatioMeter {
     tripped: bool,
 }
 
-#[cfg(any(windows, test))]
 impl std::io::Write for RatioMeter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.out_this_entry += buf.len() as u64;
@@ -438,7 +429,6 @@ impl std::io::Write for RatioMeter {
 /// verification, method allowlist, and metered Deflate output
 /// (declared sizes are never trusted). `reader` provides random
 /// access to the archive for header/data verification.
-#[cfg(any(windows, test))]
 fn check_zip_central_dir<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     cd: &[u8],
@@ -552,7 +542,6 @@ fn check_zip_central_dir<R: std::io::Read + std::io::Seek>(
 /// Verify one local file header against its central record: seek
 /// to the claimed offset, check the signature and method, and
 /// require the stored filename to match byte-for-byte.
-#[cfg(any(windows, test))]
 fn verify_zip_local_header<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     offset: u64,
@@ -594,7 +583,6 @@ fn verify_zip_local_header<R: std::io::Read + std::io::Seek>(
 /// the local header + name + extra, exactly `comp_size` bytes are
 /// consumed, and output past the running ratio aborts mid-decode.
 /// Returns actual output bytes (must equal the claim).
-#[cfg(any(windows, test))]
 fn meter_deflate_entry<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     local_offset: u64,
@@ -646,7 +634,6 @@ fn meter_deflate_entry<R: std::io::Read + std::io::Seek>(
     Ok(meter.out_this_entry)
 }
 
-#[cfg(any(windows, test))]
 fn preflight_zip_stream<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     total_len: u64,
@@ -675,10 +662,10 @@ fn preflight_zip_stream<R: std::io::Read + std::io::Seek>(
     check_zip_central_dir(reader, &cd, &eocd, limits)
 }
 
-/// Pure-Rust ZIP preflight over full bytes (tests): the unified
-/// stream helper over an in-memory cursor.
-#[cfg(test)]
-fn preflight_zip_bytes(
+/// Pure-Rust ZIP preflight over full bytes: the unified stream
+/// helper over an in-memory cursor. Linux fuzzers and tests use
+/// this so the Windows worker gate is not copied.
+pub fn preflight_zip_bytes(
     bytes: &[u8],
     limits: &crate::oci::unpack::UnpackLimits,
 ) -> Result<ZipPreflight, String> {

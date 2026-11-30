@@ -118,14 +118,7 @@ pub fn discover_cdi_specs(dirs: &[PathBuf]) -> Result<Vec<CdiSpec>, String> {
         for file in files {
             let bytes = std::fs::read(&file)
                 .map_err(|e| format!("CDI spec '{}' unreadable: {e}", file.display()))?;
-            let parsed: CdiSpecFile = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("CDI spec '{}' malformed: {e}", file.display()))?;
-            specs.push(CdiSpec {
-                path: file,
-                kind: parsed.kind,
-                devices: parsed.devices,
-                base_edits: parsed.container_edits,
-            });
+            specs.push(parse_cdi_spec_bytes(&file, &bytes)?);
         }
     }
     Ok(specs)
@@ -143,6 +136,19 @@ pub struct CdiSpec {
     /// Spec-wide edits applied once when any device in this spec
     /// is selected (not once per device).
     pub base_edits: CdiEdits,
+}
+
+/// Parse one CDI spec from memory. `path` is only the diagnostic
+/// name attached to a malformed file; nothing is read from disk.
+pub fn parse_cdi_spec_bytes(path: &Path, bytes: &[u8]) -> Result<CdiSpec, String> {
+    let parsed: CdiSpecFile = serde_json::from_slice(bytes)
+        .map_err(|e| format!("CDI spec '{}' malformed: {e}", path.display()))?;
+    Ok(CdiSpec {
+        path: path.to_path_buf(),
+        kind: parsed.kind,
+        devices: parsed.devices,
+        base_edits: parsed.container_edits,
+    })
 }
 
 /// Select `device_ids` from `specs` for one `vendor` (`nvidia.com`

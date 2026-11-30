@@ -756,13 +756,52 @@ async fn reserve_cache_for(
     }
 }
 
+/// Why a `Content-Range` was refused before any byte is streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentRangeError {
+    /// Missing prefix, unparsable numbers, or `start > end`.
+    Invalid,
+    /// `end - start + 1` or the exclusive end does not fit in `u64`.
+    Overflow,
+    /// Declared span is larger than [`MAX_CHUNK_BYTES`].
+    TooLarge,
+}
+
 /// Parse `Content-Range: bytes {start}-{end}/*` (inclusive end).
-fn parse_content_range(value: &str) -> Option<(u64, u64)> {
-    let range = value.strip_prefix("bytes ")?;
-    let (span, _) = range.split_once('/')?;
-    let (start, end) = span.split_once('-')?;
-    let (start, end) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?);
-    (start <= end).then_some((start, end))
+/// The span and the exclusive end are checked before the caller
+/// streams a body. A span past [`MAX_CHUNK_BYTES`] is [`ContentRangeError::TooLarge`].
+pub fn parse_content_range(value: &str) -> Result<(u64, u64), ContentRangeError> {
+    let range = value
+        .strip_prefix("bytes ")
+        .ok_or(ContentRangeError::Invalid)?;
+    let (span, _) = range.split_once('/').ok_or(ContentRangeError::Invalid)?;
+    let (start, end) = span.split_once('-').ok_or(ContentRangeError::Invalid)?;
+    let start = start
+        .parse::<u64>()
+        .map_err(|_| ContentRangeError::Invalid)?;
+    let end = end.parse::<u64>().map_err(|_| ContentRangeError::Invalid)?;
+    if start > end {
+        return Err(ContentRangeError::Invalid);
+    }
+    let span = end
+        .checked_sub(start)
+        .and_then(|width| width.checked_add(1))
+        .ok_or(ContentRangeError::Overflow)?;
+    // One-past-the-last byte is the next write offset. It must fit
+    // so a chunk at the top of the `u64` range cannot wrap.
+    if start.checked_add(span).is_none() {
+        return Err(ContentRangeError::Overflow);
+    }
+    if span > MAX_CHUNK_BYTES {
+        return Err(ContentRangeError::TooLarge);
+    }
+    Ok((start, end))
+}
+
+/// Advance a chunk write cursor. `None` is an overflow (400), not a wrap.
+pub fn advance_upload_offset(offset: u64, len: usize) -> Option<u64> {
+    let len = u64::try_from(len).ok()?;
+    offset.checked_add(len)
 }
 
 /// Max bytes accepted in one PATCH chunk (real clients send ≤8 MiB;
@@ -805,16 +844,28 @@ async fn upload_chunk_for(
     if !authorized(&headers, &state.token) {
         return unauthorized();
     }
-    let Some((start, end)) = headers
+    let (start, end) = match headers
         .get("content-range")
         .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range)
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "valid Content-Range required" })),
-        )
-            .into_response();
+        .map(parse_content_range)
+    {
+        Some(Ok(pair)) => pair,
+        Some(Err(ContentRangeError::TooLarge)) => {
+            return payload_too_large("chunk exceeds 32 MiB cap");
+        }
+        Some(Err(ContentRangeError::Overflow)) => {
+            return bad_request("Content-Range overflows");
+        }
+        Some(Err(ContentRangeError::Invalid)) | None => {
+            return bad_request("valid Content-Range required");
+        }
+    };
+    let declared = match end
+        .checked_sub(start)
+        .and_then(|width| width.checked_add(1))
+    {
+        Some(span) => span,
+        None => return bad_request("Content-Range overflows"),
     };
     // Fast reject: a declared body past the chunk cap never streams.
     if headers
@@ -840,7 +891,20 @@ async fn upload_chunk_for(
                     .into_response();
             }
         };
-        received += chunk.len() as u64;
+        let chunk_len = match u64::try_from(chunk.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                state.store.abort_upload(id);
+                return bad_request("chunk length overflows");
+            }
+        };
+        received = match received.checked_add(chunk_len) {
+            Some(next) => next,
+            None => {
+                state.store.abort_upload(id);
+                return bad_request("chunk length overflows");
+            }
+        };
         // Running guard for chunked bodies that lie about (or omit) length.
         if received > MAX_CHUNK_BYTES {
             state.store.abort_upload(id);
@@ -849,9 +913,15 @@ async fn upload_chunk_for(
         if let Err(e) = state.store.write_chunk(id, offset, &chunk) {
             return store_upload_error(id, e);
         }
-        offset += chunk.len() as u64;
+        offset = match advance_upload_offset(offset, chunk.len()) {
+            Some(next) => next,
+            None => {
+                state.store.abort_upload(id);
+                return bad_request("chunk offset overflows");
+            }
+        };
     }
-    if received != end - start + 1 {
+    if received != declared {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "chunk length disagrees with Content-Range" })),
@@ -962,7 +1032,7 @@ async fn commit_cache_for(
 }
 
 /// Parse `Range: bytes={start}-{end?}` (suffix ranges rejected).
-fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
+pub fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
     let start = start.parse::<u64>().ok()?;
@@ -1232,11 +1302,30 @@ mod tests {
 
     #[test]
     fn content_range_parses_strictly() {
-        assert_eq!(parse_content_range("bytes 0-199/*"), Some((0, 199)));
-        assert_eq!(parse_content_range("bytes 8-15/16"), Some((8, 15)));
+        assert_eq!(parse_content_range("bytes 0-199/*"), Ok((0, 199)));
+        assert_eq!(parse_content_range("bytes 8-15/16"), Ok((8, 15)));
         for bad in ["", "bytes 5-4/*", "bytes x-y/*", "items 0-1/*", "bytes 0-"] {
-            assert_eq!(parse_content_range(bad), None, "input: {bad}");
+            assert_eq!(
+                parse_content_range(bad),
+                Err(ContentRangeError::Invalid),
+                "input: {bad}"
+            );
         }
+        assert_eq!(
+            parse_content_range("bytes 0-18446744073709551615/*"),
+            Err(ContentRangeError::Overflow)
+        );
+        assert_eq!(
+            parse_content_range("bytes 18446744073709551614-18446744073709551615/*"),
+            Err(ContentRangeError::Overflow)
+        );
+        let too_wide = format!("bytes 0-{}/*", MAX_CHUNK_BYTES);
+        assert_eq!(
+            parse_content_range(&too_wide),
+            Err(ContentRangeError::TooLarge)
+        );
+        assert_eq!(advance_upload_offset(u64::MAX - 1, 2), None);
+        assert_eq!(advance_upload_offset(10, 4), Some(14));
     }
 
     #[test]

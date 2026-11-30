@@ -237,8 +237,27 @@ async fn read_response_code(stream: &mut tokio::net::UnixStream) -> Result<u16, 
     Ok(code)
 }
 
+/// Parsed HTTP/1 response head: status and optional body length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpResponseHead {
+    pub status: u16,
+    pub content_length: Option<usize>,
+}
+
+/// Split one buffered HTTP/1 response into status and
+/// `Content-Length`. Incomplete headers and a malformed length
+/// fail closed. Status `0` means the status line was unparseable.
+pub fn parse_http_response_head(bytes: &[u8]) -> Result<HttpResponseHead, String> {
+    let end = find_headers_end(bytes)
+        .ok_or_else(|| "http response headers are incomplete".to_string())?;
+    let head = &bytes[..end];
+    Ok(HttpResponseHead {
+        status: parse_status_code(head),
+        content_length: parse_content_length(head)?,
+    })
+}
+
 /// Offset just past the `\r\n\r\n` headers delimiter, if present.
-#[cfg(unix)]
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -247,7 +266,6 @@ fn find_headers_end(buf: &[u8]) -> Option<usize> {
 
 /// Status code from a response head; 0 when unparseable (fails the
 /// caller's 2xx check loudly rather than panicking).
-#[cfg(unix)]
 fn parse_status_code(head: &[u8]) -> u16 {
     let line = head.split(|b| *b == b'\n').next().unwrap_or(b"");
     let line = std::str::from_utf8(line).unwrap_or("");
@@ -259,7 +277,6 @@ fn parse_status_code(head: &[u8]) -> u16 {
 
 /// Declared body length, if any. A malformed value fails closed:
 /// without a trustworthy length there is no safe way to frame.
-#[cfg(unix)]
 fn parse_content_length(head: &[u8]) -> Result<Option<usize>, String> {
     for raw in head.split(|b| *b == b'\n') {
         let line = std::str::from_utf8(raw).unwrap_or("").trim();

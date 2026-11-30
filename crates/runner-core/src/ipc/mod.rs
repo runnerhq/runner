@@ -348,15 +348,23 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                 return serde_json::json!({ "jsonrpc": "2.0", "id": id,
                     "error": { "code": -32602, "message": "level must be warning|critical|high" } });
             };
-            if minutes == 0 {
+            let duration =
+                match crate::governor::supervisor::SupervisorState::throttle_duration(minutes) {
+                    Ok(duration) => duration,
+                    Err(message) => {
+                        return serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32602, "message": message } });
+                    }
+                };
+            if let Err(message) =
+                state
+                    .write()
+                    .await
+                    .set_throttle(weight, duration, std::time::Instant::now())
+            {
                 return serde_json::json!({ "jsonrpc": "2.0", "id": id,
-                    "error": { "code": -32602, "message": "duration_minutes must be > 0" } });
+                    "error": { "code": -32602, "message": message } });
             }
-            state.write().await.set_throttle(
-                weight,
-                std::time::Duration::from_secs(minutes * 60),
-                std::time::Instant::now(),
-            );
             serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "level": level,
                 "cpu_weight": weight,
