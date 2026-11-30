@@ -311,7 +311,7 @@ async fn relay_rejects_bad_bearer_oversize_replay_and_overflow() {
     )
     .await;
     assert_eq!(bad, reqwest::StatusCode::UNAUTHORIZED);
-    assert_eq!(relay.session_count().await, 0);
+    assert_eq!(relay.session_count(), 0);
 
     let huge = http
         .post(&url)
@@ -320,7 +320,7 @@ async fn relay_rejects_bad_bearer_oversize_replay_and_overflow() {
         .await
         .unwrap();
     assert_eq!(huge.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(relay.session_count().await, 0);
+    assert_eq!(relay.session_count(), 0);
 
     let token = invite_token(&authority(), 3600, "ada");
     let session = encode_session_id(&[7u8; 32]);
@@ -402,10 +402,135 @@ async fn relay_client_does_not_follow_redirects() {
     let client = RelayClient::connect(&format!("http://{redir_addr}"), "runner1.nope.sig")
         .await
         .unwrap();
-    let err = client.exchange(b"{}").await.unwrap_err();
+    let err = client.exchange(b"{}").await.unwrap_err().to_string();
     assert!(err.contains("redirect") || err.contains("302"), "{err}");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn dropped_long_poll_does_not_wedge_the_session() {
+    let tx = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: generate_keypair(),
+        },
+        Arc::new(Silent),
+    )
+    .await
+    .unwrap();
+    let relay = RelayServer::spawn("127.0.0.1:0".parse().unwrap(), authority(), tx)
+        .await
+        .unwrap();
+    let token = invite_token(&authority(), 3600, "poll");
+    let url = format!("http://{}{RELAY_PATH}", relay.local_addr());
+    let http = http();
+    let session = encode_session_id(&[9u8; 32]);
+    let inflight = {
+        let http = http.clone();
+        let url = url.clone();
+        let token = token.clone();
+        let session = session.clone();
+        tokio::spawn(async move { post_relay(&http, &url, &token, &session, 1, Vec::new()).await })
+    };
+    let mut saw_conflict = false;
+    for _ in 0..20 {
+        // Short timeout so a probe that wins the receiver is cancelled
+        // (and restored) instead of becoming the holder we abort.
+        let status = tokio::time::timeout(
+            Duration::from_millis(150),
+            post_relay(&http, &url, &token, &session, 2, Vec::new()),
+        )
+        .await;
+        if matches!(status, Ok(reqwest::StatusCode::CONFLICT)) {
+            saw_conflict = true;
+            break;
+        }
+    }
+    assert!(saw_conflict, "long-poll never took the session receiver");
+    inflight.abort();
+    let _ = inflight.await;
+    // Hyper keeps polling the handler after the client drops, so
+    // recovery is the Drop guard on cancel or the normal restore when
+    // that poll ends. Either way the next exchange must be 200 well
+    // inside the 90s idle reap, not stuck on 409.
+    let started = std::time::Instant::now();
+    let mut recovered = false;
+    while started.elapsed() < Duration::from_secs(2) {
+        let status = post_relay(&http, &url, &token, &session, 3, Vec::new()).await;
+        if status == reqwest::StatusCode::OK {
+            recovered = true;
+            break;
+        }
+        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{status}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recovered,
+        "session stayed on 409 after the long-poll client was dropped"
+    );
+}
+
+#[tokio::test]
+async fn forged_bearer_does_not_evict_a_live_session() {
+    let tx = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: generate_keypair(),
+        },
+        Arc::new(Silent),
+    )
+    .await
+    .unwrap();
+    let relay = RelayServer::spawn("127.0.0.1:0".parse().unwrap(), authority(), tx)
+        .await
+        .unwrap();
+    let token = invite_token(&authority(), 3600, "live");
+    let url = format!("http://{}{RELAY_PATH}", relay.local_addr());
+    let http = http();
+    let session = encode_session_id(&[4u8; 32]);
+    assert_eq!(
+        post_relay(&http, &url, &token, &session, 1, Vec::new()).await,
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        post_relay(&http, &url, "runner1.forged.sig", &session, 2, Vec::new()).await,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(relay.session_count(), 1);
+    assert_eq!(
+        post_relay(&http, &url, &token, &session, 2, Vec::new()).await,
+        reqwest::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn ipv6_loopback_url_does_not_fail_dns() {
+    let relay = match RelayServer::spawn("[::1]:0".parse().unwrap(), authority(), {
+        PeerTransport::spawn(
+            TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: generate_keypair(),
+            },
+            Arc::new(Silent),
+        )
+        .await
+        .unwrap()
+    })
+    .await
+    {
+        Ok(relay) => relay,
+        Err(err) => {
+            assert!(err.contains("bind"), "{err}");
+            return;
+        }
+    };
+    let token = invite_token(&authority(), 3600, "v6");
+    let client = RelayClient::connect(&format!("http://{}", relay.local_addr()), &token)
+        .await
+        .unwrap();
+    let frames = client.exchange(&[]).await.unwrap();
+    assert!(frames.is_empty());
 }
 
 #[tokio::test]
@@ -430,13 +555,13 @@ async fn expired_token_closes_the_session() {
         post_relay(&http, &url, &token, &session, 1, Vec::new()).await,
         reqwest::StatusCode::OK
     );
-    assert_eq!(relay.session_count().await, 1);
+    assert_eq!(relay.session_count(), 1);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         post_relay(&http, &url, &token, &session, 2, Vec::new()).await,
         reqwest::StatusCode::UNAUTHORIZED
     );
-    assert_eq!(relay.session_count().await, 0);
+    assert_eq!(relay.session_count(), 0);
 }
 
 #[tokio::test]

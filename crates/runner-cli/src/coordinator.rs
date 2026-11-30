@@ -352,9 +352,31 @@ async fn spawn_relay_listener(
         }
     };
     match RelayServer::spawn(addr, authority, tx).await {
-        Ok(server) => eprintln!("runner: mesh relay on {}", server.local_addr()),
+        Ok(server) => {
+            eprintln!("runner: mesh relay on {}", server.local_addr());
+            // Hold the server for the process lifetime. Drop aborts
+            // the accept loop, so it must not end with this function.
+            tokio::spawn(async move {
+                let _hold = server;
+                std::future::pending::<()>().await;
+            });
+        }
         Err(e) => eprintln!("runner: mesh relay failed ({e})"),
     }
+}
+
+/// Drop a failed relay association and force the next announce to
+/// rebind the coordinator session onto UDP. Leaving `last_addr` set
+/// would skip `add_session` and keep `Endpoint::Relay` after the
+/// uplink is gone.
+fn release_relay(
+    relay_out: &mut Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    udp_held: &mut bool,
+    last_addr: &mut Option<std::net::SocketAddr>,
+) {
+    *relay_out = None;
+    *udp_held = false;
+    *last_addr = None;
 }
 
 /// Open the HTTP uplink for the coordinator session and return the
@@ -475,8 +497,7 @@ async fn announce_loop(
                 Ok(bytes) => {
                     if out.send(bytes).is_err() {
                         eprintln!("runner: relay uplink is gone; retrying UDP next round");
-                        relay_out = None;
-                        udp_held = false;
+                        release_relay(&mut relay_out, &mut udp_held, &mut last_addr);
                     }
                 }
                 Err(e) => eprintln!("runner: relay announce encode failed ({e})"),
@@ -708,6 +729,17 @@ mod tests {
             bitbucket_id: bitbucket.map(|(id, _)| id.to_string()),
             bitbucket_secret: bitbucket.map(|(_, secret)| secret.to_string()),
         }
+    }
+
+    #[test]
+    fn relay_close_clears_the_udp_session_cache() {
+        let mut relay_out = Some(tokio::sync::mpsc::unbounded_channel().0);
+        let mut udp_held = true;
+        let mut last_addr = Some("127.0.0.1:9".parse().unwrap());
+        release_relay(&mut relay_out, &mut udp_held, &mut last_addr);
+        assert!(relay_out.is_none());
+        assert!(!udp_held);
+        assert!(last_addr.is_none());
     }
 
     #[test]

@@ -68,6 +68,18 @@ impl InviteToken {
     }
 }
 
+/// Signature check separated from expiry so callers can evict only
+/// tokens this coordinator actually minted.
+#[derive(Debug)]
+pub enum InviteCheck {
+    /// Signature matches and the token is inside its TTL.
+    Valid(InvitePayload),
+    /// Signature matches and the TTL has passed.
+    Expired(InvitePayload),
+    /// Malformed, or the HMAC does not match this secret.
+    Rejected,
+}
+
 /// Signed payload embedded in the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitePayload {
@@ -127,6 +139,18 @@ impl InviteAuthority {
             return Err("invitation token has expired".to_string());
         }
         Ok(payload)
+    }
+
+    /// Split a bad token from a real one that has expired.
+    /// Only [`InviteCheck::Expired`] has a valid HMAC. Callers that
+    /// evict live state must ignore [`InviteCheck::Rejected`] so a
+    /// forged bearer cannot drop someone else's session.
+    pub fn check_token(&self, token: &str) -> InviteCheck {
+        match self.decode(token) {
+            Ok(payload) if now_secs() < payload.expires_at => InviteCheck::Valid(payload),
+            Ok(payload) => InviteCheck::Expired(payload),
+            Err(_) => InviteCheck::Rejected,
+        }
     }
 
     /// Decode without the secret (structure only; used by `join` before

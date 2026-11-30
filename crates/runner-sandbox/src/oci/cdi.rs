@@ -158,6 +158,15 @@ pub fn select_cdi_devices(
     vendor: &str,
     device_ids: &[String],
 ) -> Result<CdiSelection, String> {
+    select_cdi_devices_filtered(specs, vendor, device_ids, None)
+}
+
+fn select_cdi_devices_filtered(
+    specs: &[CdiSpec],
+    vendor: &str,
+    device_ids: &[String],
+    exact_kind: Option<&str>,
+) -> Result<CdiSelection, String> {
     let mut selection = CdiSelection::default();
     let select_all = device_ids.iter().any(|id| id == "all");
     let mut wanted: Vec<&str> = device_ids
@@ -171,6 +180,9 @@ pub fn select_cdi_devices(
         // selection (a typo'd kind surfaces as a missing-device
         // error below — still fail-closed).
         if !ACCEPTED_KINDS.contains(&spec.kind.as_str()) || !spec.kind.starts_with(vendor) {
+            continue;
+        }
+        if exact_kind.is_some_and(|kind| spec.kind != kind) {
             continue;
         }
         let mut taken: Vec<&CdiDevice> = Vec::new();
@@ -213,7 +225,8 @@ pub fn select_cdi_devices(
 
 /// Select requested GPU devices across vendors: `"all"` takes
 /// every device in every accepted-kind spec; `kind=name`
-/// (CDI-CLI syntax, e.g. `nvidia.com/gpu=0`) selects exactly; a
+/// (CDI-CLI syntax, e.g. `nvidia.com/gpu=0`) selects exactly that
+/// `kind` (a MIG id does not match a GPU named the same); a
 /// bare name resolves against the first vendor whose specs
 /// contain it (`nvidia.com` before `amd.com`, deterministic —
 /// and slash-bearing MIG names stay bare since only `=` splits).
@@ -232,13 +245,16 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
             }
             continue;
         }
-        let (vendor, name) = match request.split_once('=') {
+        let (vendor, name, exact_kind) = match request.split_once('=') {
             Some((kind, name)) => {
+                if !ACCEPTED_KINDS.contains(&kind) {
+                    return Err(format!("CDI kind '{kind}' is not accepted"));
+                }
                 let vendor = kind.split_once('/').map(|(v, _)| v).unwrap_or(kind);
-                (vendor.to_string(), name.to_string())
+                (vendor.to_string(), name.to_string(), Some(kind))
             }
             None => match find_device_vendor(specs, request) {
-                Some(vendor) => (vendor.to_string(), request.clone()),
+                Some(vendor) => (vendor.to_string(), request.clone(), None),
                 None => {
                     return Err(format!(
                         "CDI device '{request}' not found in any accepted spec"
@@ -246,7 +262,8 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
                 }
             },
         };
-        let one = select_cdi_devices(specs, &vendor, std::slice::from_ref(&name))?;
+        let one =
+            select_cdi_devices_filtered(specs, &vendor, std::slice::from_ref(&name), exact_kind)?;
         merged.devices.extend(one.devices);
         merged.mounts.extend(one.mounts);
         merged.env.extend(one.env);
@@ -583,6 +600,33 @@ mod tests {
         // MIG kind accepted under the nvidia vendor.
         let mig = select_requested(&specs, &["MIG-GPU-0/0/0".to_string()]).unwrap();
         assert!(mig.env.iter().any(|e| e.contains("MIG-GPU-0/0/0")));
+    }
+
+    #[test]
+    fn qualified_kind_does_not_cross_classes() {
+        let dir = runner_core::test_support::TempDir::new("cdi-kind").unwrap();
+        std::fs::write(
+            dir.path().join("gpu.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"env": ["NVIDIA_VISIBLE_DEVICES=gpu0"]}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("mig.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/mig",
+                "devices": [{"name": "0", "containerEdits": {"env": ["NVIDIA_VISIBLE_DEVICES=mig0"]}}]}"#,
+        )
+        .unwrap();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        let mig = select_requested(&specs, &["nvidia.com/mig=0".to_string()]).unwrap();
+        assert_eq!(mig.env, vec!["NVIDIA_VISIBLE_DEVICES=mig0".to_string()]);
+        let gpu = select_requested(&specs, &["nvidia.com/gpu=0".to_string()]).unwrap();
+        assert_eq!(gpu.env, vec!["NVIDIA_VISIBLE_DEVICES=gpu0".to_string()]);
+        // Bare name still prefers nvidia.com/gpu (vendor scan order).
+        let bare = select_requested(&specs, &["0".to_string()]).unwrap();
+        assert_eq!(bare.env, vec!["NVIDIA_VISIBLE_DEVICES=gpu0".to_string()]);
+        let err = select_requested(&specs, &["nvidia.com/bogus=0".to_string()]).unwrap_err();
+        assert!(err.contains("not accepted"), "{err}");
     }
 
     #[test]

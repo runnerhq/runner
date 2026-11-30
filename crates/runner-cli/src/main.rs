@@ -1764,6 +1764,36 @@ async fn cmd_exec_microvm(
     }
 }
 
+/// Container-only exec flags are rejected for every other driver.
+/// `oci` is already normalized to `container` by the caller.
+fn container_flags_for_driver(
+    driver: &str,
+    image: Option<&str>,
+    no_network: bool,
+    volumes: &[String],
+    gpus: &[String],
+    kvm: bool,
+) -> Result<(), String> {
+    if driver == "container" {
+        return Ok(());
+    }
+    let extras = [
+        image
+            .is_some_and(|value| !value.trim().is_empty())
+            .then_some("--image"),
+        no_network.then_some("--no-network"),
+        (!volumes.is_empty()).then_some("--volume"),
+        (!gpus.is_empty()).then_some("--gpu"),
+        kvm.then_some("--kvm"),
+    ];
+    let listed: Vec<&str> = extras.into_iter().flatten().collect();
+    if listed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} require --driver container", listed.join(", ")))
+    }
+}
+
 /// Container-tier arguments for [`cmd_exec_container`].
 struct ContainerExecArgs {
     image: Option<String>,
@@ -2398,6 +2428,17 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             };
+            if let Err(e) = container_flags_for_driver(
+                tier.name(),
+                image.as_deref(),
+                no_network,
+                &volume,
+                &gpu,
+                kvm,
+            ) {
+                eprintln!("runner exec failed: {e}");
+                std::process::exit(1);
+            }
             if tier == runner_sandbox::driver::SandboxDriver::MicroVm {
                 cmd_exec_microvm(&config, &command, timeout, strict).await;
                 return Ok(());
@@ -2439,6 +2480,38 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn container_flags_are_rejected_off_the_container_driver() {
+        assert!(container_flags_for_driver(
+            "container",
+            Some("img"),
+            true,
+            &["a:b".into()],
+            &["all".into()],
+            true
+        )
+        .is_ok());
+        assert!(container_flags_for_driver("process", None, false, &[], &[], false).is_ok());
+        let err = container_flags_for_driver(
+            "process",
+            Some("ubuntu"),
+            true,
+            &["/data:/data".into()],
+            &["0".into()],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("--image"), "{err}");
+        assert!(err.contains("--no-network"), "{err}");
+        assert!(err.contains("--volume"), "{err}");
+        assert!(err.contains("--gpu"), "{err}");
+        assert!(err.contains("--kvm"), "{err}");
+        assert!(err.contains("container"), "{err}");
+        let micro = container_flags_for_driver("microvm", None, false, &[], &["all".into()], false)
+            .unwrap_err();
+        assert!(micro.contains("--gpu"), "{micro}");
+    }
 
     // Alive PID refuses boot; dead PID reaps; absent or torn files
     // proceed (the write later in boot heals them).

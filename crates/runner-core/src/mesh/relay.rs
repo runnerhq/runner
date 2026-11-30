@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -18,9 +18,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use rand::RngCore;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
-use super::invite::InviteAuthority;
+use super::invite::{InviteAuthority, InviteCheck};
 use super::transport::PeerTransport;
 
 /// POST path. The configured base URL must not already include it.
@@ -198,6 +198,54 @@ pub fn decode_frames(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(frames)
 }
 
+/// `true` for IPv4 and IPv6 literals, including bracketed `[::1]`.
+/// Domain names are `false` and must be resolved.
+pub fn host_is_ip_literal(host: &str) -> bool {
+    let bare = match host.as_bytes() {
+        [b'[', middle @ .., b']'] if !middle.is_empty() => {
+            std::str::from_utf8(middle).unwrap_or(host)
+        }
+        _ => host,
+    };
+    bare.parse::<IpAddr>().is_ok()
+}
+
+/// Failure from [`RelayClient::exchange`]. Terminal statuses close
+/// the uplink; everything else is retried.
+#[derive(Debug)]
+pub enum RelayExchangeError {
+    /// 401 or 403. The association will not recover.
+    Terminal { status: u16, message: String },
+    /// Timeouts, redirects, and other refusals.
+    Transient(String),
+}
+
+impl std::fmt::Display for RelayExchangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminal { message, .. } | Self::Transient(message) => f.write_str(message),
+        }
+    }
+}
+
+impl RelayExchangeError {
+    fn from_status(status: StatusCode) -> Self {
+        let message = format!("relay status {status}");
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            Self::Terminal {
+                status: status.as_u16(),
+                message,
+            }
+        } else {
+            Self::Transient(message)
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal { .. })
+    }
+}
+
 /// `next` must be strictly greater than `last` (zero means none yet).
 pub fn admit_seq(last: u64, next: u64) -> Result<(), String> {
     if next > last {
@@ -237,7 +285,9 @@ impl RelayClient {
             .no_proxy()
             .connect_timeout(CLIENT_CONNECT_TIMEOUT)
             .timeout(CLIENT_REQUEST_TIMEOUT);
-        if host.parse::<IpAddr>().is_err() {
+        // `host_str` keeps the brackets on `[::1]`. Strip them before
+        // `IpAddr` so a literal never reaches `lookup_host`.
+        if !host_is_ip_literal(&host) {
             let addr = tokio::net::lookup_host((host.as_str(), port))
                 .await
                 .map_err(|e| format!("relay dns: {e}"))?
@@ -266,13 +316,13 @@ impl RelayClient {
     }
 
     /// POST one datagram (empty is a poll). 3xx is an error and is
-    /// not followed.
-    pub async fn exchange(&self, datagram: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    /// not followed. 401 and 403 are terminal.
+    pub async fn exchange(&self, datagram: &[u8]) -> Result<Vec<Vec<u8>>, RelayExchangeError> {
         if datagram.len() > MAX_DATAGRAM {
-            return Err(format!(
+            return Err(RelayExchangeError::Transient(format!(
                 "relay datagram is {} bytes (max {MAX_DATAGRAM})",
                 datagram.len()
-            ));
+            )));
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let response = self
@@ -285,19 +335,21 @@ impl RelayClient {
             .body(datagram.to_vec())
             .send()
             .await
-            .map_err(|e| format!("relay exchange: {e}"))?;
+            .map_err(|e| RelayExchangeError::Transient(format!("relay exchange: {e}")))?;
         let status = response.status();
         if status.is_redirection() {
-            return Err(format!("relay refused redirect ({status})"));
+            return Err(RelayExchangeError::Transient(format!(
+                "relay refused redirect ({status})"
+            )));
         }
         if !status.is_success() {
-            return Err(format!("relay status {status}"));
+            return Err(RelayExchangeError::from_status(status));
         }
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| format!("relay body: {e}"))?;
-        decode_frames(&bytes)
+            .map_err(|e| RelayExchangeError::Transient(format!("relay body: {e}")))?;
+        decode_frames(&bytes).map_err(RelayExchangeError::Transient)
     }
 }
 
@@ -341,6 +393,9 @@ pub async fn run_relay_uplink(
             }
             Err(e) => {
                 eprintln!("runner: relay exchange failed: {e}");
+                if e.is_terminal() {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -352,6 +407,10 @@ struct SessionSlot {
     last_seq: u64,
     last_seen: Instant,
     rx: Option<mpsc::Receiver<Vec<u8>>>,
+    /// One frame that did not fit in the previous response.
+    pending: Option<Vec<u8>>,
+    /// `register_relay` is in flight and `rx` is not installed yet.
+    opening: bool,
 }
 
 struct RelayState {
@@ -360,10 +419,51 @@ struct RelayState {
     sessions: Mutex<HashMap<[u8; 32], SessionSlot>>,
 }
 
+fn lock_sessions(
+    sessions: &Mutex<HashMap<[u8; 32], SessionSlot>>,
+) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], SessionSlot>> {
+    sessions.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Puts the session receiver back on every exit, including
+/// cancellation of the long-poll. The lock is `std::sync::Mutex`
+/// and is never held across `.await`.
+struct RestoreRxOnDrop {
+    state: Arc<RelayState>,
+    session_id: [u8; 32],
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
+    overflow: Option<Vec<u8>>,
+}
+
+impl Drop for RestoreRxOnDrop {
+    fn drop(&mut self) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        let mut sessions = lock_sessions(&self.state.sessions);
+        if let Some(slot) = sessions.get_mut(&self.session_id) {
+            if slot.pending.is_none() {
+                slot.pending = self.overflow.take();
+            }
+            slot.rx = Some(rx);
+            slot.last_seen = Instant::now();
+        }
+    }
+}
+
 /// Cleartext HTTP relay bound on the coordinator.
 pub struct RelayServer {
     state: Arc<RelayState>,
     local_addr: SocketAddr,
+    reaper: tokio::task::JoinHandle<()>,
+    serve: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RelayServer {
+    fn drop(&mut self) {
+        self.reaper.abort();
+        self.serve.abort();
+    }
 }
 
 impl RelayServer {
@@ -386,27 +486,32 @@ impl RelayServer {
             sessions: Mutex::new(HashMap::new()),
         });
         let app = router(Arc::clone(&state));
-        let reaper = Arc::clone(&state);
-        tokio::spawn(async move {
+        let reaper_state = Arc::clone(&state);
+        let reaper = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
-                reaper.reap_idle().await;
+                reaper_state.reap_idle().await;
             }
         });
-        tokio::spawn(async move {
+        let serve = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("runner: mesh relay stopped: {e}");
             }
         });
-        Ok(Self { state, local_addr })
+        Ok(Self {
+            state,
+            local_addr,
+            reaper,
+            serve,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    pub async fn session_count(&self) -> usize {
-        self.state.sessions.lock().await.len()
+    pub fn session_count(&self) -> usize {
+        lock_sessions(&self.state.sessions).len()
     }
 }
 
@@ -419,10 +524,10 @@ fn router(state: Arc<RelayState>) -> Router {
 
 impl RelayState {
     async fn reap_idle(&self) {
-        let mut expired = Vec::new();
-        {
-            let mut sessions = self.sessions.lock().await;
+        let expired = {
+            let mut sessions = lock_sessions(&self.sessions);
             let now = Instant::now();
+            let mut expired = Vec::new();
             sessions.retain(|id, slot| {
                 let live = now.saturating_duration_since(slot.last_seen) < IDLE_TTL;
                 if !live {
@@ -430,7 +535,8 @@ impl RelayState {
                 }
                 live
             });
-        }
+            expired
+        };
         for id in expired {
             self.transport.unregister_relay(id).await;
         }
@@ -463,66 +569,32 @@ async fn handle_relay(
     else {
         return (StatusCode::BAD_REQUEST, Vec::new());
     };
-    let payload = match state.authority.verify(token) {
-        Ok(payload) => payload,
-        Err(_) => {
-            let mut sessions = state.sessions.lock().await;
-            if sessions.remove(&session_id).is_some() {
-                drop(sessions);
+    let payload = match state.authority.check_token(token) {
+        InviteCheck::Valid(payload) => payload,
+        InviteCheck::Expired(_) => {
+            let removed = {
+                let mut sessions = lock_sessions(&state.sessions);
+                sessions.remove(&session_id).is_some()
+            };
+            if removed {
                 state.transport.unregister_relay(session_id).await;
             }
             return (StatusCode::UNAUTHORIZED, Vec::new());
         }
+        InviteCheck::Rejected => return (StatusCode::UNAUTHORIZED, Vec::new()),
     };
-    let mut rx = {
-        let mut sessions = state.sessions.lock().await;
-        if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
-            return (StatusCode::TOO_MANY_REQUESTS, Vec::new());
-        }
-        let slot = match sessions.get_mut(&session_id) {
-            Some(slot) => {
-                if slot.nonce != payload.nonce {
-                    return (StatusCode::CONFLICT, Vec::new());
-                }
-                if admit_seq(slot.last_seq, seq).is_err() {
-                    return (StatusCode::CONFLICT, Vec::new());
-                }
-                if slot.rx.is_none() {
-                    return (StatusCode::CONFLICT, Vec::new());
-                }
-                slot.last_seq = seq;
-                slot.last_seen = Instant::now();
-                slot
-            }
-            None => {
-                let (tx, rx) = mpsc::channel(RELAY_QUEUE);
-                if state
-                    .transport
-                    .register_relay(session_id, tx)
-                    .await
-                    .is_err()
-                {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
-                }
-                sessions.insert(
-                    session_id,
-                    SessionSlot {
-                        nonce: payload.nonce.clone(),
-                        last_seq: seq,
-                        last_seen: Instant::now(),
-                        rx: Some(rx),
-                    },
-                );
-                match sessions.get_mut(&session_id) {
-                    Some(slot) => slot,
-                    None => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
-                }
-            }
-        };
-        match slot.rx.take() {
-            Some(rx) => rx,
-            None => return (StatusCode::CONFLICT, Vec::new()),
-        }
+    let admitted = admit_session(&state, session_id, &payload.nonce, seq).await;
+    let (rx, pending) = match admitted {
+        Admit::Ready(rx, pending) => (rx, pending),
+        Admit::Conflict => return (StatusCode::CONFLICT, Vec::new()),
+        Admit::TooMany => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()),
+        Admit::Failed => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
+    };
+    let mut held = RestoreRxOnDrop {
+        state: Arc::clone(&state),
+        session_id,
+        rx: Some(rx),
+        overflow: None,
     };
     if !body.is_empty()
         && state
@@ -531,27 +603,109 @@ async fn handle_relay(
             .await
             .is_err()
     {
-        restore_rx(&state, session_id, rx).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
     }
-    let frames = drain_for(&mut rx, LONG_POLL).await;
-    restore_rx(&state, session_id, rx).await;
+    let Some(rx) = held.rx.as_mut() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+    };
+    let (frames, overflow) = drain_for(rx, LONG_POLL, pending).await;
+    held.overflow = overflow;
     match encode_frames(&frames) {
         Ok(bytes) => (StatusCode::OK, bytes),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
     }
 }
 
-async fn restore_rx(state: &RelayState, session_id: [u8; 32], rx: mpsc::Receiver<Vec<u8>>) {
-    let mut sessions = state.sessions.lock().await;
-    if let Some(slot) = sessions.get_mut(&session_id) {
-        slot.rx = Some(rx);
-        slot.last_seen = Instant::now();
-    }
+enum Admit {
+    Ready(mpsc::Receiver<Vec<u8>>, Option<Vec<u8>>),
+    Conflict,
+    TooMany,
+    Failed,
 }
 
-async fn drain_for(rx: &mut mpsc::Receiver<Vec<u8>>, budget: Duration) -> Vec<Vec<u8>> {
+/// Take the session receiver. The mutex is not held across the
+/// register await. A new session is reserved with `opening` so a
+/// second request cannot install a different receiver.
+async fn admit_session(
+    state: &Arc<RelayState>,
+    session_id: [u8; 32],
+    nonce: &str,
+    seq: u64,
+) -> Admit {
+    {
+        let mut sessions = lock_sessions(&state.sessions);
+        if let Some(slot) = sessions.get_mut(&session_id) {
+            if slot.opening || slot.rx.is_none() {
+                return Admit::Conflict;
+            }
+            if slot.nonce != nonce {
+                return Admit::Conflict;
+            }
+            if admit_seq(slot.last_seq, seq).is_err() {
+                return Admit::Conflict;
+            }
+            let Some(rx) = slot.rx.take() else {
+                return Admit::Conflict;
+            };
+            let pending = slot.pending.take();
+            slot.last_seq = seq;
+            slot.last_seen = Instant::now();
+            return Admit::Ready(rx, pending);
+        }
+        if sessions.len() >= MAX_SESSIONS {
+            return Admit::TooMany;
+        }
+        sessions.insert(
+            session_id,
+            SessionSlot {
+                nonce: nonce.to_string(),
+                last_seq: seq,
+                last_seen: Instant::now(),
+                rx: None,
+                pending: None,
+                opening: true,
+            },
+        );
+    }
+    let (tx, rx) = mpsc::channel(RELAY_QUEUE);
+    if state
+        .transport
+        .register_relay(session_id, tx)
+        .await
+        .is_err()
+    {
+        lock_sessions(&state.sessions).remove(&session_id);
+        return Admit::Failed;
+    }
+    let mut sessions = lock_sessions(&state.sessions);
+    let Some(slot) = sessions.get_mut(&session_id) else {
+        return Admit::Failed;
+    };
+    slot.opening = false;
+    slot.rx = Some(rx);
+    let Some(rx) = slot.rx.take() else {
+        return Admit::Failed;
+    };
+    let pending = slot.pending.take();
+    Admit::Ready(rx, pending)
+}
+
+/// Pull queued datagrams until the long-poll ends, the frame cap
+/// is hit, or the next frame would exceed [`MAX_RESPONSE_BYTES`].
+/// That next frame is returned as overflow and must be stored.
+async fn drain_for(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    budget: Duration,
+    mut pending: Option<Vec<u8>>,
+) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
     let mut frames = Vec::new();
+    let mut used = 0usize;
+    if let Some(frame) = pending.take() {
+        match accept_frame(&mut frames, &mut used, frame) {
+            Ok(()) => {}
+            Err(frame) => return (frames, Some(frame)),
+        }
+    }
     let deadline = Instant::now() + budget;
     loop {
         if frames.len() >= MAX_RESPONSE_FRAMES || Instant::now() >= deadline {
@@ -566,11 +720,30 @@ async fn drain_for(rx: &mut mpsc::Receiver<Vec<u8>>, budget: Duration) -> Vec<Ve
             Duration::from_millis(30).min(deadline.saturating_duration_since(Instant::now()))
         };
         match tokio::time::timeout(wait, rx.recv()).await {
-            Ok(Some(bytes)) => frames.push(bytes),
+            Ok(Some(frame)) => match accept_frame(&mut frames, &mut used, frame) {
+                Ok(()) => {}
+                Err(frame) => return (frames, Some(frame)),
+            },
             Ok(None) | Err(_) => break,
         }
     }
-    frames
+    (frames, None)
+}
+
+/// `Ok` keeps the frame. `Err` returns it untouched because it
+/// would pass the byte or frame cap.
+fn accept_frame(
+    frames: &mut Vec<Vec<u8>>,
+    used: &mut usize,
+    frame: Vec<u8>,
+) -> Result<(), Vec<u8>> {
+    let wire = 4 + frame.len();
+    if frames.len() >= MAX_RESPONSE_FRAMES || used.saturating_add(wire) > MAX_RESPONSE_BYTES {
+        return Err(frame);
+    }
+    *used = used.saturating_add(wire);
+    frames.push(frame);
+    Ok(())
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -655,5 +828,198 @@ mod tests {
         assert!(!should_fall_back(true, true));
         assert!(!should_fall_back(false, false));
         assert!(should_fall_back(false, true));
+    }
+
+    #[test]
+    fn bracketed_ipv6_is_a_literal_and_names_are_not() {
+        assert!(host_is_ip_literal("[::1]"));
+        assert!(host_is_ip_literal("::1"));
+        assert!(host_is_ip_literal("127.0.0.1"));
+        assert!(!host_is_ip_literal("coord.example"));
+        assert!(!host_is_ip_literal("[not-an-ip]"));
+        // `url.host_str()` keeps the brackets. The literal check must
+        // accept that form or connect falls through to DNS.
+        let url = parse_relay_url("http://[::1]:9").unwrap();
+        let host = url.host_str().unwrap();
+        assert_eq!(host, "[::1]");
+        assert!(host_is_ip_literal(host));
+    }
+
+    #[tokio::test]
+    async fn five_large_frames_split_without_loss() {
+        let frame = vec![0xabu8; 60 * 1024];
+        let (tx, mut rx) = mpsc::channel(8);
+        for _ in 0..5 {
+            tx.send(frame.clone()).await.unwrap();
+        }
+        drop(tx);
+        let (first, overflow) = drain_for(&mut rx, Duration::from_millis(200), None).await;
+        assert_eq!(first.len(), 4, "first response should stop before 256 KiB");
+        let overflow = overflow.expect("fifth frame is held");
+        assert_eq!(overflow, frame);
+        assert!(encode_frames(&first).is_ok());
+        let (second, rest) = drain_for(&mut rx, Duration::from_millis(50), Some(overflow)).await;
+        assert!(rest.is_none());
+        assert_eq!(second, vec![frame]);
+    }
+
+    struct Quiet;
+
+    impl crate::mesh::transport::PeerHandler for Quiet {
+        fn on_announce<'a>(
+            &'a self,
+            _tx: &'a PeerTransport,
+            _announce: crate::mesh::proto::JoinAnnounce,
+            _src: crate::mesh::transport::Endpoint,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn on_established<'a>(
+            &'a self,
+            _tx: &'a PeerTransport,
+            _node_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn on_message<'a>(
+            &'a self,
+            _tx: &'a PeerTransport,
+            _node_id: &'a str,
+            _msg: crate::mesh::proto::PeerMessage,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    async fn quiet_transport() -> PeerTransport {
+        PeerTransport::spawn(
+            crate::mesh::transport::TransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                keys: crate::mesh::peer::generate_keypair(),
+            },
+            Arc::new(Quiet),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn minted(name: &str) -> (InviteAuthority, String) {
+        let authority = InviteAuthority::new(vec![7u8; 32]).unwrap();
+        let token = authority
+            .mint(&crate::mesh::invite::InviteToken {
+                role: crate::mesh::invite::InviteRole::Donor,
+                caps: crate::mesh::invite::InviteCaps {
+                    max_cores: 1,
+                    max_ram_mb: 512,
+                },
+                ttl_secs: 3600,
+                name: name.to_string(),
+            })
+            .unwrap();
+        (authority, token)
+    }
+
+    fn relay_headers(token: &str, session: &str, seq: u64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers.insert(HEADER_SESSION, session.parse().unwrap());
+        headers.insert(HEADER_SEQ, seq.to_string().parse().unwrap());
+        headers
+    }
+
+    /// Aborting the handler while it is inside the long-poll must put
+    /// the receiver back. The next exchange is admitted at once.
+    #[tokio::test]
+    async fn dropped_long_poll_handler_restores_the_receiver() {
+        let (authority, token) = minted("drop");
+        let state = Arc::new(RelayState {
+            authority,
+            transport: quiet_transport().await,
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let session_id = [9u8; 32];
+        let session = encode_session_id(&session_id);
+        let state_for_handler = Arc::clone(&state);
+        let headers = relay_headers(&token, &session, 1);
+        let inflight = tokio::spawn(async move {
+            handle_relay(State(state_for_handler), headers, axum::body::Bytes::new()).await
+        });
+        let mut took_rx = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let sessions = lock_sessions(&state.sessions);
+            if let Some(slot) = sessions.get(&session_id) {
+                if !slot.opening && slot.rx.is_none() {
+                    took_rx = true;
+                    break;
+                }
+            }
+        }
+        assert!(took_rx, "handler never reached the long-poll");
+        inflight.abort();
+        let _ = inflight.await;
+        {
+            let sessions = lock_sessions(&state.sessions);
+            let slot = sessions.get(&session_id).expect("session survived cancel");
+            assert!(slot.rx.is_some(), "cancel dropped the session receiver");
+        }
+        let started = Instant::now();
+        let admitted = tokio::spawn(handle_relay(
+            State(Arc::clone(&state)),
+            relay_headers(&token, &session, 2),
+            axum::body::Bytes::new(),
+        ));
+        let mut admitted_ok = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let sessions = lock_sessions(&state.sessions);
+            if sessions
+                .get(&session_id)
+                .is_some_and(|slot| !slot.opening && slot.rx.is_none())
+            {
+                admitted_ok = true;
+                break;
+            }
+        }
+        admitted.abort();
+        let _ = admitted.await;
+        assert!(
+            admitted_ok,
+            "next exchange was not admitted after cancel ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < LONG_POLL,
+            "admission waited out the previous long-poll ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_exchange_is_terminal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut sock,
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        let client = RelayClient::connect(&format!("http://{addr}"), "runner1.x.sig")
+            .await
+            .unwrap();
+        let err = client.exchange(b"hi").await.unwrap_err();
+        assert!(err.is_terminal(), "{err}");
     }
 }

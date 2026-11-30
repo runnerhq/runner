@@ -95,7 +95,7 @@ impl CliAgentTools {
             gpus: request.gpus.clone(),
             kvm: request.kvm,
             kvm_path: None,
-            strict_devices: request.strict_devices,
+            strict_devices: runner_core::config::is_strict(request.strict_devices, &self.config),
             cdi_dirs: self.config.sandbox.container.cdi_dirs.clone(),
         }
     }
@@ -435,6 +435,15 @@ mod tests {
         );
         assert!(launch.kvm);
         assert!(launch.strict_devices);
+        // Config strict applies when the request leaves the flag off.
+        let mut strict_config = RunnerConfig::default();
+        strict_config.sandbox.strict = true;
+        let strict_agent = CliAgentTools::new(strict_config);
+        let mut loose = container_request();
+        loose.strict_devices = false;
+        let from_config =
+            strict_agent.container_launch(&loose, Vec::new(), "img:test".to_string(), None);
+        assert!(from_config.strict_devices);
         assert_eq!(launch.kvm_path, None);
         assert_eq!(
             launch.cdi_dirs,
