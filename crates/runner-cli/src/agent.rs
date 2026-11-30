@@ -68,6 +68,38 @@ impl CliAgentTools {
         Ok(res["result"].clone())
     }
 
+    /// Assemble one container launch from a normalized exec request.
+    /// Device flags pass through; CDI directories stay on config.
+    fn container_launch(
+        &self,
+        request: &runner_core::mcp::tools::ExecRequest,
+        volumes: Vec<runner_sandbox::oci::OciVolume>,
+        image: String,
+        env: Option<Vec<String>>,
+    ) -> runner_sandbox::oci::ContainerLaunch {
+        use runner_sandbox::oci::ContainerLaunch;
+        ContainerLaunch {
+            runtime_override: self.config.sandbox.container.runtime_path.clone(),
+            command: request.command.clone(),
+            timeout: Duration::from_secs(request.timeout_secs),
+            volumes,
+            network_egress_filtering: self.config.security.network_egress_filtering,
+            image,
+            no_network: request.no_network || self.config.sandbox.container.no_network,
+            env,
+            auto_pull: self.config.sandbox.container.auto_pull,
+            layer_cache_dir: self.config.sandbox.container.cache_dir.clone(),
+            gc_policy: Some(runner_sandbox::oci::gc::GcPolicy::from_config(
+                &self.config.storage.gc,
+            )),
+            gpus: request.gpus.clone(),
+            kvm: request.kvm,
+            kvm_path: None,
+            strict_devices: request.strict_devices,
+            cdi_dirs: self.config.sandbox.container.cdi_dirs.clone(),
+        }
+    }
+
     /// Container-tier exec: resolve image/volumes against config, run
     /// captured. Agent env merges over the host (same contract as the
     /// process tier's inherited-plus-override environment).
@@ -76,7 +108,7 @@ impl CliAgentTools {
         request: runner_core::mcp::tools::ExecRequest,
     ) -> Result<serde_json::Value, ToolError> {
         use runner_sandbox::oci::{
-            execute_container_captured, parse_volume_spec, resolve_container_image, ContainerLaunch,
+            execute_container_captured, parse_volume_spec, resolve_container_image,
         };
 
         let mut volumes = Vec::with_capacity(request.volumes.len());
@@ -93,29 +125,15 @@ impl CliAgentTools {
                 Err(e) => return Err(ToolError::invalid_params(e)),
             };
         let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
-        for (key, value) in request.env {
-            env.insert(key, value);
+        for (key, value) in &request.env {
+            env.insert(key.clone(), value.clone());
         }
-        let launch = ContainerLaunch {
-            runtime_override: self.config.sandbox.container.runtime_path.clone(),
-            command: request.command,
-            timeout: Duration::from_secs(request.timeout_secs),
+        let launch = self.container_launch(
+            &request,
             volumes,
-            network_egress_filtering: self.config.security.network_egress_filtering,
             image,
-            no_network: request.no_network || self.config.sandbox.container.no_network,
-            env: Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
-            auto_pull: self.config.sandbox.container.auto_pull,
-            layer_cache_dir: self.config.sandbox.container.cache_dir.clone(),
-            gc_policy: Some(runner_sandbox::oci::gc::GcPolicy::from_config(
-                &self.config.storage.gc,
-            )),
-            gpus: Vec::new(),
-            kvm: false,
-            kvm_path: None,
-            strict_devices: false,
-            cdi_dirs: self.config.sandbox.container.cdi_dirs.clone(),
-        };
+            Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
+        );
         let start = Instant::now();
         match execute_container_captured(launch).await {
             Ok(out) => Ok(serde_json::json!({
@@ -395,7 +413,33 @@ mod tests {
             image: Some("test:latest".to_string()),
             no_network: false,
             volumes: vec![],
+            gpus: vec![],
+            kvm: false,
+            strict_devices: false,
         }
+    }
+
+    #[test]
+    fn container_launch_threads_gpu_kvm_and_strict_devices() {
+        let mut config = RunnerConfig::default();
+        config.sandbox.container.cdi_dirs = Some(vec![std::path::PathBuf::from("/etc/cdi")]);
+        let agent = CliAgentTools::new(config);
+        let mut request = container_request();
+        request.gpus = vec!["nvidia.com/gpu=0".to_string(), "all".to_string()];
+        request.kvm = true;
+        request.strict_devices = true;
+        let launch = agent.container_launch(&request, Vec::new(), "img:test".to_string(), None);
+        assert_eq!(
+            launch.gpus,
+            vec!["nvidia.com/gpu=0".to_string(), "all".to_string()]
+        );
+        assert!(launch.kvm);
+        assert!(launch.strict_devices);
+        assert_eq!(launch.kvm_path, None);
+        assert_eq!(
+            launch.cdi_dirs,
+            Some(vec![std::path::PathBuf::from("/etc/cdi")])
+        );
     }
 
     #[tokio::test]

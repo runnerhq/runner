@@ -21,7 +21,8 @@ pub const DEFAULT_CDI_DIRS: [&str; 2] = ["/etc/cdi", "/var/run/cdi"];
 const ACCEPTED_KINDS: [&str; 3] = ["nvidia.com/gpu", "nvidia.com/mig", "amd.com/gpu"];
 
 /// CDI spec file subset (`cdiVersion`, `kind`, `devices`, plus
-/// optional top-level `containerEdits` merged into every device).
+/// optional top-level `containerEdits` applied once per spec that
+/// contributes a selected device).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CdiSpecFile {
@@ -139,7 +140,8 @@ pub struct CdiSpec {
     pub kind: String,
     /// Named devices in file order.
     pub devices: Vec<CdiDevice>,
-    /// Spec-wide edits merged into every selected device.
+    /// Spec-wide edits applied once when any device in this spec
+    /// is selected (not once per device).
     pub base_edits: CdiEdits,
 }
 
@@ -171,6 +173,7 @@ pub fn select_cdi_devices(
         if !ACCEPTED_KINDS.contains(&spec.kind.as_str()) || !spec.kind.starts_with(vendor) {
             continue;
         }
+        let mut taken: Vec<&CdiDevice> = Vec::new();
         for device in &spec.devices {
             let take = select_all || {
                 if let Some(at) = wanted.iter().position(|id| **id == device.name) {
@@ -183,9 +186,18 @@ pub fn select_cdi_devices(
             if !take {
                 continue;
             }
-            reject_hooks(&spec.path, &spec.base_edits)?;
             reject_hooks(&spec.path, &device.container_edits)?;
-            apply_edits(&spec.path, &spec.base_edits, &mut selection)?;
+            taken.push(device);
+        }
+        if taken.is_empty() {
+            continue;
+        }
+        // Base edits once per contributing spec. Per-device
+        // application duplicated shared mounts and env for every
+        // GPU in the file.
+        reject_hooks(&spec.path, &spec.base_edits)?;
+        apply_edits(&spec.path, &spec.base_edits, &mut selection)?;
+        for device in taken {
             apply_edits(&spec.path, &device.container_edits, &mut selection)?;
         }
     }
@@ -195,6 +207,7 @@ pub fn select_cdi_devices(
             wanted.join(", ")
         ));
     }
+    dedup_selection(&mut selection);
     Ok(selection)
 }
 
@@ -238,6 +251,10 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
         merged.mounts.extend(one.mounts);
         merged.env.extend(one.env);
     }
+    // A repeated request (`0` and `nvidia.com/gpu=0`) must not
+    // emit the device twice. Env stays as selected; `merge_env_once`
+    // is the key-replacement authority.
+    dedup_selection(&mut merged);
     Ok(merged)
 }
 
@@ -268,6 +285,38 @@ fn reject_hooks(spec_path: &Path, edits: &CdiEdits) -> Result<(), String> {
         "CDI spec '{}' declares hooks, refusing unsafe CDI edits",
         spec_path.display()
     ))
+}
+
+/// Drop device nodes and mounts already present. Identity is
+/// path + type + major + minor for nodes, and destination +
+/// source + options for mounts. First occurrence wins. Env is
+/// left intact.
+fn dedup_selection(selection: &mut CdiSelection) {
+    let mut devices = Vec::with_capacity(selection.devices.len());
+    for device in selection.devices.drain(..) {
+        let seen = devices.iter().any(|existing: &OciLinuxDevice| {
+            existing.path == device.path
+                && existing.device_type == device.device_type
+                && existing.major == device.major
+                && existing.minor == device.minor
+        });
+        if !seen {
+            devices.push(device);
+        }
+    }
+    selection.devices = devices;
+    let mut mounts = Vec::with_capacity(selection.mounts.len());
+    for mount in selection.mounts.drain(..) {
+        let seen = mounts.iter().any(|existing: &OciMount| {
+            existing.destination == mount.destination
+                && existing.source == mount.source
+                && existing.options == mount.options
+        });
+        if !seen {
+            mounts.push(mount);
+        }
+    }
+    selection.mounts = mounts;
 }
 
 /// Fold one edit set into the selection: verified device nodes,
@@ -312,6 +361,10 @@ fn apply_edits(
     }
     for mount in &edits.mounts {
         let host = Path::new(&mount.host_path);
+        // Profile and UNC gates are zero-I/O and run before the
+        // shared check, which canonicalizes. A hostile CDI host
+        // path must not dial.
+        crate::mounts::validate_user_volume_source_lexical(host)?;
         crate::mounts::validate_no_sensitive_mount(std::slice::from_ref(&host))?;
         if !mount.path.starts_with('/') {
             return Err(format!(
@@ -517,11 +570,11 @@ mod tests {
         // Unknown names fail closed; unknown kinds never match.
         assert!(select_requested(&specs, &["nvidia.com/gpu=9".to_string()]).is_err());
         assert!(select_requested(&specs, &["ghost".to_string()]).is_err());
-        // "all" takes every device in every accepted-kind spec
-        // (nvidia base env merges into each of its 2 devices, so
-        // 2 base + 2 device + 1 mig + 1 amd; unknown kind skips).
+        // "all" takes every device in every accepted-kind spec.
+        // Base edits apply once per contributing spec (1 nvidia
+        // base + 2 device + 1 mig + 1 amd; unknown kind skips).
         let all = select_requested(&specs, &["all".to_string()]).unwrap();
-        assert_eq!(all.env.len(), 2 + 2 + 1 + 1);
+        assert_eq!(all.env.len(), 1 + 2 + 1 + 1);
         assert!(!all.env.iter().any(|e| e == "OTHER=1"));
         // Vendor isolation: amd selection sees only amd devices.
         let amd = select_cdi_devices(&specs, "amd.com", &["card0".to_string()]).unwrap();
@@ -589,6 +642,128 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn base_edits_apply_once_and_duplicates_collapse() {
+        let dir = runner_core::test_support::TempDir::new("cdi-dedup").unwrap();
+        std::fs::write(
+            dir.path().join("shared.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "containerEdits": {
+                    "env": ["NVIDIA_DRIVER_CAPABILITIES=all"],
+                    "mounts": [{"hostPath": "/workspace/cdi-libs", "path": "/libs"}]
+                },
+                "devices": [
+                    {"name": "0", "containerEdits": {"env": ["NVIDIA_VISIBLE_DEVICES=0"]}},
+                    {"name": "1", "containerEdits": {"env": ["NVIDIA_VISIBLE_DEVICES=1"]}}
+                ]}"#,
+        )
+        .unwrap();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        let all = select_requested(&specs, &["all".to_string()]).unwrap();
+        assert_eq!(
+            all.env,
+            vec![
+                "NVIDIA_DRIVER_CAPABILITIES=all".to_string(),
+                "NVIDIA_VISIBLE_DEVICES=0".to_string(),
+                "NVIDIA_VISIBLE_DEVICES=1".to_string(),
+            ]
+        );
+        assert_eq!(all.mounts.len(), 1);
+        // The same device named twice contributes one mount.
+        let twice =
+            select_requested(&specs, &["nvidia.com/gpu=0".to_string(), "0".to_string()]).unwrap();
+        assert_eq!(twice.mounts.len(), 1);
+        assert_eq!(
+            twice.env,
+            vec![
+                "NVIDIA_DRIVER_CAPABILITIES=all".to_string(),
+                "NVIDIA_VISIBLE_DEVICES=0".to_string(),
+                "NVIDIA_DRIVER_CAPABILITIES=all".to_string(),
+                "NVIDIA_VISIBLE_DEVICES=0".to_string(),
+            ]
+        );
+        let mut synthetic = CdiSelection {
+            devices: vec![
+                OciLinuxDevice {
+                    path: "/dev/nvidia0".to_string(),
+                    device_type: "c".to_string(),
+                    major: 195,
+                    minor: 0,
+                    file_mode: None,
+                    uid: None,
+                    gid: None,
+                },
+                OciLinuxDevice {
+                    path: "/dev/nvidia0".to_string(),
+                    device_type: "c".to_string(),
+                    major: 195,
+                    minor: 0,
+                    file_mode: None,
+                    uid: None,
+                    gid: None,
+                },
+                OciLinuxDevice {
+                    path: "/dev/nvidia1".to_string(),
+                    device_type: "c".to_string(),
+                    major: 195,
+                    minor: 1,
+                    file_mode: None,
+                    uid: None,
+                    gid: None,
+                },
+            ],
+            mounts: vec![
+                OciMount {
+                    destination: "/libs".to_string(),
+                    mount_type: Some("bind".to_string()),
+                    source: Some("/workspace/cdi-libs".to_string()),
+                    options: vec!["rbind".to_string()],
+                },
+                OciMount {
+                    destination: "/libs".to_string(),
+                    mount_type: Some("bind".to_string()),
+                    source: Some("/workspace/cdi-libs".to_string()),
+                    options: vec!["rbind".to_string()],
+                },
+            ],
+            env: vec!["KEEP=1".to_string(), "KEEP=1".to_string()],
+        };
+        dedup_selection(&mut synthetic);
+        assert_eq!(synthetic.devices.len(), 2);
+        assert_eq!(synthetic.mounts.len(), 1);
+        assert_eq!(synthetic.env.len(), 2);
+    }
+
+    #[test]
+    fn select_rejects_profile_and_unc_mounts_with_zero_io() {
+        let dir = runner_core::test_support::TempDir::new("cdi-profile").unwrap();
+        std::fs::write(
+            dir.path().join("profile.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {
+                    "mounts": [{"hostPath": "C:\\Users\\Alice\\secrets", "path": "/secrets"}]}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("unc.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "1", "containerEdits": {
+                    "mounts": [{"hostPath": "\\\\server\\share\\data", "path": "/data"}]}}]}"#,
+        )
+        .unwrap();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        let err = select_requested(&specs, &["nvidia.com/gpu=0".to_string()]).unwrap_err();
+        assert!(
+            err.contains("user profiles") || err.contains("Users"),
+            "{err}"
+        );
+        let err = select_requested(&specs, &["nvidia.com/gpu=1".to_string()]).unwrap_err();
+        assert!(
+            err.contains("UNC") || err.contains("user profiles"),
+            "{err}"
         );
     }
 

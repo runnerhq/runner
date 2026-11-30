@@ -211,6 +211,9 @@ async fn agent_exec_auto_pulls_through_mock_registry() {
             image: Some(format!("{}/e2e:test", registry.base)),
             no_network: false,
             volumes: vec![],
+            gpus: vec![],
+            kvm: false,
+            strict_devices: false,
         })
         .await
         .unwrap();

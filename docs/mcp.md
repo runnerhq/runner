@@ -155,7 +155,11 @@ non-empty), `timeout_secs` (integer, optional, default 60, ≥ 1),
 `env` (object, optional), `driver` (`process` default |
 `container`), plus container-only `image` (string),
 `no_network` (boolean), `volumes` (string array of
-`host:container[:ro]`). Output on completion: `code`, `stdout`,
+`host:container[:ro]`), `gpus` (string array of CDI requests:
+`all`, `kind=name`, or a bare device name), `kvm` (boolean),
+`strict_devices` (boolean; fail closed when GPU or KVM
+verification fails). Container-only fields are rejected for
+`process`. Output on completion: `code`, `stdout`,
 `stderr`, `elapsed_secs`, `timeout: false`. Output on timeout:
 `timeout: true`, `elapsed_secs` (data, not an RPC error).
 

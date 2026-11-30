@@ -244,6 +244,12 @@ enum Commands {
         /// Container bind mount host:container[:ro] (repeatable; container tier)
         #[arg(short, long)]
         volume: Vec<String>,
+        /// Container CDI device request (repeatable): all, kind=name, or a bare name
+        #[arg(long)]
+        gpu: Vec<String>,
+        /// Container tier: expose /dev/kvm (char 10:232, verified)
+        #[arg(long, default_value_t = false)]
+        kvm: bool,
     },
 }
 
@@ -1758,6 +1764,16 @@ async fn cmd_exec_microvm(
     }
 }
 
+/// Container-tier arguments for [`cmd_exec_container`].
+struct ContainerExecArgs {
+    image: Option<String>,
+    no_network: bool,
+    volumes: Vec<String>,
+    gpus: Vec<String>,
+    kvm: bool,
+    strict_devices: bool,
+}
+
 /// `runner exec --driver container`: route through the OCI engine.
 /// Image resolves flag-over-config (fail closed when neither);
 /// volumes parse up front (fail closed on malformed specs); the
@@ -1766,10 +1782,16 @@ async fn cmd_exec_container(
     config: &RunnerConfig,
     command: &[String],
     timeout: std::time::Duration,
-    image: Option<String>,
-    no_network: bool,
-    volumes: Vec<String>,
+    args: ContainerExecArgs,
 ) {
+    let ContainerExecArgs {
+        image,
+        no_network,
+        volumes,
+        gpus,
+        kvm,
+        strict_devices,
+    } = args;
     use runner_sandbox::driver::{SandboxDriver, SandboxEngine};
     use runner_sandbox::oci::{parse_volume_spec, resolve_container_image, ContainerLaunch};
 
@@ -1780,6 +1802,10 @@ async fn cmd_exec_container(
             std::process::exit(1);
         }
     };
+    if gpus.iter().any(|spec| spec.trim().is_empty()) {
+        eprintln!("runner exec failed: gpu spec must not be empty");
+        std::process::exit(1);
+    }
     let mut parsed_volumes = Vec::with_capacity(volumes.len());
     for spec in &volumes {
         match parse_volume_spec(spec) {
@@ -1804,10 +1830,10 @@ async fn cmd_exec_container(
         gc_policy: Some(runner_sandbox::oci::gc::GcPolicy::from_config(
             &config.storage.gc,
         )),
-        gpus: Vec::new(),
-        kvm: false,
+        gpus,
+        kvm,
         kvm_path: None,
-        strict_devices: false,
+        strict_devices,
         cdi_dirs: config.sandbox.container.cdi_dirs.clone(),
     };
     let engine = SandboxEngine::new(SandboxDriver::Container).with_container_launch(launch);
@@ -2360,6 +2386,8 @@ async fn main() -> Result<()> {
             image,
             no_network,
             volume,
+            gpu,
+            kvm,
         } => {
             let timeout = std::time::Duration::from_secs(timeout_mins.max(1) * 60);
             let strict = runner_core::config::is_strict(strict, &config);
@@ -2375,7 +2403,20 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             if tier == runner_sandbox::driver::SandboxDriver::Container {
-                cmd_exec_container(&config, &command, timeout, image, no_network, volume).await;
+                cmd_exec_container(
+                    &config,
+                    &command,
+                    timeout,
+                    ContainerExecArgs {
+                        image,
+                        no_network,
+                        volumes: volume,
+                        gpus: gpu,
+                        kvm,
+                        strict_devices: strict,
+                    },
+                )
+                .await;
                 return Ok(());
             }
             match runner_providers::providers::local::execute_local_sandboxed(

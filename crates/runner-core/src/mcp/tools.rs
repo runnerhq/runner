@@ -137,6 +137,15 @@ pub struct ExecCommandArgs {
     /// Container bind mounts (`host:container[:ro]`).
     #[serde(default)]
     pub volumes: Option<Vec<String>>,
+    /// Container CDI device requests (`all`, `kind=name`, or a bare name).
+    #[serde(default)]
+    pub gpus: Option<Vec<String>>,
+    /// Container tier: request `/dev/kvm` (char 10:232).
+    #[serde(default)]
+    pub kvm: Option<bool>,
+    /// Container tier: fail closed when GPU or KVM verification fails.
+    #[serde(default)]
+    pub strict_devices: Option<bool>,
 }
 
 /// Normalized exec request: validated driver plus container options.
@@ -152,6 +161,12 @@ pub struct ExecRequest {
     pub image: Option<String>,
     pub no_network: bool,
     pub volumes: Vec<String>,
+    /// CDI device requests. Empty means no GPU isolation.
+    pub gpus: Vec<String>,
+    /// Request `/dev/kvm` inside the container.
+    pub kvm: bool,
+    /// Fail closed on GPU/KVM verification failure.
+    pub strict_devices: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -823,6 +838,12 @@ pub async fn execute_tool(
             if volumes.iter().any(|spec| spec.trim().is_empty()) {
                 return Err(ToolError::invalid_params("volumes must not be empty"));
             }
+            let gpus = args.gpus.unwrap_or_default();
+            if gpus.iter().any(|spec| spec.trim().is_empty()) {
+                return Err(ToolError::invalid_params("gpus must not be empty"));
+            }
+            let kvm = args.kvm.unwrap_or(false);
+            let strict_devices = args.strict_devices.unwrap_or(false);
             // Container-only fields with another driver fail closed
             // (never silently ignored).
             let has_extras = args
@@ -830,10 +851,13 @@ pub async fn execute_tool(
                 .as_ref()
                 .is_some_and(|image| !image.trim().is_empty())
                 || !volumes.is_empty()
-                || args.no_network == Some(true);
+                || args.no_network == Some(true)
+                || !gpus.is_empty()
+                || kvm
+                || strict_devices;
             if driver != "container" && has_extras {
                 return Err(ToolError::invalid_params(
-                    "image/no_network/volumes require driver \"container\"",
+                    "image/no_network/volumes/gpus/kvm/strict_devices require driver \"container\"",
                 ));
             }
             let env: Vec<(String, String)> = args.env.unwrap_or_default().into_iter().collect();
@@ -846,6 +870,9 @@ pub async fn execute_tool(
                     image: args.image,
                     no_network: args.no_network.unwrap_or(false),
                     volumes,
+                    gpus,
+                    kvm,
+                    strict_devices,
                 })
                 .await
         }
@@ -1189,6 +1216,9 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
                 "image": { "type": "string" },
                 "no_network": { "type": "boolean" },
                 "volumes": { "type": "array", "items": { "type": "string" } },
+                "gpus": { "type": "array", "items": { "type": "string" } },
+                "kvm": { "type": "boolean" },
+                "strict_devices": { "type": "boolean" },
             }),
             vec!["command"],
         ),
@@ -1954,6 +1984,9 @@ mod tests {
             assert_eq!(calls[0].image, None);
             assert!(!calls[0].no_network);
             assert!(calls[0].volumes.is_empty());
+            assert!(calls[0].gpus.is_empty());
+            assert!(!calls[0].kvm);
+            assert!(!calls[0].strict_devices);
         }
 
         for bad in [
@@ -1968,8 +2001,12 @@ mod tests {
             serde_json::json!({ "command": ["echo"], "image": "ubuntu:24.04" }),
             serde_json::json!({ "command": ["echo"], "volumes": ["/a:/b"] }),
             serde_json::json!({ "command": ["echo"], "no_network": true }),
-            // ...and blank volume specs even for containers.
+            serde_json::json!({ "command": ["echo"], "gpus": ["all"] }),
+            serde_json::json!({ "command": ["echo"], "kvm": true }),
+            serde_json::json!({ "command": ["echo"], "strict_devices": true }),
+            // ...and blank volume or gpu specs even for containers.
             serde_json::json!({ "command": ["echo"], "driver": "container", "volumes": ["  "] }),
+            serde_json::json!({ "command": ["echo"], "driver": "container", "gpus": ["  "] }),
         ] {
             let err = execute_tool(TOOL_EXEC_COMMAND, Some(&bad), &ctx)
                 .await
@@ -1988,6 +2025,9 @@ mod tests {
             "image": "ubuntu:24.04",
             "no_network": true,
             "volumes": ["/opt/data:/data:ro"],
+            "gpus": ["nvidia.com/gpu=0"],
+            "kvm": true,
+            "strict_devices": true,
             "timeout_secs": 120,
         });
         let out = execute_tool(TOOL_EXEC_COMMAND, Some(&args), &ctx)
@@ -2000,6 +2040,9 @@ mod tests {
         assert_eq!(calls[0].image.as_deref(), Some("ubuntu:24.04"));
         assert!(calls[0].no_network);
         assert_eq!(calls[0].volumes, vec!["/opt/data:/data:ro"]);
+        assert_eq!(calls[0].gpus, vec!["nvidia.com/gpu=0"]);
+        assert!(calls[0].kvm);
+        assert!(calls[0].strict_devices);
         assert_eq!(calls[0].timeout_secs, 120);
     }
 
@@ -2011,6 +2054,9 @@ mod tests {
         assert_eq!(props["image"]["type"], "string");
         assert_eq!(props["no_network"]["type"], "boolean");
         assert_eq!(props["volumes"]["type"], "array");
+        assert_eq!(props["gpus"]["type"], "array");
+        assert_eq!(props["kvm"]["type"], "boolean");
+        assert_eq!(props["strict_devices"]["type"], "boolean");
         assert!(schema["required"]
             .as_array()
             .unwrap()

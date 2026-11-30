@@ -145,7 +145,10 @@ async fn mcp_tools_list_pins_fifteen_names_and_schemas() {
                 "driver": { "type": "string", "enum": ["process", "container"] },
                 "image": { "type": "string" },
                 "no_network": { "type": "boolean" },
-                "volumes": { "type": "array", "items": { "type": "string" } }},
+                "volumes": { "type": "array", "items": { "type": "string" } },
+                "gpus": { "type": "array", "items": { "type": "string" } },
+                "kvm": { "type": "boolean" },
+                "strict_devices": { "type": "boolean" }},
             "required": ["command"]}),
     );
     expected.insert(
