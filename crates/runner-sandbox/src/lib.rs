@@ -4,6 +4,7 @@
 pub mod driver;
 pub mod ebpf;
 pub mod egress;
+pub mod fuzzing;
 pub mod microvm;
 pub mod mounts;
 pub mod network;

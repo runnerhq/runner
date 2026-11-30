@@ -1,0 +1,55 @@
+[package]
+name = "runner-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+description = "Isolated libFuzzer targets for the runner invariant drivers"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Empty workspace so this package is not a member of the root
+# workspace and does not enter the root lockfile or cargo-deny graph.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+runner-core = { path = "../crates/runner-core", version = "2.16.1" }
+runner-sandbox = { path = "../crates/runner-sandbox", version = "2.16.1" }
+runner-cli = { path = "../crates/runner-cli", version = "2.16.1" }
+runner-guest-agent = { path = "../crates/runner-guest-agent", version = "2.16.1" }
+
+[[bin]]
+name = "oci_unpack_and_zip"
+path = "fuzz_targets/oci_unpack_and_zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_credential"
+path = "fuzz_targets/git_credential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_jsonrpc"
+path = "fuzz_targets/mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_and_http_framing"
+path = "fuzz_targets/registry_and_http_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mesh_stun_cdi_wire"
+path = "fuzz_targets/mesh_stun_cdi_wire.rs"
+test = false
+doc = false
+bench = false

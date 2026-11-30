@@ -1,0 +1,1 @@
+{"cdiVersion":"0.5.0","kind":"nvidia.com/gpu","devices":[{"name":"0","containerEdits":{"hooks":[{"hook":"/bin/true"}]}}]}

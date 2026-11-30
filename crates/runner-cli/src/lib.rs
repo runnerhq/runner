@@ -8,6 +8,7 @@ pub mod cloud;
 pub mod commands;
 pub mod coordinator;
 pub mod doctor;
+pub mod fuzzing;
 pub mod hook;
 pub mod init;
 pub mod provider;
