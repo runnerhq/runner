@@ -75,6 +75,14 @@ pub struct MeshConfig {
     /// still works; same-subnet dialing still works).
     #[serde(default)]
     pub stun_servers: Option<Vec<String>>,
+    /// Coordinator HTTP relay bind (`IP:port`). Unset disables the
+    /// listener. Cleartext: loopback or a TLS terminator in front.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_listen: Option<String>,
+    /// Joiner relay base URL (`http` or `https`, no path). Unset
+    /// keeps UDP-only federation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 /// Donor caps applied when this host serves foreign jobs.
@@ -1597,5 +1605,21 @@ mod tests {
         let off: RunnerConfig = toml::from_str("[mesh]\nstun_servers = []\n").unwrap();
         assert_eq!(off.mesh.stun_servers, Some(vec![]));
         assert!(stun_servers(&off.mesh).is_empty());
+    }
+
+    #[test]
+    fn relay_fields_default_off_and_parse() {
+        let unset = MeshConfig::default();
+        assert_eq!(unset.relay_listen, None);
+        assert_eq!(unset.relay_url, None);
+        let custom: RunnerConfig = toml::from_str(
+            "[mesh]\nrelay_listen = \"127.0.0.1:48718\"\nrelay_url = \"http://127.0.0.1:48718\"\n",
+        )
+        .unwrap();
+        assert_eq!(custom.mesh.relay_listen.as_deref(), Some("127.0.0.1:48718"));
+        assert_eq!(
+            custom.mesh.relay_url.as_deref(),
+            Some("http://127.0.0.1:48718")
+        );
     }
 }

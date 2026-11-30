@@ -16,7 +16,7 @@ use runner::mesh::proto::{
     MAX_MESSAGE_BYTES, PROTO_TAG,
 };
 use runner::mesh::roles::{CoordinatorRole, PeerExecutor, PeerRole};
-use runner::mesh::transport::{PeerHandler, PeerTransport, TransportConfig};
+use runner::mesh::transport::{Endpoint, PeerHandler, PeerTransport, TransportConfig};
 
 /// Stub executor: proves transport end-to-end without GitHub credentials.
 struct StubExecutor;
@@ -614,7 +614,7 @@ impl PeerHandler for SilentRole {
         &'a self,
         _tx: &'a PeerTransport,
         _announce: JoinAnnounce,
-        _src: SocketAddr,
+        _src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {})
     }
@@ -647,7 +647,7 @@ impl PeerHandler for RecordingSilent {
         &'a self,
         _tx: &'a PeerTransport,
         _announce: JoinAnnounce,
-        _src: SocketAddr,
+        _src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {})
     }

@@ -896,7 +896,7 @@ impl runner_core::mesh::transport::PeerHandler for NoopHandler {
         &'a self,
         _tx: &'a runner_core::mesh::transport::PeerTransport,
         _announce: runner_core::mesh::proto::JoinAnnounce,
-        _src: std::net::SocketAddr,
+        _src: runner_core::mesh::transport::Endpoint,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {})
     }
@@ -937,6 +937,28 @@ fn nat_class_name(nat: Option<runner_core::mesh::stun::NatClass>, direct: bool) 
         Some(runner_core::mesh::stun::NatClass::Cone) => "cone".to_string(),
         Some(runner_core::mesh::stun::NatClass::Symmetric) => "symmetric".to_string(),
         None => "unknown".to_string(),
+    }
+}
+
+/// Cleartext relay listener. Disabled is a pass. Loopback and
+/// private binds warn. A public or unspecified bind warns, and
+/// strict mode fails it (the detail contains `public`).
+fn check_relay(config: &runner_core::config::RunnerConfig) -> Check {
+    use runner_core::mesh::relay::{classify_relay_listen, RelayBind};
+    match config.mesh.relay_listen.as_deref() {
+        None => Check::pass("relay", "disabled".to_string()),
+        Some(listen) => match classify_relay_listen(listen) {
+            RelayBind::Invalid => {
+                Check::fail("relay", format!("relay_listen {listen:?} is not IP:port"))
+            }
+            RelayBind::Loopback => {
+                Check::warn("relay", format!("cleartext HTTP on loopback {listen}"))
+            }
+            RelayBind::Private => {
+                Check::warn("relay", format!("cleartext HTTP on private {listen}"))
+            }
+            RelayBind::Public => Check::warn("relay", format!("cleartext HTTP on public {listen}")),
+        },
     }
 }
 
@@ -1118,6 +1140,7 @@ pub async fn run_all(
         check_afk_boost(config),
         check_nat(config).await,
         check_wsl(),
+        check_relay(config),
     ];
     if enterprise {
         checks.push(check_policy());
@@ -1141,6 +1164,12 @@ pub fn apply_strict(checks: &mut [Check]) {
     for check in checks {
         if matches!(check.name.as_str(), "userns" | "ebpf" | "cgroupsv2")
             && check.status == Status::Warn
+        {
+            check.status = Status::Fail;
+        }
+        // Public cleartext relay fails under strict. Loopback and
+        // private warnings stay warnings.
+        if check.name == "relay" && check.status == Status::Warn && check.detail.contains("public")
         {
             check.status = Status::Fail;
         }
@@ -1616,6 +1645,33 @@ mod tests {
         assert!(matches!(checks[4].status, Status::Pass));
         assert!(matches!(checks[5].status, Status::Fail));
         assert!(!overall_ok(&checks));
+    }
+
+    #[test]
+    fn strict_fails_public_relay_and_leaves_loopback_warning() {
+        let mut checks = vec![
+            check_relay(&runner_core::config::RunnerConfig {
+                mesh: runner_core::config::MeshConfig {
+                    relay_listen: Some("1.2.3.4:443".to_string()),
+                    ..runner_core::config::MeshConfig::default()
+                },
+                ..runner_core::config::RunnerConfig::default()
+            }),
+            check_relay(&runner_core::config::RunnerConfig {
+                mesh: runner_core::config::MeshConfig {
+                    relay_listen: Some("127.0.0.1:48718".to_string()),
+                    ..runner_core::config::MeshConfig::default()
+                },
+                ..runner_core::config::RunnerConfig::default()
+            }),
+        ];
+        assert!(matches!(checks[0].status, Status::Warn));
+        assert!(checks[0].detail.contains("public"));
+        assert!(matches!(checks[1].status, Status::Warn));
+        assert!(checks[1].detail.contains("loopback"));
+        apply_strict(&mut checks);
+        assert!(matches!(checks[0].status, Status::Fail));
+        assert!(matches!(checks[1].status, Status::Warn));
     }
 
     // Windows daemon check against an isolated pipe server: pass when

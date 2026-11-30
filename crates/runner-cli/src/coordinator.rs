@@ -236,6 +236,9 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
             }
         });
     }
+    if let Some(listen) = config.mesh.relay_listen.clone() {
+        spawn_relay_listener(&listen, &secret_hex, tx.clone()).await;
+    }
     if let (Some(coordinator), Some(pubkey), Some(token)) = (
         config.mesh.coordinator.clone(),
         config.mesh.coordinator_pubkey.clone(),
@@ -265,6 +268,7 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
                     token,
                     join,
                     stun_servers.clone(),
+                    config.mesh.relay_url.clone(),
                 ));
             }
             None => eprintln!(
@@ -323,9 +327,79 @@ async fn join_candidates(
     (reflexive, lan)
 }
 
+/// Bind the cleartext relay when `[mesh] relay_listen` is set.
+/// A bad address or a failed bind logs and leaves UDP in place.
+async fn spawn_relay_listener(
+    listen: &str,
+    secret_hex: &str,
+    tx: runner_core::mesh::transport::PeerTransport,
+) {
+    use runner_core::mesh::invite::{secret_from_hex, InviteAuthority};
+    use runner_core::mesh::relay::RelayServer;
+
+    let addr = match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("runner: mesh relay_listen {listen:?} is not IP:port ({e})");
+            return;
+        }
+    };
+    let authority = match secret_from_hex(secret_hex).and_then(InviteAuthority::new) {
+        Ok(authority) => authority,
+        Err(e) => {
+            eprintln!("runner: mesh relay secret invalid ({e})");
+            return;
+        }
+    };
+    match RelayServer::spawn(addr, authority, tx).await {
+        Ok(server) => eprintln!("runner: mesh relay on {}", server.local_addr()),
+        Err(e) => eprintln!("runner: mesh relay failed ({e})"),
+    }
+}
+
+/// Open the HTTP uplink for the coordinator session and return the
+/// queue the announce loop uses for plaintext re-announces.
+async fn start_relay_uplink(
+    tx: &runner_core::mesh::transport::PeerTransport,
+    relay_url: &str,
+    token: &str,
+) -> Result<tokio::sync::mpsc::UnboundedSender<Vec<u8>>, String> {
+    use runner_core::mesh::relay::{run_relay_uplink, RelayClient};
+
+    let client = RelayClient::connect(relay_url, token).await?;
+    let session = client.session_id();
+    let (egress_tx, egress_rx) = tokio::sync::mpsc::channel(32);
+    tx.attach_relay("coordinator", session, egress_tx).await?;
+    let (app_tx, app_rx) = tokio::sync::mpsc::unbounded_channel();
+    let transport = tx.clone();
+    tokio::spawn(run_relay_uplink(client, transport, egress_rx, app_rx));
+    Ok(app_tx)
+}
+
+async fn wait_established(
+    tx: &runner_core::mesh::transport::PeerTransport,
+    node_id: &str,
+    budget: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match tx.established(node_id).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Announce this joiner to its coordinator immediately, then every
 /// [`ANNOUNCE_INTERVAL_SECS`] (heals coordinator restarts and NAT
 /// rebinding; the coordinator dedups known nodes by pubkey).
+/// UDP is tried first. A configured `relay_url` is used only after
+/// the handshake fails to establish.
 async fn announce_loop(
     tx: runner_core::mesh::transport::PeerTransport,
     coordinator: String,
@@ -333,11 +407,14 @@ async fn announce_loop(
     token: String,
     mut me: AnnounceIdentity,
     stun_servers: Vec<std::net::SocketAddr>,
+    relay_url: Option<String>,
 ) {
     use runner_core::mesh::proto::JoinAnnounce;
     use tokio::net::lookup_host;
 
     let mut last_addr: Option<std::net::SocketAddr> = None;
+    let mut relay_out: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>> = None;
+    let mut udp_held = false;
     loop {
         let addr = match lookup_host(&coordinator).await {
             Ok(mut addrs) => match addrs.next() {
@@ -356,7 +433,7 @@ async fn announce_loop(
         };
         // Session (re-)registration only when the endpoint is new;
         // steady state just re-announces over the live session.
-        if last_addr != Some(addr) {
+        if relay_out.is_none() && last_addr != Some(addr) {
             if let Err(e) = tx.add_session("coordinator", &pubkey, addr).await {
                 eprintln!("runner: coordinator session failed ({e}); retrying");
                 tokio::time::sleep(Duration::from_secs(ANNOUNCE_INTERVAL_SECS)).await;
@@ -391,8 +468,55 @@ async fn announce_loop(
             reflexive,
             lan,
         };
-        if let Err(e) = tx.announce(addr, announce).await {
+        if let Some(out) = &relay_out {
+            match runner_core::mesh::proto::encode_plaintext(
+                &runner_core::mesh::proto::PeerMessage::JoinAnnounce(announce),
+            ) {
+                Ok(bytes) => {
+                    if out.send(bytes).is_err() {
+                        eprintln!("runner: relay uplink is gone; retrying UDP next round");
+                        relay_out = None;
+                        udp_held = false;
+                    }
+                }
+                Err(e) => eprintln!("runner: relay announce encode failed ({e})"),
+            }
+            tokio::time::sleep(Duration::from_secs(ANNOUNCE_INTERVAL_SECS)).await;
+            continue;
+        }
+        if let Err(e) = tx.announce(addr, announce.clone()).await {
             eprintln!("runner: join-announce to {coordinator} failed ({e}); retrying");
+        }
+        if relay_out.is_none() && !udp_held {
+            if let Some(url) = relay_url.as_deref() {
+                let established = wait_established(
+                    &tx,
+                    "coordinator",
+                    runner_core::mesh::relay::RELAY_FALLBACK_AFTER,
+                )
+                .await;
+                if established {
+                    udp_held = true;
+                } else {
+                    match start_relay_uplink(&tx, url, &token).await {
+                        Ok(out) => {
+                            eprintln!("runner: UDP handshake did not establish; using relay {url}");
+                            match runner_core::mesh::proto::encode_plaintext(
+                                &runner_core::mesh::proto::PeerMessage::JoinAnnounce(announce),
+                            ) {
+                                Ok(bytes) => {
+                                    let _ = out.send(bytes);
+                                }
+                                Err(e) => {
+                                    eprintln!("runner: relay announce encode failed ({e})")
+                                }
+                            }
+                            relay_out = Some(out);
+                        }
+                        Err(e) => eprintln!("runner: relay fallback failed ({e})"),
+                    }
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(ANNOUNCE_INTERVAL_SECS)).await;
     }

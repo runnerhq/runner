@@ -108,10 +108,34 @@ in the log is expected behind symmetric NAT — not an error.
   real governor slot and runs inside the donor cgroup slice.
 - Peers never receive the coordinator's LAN cache endpoint or bearer.
 
+## Relay fallback (v2.18 Candidate J)
+
+UDP is always tried first. `NatClass::Symmetric` does not by itself
+leave UDP: the observed announce source still completes the handshake
+when the coordinator's UDP port is reachable. If that handshake has
+not established after 8 seconds and `[mesh] relay_url` is set, the
+joiner posts the same opaque datagrams (plaintext `JoinAnnounce`,
+then Noise frames) to `POST {relay_url}/v1/mesh/relay`.
+
+The coordinator listens when `[mesh] relay_listen` is `IP:port`. The
+listener is cleartext HTTP. Loopback and private binds are a doctor
+warning. A public or unspecified bind fails `runner doctor --strict`.
+Put a TLS terminator in front and point `relay_url` at `https://…`
+when the path crosses an untrusted network. The relay checks the
+join token (`Authorization: Bearer`) and never decrypts the Noise
+session. Redirects are not followed.
+
+```toml
+[mesh]
+peer_port = 48717
+relay_listen = "127.0.0.1:48718"          # coordinator
+# relay_url = "http://127.0.0.1:48718"    # joiner
+```
+
 ## Limits (v1.6.0)
 
-- No TURN relaying: both ends must allow the UDP handshake (a firewall
-  that blocks all inbound UDP still blocks federation).
+- UDP is still required unless `relay_url` is set. A firewall that
+  blocks both UDP and the relay URL still blocks federation.
 - GitHub coordinator loop only; GitLab/Bitbucket loops unchanged.
 - At-least-once delivery: a lost accept/result after the peer started
   executing can duplicate work (same tradeoff as the cloud-burst

@@ -36,6 +36,41 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+/// Where a session's datagrams travel. Relay ids never share the
+/// UDP address map, so a relay association cannot be adopted as
+/// some other peer's socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Endpoint {
+    /// Direct UDP, including the observed NAT source.
+    Udp(SocketAddr),
+    /// Coordinator-hosted HTTP relay association.
+    Relay([u8; 32]),
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Udp(addr) => write!(f, "{addr}"),
+            Self::Relay(id) => {
+                write!(f, "relay:")?;
+                for byte in id {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Endpoint {
+    fn source_ip(self) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Udp(addr) => Some(addr.ip()),
+            Self::Relay(_) => None,
+        }
+    }
+}
+
 use super::peer::{Keypair, SessionEvent, WireGuardSession, DEFAULT_KEEPALIVE_SECS};
 use super::proto::{
     decode_message, decode_plaintext, encode_message, encode_plaintext, JobAccept, JoinAnnounce,
@@ -56,7 +91,7 @@ pub trait PeerHandler: Send + Sync {
         &'a self,
         tx: &'a PeerTransport,
         announce: JoinAnnounce,
-        src: SocketAddr,
+        src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
     fn on_established<'a>(
         &'a self,
@@ -89,8 +124,31 @@ enum Cmd {
     AddSession {
         node_id: String,
         pubkey_b64: String,
-        endpoint: SocketAddr,
+        endpoint: Endpoint,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    AttachRelay {
+        node_id: String,
+        session: [u8; 32],
+        egress: mpsc::Sender<Vec<u8>>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    RegisterRelay {
+        session: [u8; 32],
+        egress: mpsc::Sender<Vec<u8>>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    UnregisterRelay {
+        session: [u8; 32],
+    },
+    InjectRelay {
+        session: [u8; 32],
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Established {
+        node_id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
     Send {
         node_id: String,
@@ -120,7 +178,7 @@ enum Cmd {
 
 struct SessionEntry {
     session: WireGuardSession,
-    endpoint: SocketAddr,
+    endpoint: Endpoint,
     established: bool,
 }
 
@@ -169,6 +227,8 @@ impl PeerTransport {
             tx: this.clone(),
             sessions: BTreeMap::new(),
             addr_to_node: HashMap::new(),
+            relay_tx: HashMap::new(),
+            relay_to_node: HashMap::new(),
             waiters: HashMap::new(),
             stun_pending: Vec::new(),
         }));
@@ -191,13 +251,24 @@ impl PeerTransport {
             .map_err(|_| "peer transport task is gone".to_string())?
     }
 
-    /// Register (or replace) a peer session. Replaces any session for
-    /// the node: re-announces re-key cleanly.
+    /// Register (or replace) a peer session on UDP. Replaces any
+    /// session for the node: re-announces re-key cleanly.
     pub async fn add_session(
         &self,
         node_id: &str,
         pubkey_b64: &str,
         endpoint: SocketAddr,
+    ) -> Result<(), String> {
+        self.add_session_endpoint(node_id, pubkey_b64, Endpoint::Udp(endpoint))
+            .await
+    }
+
+    /// Register (or replace) a peer session on UDP or the relay.
+    pub async fn add_session_endpoint(
+        &self,
+        node_id: &str,
+        pubkey_b64: &str,
+        endpoint: Endpoint,
     ) -> Result<(), String> {
         let node_id = node_id.to_string();
         let pubkey_b64 = pubkey_b64.to_string();
@@ -208,6 +279,62 @@ impl PeerTransport {
             reply,
         })
         .await
+    }
+
+    /// Point an existing session at a relay association and deliver
+    /// its outgoing datagrams on `egress`.
+    pub async fn attach_relay(
+        &self,
+        node_id: &str,
+        session: [u8; 32],
+        egress: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::AttachRelay {
+            node_id,
+            session,
+            egress,
+            reply,
+        })
+        .await
+    }
+
+    /// Remember where to enqueue datagrams for a relay association
+    /// that has not been bound to a node yet.
+    pub async fn register_relay(
+        &self,
+        session: [u8; 32],
+        egress: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), String> {
+        Self::roundtrip(&self.cmd, |reply| Cmd::RegisterRelay {
+            session,
+            egress,
+            reply,
+        })
+        .await
+    }
+
+    /// Drop a relay association's egress queue.
+    pub async fn unregister_relay(&self, session: [u8; 32]) {
+        let _ = self.cmd.send(Cmd::UnregisterRelay { session });
+    }
+
+    /// Feed one datagram that arrived on a relay association.
+    /// Unbound ciphertext is dropped. Plaintext announces are
+    /// delivered with [`Endpoint::Relay`] and are not trial-routed.
+    pub async fn inject_relay(&self, session: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
+        Self::roundtrip(&self.cmd, |reply| Cmd::InjectRelay {
+            session,
+            bytes,
+            reply,
+        })
+        .await
+    }
+
+    /// Whether `node_id` has completed a Noise handshake.
+    pub async fn established(&self, node_id: &str) -> Result<bool, String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::Established { node_id, reply }).await
     }
 
     /// Send one message on an established-or-not session (pre-handshake
@@ -275,6 +402,8 @@ struct Pump {
     tx: PeerTransport,
     sessions: BTreeMap<String, SessionEntry>,
     addr_to_node: HashMap<SocketAddr, String>,
+    relay_tx: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>,
+    relay_to_node: HashMap<[u8; 32], String>,
     waiters: HashMap<(String, u64), Waiter>,
     stun_pending: Vec<StunPending>,
 }
@@ -303,9 +432,21 @@ async fn pump(mut p: Pump) {
 }
 
 impl Pump {
-    async fn transmit(&self, endpoint: SocketAddr, bytes: &[u8]) {
-        if let Err(e) = self.socket.send_to(bytes, endpoint).await {
-            eprintln!("runner: peer transport send to {endpoint}: {e}");
+    async fn transmit(&self, endpoint: Endpoint, bytes: &[u8]) {
+        match endpoint {
+            Endpoint::Udp(addr) => {
+                if let Err(e) = self.socket.send_to(bytes, addr).await {
+                    eprintln!("runner: peer transport send to {addr}: {e}");
+                }
+            }
+            Endpoint::Relay(id) => match self.relay_tx.get(&id) {
+                Some(egress) => {
+                    if egress.try_send(bytes.to_vec()).is_err() {
+                        eprintln!("runner: relay egress for {endpoint} is full or gone");
+                    }
+                }
+                None => eprintln!("runner: relay egress for {endpoint} is not registered"),
+            },
         }
     }
 
@@ -342,8 +483,8 @@ impl Pump {
                 );
                 match result {
                     Ok(session) => {
-                        self.addr_to_node.retain(|_, v| *v != node_id);
-                        self.addr_to_node.insert(endpoint, node_id.clone());
+                        self.unbind_node(&node_id);
+                        self.bind_endpoint(&node_id, endpoint);
                         self.sessions.insert(
                             node_id,
                             SessionEntry {
@@ -388,13 +529,59 @@ impl Pump {
                     },
                 );
             }
+            Cmd::AttachRelay {
+                node_id,
+                session,
+                egress,
+                reply,
+            } => {
+                let result = if self.sessions.contains_key(&node_id) {
+                    self.unbind_node(&node_id);
+                    self.relay_tx.insert(session, egress);
+                    self.bind_endpoint(&node_id, Endpoint::Relay(session));
+                    if let Some(entry) = self.sessions.get_mut(&node_id) {
+                        entry.endpoint = Endpoint::Relay(session);
+                    }
+                    Ok(())
+                } else {
+                    Err(format!("unknown peer node: {node_id}"))
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::RegisterRelay {
+                session,
+                egress,
+                reply,
+            } => {
+                self.relay_tx.insert(session, egress);
+                let _ = reply.send(Ok(()));
+            }
+            Cmd::UnregisterRelay { session } => {
+                self.relay_tx.remove(&session);
+                self.relay_to_node.remove(&session);
+            }
+            Cmd::InjectRelay {
+                session,
+                bytes,
+                reply,
+            } => {
+                self.on_relay(session, &bytes).await;
+                let _ = reply.send(Ok(()));
+            }
+            Cmd::Established { node_id, reply } => {
+                let established = self
+                    .sessions
+                    .get(&node_id)
+                    .is_some_and(|entry| entry.established);
+                let _ = reply.send(Ok(established));
+            }
             Cmd::Announce {
                 target,
                 announce,
                 reply,
             } => match encode_plaintext(&PeerMessage::JoinAnnounce(announce)) {
                 Ok(bytes) => {
-                    self.transmit(target, &bytes).await;
+                    self.transmit(Endpoint::Udp(target), &bytes).await;
                     let _ = reply.send(Ok(()));
                 }
                 Err(e) => {
@@ -423,7 +610,7 @@ impl Pump {
                     reply: Some(reply),
                     deadline: Instant::now() + STUN_PENDING_TTL,
                 });
-                self.transmit(server, &request).await;
+                self.transmit(Endpoint::Udp(server), &request).await;
             }
         }
     }
@@ -456,7 +643,7 @@ impl Pump {
                 Ok(announce) => {
                     let (handler, tx) = (Arc::clone(&self.handler), self.tx.clone());
                     tokio::spawn(async move {
-                        handler.on_announce(&tx, announce, src).await;
+                        handler.on_announce(&tx, announce, Endpoint::Udp(src)).await;
                     });
                 }
                 Err(e) => eprintln!("runner: bad plaintext datagram from {src}: {e}"),
@@ -465,7 +652,7 @@ impl Pump {
         }
         // Known address: feed its session directly.
         if let Some(node_id) = self.addr_to_node.get(&src).cloned() {
-            self.feed(&node_id, src, bytes).await;
+            self.feed(&node_id, Endpoint::Udp(src), bytes).await;
             return;
         }
         // Unknown address: never trial handshake initiations (any
@@ -476,8 +663,8 @@ impl Pump {
         }
         // Trial across sessions in node-id order for roaming/data.
         for node_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
-            if self.feed_trial(&node_id, src, bytes).await {
-                self.adopt(src, &node_id);
+            if self.feed_trial(&node_id, Endpoint::Udp(src), bytes).await {
+                self.adopt(Endpoint::Udp(src), &node_id);
                 return;
             }
         }
@@ -500,21 +687,59 @@ impl Pump {
         }
     }
 
+    /// Feed one relay datagram. Bound sessions go straight to their
+    /// node. Unbound plaintext is an announce. Unbound ciphertext
+    /// is dropped without trial-routing.
+    async fn on_relay(&mut self, session: [u8; 32], bytes: &[u8]) {
+        let endpoint = Endpoint::Relay(session);
+        if let Some(node_id) = self.relay_to_node.get(&session).cloned() {
+            self.feed(&node_id, endpoint, bytes).await;
+            return;
+        }
+        if bytes.first() == Some(&b'{') {
+            match decode_plaintext(bytes) {
+                Ok(announce) => {
+                    let (handler, tx) = (Arc::clone(&self.handler), self.tx.clone());
+                    tokio::spawn(async move {
+                        handler.on_announce(&tx, announce, endpoint).await;
+                    });
+                }
+                Err(e) => eprintln!("runner: bad relay announce: {e}"),
+            }
+        }
+    }
+
+    fn unbind_node(&mut self, node_id: &str) {
+        self.addr_to_node.retain(|_, bound| bound != node_id);
+        self.relay_to_node.retain(|_, bound| bound != node_id);
+    }
+
+    fn bind_endpoint(&mut self, node_id: &str, endpoint: Endpoint) {
+        match endpoint {
+            Endpoint::Udp(addr) => {
+                self.addr_to_node.insert(addr, node_id.to_string());
+            }
+            Endpoint::Relay(id) => {
+                self.relay_to_node.insert(id, node_id.to_string());
+            }
+        }
+    }
+
     /// Feed one datagram to a session; returns true when accepted.
-    async fn feed_trial(&mut self, node_id: &str, src: SocketAddr, bytes: &[u8]) -> bool {
+    async fn feed_trial(&mut self, node_id: &str, src: Endpoint, bytes: &[u8]) -> bool {
         let Some(entry) = self.sessions.get_mut(node_id) else {
             return false;
         };
         !matches!(
-            entry.session.handle_datagram(Some(src.ip()), bytes),
+            entry.session.handle_datagram(src.source_ip(), bytes),
             SessionEvent::Invalid
         )
     }
 
-    async fn feed(&mut self, node_id: &str, src: SocketAddr, bytes: &[u8]) {
+    async fn feed(&mut self, node_id: &str, src: Endpoint, bytes: &[u8]) {
         let first = bytes.first().copied().unwrap_or(0);
         let event = match self.sessions.get_mut(node_id) {
-            Some(entry) => entry.session.handle_datagram(Some(src.ip()), bytes),
+            Some(entry) => entry.session.handle_datagram(src.source_ip(), bytes),
             None => return,
         };
         match event {
@@ -563,12 +788,14 @@ impl Pump {
         }
     }
 
-    /// Adopt a roaming source address for a session.
-    fn adopt(&mut self, src: SocketAddr, node_id: &str) {
-        if let Some(entry) = self.sessions.get_mut(node_id) {
-            self.addr_to_node.retain(|_, v| v != node_id);
-            self.addr_to_node.insert(src, node_id.to_string());
-            entry.endpoint = src;
+    /// Adopt a roaming source for a session.
+    fn adopt(&mut self, src: Endpoint, node_id: &str) {
+        if self.sessions.contains_key(node_id) {
+            self.unbind_node(node_id);
+            self.bind_endpoint(node_id, src);
+            if let Some(entry) = self.sessions.get_mut(node_id) {
+                entry.endpoint = src;
+            }
         }
     }
 
@@ -644,7 +871,7 @@ mod tests {
     /// Recording handler for pump mechanics (roles are covered by the
     /// loopback integration test with real roles).
     struct Recorder {
-        announces: std::sync::Mutex<Vec<(JoinAnnounce, SocketAddr)>>,
+        announces: std::sync::Mutex<Vec<(JoinAnnounce, Endpoint)>>,
         messages: std::sync::Mutex<Vec<(String, PeerMessage)>>,
     }
 
@@ -653,7 +880,7 @@ mod tests {
             &'a self,
             _tx: &'a PeerTransport,
             announce: JoinAnnounce,
-            src: SocketAddr,
+            src: Endpoint,
         ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
             Box::pin(async move {
                 self.announces.lock().unwrap().push((announce, src));

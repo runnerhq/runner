@@ -26,6 +26,7 @@
 | OCI container tier | ✅ crun/runc/youki | ⚠️ engines defer | ⚠️ engines defer |
 | WireGuard transport | ✅ | ✅ | ✅ |
 | STUN NAT traversal | ✅ | ✅ | ✅ |
+| HTTP relay fallback | ✅ | ✅ | ✅ |
 
 Windows runs Tier-3 dispatch natively (`runner.exe`) and features a
 native zero-freeze governor backed by Win32 Job Objects. Subsystems

@@ -18,7 +18,7 @@ use super::proto::{
     JobAccept, JobOffer, JobResult, JoinAccept, JoinAnnounce, PeerMessage, PROTO_TAG,
 };
 use super::stun::{local_addr_for, select_endpoint};
-use super::transport::{PeerHandler, PeerTransport};
+use super::transport::{Endpoint, PeerHandler, PeerTransport};
 use crate::config::{PeerRecord, RunnerConfig};
 use crate::governor::supervisor::SharedState;
 
@@ -156,7 +156,7 @@ impl PeerHandler for CoordinatorRole {
         &'a self,
         tx: &'a PeerTransport,
         announce: JoinAnnounce,
-        src: std::net::SocketAddr,
+        src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let payload = match self.verify_announce(&announce).await {
@@ -166,19 +166,27 @@ impl PeerHandler for CoordinatorRole {
                     return;
                 }
             };
-            // Endpoint selection: the joiner's LAN address when it
-            // shares our subnet (direct dial, no NAT in the way), else
-            // the observed source — the NAT binding the announce itself
-            // opened, valid through every NAT type including symmetric.
-            // The advertised reflexive address is diagnostic context
-            // only: behind symmetric NAT it names a mapping that does
-            // not reach us.
-            let local_ip = local_addr_for(src).unwrap_or_else(|| src.ip());
-            let (endpoint, via) = select_endpoint(src, &announce, local_ip);
-            eprintln!(
-                "runner: join-announce from {} at {src} (reflexive {:?}, route via {via} to {endpoint})",
-                announce.node_id, announce.reflexive
-            );
+            // UDP: the joiner's LAN address when it shares our subnet,
+            // else the observed source. Relay: stay on that association.
+            // The advertised reflexive address is diagnostic only.
+            let endpoint = match src {
+                Endpoint::Udp(addr) => {
+                    let local_ip = local_addr_for(addr).unwrap_or_else(|| addr.ip());
+                    let (chosen, via) = select_endpoint(addr, &announce, local_ip);
+                    eprintln!(
+                        "runner: join-announce from {} at {addr} (reflexive {:?}, route via {via} to {chosen})",
+                        announce.node_id, announce.reflexive
+                    );
+                    Endpoint::Udp(chosen)
+                }
+                Endpoint::Relay(id) => {
+                    eprintln!(
+                        "runner: join-announce from {} via relay {id:02x?}",
+                        announce.node_id
+                    );
+                    Endpoint::Relay(id)
+                }
+            };
             let record = PeerRecord {
                 node_id: announce.node_id.clone(),
                 public_key: announce.pubkey_b64.clone(),
@@ -194,7 +202,7 @@ impl PeerHandler for CoordinatorRole {
             self.state.write().await.add_peer(record.clone());
             self.persist_peer(&record);
             if let Err(e) = tx
-                .add_session(&record.node_id, &record.public_key, endpoint)
+                .add_session_endpoint(&record.node_id, &record.public_key, endpoint)
                 .await
             {
                 eprintln!("runner: peer session for {} failed: {e}", record.node_id);
@@ -392,7 +400,7 @@ impl PeerHandler for PeerRole {
         &'a self,
         _tx: &'a PeerTransport,
         announce: JoinAnnounce,
-        src: std::net::SocketAddr,
+        src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             eprintln!(
@@ -612,7 +620,7 @@ impl PeerHandler for MeshRoles {
         &'a self,
         tx: &'a PeerTransport,
         announce: JoinAnnounce,
-        src: std::net::SocketAddr,
+        src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             self.coordinator.on_announce(tx, announce, src).await;
@@ -809,7 +817,7 @@ mod tests {
             &'a self,
             _tx: &'a super::super::transport::PeerTransport,
             _announce: super::super::proto::JoinAnnounce,
-            _src: std::net::SocketAddr,
+            _src: super::super::transport::Endpoint,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
             Box::pin(async move {})
         }

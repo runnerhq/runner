@@ -1836,7 +1836,23 @@ mod tests {
         // generation it attests. Other platforms measure nothing,
         // so the hold is untouched and the seq stays zero — but
         // the pending charge reads the same either way.
-        let (liabilities, seq) = settle_cycle_holds(&state).await;
+        // The probe gate has two permits and fails closed on
+        // saturation without a bump when measured credit is
+        // already zero. Sibling tests can hold both permits;
+        // retry until a scan actually runs.
+        let (liabilities, seq) = {
+            let mut reading = settle_cycle_holds(&state).await;
+            if cfg!(target_os = "linux") {
+                for _ in 0..40 {
+                    if reading.1 != 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    reading = settle_cycle_holds(&state).await;
+                }
+            }
+            reading
+        };
         assert_eq!(liabilities.get(&card).copied(), Some(8192));
         if cfg!(target_os = "linux") {
             assert_eq!(seq, 1);

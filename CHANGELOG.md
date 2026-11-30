@@ -6,6 +6,16 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 > the 0.3.0 number landed with the open-core workspace refactor while
 > 0.1.0 was still the installed release.
 
+## Unreleased
+
+- Candidate J Phase 3: `runner exec --driver container` accepts
+  repeatable `--gpu` and `--kvm`, and `--strict` fails closed on
+  device verification. CDI spec-level edits apply once per selected
+  spec.
+- Candidate J Phase 3: joiners that cannot finish a UDP handshake
+  fall back to a coordinator-hosted HTTP relay of the same Noise
+  datagrams (`[mesh] relay_listen` / `[mesh] relay_url`).
+
 ## [2.12.1] - 2026-11-24
 
 ### Fixed

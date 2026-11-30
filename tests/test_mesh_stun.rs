@@ -29,7 +29,7 @@ use runner::mesh::stun::{
     local_addr_for, resolve_stun_servers, select_endpoint, stun_servers, NatClass,
     STUN_MAGIC_COOKIE, STUN_TXID_LEN,
 };
-use runner::mesh::transport::{PeerHandler, PeerTransport, TransportConfig};
+use runner::mesh::transport::{Endpoint, PeerHandler, PeerTransport, TransportConfig};
 
 /// Stub executor: proves transport end-to-end without GitHub credentials.
 struct StubExecutor;
@@ -457,7 +457,7 @@ impl PeerHandler for MessageRecorder {
         &'a self,
         _tx: &'a PeerTransport,
         _announce: JoinAnnounce,
-        _src: SocketAddr,
+        _src: Endpoint,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {})
     }
