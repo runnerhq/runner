@@ -6,6 +6,7 @@
 //! `drain_node`) plus three Phase 8 agent-native tools (`diagnose_system`,
 //! `test_provider`, `exec_command`), Phase 10 `manage_cloud_capacity`,
 //! and v0.5.0 `get_cache_stats`, dispatched through [`AgentTools`].
+//! `get_flake_bisect` reads the in-memory flake tracker on shared state.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,9 +35,10 @@ pub const TOOL_GET_CACHE_STATS: &str = "get_cache_stats";
 pub const TOOL_REGISTER_SWARM_AGENT: &str = "register_swarm_agent";
 pub const TOOL_LEAVE_SWARM: &str = "leave_swarm";
 pub const TOOL_RUNNER_SNAPSHOT: &str = "runner_snapshot";
+pub const TOOL_GET_FLAKE_BISECT: &str = "get_flake_bisect";
 
 /// All tool names, in contract order.
-pub const ALL_TOOLS: [&str; 15] = [
+pub const ALL_TOOLS: [&str; 16] = [
     TOOL_GET_CI_STATUS,
     TOOL_GET_FLEET_TOPOLOGY,
     TOOL_RESERVE_HOST_RESOURCES,
@@ -52,6 +54,7 @@ pub const ALL_TOOLS: [&str; 15] = [
     TOOL_REGISTER_SWARM_AGENT,
     TOOL_LEAVE_SWARM,
     TOOL_RUNNER_SNAPSHOT,
+    TOOL_GET_FLAKE_BISECT,
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +105,17 @@ pub struct RequestCloudCapacityArgs {
 pub struct DrainNodeArgs {
     pub node_id: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GetFlakeBisectArgs {
+    #[serde(default)]
+    pub job_name: Option<String>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    /// When false or omitted, log lines are left out of the bundle.
+    #[serde(default)]
+    pub include_logs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -916,6 +930,14 @@ pub async fn execute_tool(
             let args: RunnerSnapshotArgs = parse_args(args)?;
             ctx.agent.snapshot(&args).await
         }
+        TOOL_GET_FLAKE_BISECT => {
+            let args: GetFlakeBisectArgs = match args {
+                None => GetFlakeBisectArgs::default(),
+                Some(value) if value.is_null() => GetFlakeBisectArgs::default(),
+                Some(_) => parse_args(args)?,
+            };
+            get_flake_bisect(&args, ctx).await
+        }
         _ => Err(ToolError {
             code: -32601,
             message: format!("unknown tool: {name}"),
@@ -925,6 +947,134 @@ pub async fn execute_tool(
 
 async fn get_ci_status(ctx: &ToolContext) -> Result<serde_json::Value, ToolError> {
     Ok(ci_status_value(&ctx.state).await)
+}
+
+fn nonempty_trim(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Flake bisect bundle. The tracker copy happens under the state lock;
+/// the live PSI read happens after that guard is dropped.
+async fn get_flake_bisect(
+    args: &GetFlakeBisectArgs,
+    ctx: &ToolContext,
+) -> Result<serde_json::Value, ToolError> {
+    let include_logs = args.include_logs.unwrap_or(false);
+    let job_name = nonempty_trim(args.job_name.as_deref());
+    let repo_slug = nonempty_trim(args.repo_slug.as_deref());
+    let (jobs, last_weight, last_slots) = {
+        let state = ctx.state.read().await;
+        let jobs = state.flake_snapshot(job_name.as_deref(), repo_slug.as_deref());
+        (jobs, state.last_weight, state.last_slots)
+    };
+    let pressure = crate::governor::psi::read_snapshot().unwrap_or_default();
+    Ok(flake_bundle_json(
+        &jobs,
+        include_logs,
+        last_weight,
+        last_slots,
+        &pressure,
+    ))
+}
+
+fn flake_bundle_json(
+    jobs: &[crate::flake::FlakeJobView],
+    include_logs: bool,
+    last_weight: Option<u32>,
+    last_slots: u32,
+    pressure: &crate::governor::psi::PsiSnapshot,
+) -> serde_json::Value {
+    let mut pass_count = 0u64;
+    let mut fail_count = 0u64;
+    let mut sample_count = 0usize;
+    let mut flaky_jobs = 0usize;
+    let mut rendered = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        pass_count += job.pass_count;
+        fail_count += job.fail_count;
+        sample_count += job.sample_count;
+        if job.flaky {
+            flaky_jobs += 1;
+        }
+        rendered.push(serde_json::json!({
+            "job_name": job.job_name,
+            "repo_slug": job.repo_slug,
+            "sample_count": job.sample_count,
+            "pass_count": job.pass_count,
+            "fail_count": job.fail_count,
+            "transitions": job.transitions,
+            "flaky": job.flaky,
+            "flake_score": job.flake_score,
+            "last_good_revision": job.last_good_revision,
+            "first_bad_revision": job.first_bad_revision,
+            "timeline": job.timeline.iter().map(|sample| sample_json(sample, include_logs)).collect::<Vec<_>>(),
+        }));
+    }
+    let newest = jobs
+        .iter()
+        .flat_map(|job| job.timeline.iter())
+        .max_by_key(|sample| sample.ts_unix_ms);
+    // Latest captured lines, even when a newer outcome stored none.
+    let newest_logged = jobs
+        .iter()
+        .flat_map(|job| job.timeline.iter())
+        .filter(|sample| !sample.logs.is_empty())
+        .max_by_key(|sample| sample.ts_unix_ms);
+    let log_excerpt = if include_logs {
+        newest_logged
+            .map(|sample| serde_json::json!(sample.logs))
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "summary": {
+            "jobs": jobs.len(),
+            "samples": sample_count,
+            "flaky_jobs": flaky_jobs,
+            "pass_count": pass_count,
+            "fail_count": fail_count,
+        },
+        "jobs": rendered,
+        "log_excerpt": log_excerpt,
+        "verdict": {
+            "sandbox_tier": newest.and_then(|sample| sample.sandbox_tier.clone()),
+            "egress": newest.and_then(|sample| sample.egress.clone()),
+            "job_name": newest.map(|sample| sample.job_name.clone()),
+            "repo_slug": newest.map(|sample| sample.repo_slug.clone()),
+        },
+        "governor": {
+            "cpu_some_avg10": pressure.cpu_some_avg10(),
+            "memory_some_avg10": pressure.memory.some.avg10,
+            "io_full_avg10": pressure.io.full.avg10,
+            "cpu_level": pressure.cpu_pressure(),
+            "memory_level": pressure.mem_pressure(),
+            "io_level": pressure.io_pressure(),
+            "last_weight": last_weight,
+            "last_slots": last_slots,
+        },
+    })
+}
+
+fn sample_json(sample: &crate::flake::FlakeSample, include_logs: bool) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "job_name": sample.job_name,
+        "repo_slug": sample.repo_slug,
+        "passed": sample.passed,
+        "exit_code": sample.exit_code,
+        "killed": sample.killed,
+        "revision": sample.revision,
+        "ts_unix_ms": sample.ts_unix_ms,
+        "sandbox_tier": sample.sandbox_tier,
+        "egress": sample.egress,
+    });
+    if include_logs {
+        value["logs"] = serde_json::json!(sample.logs);
+    }
+    value
 }
 
 async fn get_fleet_topology(ctx: &ToolContext) -> Result<serde_json::Value, ToolError> {
@@ -1249,6 +1399,14 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
             }),
             vec!["action"],
         ),
+        TOOL_GET_FLAKE_BISECT => (
+            serde_json::json!({
+                "job_name": { "type": "string" },
+                "repo_slug": { "type": "string" },
+                "include_logs": { "type": "boolean" },
+            }),
+            vec![],
+        ),
         _ => (serde_json::json!({}), vec![]),
     };
     serde_json::json!({ "type": "object", "properties": props, "required": required })
@@ -1273,6 +1431,9 @@ pub fn tool_description(name: &str) -> &'static str {
         TOOL_LEAVE_SWARM => "Leave an agent swarm; return the headroom slice.",
         TOOL_RUNNER_SNAPSHOT => {
             "Checkpoint and roll back agent workspaces with copy-on-write snapshots."
+        }
+        TOOL_GET_FLAKE_BISECT => {
+            "Flake score, pass/fail timeline, and bisect revision hints for recent jobs."
         }
         _ => "Unknown tool.",
     }
@@ -1848,8 +2009,8 @@ mod tests {
     }
 
     #[test]
-    fn all_fifteen_tools_have_schemas_and_descriptions() {
-        assert_eq!(ALL_TOOLS.len(), 15);
+    fn all_sixteen_tools_have_schemas_and_descriptions() {
+        assert_eq!(ALL_TOOLS.len(), 16);
         for name in ALL_TOOLS {
             let schema = tool_schema(name);
             assert_eq!(schema["type"], "object", "{name}");
@@ -1863,6 +2024,12 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+        let flake = tool_schema(TOOL_GET_FLAKE_BISECT);
+        assert!(flake["required"].as_array().unwrap().is_empty());
+        assert_eq!(flake["properties"]["job_name"]["type"], "string");
+        assert_eq!(flake["properties"]["repo_slug"]["type"], "string");
+        assert_eq!(flake["properties"]["include_logs"]["type"], "boolean");
+        assert_ne!(tool_description(TOOL_GET_FLAKE_BISECT), "Unknown tool.");
     }
 
     /// One recorded `exec` call.
@@ -2145,5 +2312,138 @@ mod tests {
             assert_eq!(err.code, -32602, "{bad}");
         }
         assert_eq!(agent.clouds.lock().unwrap().len(), 2);
+    }
+
+    fn pass_fail_series(context: &ToolContext) {
+        use crate::flake::{FlakeInput, FlakeLogEvent, WorkerOutcomeFields};
+        let mut guard = context.state.try_write().expect("state");
+        guard.record_flake(
+            FlakeInput::from_worker(
+                "unit",
+                "acme/app",
+                true,
+                WorkerOutcomeFields {
+                    exit_code: Some(0),
+                    killed: false,
+                },
+                Some("aaa".to_string()),
+                10,
+            )
+            .with_verdict(Some("microvm".to_string()), Some("ebpf".to_string()))
+            .with_logs(
+                vec![FlakeLogEvent {
+                    ts_unix_ms: 10,
+                    level: "info".to_string(),
+                    source: "worker".to_string(),
+                    message: "pass Bearer secret-token".to_string(),
+                }],
+                Some("ghp_SUPERSECRET".to_string()),
+            ),
+        );
+        guard.record_flake(
+            FlakeInput::from_worker(
+                "unit",
+                "acme/app",
+                false,
+                WorkerOutcomeFields {
+                    exit_code: Some(1),
+                    killed: true,
+                },
+                Some("bbb".to_string()),
+                20,
+            )
+            .with_verdict(Some("tier2".to_string()), Some("nftables".to_string())),
+        );
+        guard.record_flake(FlakeInput::from_worker(
+            "other",
+            "elsewhere/lib",
+            true,
+            WorkerOutcomeFields {
+                exit_code: Some(0),
+                killed: false,
+            },
+            Some("ccc".to_string()),
+            5,
+        ));
+    }
+
+    #[tokio::test]
+    async fn unwired_flake_bisect_reads_local_state() {
+        let context = ctx();
+        pass_fail_series(&context);
+        let out = execute_tool(TOOL_GET_FLAKE_BISECT, None, &context)
+            .await
+            .unwrap();
+        assert_eq!(out["summary"]["jobs"], 2);
+        assert_eq!(out["summary"]["flaky_jobs"], 1);
+        assert_eq!(out["jobs"][0]["job_name"], "unit");
+        assert_eq!(out["jobs"][1]["job_name"], "other");
+        assert_eq!(out["jobs"][0]["pass_count"], 1);
+        assert_eq!(out["jobs"][0]["fail_count"], 1);
+        assert_eq!(out["jobs"][0]["transitions"], 1);
+        assert_eq!(out["jobs"][0]["flaky"], true);
+        assert!((out["jobs"][0]["flake_score"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(out["jobs"][0]["last_good_revision"], "aaa");
+        assert_eq!(out["jobs"][0]["first_bad_revision"], "bbb");
+        assert!(out["log_excerpt"].is_null());
+        assert!(out["jobs"][0]["timeline"][0].get("logs").is_none());
+        let rendered = out.to_string();
+        assert!(!rendered.contains("secret-token"));
+        assert!(!rendered.contains("ghp_"));
+        assert!(!rendered.contains("SUPERSECRET"));
+        // Newest sample (ts 20) supplies the verdict. PSI is read after the lock.
+        assert_eq!(out["verdict"]["sandbox_tier"], "tier2");
+        assert_eq!(out["verdict"]["egress"], "nftables");
+        assert!(out["governor"]["cpu_some_avg10"].is_number());
+        assert!(out["governor"]["cpu_level"].is_string());
+        assert_eq!(out["governor"]["last_slots"], 1);
+
+        let filtered = execute_tool(
+            TOOL_GET_FLAKE_BISECT,
+            Some(&serde_json::json!({
+                "job_name": "unit",
+                "repo_slug": "acme/app",
+                "include_logs": true,
+            })),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered["summary"]["jobs"], 1);
+        assert_eq!(filtered["jobs"][0]["timeline"][1]["killed"], true);
+        assert_eq!(filtered["jobs"][0]["timeline"][1]["exit_code"], 1);
+        let excerpt = filtered["log_excerpt"].to_string();
+        assert!(excerpt.contains("[redacted]"));
+        assert!(!excerpt.contains("secret-token"));
+        assert!(!excerpt.contains("SUPERSECRET"));
+        assert!(!excerpt.contains("ghp_"));
+        assert!(filtered["jobs"][0]["timeline"][0]["logs"].is_array());
+    }
+
+    #[tokio::test]
+    async fn wired_flake_bisect_does_not_call_the_agent() {
+        let (context, agent) = agent_ctx();
+        pass_fail_series(&context);
+        let out = execute_tool(
+            TOOL_GET_FLAKE_BISECT,
+            Some(&serde_json::json!({ "job_name": " unit " })),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["summary"]["jobs"], 1);
+        assert_eq!(out["jobs"][0]["first_bad_revision"], "bbb");
+        assert!(agent.diagnoses.lock().unwrap().is_empty());
+        assert!(agent.providers.lock().unwrap().is_empty());
+        assert!(agent.execs.lock().unwrap().is_empty());
+
+        let err = execute_tool(
+            TOOL_GET_FLAKE_BISECT,
+            Some(&serde_json::json!({ "include_logs": "yes" })),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
     }
 }

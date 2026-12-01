@@ -2,6 +2,7 @@
 //! `tools/call` executes them over JSON-RPC 2.0.
 
 use runner::config::RunnerConfig;
+use runner::flake::{FlakeInput, FlakeLogEvent, WorkerOutcomeFields};
 use runner::governor::supervisor::new_shared_state;
 use runner::mcp::server::McpServer;
 use runner::mcp::tools::{ToolContext, ALL_TOOLS};
@@ -49,6 +50,86 @@ async fn tools_call_ci_status_reports_host() {
     assert_eq!(body["status"], "healthy");
     assert!(body["host"]["psi_pressure"]["cpu_some_avg10"].is_number());
     assert!(body["concurrency"]["max_slots"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn tools_call_flake_bisect_returns_redacted_bundle() {
+    let state = new_shared_state();
+    {
+        let mut guard = state.write().await;
+        guard.record_flake(
+            FlakeInput::from_worker(
+                "ci",
+                "acme/app",
+                true,
+                WorkerOutcomeFields {
+                    exit_code: Some(0),
+                    killed: false,
+                },
+                Some("good".to_string()),
+                1,
+            )
+            .with_verdict(Some("microvm".to_string()), Some("ebpf".to_string()))
+            .with_logs(
+                vec![FlakeLogEvent {
+                    ts_unix_ms: 1,
+                    level: "info".to_string(),
+                    source: "worker".to_string(),
+                    message: "RUNNER_AUDIT_SECRET=hunter2".to_string(),
+                }],
+                None,
+            ),
+        );
+        guard.record_flake(
+            FlakeInput::from_worker(
+                "ci",
+                "acme/app",
+                false,
+                WorkerOutcomeFields {
+                    exit_code: Some(1),
+                    killed: false,
+                },
+                Some("bad".to_string()),
+                2,
+            )
+            .with_verdict(Some("tier2".to_string()), Some("nftables".to_string())),
+        );
+    }
+    let server = McpServer::new(ToolContext::new(state, RunnerConfig::default()));
+    let hidden = server
+        .handle_value(call(
+            30,
+            "tools/call",
+            serde_json::json!({ "name": "get_flake_bisect", "arguments": { "job_name": "ci" } }),
+        ))
+        .await
+        .expect("response");
+    let hidden_text = hidden["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!hidden_text.contains("hunter2"));
+    let hidden_body: serde_json::Value = serde_json::from_str(hidden_text).unwrap();
+    assert!(hidden_body["log_excerpt"].is_null());
+    assert_eq!(hidden_body["jobs"][0]["last_good_revision"], "good");
+    assert_eq!(hidden_body["jobs"][0]["first_bad_revision"], "bad");
+    assert!(hidden_body["governor"]["cpu_some_avg10"].is_number());
+
+    let shown = server
+        .handle_value(call(
+            31,
+            "tools/call",
+            serde_json::json!({
+                "name": "get_flake_bisect",
+                "arguments": { "repo_slug": "acme/app", "include_logs": true }
+            }),
+        ))
+        .await
+        .expect("response");
+    let shown_text = shown["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!shown_text.contains("hunter2"));
+    assert!(shown_text.contains("[redacted]"));
+    let shown_body: serde_json::Value = serde_json::from_str(shown_text).unwrap();
+    assert_eq!(shown_body["verdict"]["sandbox_tier"], "tier2");
+    assert_eq!(shown_body["verdict"]["egress"], "nftables");
+    assert_eq!(shown_body["summary"]["flaky_jobs"], 1);
 }
 
 #[tokio::test]

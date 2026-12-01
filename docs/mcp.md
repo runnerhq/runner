@@ -41,7 +41,7 @@ below and `tests/test_schema_freeze.rs`).
 ## What agents can do
 
 The server speaks newline-delimited JSON-RPC on stdio
-(`initialize`, `tools/list`, `tools/call`). Fifteen tools are exposed:
+(`initialize`, `tools/list`, `tools/call`). Sixteen tools are exposed:
 
 | Tool | Purpose |
 |---|---|
@@ -60,6 +60,7 @@ The server speaks newline-delimited JSON-RPC on stdio
 | `register_swarm_agent` | Join an agent swarm; draw a headroom slice under a lease |
 | `leave_swarm` | Leave an agent swarm; return the headroom slice |
 | `runner_snapshot` | Checkpoint and roll back workspaces with copy-on-write snapshots |
+| `get_flake_bisect` | Flake score, pass/fail timeline, and bisect revision hints |
 
 Example — check status, then throttle a noisy neighbor during a demo:
 
@@ -218,3 +219,19 @@ extras at every depth and gates file/directory kind replacements
 versa); without it, any such case aborts the restore before
 modifying anything. Unknown action, bad name, unknown snapshot,
 or unforced extras → `-32602`.
+
+`get_flake_bisect` — input: `job_name` (string, optional),
+`repo_slug` (string, optional), `include_logs` (boolean, optional,
+default false). Blank strings are wildcards. Output: `summary`
+(`jobs`, `samples`, `flaky_jobs`, `pass_count`, `fail_count`),
+`jobs` (per series: counts, `transitions`, `flaky`, `flake_score`,
+`last_good_revision`, `first_bad_revision`, `timeline`),
+`log_excerpt` (redacted lines from the newest sample that
+captured any, when `include_logs` is true, otherwise null),
+`verdict` (`sandbox_tier`,
+`egress`, `job_name`, `repo_slug` from that newest sample), and
+`governor` (live PSI `cpu_some_avg10` / `memory_some_avg10` /
+`io_full_avg10` plus levels, `last_weight`, `last_slots`).
+`flake_score` is `transitions / (samples - 1)` when at least two
+samples are retained, else `0`. Log text is redacted before it is
+stored. A bad argument type is `-32602`. Local state only.

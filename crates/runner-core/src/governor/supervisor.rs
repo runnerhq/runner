@@ -31,6 +31,7 @@ use super::vram::{DeviceId, DevicePick, SpawnPidSinks};
 use crate::cache::server::CacheServerState;
 use crate::cache::CacheStore;
 use crate::config::{PeerRecord, RunnerConfig};
+use crate::flake::{FlakeInput, FlakeJobView, FlakeTracker};
 use crate::mesh::cloud::{CloudNode, CloudPool};
 use crate::mesh::peer::apply_donor_caps;
 
@@ -237,6 +238,9 @@ pub struct SupervisorState {
     next_reservation: u64,
     in_flight: u32,
     jobs: Vec<InFlightJob>,
+    /// Bounded flake samples. Callers copy the worker outcome and any
+    /// log text before locking; this table never reads them itself.
+    flakes: FlakeTracker,
     /// Recently cancelled `(provider, id, at)` (FIFO-capped):
     /// cancelled jobs must not re-dispatch on the next poll tick.
     cancelled_cooldown: VecDeque<(String, String, Instant)>,
@@ -297,6 +301,7 @@ impl SupervisorState {
             next_reservation: 1,
             in_flight: 0,
             jobs: Vec::new(),
+            flakes: FlakeTracker::new(),
             cancelled_cooldown: VecDeque::new(),
             queue_depth: 0,
             forge_health: BTreeMap::new(),
@@ -977,6 +982,25 @@ impl SupervisorState {
             self.jobs.remove(0);
         }
         self.clear_tried_exclusions(provider, id);
+    }
+
+    /// Record one finished job's flake sample.
+    ///
+    /// `input` already holds the copied `WorkerOutcome` fields and any
+    /// telemetry `LogEvent` / tail text. This method does no I/O and
+    /// does not read those sources itself.
+    pub fn record_flake(&mut self, input: FlakeInput) {
+        self.flakes.record(input);
+    }
+
+    /// In-memory flake views. Each `None` filter is a wildcard.
+    /// Does no I/O.
+    pub fn flake_snapshot(
+        &self,
+        job_name: Option<&str>,
+        repo_slug: Option<&str>,
+    ) -> Vec<FlakeJobView> {
+        self.flakes.snapshot(job_name, repo_slug)
     }
 
     /// Drop a finished job from the registry (caller's forge only).

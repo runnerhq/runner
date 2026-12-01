@@ -33,7 +33,7 @@ fn assert_key_set(value: &serde_json::Value, required: &[&str], optional: &[&str
 }
 
 #[tokio::test]
-async fn mcp_tools_list_pins_fifteen_names_and_schemas() {
+async fn mcp_tools_list_pins_tool_names_and_schemas() {
     let server = McpServer::new(ToolContext::new(
         new_shared_state(),
         RunnerConfig::default(),
@@ -65,6 +65,7 @@ async fn mcp_tools_list_pins_fifteen_names_and_schemas() {
             "register_swarm_agent",
             "leave_swarm",
             "runner_snapshot",
+            "get_flake_bisect",
         ]
     );
     // Exact served input schemas: any drift breaks the freeze.
@@ -186,6 +187,15 @@ async fn mcp_tools_list_pins_fifteen_names_and_schemas() {
                 "force": { "type": "boolean" },
                 "path": { "type": "string" }},
             "required": ["action"]}),
+    );
+    expected.insert(
+        "get_flake_bisect",
+        serde_json::json!({"type": "object",
+            "properties": {
+                "job_name": { "type": "string" },
+                "repo_slug": { "type": "string" },
+                "include_logs": { "type": "boolean" }},
+            "required": []}),
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
