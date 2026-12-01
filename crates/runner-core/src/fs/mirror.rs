@@ -7,8 +7,13 @@
 //! hooks are forced off for every child. A GitHub token, when one
 //! is required, travels only in the child environment.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// How many mirror warms may run git at once.
+const MIRROR_WARM_LIMIT: usize = 4;
 
 /// Sink for `core.hooksPath` so no hook can run.
 #[cfg(windows)]
@@ -26,6 +31,8 @@ pub struct MirrorBaseline {
     pub bare: PathBuf,
     /// Self-contained checkout (`<owner>/<repo>.work`).
     pub work: PathBuf,
+    /// Resolved commit at the checkout, when `HEAD` can be read.
+    pub head_sha: Option<String>,
 }
 
 /// Cache root for bare mirrors and their checkouts.
@@ -101,6 +108,16 @@ impl GitMirrorCache {
         Ok(Some(work))
     }
 
+    /// Commit SHA currently checked out for `slug`. `Ok(None)` when
+    /// the checkout is absent. Loose refs win; `packed-refs` is the
+    /// fallback.
+    pub fn work_revision(&self, slug: &str) -> Result<Option<String>, String> {
+        let Some(work) = self.baseline_work(slug)? else {
+            return Ok(None);
+        };
+        Ok(read_head_sha(&work.join(".git")))
+    }
+
     /// Fetch `origin` into the bare mirror and refresh the checkout.
     /// `origin` `None` is `https://github.com/{owner}/{repo}.git`.
     /// A token is attached only for that GitHub origin, and only
@@ -113,6 +130,12 @@ impl GitMirrorCache {
         token: Option<&str>,
     ) -> Result<MirrorBaseline, String> {
         let (owner, repo) = validate_repo_slug(slug)?;
+        let slug_key = format!("{owner}/{repo}");
+        let _permit = warm_permits()
+            .acquire()
+            .await
+            .map_err(|err| redact_secrets(&format!("git mirror permits closed: {err}"), token))?;
+        let _slug_guard = lock_slug(&slug_key).await;
         let origin = match origin {
             Some(url) => url.to_string(),
             None => format!("https://github.com/{owner}/{repo}.git"),
@@ -209,6 +232,8 @@ fn warm_blocking(job: WarmJob) -> Result<MirrorBaseline, String> {
     ensure_owner(&job.root, &job.owner)?;
     refuse_symlink(&job.bare)?;
     refuse_symlink(&job.work)?;
+    discard_incomplete(&job.bare, &job.bare.join("HEAD"))?;
+    discard_incomplete(&job.work, &job.work.join(".git").join("HEAD"))?;
     let env = git_child_env(token, origin_is_github(&job.origin));
     if job.bare.join("HEAD").is_file() {
         run_git(
@@ -282,11 +307,54 @@ fn warm_blocking(job: WarmJob) -> Result<MirrorBaseline, String> {
             job.work.display()
         )
     })?;
+    let head_sha = cache.work_revision(&slug)?;
     Ok(MirrorBaseline {
         slug,
         bare: job.bare,
         work,
+        head_sha,
     })
+}
+
+fn warm_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(MIRROR_WARM_LIMIT))
+}
+
+fn slug_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn lock_slug(slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let mutex = {
+        let mut map = slug_locks().lock().unwrap_or_else(|err| err.into_inner());
+        map.entry(slug.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    mutex.lock_owned().await
+}
+
+/// Remove a killed clone. A directory that exists without `marker`
+/// is not a finished mirror. Symlinks are refused and left in place.
+fn discard_incomplete(dir: &Path, marker: &Path) -> Result<(), String> {
+    refuse_symlink(dir)?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| format!("git mirror stat {}: {err}", dir.display()))?;
+    if !meta.is_dir() {
+        std::fs::remove_file(dir)
+            .map_err(|err| format!("git mirror reset {}: {err}", dir.display()))?;
+        return Ok(());
+    }
+    refuse_symlink(marker)?;
+    if marker.is_file() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(dir).map_err(|err| format!("git mirror reset {}: {err}", dir.display()))
 }
 
 fn ensure_owner(root: &Path, owner: &str) -> Result<(), String> {
@@ -393,6 +461,46 @@ fn run_git(
             Err(err) => return Err(redact_secrets(&format!("git wait: {err}"), token)),
         }
     }
+}
+
+fn read_head_sha(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if is_git_sha(head) {
+        return Some(head.to_string());
+    }
+    let name = head.strip_prefix("ref: ")?.trim();
+    if name.is_empty() || name.contains('\0') || name.contains("..") {
+        return None;
+    }
+    if let Some(sha) = std::fs::read_to_string(git_dir.join(name))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|sha| is_git_sha(sha))
+    {
+        return Some(sha);
+    }
+    let packed = std::fs::read_to_string(git_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let Some(ref_name) = parts.next() else {
+            continue;
+        };
+        if ref_name == name && is_git_sha(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
+fn is_git_sha(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -570,6 +678,79 @@ mod tests {
         );
         let baseline = cache.baseline_work("acme/widget").unwrap().unwrap();
         assert_eq!(baseline, second.work);
+        let rev = cache.work_revision("acme/widget").unwrap();
+        assert_eq!(second.head_sha, rev);
+        assert!(rev.unwrap().len() >= 40);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_clone_dirs_are_replaced() {
+        let dir = crate::test_support::TempDir::new("mirror-incomplete").unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init"]);
+        git_ok(&source, &["config", "user.email", "mirror@example.com"]);
+        git_ok(&source, &["config", "user.name", "mirror"]);
+        git_ok(&source, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(source.join("hello.txt"), b"kept").unwrap();
+        git_ok(&source, &["add", "hello.txt"]);
+        git_ok(&source, &["commit", "-m", "kept"]);
+        let cache_root = dir.path().join("cache");
+        let owner = cache_root.join("acme");
+        std::fs::create_dir_all(&owner).unwrap();
+        let bare = owner.join("widget.git");
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::write(bare.join("partial"), b"killed").unwrap();
+        let work = owner.join("widget.work");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::write(work.join("stray.txt"), b"killed").unwrap();
+        let cache = GitMirrorCache::new(cache_root, 20);
+        let origin = source.to_string_lossy().into_owned();
+        let warmed = cache
+            .warm_mirror("acme/widget", Some(&origin), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(warmed.work.join("hello.txt")).unwrap(),
+            b"kept"
+        );
+        assert!(!warmed.work.join("stray.txt").exists());
+        assert!(warmed.bare.join("HEAD").is_file());
+        assert_eq!(warmed.head_sha, cache.work_revision("acme/widget").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn same_slug_warms_agree_on_head() {
+        let dir = crate::test_support::TempDir::new("mirror-race").unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init"]);
+        git_ok(&source, &["config", "user.email", "mirror@example.com"]);
+        git_ok(&source, &["config", "user.name", "mirror"]);
+        git_ok(&source, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(source.join("hello.txt"), b"race").unwrap();
+        git_ok(&source, &["add", "hello.txt"]);
+        git_ok(&source, &["commit", "-m", "race"]);
+        let cache = GitMirrorCache::new(dir.path().join("cache"), 20);
+        let origin = source.to_string_lossy().into_owned();
+        let left = cache.clone();
+        let right = cache.clone();
+        let origin_left = origin.clone();
+        let (first, second) = tokio::join!(
+            left.warm_mirror("acme/widget", Some(&origin_left), None),
+            right.warm_mirror("acme/widget", Some(&origin), None),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.head_sha, second.head_sha);
+        assert!(first.head_sha.is_some());
+        assert_eq!(
+            std::fs::read(first.work.join("hello.txt")).unwrap(),
+            b"race"
+        );
+        assert_eq!(first.work, second.work);
     }
 
     #[cfg(unix)]

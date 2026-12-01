@@ -519,6 +519,13 @@ pub(crate) async fn run_worker_with_jit(
     Ok(outcome)
 }
 
+/// How long `dispatch_local` waits for a mirror warm before mint
+/// returns. A shorter job timeout wins so dispatch never waits
+/// longer than the job itself.
+pub(crate) fn mirror_dispatch_grace(job_timeout: Duration) -> Duration {
+    Duration::from_secs(2).min(job_timeout)
+}
+
 /// Warm the predictive mirror for `ctx.repo_slug` when mirrors are
 /// enabled. Timeout, missing git, and an invalid slug are logged
 /// and ignored so JIT mint still runs.
@@ -564,7 +571,12 @@ pub async fn dispatch_local(
     pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
     gpu_env: Vec<(String, String)>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
-    warm_repo_mirror(ctx).await;
+    let warm = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            warm_repo_mirror(&ctx).await;
+        }
+    });
     let req = JitRequest {
         name: jit_runner_name(
             "runner",
@@ -576,7 +588,24 @@ pub async fn dispatch_local(
         labels: jit_labels_for_job(&job.labels),
         work_folder: "_work".to_string(),
     };
-    let jit = mint_jit(&ctx.github, &ctx.scope, &req).await?;
+    let grace = mirror_dispatch_grace(ctx.timeout);
+    let ((), jit) = tokio::join!(
+        async {
+            // Timing out drops the handle and detaches the task, so
+            // a cold fetch keeps filling the mirror after mint returns.
+            match tokio::time::timeout(grace, warm).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("runner: git mirror task failed ({err}); dispatch continues");
+                }
+                Err(_elapsed) => {
+                    eprintln!("runner: git mirror still warming; dispatch continues");
+                }
+            }
+        },
+        mint_jit(&ctx.github, &ctx.scope, &req),
+    );
+    let jit = jit?;
     let cache = match (ctx.cache_url.clone(), ctx.cache_token.clone()) {
         (Some(url), Some(token)) => {
             // Namespaced endpoint when the repo is known; the bare base
@@ -1740,6 +1769,19 @@ async fn burst_cloud(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_grace_is_two_seconds_unless_the_job_is_shorter() {
+        assert_eq!(
+            mirror_dispatch_grace(Duration::from_secs(30)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            mirror_dispatch_grace(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(mirror_dispatch_grace(Duration::ZERO), Duration::ZERO);
+    }
 
     #[test]
     fn poll_rotation_round_robins_start_offset() {
