@@ -32,6 +32,18 @@ Work below is on `main`. The crate version remains 2.16.1.
 - Candidate J Phase 3: joiners that cannot finish a UDP handshake
   fall back to a coordinator-hosted HTTP relay of the same Noise
   datagrams (`[mesh] relay_listen` / `[mesh] relay_url`).
+- Candidate M Phase 1: `[sandbox.microvm]` captures a golden
+  Firecracker snapshot before any user command and restores it
+  from a per-VM CoW rootfs and memory file. A failed capture or
+  load cold-boots the job.
+- Candidate M Phase 2: `[sandbox.mirrors]` warms a bare git mirror
+  and a self-contained checkout for the queued `owner/repo`. Auth
+  tokens stay in the child environment, hooks are disabled, and a
+  slow or failed fetch does not block JIT mint.
+- Candidate M Phase 3: `[sandbox.workspaces]` keeps a small pool of
+  CoW checkouts. A sandboxed job claims one, or clones the mirror
+  baseline, and falls open to a cold workspace. The child keeps
+  those files instead of hiding them under an empty tmpfs.
 
 ## [2.12.1] - 2026-11-24
 

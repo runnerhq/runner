@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
-Milestone progression (L and J are on `main`; M is the active
+Milestone progression (L, J, and M are on `main`; N is the active
 milestone; the crate version is still 2.16.1):
 
 ```text
@@ -163,30 +163,39 @@ do not change `Cargo.toml`.
   / `--kvm` / strict devices, CDI edit dedup, and the HTTP relay
   fallback for a blocked UDP handshake.
 
-## Active Milestone: v2.19.0 — Candidate M (Hyperspeed Cold Starts)
+### Candidate M — Hyperspeed Cold Starts (v2.19.0 work)
 
-- Firecracker memory and rootfs snapshot restore (`<= 25 ms`).
-- CoW snapshots for warm baselines (`< 5 ms`; no FUSE/eStargz lazy
-  OCI streaming).
-- Predictive bare git mirrors.
-- Pre-warmed CoW workspace pools.
-- No new workspace crates.
+- **Phase 1** (`ed75273`, polish `06249bf`): Firecracker full
+  snapshot restore from per-VM CoW golden drives. `[sandbox.microvm]`
+  defaults snapshots on.
+- **Phase 2** (`6052507`, polish `214076c`): predictive bare git
+  mirrors. `[sandbox.mirrors]` warms a self-contained checkout
+  before JIT mint, with tokens only in the child environment.
+- **Phase 3** (`4347b99`, polish `2c61dda`): pre-warmed CoW
+  workspace pool. `[sandbox.workspaces]` claims a ready checkout
+  or clones the mirror baseline, and falls open to a cold
+  workspace. No new workspace crates.
 
-## Flagship Horizon (v2.20.0 - v2.23.0) — Future Planned
+## Active Milestone: v2.20.0 — Candidate N (Universal Cross-Platform Sandbox Parity & Multi-Cloud Elasticity)
+
+- Native Windows Tier-2 Restricted Token + AppContainer
+  process-tree confinement, closing the descendant
+  `pwsh.exe` / `node.exe` / `cargo.exe` WFP scoping gap in
+  `docs/windows.md`.
+- Drop-in `RUNNER_TOOL_CACHE` parity.
+- Lightweight REST burst drivers (AWS EC2 Spot, Hetzner, GCP,
+  Azure VMSS) and a generic burst webhook hook. No bare-metal
+  PXE boot orchestration.
+- macOS `Virtualization.framework` guests stay parked. Re-entry
+  is still governed by the Parked CI nested-virt section below,
+  not by this milestone.
+
+## Flagship Horizon (v2.21.0 - v2.23.0) — Future Planned
 
 Serving Individual, community open-source/non-profit, Team, and
 Enterprise users across Linux, macOS, WSL2, and native Windows —
 always as a zero-dependency single static binary.
 
-- **v2.20.0 — Candidate N (Universal Cross-Platform Sandbox
-  Parity & Multi-Cloud Elasticity):** native Windows Tier-2
-  Restricted Token + AppContainer process-tree confinement
-  (closing the descendant `pwsh.exe`/`node.exe`/`cargo.exe` WFP
-  scoping gap in `docs/windows.md`), macOS
-  `Virtualization.framework` readiness, drop-in
-  `RUNNER_TOOL_CACHE` parity, and lightweight REST burst drivers
-  (AWS EC2 Spot, Hetzner, GCP, Azure VMSS) with a generic burst
-  webhook hook (no bare-metal PXE boot orchestration).
 - **v2.21.0 — Candidate O (Verifiable Scoped Provenance,
   REAPI-Free CAS & OpenTelemetry Observability):** signed
   in-toto/SLSA build attestations cryptographically bound to
