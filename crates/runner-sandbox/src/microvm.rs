@@ -461,24 +461,55 @@ fn fc_stdio(path: Option<&std::path::Path>) -> (std::process::Stdio, std::proces
 
 /// Private directory for one Firecracker process. Dropped after the
 /// child so a live VM is not unlinked out from under the process.
+#[derive(Debug)]
 pub struct VmRunDir {
     path: PathBuf,
 }
 
 impl VmRunDir {
-    /// Create `runner-fc-<pid>-<n>` under the temp dir.
+    /// Create a private directory under the process temp dir.
     pub fn create() -> Result<Self, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("runner-fc-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).map_err(|e| format!("microvm run dir: {e}"))?;
-        Ok(Self { path })
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    /// Create `fc-<nonce>` under `root` on that volume. The leaf is
+    /// an atomic `create_dir` (retried when the nonce collides). A
+    /// symlink at `root` or at the new leaf is refused.
+    pub fn create_in(root: &Path) -> Result<Self, String> {
+        use rand::RngCore;
+        refuse_symlink(root)?;
+        std::fs::create_dir_all(root).map_err(|e| format!("microvm run root: {e}"))?;
+        refuse_symlink(root)?;
+        for _ in 0..4 {
+            let mut nonce = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            let path = root.join(format!("fc-{}", hex_encode(&nonce)));
+            refuse_symlink(&path)?;
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    refuse_symlink(&path)?;
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("microvm run dir: {err}")),
+            }
+        }
+        Err("microvm run dir: nonce collision".to_string())
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 impl Drop for VmRunDir {
@@ -487,15 +518,26 @@ impl Drop for VmRunDir {
     }
 }
 
-/// Copy `src` onto `dst`. Native CoW when the destination directory
-/// proves it; otherwise a plain copy and a stderr note. The source
-/// bytes are never opened for write.
+/// Copy `src` onto `dst`. Probes the destination directory once.
+/// The source bytes are never opened for write.
 pub fn materialize_private_file(src: &Path, dst: &Path) -> Result<(), String> {
+    materialize_private_file_with(src, dst, None)
+}
+
+/// Copy `src` onto `dst` using a capability already probed for the
+/// destination directory. `None` probes that directory itself.
+pub fn materialize_private_file_with(
+    src: &Path,
+    dst: &Path,
+    cow: Option<&runner_core::fs::cow::CowCapability>,
+) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("microvm clone dir: {e}"))?;
-        if let Ok(runner_core::fs::cow::CowCapability::Native) =
-            runner_core::fs::cow::probe_cow_capability(parent)
-        {
+        let probed = match cow {
+            Some(capability) => Some(capability.clone()),
+            None => probe_dest_cow(parent),
+        };
+        if let Some(runner_core::fs::cow::CowCapability::Native) = probed {
             return runner_core::fs::cow::cow_clone_file(src, dst)
                 .map_err(|e| format!("microvm cow clone: {e}"));
         }
@@ -504,6 +546,34 @@ pub fn materialize_private_file(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::copy(src, dst)
         .map(|_| ())
         .map_err(|e| format!("microvm copy {}: {e}", dst.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some` while a test is counting probes on this thread.
+    static DEST_COW_PROBES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// One empirical CoW probe for a destination directory.
+fn probe_dest_cow(dir: &Path) -> Option<runner_core::fs::cow::CowCapability> {
+    #[cfg(test)]
+    DEST_COW_PROBES.with(|probes| {
+        if let Some(count) = probes.get() {
+            probes.set(Some(count + 1));
+        }
+    });
+    runner_core::fs::cow::probe_cow_capability(dir).ok()
+}
+
+/// Resolve a kernel path before Firecracker `chdir`s into the run
+/// directory. Absolute paths pass through. Relative paths join the
+/// process cwd.
+pub fn absolute_kernel_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("microvm kernel cwd: {e}"))?;
+    Ok(cwd.join(path))
 }
 
 /// MicroVM lifecycle supervisor: spawn, configure, start, stop, clean.
@@ -540,6 +610,7 @@ impl MicroVmSupervisor {
         if !probe_kvm() {
             return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
         }
+        self.config.kernel_path = absolute_kernel_path(&self.config.kernel_path)?;
         let _ = std::fs::remove_file(&self.config.socket_path);
         let mut child = self.spawn_firecracker(firecracker_bin)?;
         // Fail fast if the process exits during socket wait.
@@ -634,6 +705,11 @@ impl MicroVmSupervisor {
 
 const SNAPSHOT_COMPLETE: &str = ".complete";
 
+/// Abandoned capture directories older than this are removed on the
+/// next publish. A live capture refreshes the directory mtime when
+/// it creates entries, so this stays well above a normal snapshot.
+pub const STALE_SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Content-addressed Firecracker golden snapshots. The key is the
 /// SHA-256 of the kernel bytes, the rootfs bytes, the host arch, and
 /// the guest warmup sentinel, so an image change cannot reuse a
@@ -709,21 +785,77 @@ impl MicrovmSnapshotCache {
         Ok(self.slot(key)?.join(RELATIVE_ROOTFS))
     }
 
-    /// Exclusive staging directory. `None` when a publish is already
-    /// in flight or the snapshot is complete.
+    /// Fresh staging directory `.{key}.tmp.{pid}.{nonce}`. `None`
+    /// when the snapshot is already complete. Abandoned staging
+    /// directories older than [`STALE_SNAPSHOT_GRACE`] are removed
+    /// first so a killed capture cannot wedge the next one.
     pub fn begin_publish(&self, key: &str) -> Result<Option<PathBuf>, String> {
+        use rand::RngCore;
         self.slot(key)?;
         if self.is_complete(key) {
             return Ok(None);
         }
         std::fs::create_dir_all(&self.root).map_err(|e| format!("microvm snapshot root: {e}"))?;
-        let staging = self.root.join(format!(".{key}.tmp"));
+        refuse_symlink(&self.root)?;
+        self.reap_stale_staging()?;
+        if self.is_complete(key) {
+            return Ok(None);
+        }
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let staging = self.root.join(format!(
+            ".{key}.tmp.{}.{}",
+            std::process::id(),
+            hex_encode(&nonce)
+        ));
         refuse_symlink(&staging)?;
         match std::fs::create_dir(&staging) {
             Ok(()) => Ok(Some(staging)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "microvm snapshot staging collided: {}",
+                staging.display()
+            )),
             Err(err) => Err(format!("microvm snapshot staging: {err}")),
         }
+    }
+
+    /// Delete staging directories whose mtime is older than
+    /// [`STALE_SNAPSHOT_GRACE`]. Symlinks are unlinked, not followed.
+    fn reap_stale_staging(&self) -> Result<(), String> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("microvm snapshot reap: {err}")),
+        };
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(STALE_SNAPSHOT_GRACE)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !is_staging_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if modified <= cutoff {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+        Ok(())
     }
 
     /// Publish `staging` under `key`. `.complete` must already exist
@@ -741,6 +873,19 @@ impl MicrovmSnapshotCache {
     pub fn abandon(&self, staging: &Path) {
         let _ = std::fs::remove_dir_all(staging);
     }
+}
+
+/// `.{64 hex}.tmp` (legacy) or `.{64 hex}.tmp.{pid}.{nonce}`.
+fn is_staging_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((key, tail)) = rest.split_once(".tmp") else {
+        return false;
+    };
+    key.len() == 64
+        && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (tail.is_empty() || tail.starts_with('.'))
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -811,13 +956,14 @@ async fn capture_into(
     firecracker_bin: &Path,
     staging: &Path,
 ) -> Result<(), String> {
+    let kernel = absolute_kernel_path(kernel)?;
     let run = VmRunDir::create()?;
     let rootfs = run.path().join(RELATIVE_ROOTFS);
     let vsock = run.path().join(RELATIVE_VSOCK);
     materialize_private_file(rootfs_image, &rootfs)?;
     let config = MicroVmConfig::new(
         run.path().join("api.sock"),
-        kernel.to_path_buf(),
+        kernel,
         PathBuf::from(RELATIVE_ROOTFS),
         PathBuf::from(RELATIVE_VSOCK),
     );
@@ -885,12 +1031,20 @@ pub async fn open_restored_vm(
     kernel: &Path,
     firecracker_bin: &Path,
 ) -> Result<(MicroVmSupervisor, PathBuf), String> {
-    let run = VmRunDir::create()?;
+    let runs = cache.root().join(".runs");
+    let run = match VmRunDir::create_in(&runs) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("runner: microvm run dir on snapshot volume failed ({err}); using temp");
+            VmRunDir::create()?
+        }
+    };
     let rootfs = run.path().join(RELATIVE_ROOTFS);
     let mem = run.path().join("vm.mem");
     let vsock = run.path().join(RELATIVE_VSOCK);
-    materialize_private_file(&cache.rootfs_file(key)?, &rootfs)?;
-    materialize_private_file(&cache.mem_file(key)?, &mem)?;
+    let cow = probe_dest_cow(run.path());
+    materialize_private_file_with(&cache.rootfs_file(key)?, &rootfs, cow.as_ref())?;
+    materialize_private_file_with(&cache.mem_file(key)?, &mem, cow.as_ref())?;
     let config = MicroVmConfig::new(
         run.path().join("api.sock"),
         kernel.to_path_buf(),
@@ -993,6 +1147,81 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"golden-bytes");
         std::fs::write(&dst, b"job-bytes").unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), b"golden-bytes");
+    }
+
+    #[test]
+    fn begin_publish_reaps_stale_staging_and_keeps_a_fresh_one() {
+        let dir = runner_core::test_support::TempDir::new("fc-stale").unwrap();
+        let cache = MicrovmSnapshotCache::new(dir.path().to_path_buf());
+        let key = "ab".repeat(32);
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let stale = dir.path().join(format!(".{key}.tmp.1.deadbeef"));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("partial"), b"x").unwrap();
+        let old = std::time::SystemTime::now()
+            .checked_sub(STALE_SNAPSHOT_GRACE + std::time::Duration::from_secs(60))
+            .unwrap();
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh = dir
+            .path()
+            .join(format!(".{key}.tmp.{}.fresh", std::process::id()));
+        std::fs::create_dir(&fresh).unwrap();
+        let staging = cache.begin_publish(&key).unwrap().expect("staging");
+        assert!(!stale.exists(), "stale staging directory was kept");
+        assert!(fresh.exists(), "in-progress staging directory was reaped");
+        assert!(staging.exists());
+        assert_ne!(staging, fresh);
+        cache.abandon(&staging);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_dir_refuses_a_symlink_root() {
+        let dir = runner_core::test_support::TempDir::new("fc-rundir").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = VmRunDir::create_in(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        let created = VmRunDir::create_in(&real).unwrap();
+        let name = created.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("fc-"), "{name}");
+        assert!(!name.starts_with("runner-fc-"), "{name}");
+    }
+
+    #[test]
+    fn relative_kernel_path_is_joined_to_the_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        let abs = cwd.join("vmlinux");
+        assert_eq!(absolute_kernel_path(&abs).unwrap(), abs);
+        let rel = absolute_kernel_path(Path::new("images/vmlinux")).unwrap();
+        assert!(rel.is_absolute());
+        assert_eq!(rel, cwd.join("images/vmlinux"));
+    }
+
+    #[test]
+    fn restore_probes_cow_once_for_two_files() {
+        let dir = runner_core::test_support::TempDir::new("fc-probe").unwrap();
+        let src_a = dir.path().join("rootfs.ext4");
+        let src_b = dir.path().join("vm.mem");
+        std::fs::write(&src_a, b"rootfs").unwrap();
+        std::fs::write(&src_b, b"memory").unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        DEST_COW_PROBES.with(|probes| probes.set(Some(0)));
+        let cow = probe_dest_cow(&run);
+        materialize_private_file_with(&src_a, &run.join(RELATIVE_ROOTFS), cow.as_ref()).unwrap();
+        materialize_private_file_with(&src_b, &run.join("vm.mem"), cow.as_ref()).unwrap();
+        assert_eq!(DEST_COW_PROBES.with(|probes| probes.get()), Some(1));
+        DEST_COW_PROBES.with(|probes| probes.set(None));
+        assert_eq!(std::fs::read(run.join(RELATIVE_ROOTFS)).unwrap(), b"rootfs");
+        assert_eq!(std::fs::read(run.join("vm.mem")).unwrap(), b"memory");
+        std::fs::write(run.join("vm.mem"), b"dirty").unwrap();
+        assert_eq!(std::fs::read(&src_b).unwrap(), b"memory");
     }
 
     #[test]
