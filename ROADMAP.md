@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
-Milestone progression (L, J, and M are on `main`; N is the active
+Milestone progression (L, J, M, and N are on `main`; O is the active
 milestone; the crate version is still 2.16.1):
 
 ```text
@@ -176,36 +176,45 @@ do not change `Cargo.toml`.
   or clones the mirror baseline, and falls open to a cold
   workspace. No new workspace crates.
 
-## Active Milestone: v2.20.0 — Candidate N (Universal Cross-Platform Sandbox Parity & Multi-Cloud Elasticity)
+### Candidate N — Universal Cross-Platform Sandbox Parity & Multi-Cloud Elasticity (v2.20.0 work)
 
-- Native Windows Tier-2 Restricted Token + AppContainer
-  process-tree confinement, closing the descendant
-  `pwsh.exe` / `node.exe` / `cargo.exe` WFP scoping gap in
-  `docs/windows.md`.
-- Drop-in `RUNNER_TOOL_CACHE` parity.
-- Lightweight REST burst drivers (AWS EC2 Spot, Hetzner, GCP,
-  Azure VMSS) and a generic burst webhook hook. No bare-metal
-  PXE boot orchestration.
+- **Phase 1** (`98b7469`, fix `00f21f2`): native Windows Tier-2
+  AppContainer and RestrictedToken confinement.
+  `FWPM_CONDITION_ALE_PACKAGE_ID` covers descendant `pwsh.exe`,
+  `node.exe`, and `cargo.exe`. `--strict` requires the
+  AppContainer profile.
+- **Phase 1** (`f260413`): `RUNNER_TOOL_CACHE` is resolved from
+  config, the environment, or the platform cache and injected
+  into local, peer, and sandbox launches. `runner doctor`
+  reports it.
+- **Phase 2** (`735d504`): REST burst drivers for Hetzner, AWS
+  EC2 Spot (SigV4), GCP, and Azure Spot (optional Flexible VMSS),
+  plus an HMAC-SHA256 signed generic webhook. DigitalOcean and
+  Render stay. No bare-metal PXE. macOS
+  `Virtualization.framework` guests stay in the Parked nested-virt
+  section below.
+
+## Active Milestone: v2.21.0 — Candidate O (Verifiable Scoped Provenance, REAPI-Free CAS & OpenTelemetry Observability)
+
+- Signed in-toto/SLSA build attestations cryptographically bound
+  to the sandbox digest, the eBPF/WFP/Seatbelt egress verdict, and
+  the OIDC identity via `runner audit`, scoped to Tier-1 MicroVM
+  L3 (L1/L2 on host/Tier-2).
+- Zero-dependency OTLP spans and a Prometheus `/metrics` endpoint
+  in `runner-telemetry`.
+- An optional REAPI-free HTTP/WebDAV `PUT`/`GET` CAS route on the
+  existing LAN proxy. No `sccache` and no Bazel REAPI gRPC.
+- Flake intelligence and MCP bisect bundles.
 - macOS `Virtualization.framework` guests stay parked. Re-entry
   is still governed by the Parked CI nested-virt section below,
   not by this milestone.
 
-## Flagship Horizon (v2.21.0 - v2.23.0) — Future Planned
+## Flagship Horizon (v2.22.0 - v2.23.0) — Future Planned
 
 Serving Individual, community open-source/non-profit, Team, and
 Enterprise users across Linux, macOS, WSL2, and native Windows —
 always as a zero-dependency single static binary.
 
-- **v2.21.0 — Candidate O (Verifiable Scoped Provenance,
-  REAPI-Free CAS & OpenTelemetry Observability):** signed
-  in-toto/SLSA build attestations cryptographically bound to
-  sandbox digest + eBPF/WFP/Seatbelt egress verdict + OIDC
-  identity via `runner audit`, scoped to Tier-1 MicroVM L3 (L1/L2
-  on host/Tier-2), zero-dep OTLP spans + Prometheus `/metrics`
-  in `runner-telemetry`, an optional REAPI-free HTTP/WebDAV
-  `PUT`/`GET` CAS route on the existing LAN proxy (no
-  `sccache`/Bazel REAPI gRPC), and flake intelligence + MCP
-  bisect bundles.
 - **v2.22.0 — Candidate P (Active/Standby HA Coordinator
   Failover & Public Benchmark Certification):** Active/Standby +
   replicated HA coordinator failover (optional SQLite/PostgreSQL

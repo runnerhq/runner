@@ -44,6 +44,17 @@ Work below is on `main`. The crate version remains 2.16.1.
   CoW checkouts. A sandboxed job claims one, or clones the mirror
   baseline, and falls open to a cold workspace. The child keeps
   those files instead of hiding them under an empty tmpfs.
+- Candidate N Phase 1: Windows Tier-2 confinement uses an
+  AppContainer profile, or a RestrictedToken when that profile
+  cannot be created and the job is not `--strict`. WFP rules keyed
+  by `FWPM_CONDITION_ALE_PACKAGE_ID` cover descendant images.
+  `RUNNER_TOOL_CACHE` is injected into local, peer, and sandbox
+  launches, and `runner doctor` reports the directory.
+- Candidate N Phase 2: burst drivers for Hetzner, AWS EC2 Spot
+  (SigV4), GCP, and Azure Spot with optional Flexible VMSS
+  attachment, plus a generic webhook signed with HMAC-SHA256.
+  Air-gapped mode and the monthly spend cap are checked before
+  any provider call.
 
 ## [2.12.1] - 2026-11-24
 
