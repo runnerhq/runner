@@ -13,4 +13,5 @@ pub mod pool;
 pub mod seatbelt;
 pub mod vsock;
 pub mod wfp;
+pub mod winbox;
 pub mod worker;

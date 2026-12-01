@@ -52,6 +52,43 @@ impl EgressGuard {
         Self::acquire_scoped(enabled, None)
     }
 
+    /// Package SID first, then the worker image, then unscoped rules.
+    /// Disabled filtering returns no guard so an AppContainer launch
+    /// still proceeds.
+    pub fn acquire_for_package(
+        enabled: bool,
+        package: Option<&crate::wfp::WfpPackageId>,
+        app_path: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        if !enabled {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        if let Some(package) = package {
+            let session = crate::wfp::WfpEngineSession::open().map_err(|e| {
+                format!("network egress filtering: failed to open WFP engine session: {e}")
+            })?;
+            match session.install_sandbox_rules_for_package(package) {
+                Ok(_) => {
+                    return Ok(Some(EgressGuard {
+                        _session: session,
+                        scoped_app: None,
+                    }));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "wfp: package SID install failed ({err}); falling back to app-id scoping"
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = package;
+        }
+        Self::acquire_scoped(enabled, app_path)
+    }
+
     /// Acquire enforcement scoped to one application image. With no
     /// path, installs the unscoped session rules (clean fallback).
     /// On Windows a resolvable path scopes all 15 filters to that

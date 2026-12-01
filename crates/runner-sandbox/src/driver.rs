@@ -314,10 +314,16 @@ async fn execute_process(
     if command.is_empty() {
         return Err("no command to execute".to_string());
     }
+    // Windows Tier-2 installs package-SID filters inside the confined
+    // spawn. An unscoped session here would cover the whole host and
+    // hide that scoping.
+    #[cfg(windows)]
+    if crate::winbox::probe_ready() {
+        return execute_process_confined(command, timeout, strict, network_egress_filtering).await;
+    }
     // Egress boundary: acquire before any setup and hold across the
     // job; any failure aborts instead of running unfiltered.
     let _egress_guard = crate::egress::EgressGuard::acquire(network_egress_filtering)?;
-    // No Tier-2 on Windows: strict fails here, before any spawn.
     #[cfg(windows)]
     if strict {
         return Err(
@@ -398,6 +404,48 @@ async fn execute_process(
         }
     };
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(windows)]
+async fn execute_process_confined(
+    command: &[String],
+    timeout: Duration,
+    strict: bool,
+    network_egress_filtering: bool,
+) -> Result<i32, String> {
+    let workspace = Workspace::create(&sanitize_job_id(&next_engine_job_id()))
+        .map_err(|e| format!("workspace setup failed: {e}"))?;
+    let tag = workspace
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("job");
+    let plan = crate::winbox::WindowsSandboxPlan::new(
+        tag,
+        workspace.path().to_path_buf(),
+        Vec::new(),
+        crate::winbox::WindowsCapabilityFlags::default(),
+    )?;
+    let confined =
+        crate::winbox::spawn_confined(command, &plan, &[], None, network_egress_filtering, strict)?;
+    let _cap = crate::worker::constrain_child_forks(confined.id());
+    if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
+        eprintln!("runner: windows job assign failed ({err})");
+    }
+    let started = std::time::Instant::now();
+    loop {
+        match confined
+            .try_wait()
+            .map_err(|err| format!("command wait failed: {err}"))?
+        {
+            Some(code) => return Ok(code),
+            None if started.elapsed() >= timeout => {
+                confined.kill();
+                return Err(format!("command timed out after {}s", timeout.as_secs()));
+            }
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -21,9 +21,18 @@ from Win32 (`GetSystemTimes`, `GlobalMemoryStatusEx`), and daemon
 state flows over the named-pipe snapshot when a daemon runs.
 Daemon IPC runs over Windows named pipes (`\\.\pipe\runner-*`).
 
-Unsupported — every item logs loudly at the point of use, never
-silently: Tier-2 sandboxing (no Linux namespaces) and Tier-1
-microVMs (no Firecracker/KVM).
+Tier-2 on native Windows is an AppContainer profile
+(`CreateAppContainerProfile`) around the job workspace. Descendant
+processes keep that package SID, so WFP rules keyed by
+`FWPM_CONDITION_ALE_PACKAGE_ID` cover `pwsh.exe`, `node.exe`, and
+`cargo.exe` when network egress filtering is on. Filtering off
+still launches the AppContainer. If the profile cannot be created
+and the job is not `--strict`, the launch falls back to
+`CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE` and `LUA_TOKEN`).
+`--strict` fails closed instead. App-id WFP scoping remains the
+fallback when no package SID exists, and unscoped filters remain
+the last fallback. Tier-1 microVMs (no Firecracker/KVM) still log
+as unsupported.
 
 ### Egress filtering (WFP, v2.6.0)
 
@@ -37,15 +46,13 @@ side blocks IPv6 link-local, so it stays reachable on the
 permitted ports and drops everywhere else. Filters attach at the
 outbound-connect authorize layers
 (`FWPM_LAYER_ALE_AUTH_CONNECT_V4`/`_V6`) via user-mode `fwpuclnt`
-APIs only (no callout driver), optionally scoped to one image via
-`FWPM_CONDITION_ALE_APP_ID`. Scoping boundary: packaged jobs
-auto-resolve `bin/Runner.Worker.exe` and scope filters to that
-image — but ALE app scoping matches the connecting process's OWN
-image only, so descendant job-step processes (`pwsh.exe`,
-`node.exe`, `curl.exe`) fall outside those filters; it narrows
-enforcement to one binary, never a process tree (true tree
-confinement needs token/package isolation). Unpackaged scripts
-with no `Runner.Worker.exe` image fall back to unscoped session
+APIs only (no callout driver). Tier-2 AppContainer jobs scope the
+same 15 rules with `FWPM_CONDITION_ALE_PACKAGE_ID`, so descendant
+images (`pwsh.exe`, `node.exe`, `cargo.exe`) stay inside the
+contract. When no package SID is available, filters fall back to
+one image via `FWPM_CONDITION_ALE_APP_ID`. That condition matches
+the connecting process's own image only. Unpackaged scripts with
+no `Runner.Worker.exe` image fall back to unscoped session
 filters covering all local traffic, with a loud log — filtering
 is preserved while precision degrades, never the reverse. The
 session is dynamic

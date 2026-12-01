@@ -119,11 +119,51 @@ pub struct WfpPortCondition {
 /// matches the connecting process's OWN image only. Children with
 /// different images fall outside the filter, so app scoping narrows
 /// enforcement to one binary — it does not confine a process tree.
-/// True tree confinement needs token/package isolation (follow-up).
+/// Package-SID rules ([`WfpPackageId`]) cover that tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WfpAppId {
     /// Executable image path (full path for kernel resolution).
     pub path: String,
+}
+
+/// Binary Win32 SID used as `FWPM_CONDITION_ALE_PACKAGE_ID`.
+///
+/// Layout: revision (1), sub-authority count (1..=15), 6-byte
+/// identifier authority, then `count` little-endian sub-authorities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WfpPackageId {
+    pub sid_bytes: Vec<u8>,
+}
+
+impl WfpPackageId {
+    /// Reject a buffer that is not a binary SID.
+    pub fn new(sid_bytes: Vec<u8>) -> Result<Self, String> {
+        validate_sid(&sid_bytes)?;
+        Ok(Self { sid_bytes })
+    }
+}
+
+fn validate_sid(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 8 {
+        return Err("package SID is shorter than the header".to_string());
+    }
+    if bytes[0] != 1 {
+        return Err(format!("package SID revision {} is not 1", bytes[0]));
+    }
+    let count = bytes[1] as usize;
+    if !(1..=15).contains(&count) {
+        return Err(format!(
+            "package SID sub-authority count {count} is out of range"
+        ));
+    }
+    let expected = 8 + 4 * count;
+    if bytes.len() != expected {
+        return Err(format!(
+            "package SID length {} does not match {expected} for {count} sub-authorities",
+            bytes.len()
+        ));
+    }
+    Ok(())
 }
 
 impl WfpAppId {
@@ -168,6 +208,9 @@ pub struct WfpFilterRule {
     pub port: Option<WfpPortCondition>,
     /// Application-identity condition, if any (scoped rules only).
     pub app: Option<WfpAppId>,
+    /// AppContainer package SID. Children of the package match the
+    /// same rules, independent of their image name.
+    pub package: Option<WfpPackageId>,
 }
 
 impl WfpFilterRule {
@@ -178,6 +221,19 @@ impl WfpFilterRule {
     /// case-insensitively (Windows path reality), and an unknown app
     /// (`None`) never satisfies scoping (fail-closed model).
     pub fn matches(&self, ip: IpAddr, protocol: WfpProtocol, port: u16, app: Option<&str>) -> bool {
+        self.matches_package(ip, protocol, port, app, None)
+    }
+
+    /// Like [`Self::matches`], plus a package SID. A rule with a
+    /// package matches every image that presents that SID.
+    pub fn matches_package(
+        &self,
+        ip: IpAddr,
+        protocol: WfpProtocol,
+        port: u16,
+        app: Option<&str>,
+        package: Option<&[u8]>,
+    ) -> bool {
         let family_ok = matches!(
             (self.layer, ip),
             (WfpLayer::AleAuthConnectV4, IpAddr::V4(_))
@@ -191,6 +247,10 @@ impl WfpFilterRule {
             && self.app.as_ref().is_none_or(|cond| {
                 app.is_some_and(|candidate| candidate.eq_ignore_ascii_case(&cond.path))
             })
+            && self
+                .package
+                .as_ref()
+                .is_none_or(|cond| package.is_some_and(|sid| sid == cond.sid_bytes.as_slice()))
     }
 }
 
@@ -314,6 +374,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block 172.16.0.0/12",
@@ -326,6 +387,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block 192.168.0.0/16",
@@ -338,6 +400,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block 169.254.0.0/16",
@@ -350,6 +413,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         // --- IPv4: allow DNS + HTTPS only ---
         WfpFilterRule {
@@ -363,6 +427,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
                 port: network::ALLOW_DNS_PORT,
             }),
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: allow TCP HTTPS",
@@ -375,6 +440,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
                 port: network::ALLOW_HTTPS_PORT,
             }),
             app: None,
+            package: None,
         },
         // --- IPv4: default drop (lowest weight) ---
         WfpFilterRule {
@@ -385,6 +451,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             address: None,
             port: None,
             app: None,
+            package: None,
         },
         // --- IPv6: drop ULA ---
         WfpFilterRule {
@@ -398,6 +465,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         // --- IPv6: drop mapped-v6 shadows of every v4 range ---
         // (V4 rules never match v6-layer traffic, so without these
@@ -416,6 +484,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block ::ffff:ac10:0/108",
@@ -431,6 +500,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block ::ffff:c0a8:0/112",
@@ -446,6 +516,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: block ::ffff:a9fe:0/112",
@@ -461,6 +532,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             }),
             port: None,
             app: None,
+            package: None,
         },
         // --- IPv6: allow DNS + HTTPS only ---
         WfpFilterRule {
@@ -474,6 +546,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
                 port: network::ALLOW_DNS_PORT,
             }),
             app: None,
+            package: None,
         },
         WfpFilterRule {
             name: "runner: allow TCP HTTPS",
@@ -486,6 +559,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
                 port: network::ALLOW_HTTPS_PORT,
             }),
             app: None,
+            package: None,
         },
         // --- IPv6: default drop ---
         WfpFilterRule {
@@ -496,6 +570,7 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
             address: None,
             port: None,
             app: None,
+            package: None,
         },
     ]
 }
@@ -512,6 +587,16 @@ pub fn sandbox_egress_rules_scoped(app: &WfpAppId) -> Vec<WfpFilterRule> {
     rules
 }
 
+/// The same 15 rules keyed by an AppContainer package SID. Every
+/// process in that package, whatever its image name, hits them.
+pub fn sandbox_egress_rules_for_package(package: &WfpPackageId) -> Vec<WfpFilterRule> {
+    let mut rules = sandbox_egress_rules();
+    for rule in &mut rules {
+        rule.package = Some(package.clone());
+    }
+    rules
+}
+
 /// Arbitrate `rules` for one outbound connection the way WFP does:
 /// the highest-weight matching rule decides. Fail-closed: with no
 /// matching rule the verdict is [`WfpAction::Block`] (unreachable in
@@ -524,9 +609,22 @@ pub fn arbitrate(
     port: u16,
     app: Option<&str>,
 ) -> WfpAction {
+    arbitrate_package(rules, ip, protocol, port, app, None)
+}
+
+/// [`arbitrate`] with a package SID. A different image that carries
+/// the same SID still matches.
+pub fn arbitrate_package(
+    rules: &[WfpFilterRule],
+    ip: IpAddr,
+    protocol: WfpProtocol,
+    port: u16,
+    app: Option<&str>,
+    package: Option<&[u8]>,
+) -> WfpAction {
     let mut best: Option<&WfpFilterRule> = None;
     for rule in rules {
-        if rule.matches(ip, protocol, port, app)
+        if rule.matches_package(ip, protocol, port, app, package)
             && best.is_none_or(|b: &WfpFilterRule| rule.weight > b.weight)
         {
             best = Some(rule);
@@ -882,6 +980,79 @@ mod tests {
         assert_eq!(
             arbitrate(&open, ip, Tcp, 443, Some("C:\\anything\\x.exe")),
             WfpAction::Permit
+        );
+    }
+
+    fn sample_sid(marker: u8) -> Vec<u8> {
+        let mut bytes = vec![1, 1, 0, 0, 0, 0, 0, 15];
+        bytes.extend_from_slice(&u32::from(marker).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn package_sid_rejects_a_bad_header() {
+        assert!(WfpPackageId::new(sample_sid(1)).is_ok());
+        assert!(WfpPackageId::new(vec![2, 1, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0]).is_err());
+        assert!(WfpPackageId::new(vec![1, 0, 0, 0, 0, 0, 0, 5]).is_err());
+        assert!(WfpPackageId::new(vec![1, 1, 0, 0, 0, 0, 0, 5]).is_err());
+        assert!(WfpPackageId::new(vec![1, 16, 0, 0, 0, 0, 0, 5]).is_err());
+    }
+
+    #[test]
+    fn package_rules_cover_descendant_images_the_same_way() {
+        use WfpProtocol::{Tcp, Udp};
+        let pkg = WfpPackageId::new(sample_sid(7)).unwrap();
+        let other = WfpPackageId::new(sample_sid(8)).unwrap();
+        let rules = sandbox_egress_rules_for_package(&pkg);
+        assert_eq!(rules.len(), 15);
+        for image in ["pwsh.exe", "node.exe", "cargo.exe"] {
+            assert_eq!(
+                arbitrate_package(
+                    &rules,
+                    v4("10.1.2.3"),
+                    Tcp,
+                    443,
+                    Some(image),
+                    Some(&pkg.sid_bytes),
+                ),
+                WfpAction::Block,
+                "{image}"
+            );
+            assert_eq!(
+                arbitrate_package(
+                    &rules,
+                    v4("1.1.1.1"),
+                    Tcp,
+                    443,
+                    Some(image),
+                    Some(&pkg.sid_bytes),
+                ),
+                WfpAction::Permit,
+                "{image}"
+            );
+            assert_eq!(
+                arbitrate_package(
+                    &rules,
+                    v4("8.8.8.8"),
+                    Udp,
+                    53,
+                    Some(image),
+                    Some(&pkg.sid_bytes),
+                ),
+                WfpAction::Permit,
+                "{image}"
+            );
+        }
+        assert_eq!(
+            arbitrate_package(
+                &rules,
+                v4("1.1.1.1"),
+                Tcp,
+                443,
+                Some("pwsh.exe"),
+                Some(&other.sid_bytes),
+            ),
+            WfpAction::Block
         );
     }
 }

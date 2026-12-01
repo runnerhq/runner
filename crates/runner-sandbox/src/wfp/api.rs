@@ -44,6 +44,13 @@ pub fn app_id_condition() -> GUID {
     wfp::FWPM_CONDITION_ALE_APP_ID
 }
 
+/// ALE package-identity condition (`FWPM_CONDITION_ALE_PACKAGE_ID`).
+/// Matches the AppContainer SID of the connecting process and of
+/// every descendant in that package.
+pub fn package_id_condition() -> GUID {
+    wfp::FWPM_CONDITION_ALE_PACKAGE_ID
+}
+
 /// Nul-terminated UTF-16 buffer (mirrors `winacl` string handling).
 pub(crate) fn wide_string(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

@@ -1053,6 +1053,69 @@ impl Drop for ClearJobSinkOnExit {
     }
 }
 
+#[cfg(windows)]
+async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Result<WorkerOutcome> {
+    let spec = launch
+        .sandbox
+        .as_ref()
+        .ok_or_else(|| io::Error::other("confined worker launch has no workspace"))?;
+    let tag = spec
+        .workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("job");
+    let plan = crate::winbox::WindowsSandboxPlan::new(
+        tag,
+        spec.workspace.clone(),
+        vec![launch.work_dir.clone()],
+        crate::winbox::WindowsCapabilityFlags::default(),
+    )
+    .map_err(io::Error::other)?;
+    let command = vec![
+        RUN_SCRIPT.to_string(),
+        "--jitconfig".to_string(),
+        launch.jit_config.clone(),
+    ];
+    let mut env: Vec<(String, String)> = runner_core::governor::topology::sandbox_env_clamps()
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    env.extend(launch.env.iter().cloned());
+    let app_path = worker_app_path(&launch.work_dir);
+    let confined = crate::winbox::spawn_confined(
+        &command,
+        &plan,
+        &env,
+        app_path.as_deref(),
+        launch.network_egress_filtering,
+        launch.strict,
+    )
+    .map_err(io::Error::other)?;
+    let _cap = constrain_child_forks(confined.id());
+    if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
+        eprintln!("runner: windows job assign failed ({err})");
+    }
+    let started = std::time::Instant::now();
+    loop {
+        match confined.try_wait()? {
+            Some(code) => {
+                return Ok(WorkerOutcome {
+                    exit_code: Some(code),
+                    killed: false,
+                });
+            }
+            None if started.elapsed() >= timeout => {
+                confined.kill();
+                return Ok(WorkerOutcome {
+                    exit_code: None,
+                    killed: true,
+                });
+            }
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
 /// completion. Kills the child on timeout. Never freezes: a stuck worker
 /// is killed, never suspended mid-test.
 pub async fn run_supervised(
@@ -1061,6 +1124,10 @@ pub async fn run_supervised(
     timeout: Duration,
     qos: Arc<dyn QosBackend>,
 ) -> io::Result<WorkerOutcome> {
+    #[cfg(windows)]
+    if launch.sandbox.is_some() {
+        return supervise_confined(launch, timeout).await;
+    }
     let mut cmd = TokioCommand::new(RUN_SCRIPT);
     cmd.current_dir(&launch.work_dir)
         .arg("--jitconfig")

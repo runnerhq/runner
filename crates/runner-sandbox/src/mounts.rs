@@ -903,7 +903,11 @@ pub fn can_sandbox() -> bool {
     {
         crate::seatbelt::probe_seatbelt()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::winbox::probe_ready()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         probe_userns()
     }

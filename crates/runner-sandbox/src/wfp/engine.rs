@@ -187,7 +187,7 @@ mod imp {
         pub fn install_sandbox_rules(&self) -> io::Result<Vec<u64>> {
             let mut ids = Vec::new();
             for rule in sandbox_egress_rules() {
-                ids.push(self.install_rule(&rule, None)?);
+                ids.push(self.install_rule(&rule, None, None)?);
             }
             Ok(ids)
         }
@@ -201,7 +201,25 @@ mod imp {
             let mut blob = api::AppIdBlob::resolve(&app.path)?;
             let mut ids = Vec::new();
             for rule in sandbox_egress_rules_scoped(app) {
-                ids.push(self.install_rule(&rule, Some(&mut blob))?);
+                ids.push(self.install_rule(&rule, Some(&mut blob), None)?);
+            }
+            Ok(ids)
+        }
+
+        /// Install the 15 sandbox filters scoped to one package SID.
+        /// Every process in that AppContainer matches, not one image.
+        pub fn install_sandbox_rules_for_package(
+            &self,
+            package: &crate::wfp::WfpPackageId,
+        ) -> io::Result<Vec<u64>> {
+            let mut sid = super::align_sid(&package.sid_bytes);
+            let mut ids = Vec::new();
+            for rule in crate::wfp::sandbox_egress_rules_for_package(package) {
+                ids.push(self.install_rule(
+                    &rule,
+                    None,
+                    Some(sid.as_mut_ptr() as *mut windows_sys::Win32::Security::SID),
+                )?);
             }
             Ok(ids)
         }
@@ -213,6 +231,7 @@ mod imp {
             &self,
             rule: &WfpFilterRule,
             app: Option<&mut api::AppIdBlob>,
+            package_sid: Option<*mut windows_sys::Win32::Security::SID>,
         ) -> io::Result<u64> {
             // Scratch storage: everything the filter points at must
             // outlive the FwpmFilterAdd0 call (the engine copies on
@@ -270,6 +289,16 @@ mod imp {
                             r#type: wfp::FWP_UINT16,
                             Anonymous: wfp::FWP_CONDITION_VALUE0_0 { uint16: port },
                         },
+                    },
+                });
+            }
+            if let Some(sid) = package_sid {
+                conditions.push(wfp::FWPM_FILTER_CONDITION0 {
+                    fieldKey: api::package_id_condition(),
+                    matchType: wfp::FWP_MATCH_EQUAL,
+                    conditionValue: wfp::FWP_CONDITION_VALUE0 {
+                        r#type: wfp::FWP_SID,
+                        Anonymous: wfp::FWP_CONDITION_VALUE0_0 { sid },
                     },
                 });
             }
@@ -406,7 +435,32 @@ mod imp {
                 "WFP engine sessions require Windows",
             ))
         }
+
+        pub fn install_sandbox_rules_for_package(
+            &self,
+            _package: &crate::wfp::WfpPackageId,
+        ) -> io::Result<Vec<u64>> {
+            eprintln!(
+                "wfp: engine sessions require Windows; \
+                 cannot install package filters on this platform"
+            );
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WFP engine sessions require Windows",
+            ))
+        }
     }
+}
+
+#[cfg(windows)]
+fn align_sid(bytes: &[u8]) -> Vec<u64> {
+    let mut aligned = vec![0u64; bytes.len().div_ceil(8)];
+    let dest = aligned.as_mut_ptr() as *mut u8;
+    // SAFETY: `aligned` is at least `bytes.len()` bytes and is uniquely owned.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+    }
+    aligned
 }
 
 pub use imp::WfpEngineSession;
@@ -619,5 +673,24 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), 15, "filter IDs are unique");
+    }
+
+    /// Live package-SID install. Same elevation gate as the other
+    /// live WFP tests. A missing `RUNNER_LIVE_WFP` returns immediately.
+    #[cfg(windows)]
+    #[test]
+    fn live_engine_package_install() {
+        if std::env::var("RUNNER_LIVE_WFP").is_err() {
+            eprintln!("live WFP harness skipped (needs RUNNER_LIVE_WFP=1 on elevated Windows)");
+            return;
+        }
+        let mut bytes = vec![1, 1, 0, 0, 0, 0, 0, 15];
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        let package = crate::wfp::WfpPackageId::new(bytes).expect("sample SID");
+        let session = WfpEngineSession::open().expect("open dynamic WFP session");
+        let ids = session
+            .install_sandbox_rules_for_package(&package)
+            .expect("install 15 package sandbox filters");
+        assert_eq!(ids.len(), 15);
     }
 }

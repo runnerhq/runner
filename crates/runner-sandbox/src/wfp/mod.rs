@@ -30,8 +30,8 @@
 //! a dynamic session (`FwpmEngineOpen0`) with RAII close plus ALE
 //! filter installation (`FwpmFilterAdd0`). Per-app scoping
 //! (`FWPM_CONDITION_ALE_APP_ID`, resolved in the Windows-only `api`
-//! module) narrows filters to one image; true process-tree
-//! confinement needs token/package isolation (follow-up).
+//! module) narrows filters to one image. Package-SID rules
+//! (`FWPM_CONDITION_ALE_PACKAGE_ID`) cover the AppContainer tree.
 
 pub mod engine;
 pub mod types;
@@ -39,9 +39,10 @@ pub mod types;
 pub use engine::{plan_conditions, WfpConditionPlan, WfpEngineSession};
 
 pub use types::{
-    arbitrate, parse_v4_cidr, parse_v6_cidr, sandbox_egress_rules, sandbox_egress_rules_scoped,
-    v4_prefix_mask, v6_prefix_mask, WfpAction, WfpAddressCondition, WfpAppId, WfpFilterRule,
-    WfpLayer, WfpPortCondition, WfpProtocol, WfpSession, SESSION_DESCRIPTION, SESSION_NAME,
+    arbitrate, arbitrate_package, parse_v4_cidr, parse_v6_cidr, sandbox_egress_rules,
+    sandbox_egress_rules_for_package, sandbox_egress_rules_scoped, v4_prefix_mask, v6_prefix_mask,
+    WfpAction, WfpAddressCondition, WfpAppId, WfpFilterRule, WfpLayer, WfpPackageId,
+    WfpPortCondition, WfpProtocol, WfpSession, SESSION_DESCRIPTION, SESSION_NAME,
     WEIGHT_BLOCK_PRIVATE, WEIGHT_DEFAULT_DROP, WEIGHT_PERMIT_ALLOWLIST,
 };
 
