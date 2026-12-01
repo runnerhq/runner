@@ -9,6 +9,7 @@ pub mod microvm;
 pub mod mounts;
 pub mod network;
 pub mod oci;
+pub mod pool;
 pub mod seatbelt;
 pub mod vsock;
 pub mod wfp;

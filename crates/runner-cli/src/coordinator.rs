@@ -180,15 +180,21 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
             return;
         }
     };
-    let executor = Arc::new(WorkerExecutor::new(
-        config.coordinator.worker_version.clone(),
-        runner_sandbox::mounts::can_sandbox(),
-        strict,
-        config.security.network_egress_filtering,
-        Duration::from_secs(config.coordinator.job_timeout_mins.max(1) * 60),
-        runner_core::governor::cgroup::CgroupSlice::system_default(),
-        state.clone(),
-    ));
+    let executor = Arc::new(
+        WorkerExecutor::new(
+            config.coordinator.worker_version.clone(),
+            runner_sandbox::mounts::can_sandbox(),
+            strict,
+            config.security.network_egress_filtering,
+            Duration::from_secs(config.coordinator.job_timeout_mins.max(1) * 60),
+            runner_core::governor::cgroup::CgroupSlice::system_default(),
+            state.clone(),
+        )
+        .with_pool(
+            config.sandbox.workspaces.clone(),
+            config.sandbox.mirrors.clone(),
+        ),
+    );
     let roles = Arc::new(MeshRoles::new(
         CoordinatorRole::new(authority, state.clone(), RunnerConfig::default_path()),
         PeerRole::new(executor, state.clone()),
@@ -705,6 +711,7 @@ async fn spawn_github(
         cache_token,
         repo_slug,
         mirrors: config.sandbox.mirrors.clone(),
+        workspaces: config.sandbox.workspaces.clone(),
     });
     tokio::spawn(run_coordinator(
         poller,

@@ -373,6 +373,8 @@ pub struct DispatchContext {
     /// Predictive bare git mirror settings. A failed warm does not
     /// fail the dispatch.
     pub mirrors: runner_core::config::SandboxMirrorsConfig,
+    /// Pre-warmed workspace pool. A failed claim does not fail dispatch.
+    pub workspaces: runner_core::config::SandboxWorkspacesConfig,
 }
 
 /// Worker run inputs shared by local dispatch (mints first) and peer
@@ -394,6 +396,12 @@ pub(crate) struct WorkerRunConfig {
     /// GPU placement pins for the child (`CUDA_VISIBLE_DEVICES`
     /// / `ROCR_VISIBLE_DEVICES`; empty for CPU/KVM jobs).
     pub gpu_env: Vec<(String, String)>,
+    /// Repository whose mirror checkout feeds the workspace pool.
+    pub repo_slug: Option<String>,
+    /// Pre-warmed workspace pool settings.
+    pub workspaces: runner_core::config::SandboxWorkspacesConfig,
+    /// Mirror cache that holds the checkout the pool clones.
+    pub mirrors: runner_core::config::SandboxMirrorsConfig,
 }
 
 /// Mint one JIT config for a job (shared by local + peer dispatch).
@@ -456,6 +464,83 @@ fn open_job_workspace(job_tag: &str) -> Result<runner_sandbox::mounts::Workspace
         .map_err(|e| format!("workspace: {e}"))
 }
 
+/// Claim a pooled workspace when the pool is enabled and the slug
+/// is valid. Any pool error falls open to a cold directory.
+/// `populated` is true for a ready slot or a CoW clone.
+async fn open_dispatch_workspace(
+    cfg: &WorkerRunConfig,
+) -> Result<(runner_sandbox::mounts::Workspace, bool), String> {
+    if !cfg.workspaces.enabled || !cfg.sandboxed {
+        return Ok((open_job_workspace(&cfg.job_tag)?, false));
+    }
+    let Some(slug) = cfg.repo_slug.as_deref() else {
+        return Ok((open_job_workspace(&cfg.job_tag)?, false));
+    };
+    if runner_core::fs::mirror::validate_repo_slug(slug).is_err() {
+        eprintln!("runner: workspace pool skipped for invalid repo slug");
+        return Ok((open_job_workspace(&cfg.job_tag)?, false));
+    }
+    let mirror_root = cfg
+        .mirrors
+        .cache_dir
+        .clone()
+        .unwrap_or_else(runner_core::fs::mirror::GitMirrorCache::default_dir);
+    let pool_root =
+        runner_sandbox::pool::resolve_pool_root(cfg.workspaces.pool_dir.as_deref(), &mirror_root);
+    let pool = runner_sandbox::pool::WorkspacePool::new(pool_root, cfg.workspaces.pool_size);
+    let cache =
+        runner_core::fs::mirror::GitMirrorCache::new(mirror_root, cfg.mirrors.fetch_timeout_secs);
+    let revision = cache.work_revision(slug).ok().flatten();
+    let baseline = cache.baseline_work(slug).ok().flatten();
+    let slug_owned = slug.to_string();
+    let job_tag = cfg.job_tag.clone();
+    let claim_baseline = baseline.clone();
+    let claim_revision = revision.clone();
+    let claimed = tokio::task::spawn_blocking(move || {
+        pool.claim_workspace(
+            &slug_owned,
+            claim_revision.as_deref(),
+            claim_baseline.as_deref(),
+            &job_tag,
+        )
+    })
+    .await
+    .map_err(|err| format!("workspace pool task: {err}"))?;
+    let claimed = match claimed {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            eprintln!("runner: workspace pool claim failed ({err}); cold workspace");
+            return Ok((open_job_workspace(&cfg.job_tag)?, false));
+        }
+    };
+    if let Some(work) = baseline.clone() {
+        let refill = runner_sandbox::pool::WorkspacePool::new(
+            runner_sandbox::pool::resolve_pool_root(
+                cfg.workspaces.pool_dir.as_deref(),
+                &cfg.mirrors
+                    .cache_dir
+                    .clone()
+                    .unwrap_or_else(runner_core::fs::mirror::GitMirrorCache::default_dir),
+            ),
+            cfg.workspaces.pool_size,
+        );
+        let baseline = runner_sandbox::pool::PoolBaseline {
+            slug: slug.to_string(),
+            work,
+            head_sha: revision,
+        };
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || refill.warm_pool(&baseline)).await;
+        });
+    }
+    let populated = claimed.is_populated();
+    let workspace = match claimed {
+        runner_sandbox::pool::ClaimedWorkspace::Populated(workspace)
+        | runner_sandbox::pool::ClaimedWorkspace::Cold(workspace) => workspace,
+    };
+    Ok((workspace, populated))
+}
+
 /// Run one worker to completion from a pre-minted JIT blob: validate,
 /// cache the worker package, sandbox, supervise. The single hook for
 /// both local dispatch and peer execution (no duplicated worker path).
@@ -488,14 +573,21 @@ pub(crate) async fn run_worker_with_jit(
     }
     super::jit::decode_jit_config(&cfg.jit_blob)?;
     let work_dir = ensure_cached(&cfg.worker_version).await?;
-    let workspace = open_job_workspace(&cfg.job_tag)?;
+    let (workspace, populated) = open_dispatch_workspace(cfg).await?;
     let mut launch = WorkerLaunch::new(work_dir, cfg.jit_blob.clone());
     launch.strict = cfg.strict;
     launch.network_egress_filtering = cfg.network_egress_filtering;
     launch.spawn_pids = cfg.pid_sinks.clone();
     if cfg.sandboxed {
-        let spec = workspace.sandbox_spec()?;
+        let spec = if populated {
+            workspace.prewarmed_sandbox_spec()?
+        } else {
+            workspace.sandbox_spec()?
+        };
         launch = launch.sandboxed(spec);
+        if populated {
+            launch = launch.env("RUNNER_PREWARMED_WORKSPACE", "1");
+        }
     }
     // Extra child env: LAN cache endpoint (no cache_url means the
     // proxy failed to bind at boot) plus GPU placement pins. WAN
@@ -631,6 +723,9 @@ pub async fn dispatch_local(
             timeout: ctx.timeout,
             pid_sinks,
             gpu_env,
+            repo_slug: ctx.repo_slug.clone(),
+            workspaces: ctx.workspaces.clone(),
+            mirrors: ctx.mirrors.clone(),
         },
         slice,
     )
@@ -737,12 +832,42 @@ pub async fn run_watchdog_cycle(
 /// Best-effort stale-workspace sweep on the blocking pool (the
 /// reaper is synchronous IO): logs a line only when it reclaimed
 /// or errored, never fails dispatch.
-async fn sweep_stale_workspaces() {
-    let report = tokio::task::spawn_blocking(|| {
-        runner_sandbox::mounts::reap_stale_workspaces(
-            &runner_sandbox::mounts::job_root(),
-            &runner_sandbox::mounts::ReapConfig::default(),
+async fn sweep_stale_workspaces(dispatch: Option<&DispatchContext>) {
+    let extra = dispatch.and_then(|ctx| {
+        if !ctx.workspaces.enabled {
+            return None;
+        }
+        let mirror_root = ctx
+            .mirrors
+            .cache_dir
+            .clone()
+            .unwrap_or_else(runner_core::fs::mirror::GitMirrorCache::default_dir);
+        Some(
+            runner_sandbox::pool::resolve_pool_root(
+                ctx.workspaces.pool_dir.as_deref(),
+                &mirror_root,
+            )
+            .join(".active"),
         )
+    });
+    let report = tokio::task::spawn_blocking(move || {
+        let config = runner_sandbox::mounts::ReapConfig::default();
+        let mut report = runner_sandbox::mounts::reap_stale_workspaces(
+            &runner_sandbox::mounts::job_root(),
+            &config,
+        );
+        if let Some(active) = extra.as_ref().filter(|path| path.is_dir()) {
+            let pooled = runner_sandbox::mounts::reap_stale_workspaces(active, &config);
+            report.scanned += pooled.scanned;
+            report.reaped += pooled.reaped;
+            report.reclaimed_sidecars += pooled.reclaimed_sidecars;
+            report.skipped_live += pooled.skipped_live;
+            report.skipped_recent += pooled.skipped_recent;
+            report.skipped_unowned += pooled.skipped_unowned;
+            report.skipped_symlink += pooled.skipped_symlink;
+            report.errors += pooled.errors;
+        }
+        report
     })
     .await;
     match report {
@@ -871,7 +996,7 @@ pub async fn run_coordinator(
     );
     // Stale-workspace reclamation: one sweep at startup, then
     // hourly — always off-executor, always best-effort.
-    sweep_stale_workspaces().await;
+    sweep_stale_workspaces(dispatch.as_ref()).await;
     let mut last_sweep = Instant::now();
     // Round-robin poll cursor (job ID): each poll starts
     // dispatch at the first job skipped on saturation, so a
@@ -888,7 +1013,7 @@ pub async fn run_coordinator(
         }
         if last_sweep.elapsed() >= WORKSPACE_SWEEP_INTERVAL {
             last_sweep = Instant::now();
-            sweep_stale_workspaces().await;
+            sweep_stale_workspaces(dispatch.as_ref()).await;
         }
         let mut jobs = match poller.poll_once().await {
             Ok(jobs) => jobs,
@@ -2278,6 +2403,10 @@ mod tests {
                     enabled: false,
                     ..runner_core::config::SandboxMirrorsConfig::default()
                 },
+                workspaces: runner_core::config::SandboxWorkspacesConfig {
+                    enabled: false,
+                    ..runner_core::config::SandboxWorkspacesConfig::default()
+                },
             }),
             state: coord_state.clone(),
             req: runner_core::mesh::peer::JobRequirements::default(),
@@ -2352,6 +2481,15 @@ mod tests {
             timeout: Duration::from_secs(5),
             pid_sinks: None,
             gpu_env: Vec::new(),
+            repo_slug: None,
+            workspaces: runner_core::config::SandboxWorkspacesConfig {
+                enabled: false,
+                ..runner_core::config::SandboxWorkspacesConfig::default()
+            },
+            mirrors: runner_core::config::SandboxMirrorsConfig {
+                enabled: false,
+                ..runner_core::config::SandboxMirrorsConfig::default()
+            },
         };
         let err = run_worker_with_jit(&cfg, None)
             .await
@@ -2402,7 +2540,7 @@ mod tests {
         std::env::set_var(JOB_ROOT_ENV, dir.path());
         let ws = Workspace::create("job-live").unwrap();
         std::fs::write(dir.path().join("ghost.owner"), b"1 2\n").unwrap();
-        sweep_stale_workspaces().await;
+        sweep_stale_workspaces(None).await;
         assert!(ws.path().exists());
         assert!(dir.path().join("job-live.owner").exists());
         assert!(!dir.path().join("ghost.owner").exists());

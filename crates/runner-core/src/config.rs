@@ -424,6 +424,9 @@ pub struct SandboxProfile {
     /// Predictive git mirror knobs (`[sandbox.mirrors]` in runner.toml).
     #[serde(default)]
     pub mirrors: Option<SandboxMirrorsProfile>,
+    /// Pre-warmed workspace pool (`[sandbox.workspaces]` in runner.toml).
+    #[serde(default)]
+    pub workspaces: Option<SandboxWorkspacesProfile>,
 }
 
 /// Intuitive OCI container knobs.
@@ -458,6 +461,17 @@ pub struct SandboxMirrorsProfile {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub fetch_timeout_secs: Option<u64>,
+}
+
+/// Intuitive pre-warmed workspace pool knobs (`[sandbox.workspaces]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxWorkspacesProfile {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub pool_size: Option<usize>,
+    #[serde(default)]
+    pub pool_dir: Option<PathBuf>,
 }
 
 /// Intuitive security knobs.
@@ -571,6 +585,17 @@ impl RunnerProfile {
                     }
                     if let Some(secs) = mirrors.fetch_timeout_secs {
                         config.sandbox.mirrors.fetch_timeout_secs = secs;
+                    }
+                }
+                if let Some(workspaces) = &sandbox.workspaces {
+                    if let Some(enabled) = workspaces.enabled {
+                        config.sandbox.workspaces.enabled = enabled;
+                    }
+                    if let Some(size) = workspaces.pool_size {
+                        config.sandbox.workspaces.pool_size = size;
+                    }
+                    if let Some(dir) = &workspaces.pool_dir {
+                        config.sandbox.workspaces.pool_dir = Some(dir.clone());
                     }
                 }
             }
@@ -1028,6 +1053,9 @@ pub struct SandboxConfig {
     /// Predictive bare git mirrors (`[sandbox.mirrors]`).
     #[serde(default)]
     pub mirrors: SandboxMirrorsConfig,
+    /// Pre-warmed CoW workspace pool (`[sandbox.workspaces]`).
+    #[serde(default)]
+    pub workspaces: SandboxWorkspacesConfig,
 }
 
 fn default_snapshots_true() -> bool {
@@ -1036,6 +1064,10 @@ fn default_snapshots_true() -> bool {
 
 fn default_fetch_timeout_secs() -> u64 {
     20
+}
+
+fn default_pool_size() -> usize {
+    2
 }
 
 /// Firecracker snapshot cache settings.
@@ -1078,6 +1110,30 @@ impl Default for SandboxMirrorsConfig {
             enabled: true,
             cache_dir: None,
             fetch_timeout_secs: default_fetch_timeout_secs(),
+        }
+    }
+}
+
+/// Pre-warmed CoW workspace pool settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxWorkspacesConfig {
+    /// Claim from the pool before creating a cold workspace.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Ready slots kept per repository (default 2).
+    #[serde(default = "default_pool_size")]
+    pub pool_size: usize,
+    /// Override the pool directory.
+    #[serde(default)]
+    pub pool_dir: Option<PathBuf>,
+}
+
+impl Default for SandboxWorkspacesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pool_size: default_pool_size(),
+            pool_dir: None,
         }
     }
 }
@@ -1141,6 +1197,7 @@ impl Default for SandboxConfig {
             container: SandboxContainerConfig::default(),
             microvm: SandboxMicrovmConfig::default(),
             mirrors: SandboxMirrorsConfig::default(),
+            workspaces: SandboxWorkspacesConfig::default(),
         }
     }
 }
@@ -1421,6 +1478,31 @@ mod tests {
             Some(PathBuf::from("/srv/mirrors"))
         );
         assert_eq!(applied.sandbox.mirrors.fetch_timeout_secs, 8);
+        assert!(config.sandbox.workspaces.enabled);
+        assert_eq!(config.sandbox.workspaces.pool_size, 2);
+        assert!(config.sandbox.workspaces.pool_dir.is_none());
+        let config: RunnerConfig = toml::from_str(
+            "[sandbox.workspaces]\nenabled = false\npool_size = 4\npool_dir = \"/var/cache/runner/pool\"\n",
+        )
+        .unwrap();
+        assert!(!config.sandbox.workspaces.enabled);
+        assert_eq!(config.sandbox.workspaces.pool_size, 4);
+        assert_eq!(
+            config.sandbox.workspaces.pool_dir,
+            Some(PathBuf::from("/var/cache/runner/pool"))
+        );
+        let mut applied = RunnerConfig::default();
+        let profile: RunnerProfile = toml::from_str(
+            "[sandbox.workspaces]\nenabled = false\npool_size = 1\npool_dir = \"/srv/pool\"\n",
+        )
+        .unwrap();
+        let _ = profile.apply_to(&mut applied);
+        assert!(!applied.sandbox.workspaces.enabled);
+        assert_eq!(applied.sandbox.workspaces.pool_size, 1);
+        assert_eq!(
+            applied.sandbox.workspaces.pool_dir,
+            Some(PathBuf::from("/srv/pool"))
+        );
         // Explicit opt-out sticks.
         let config: RunnerConfig =
             toml::from_str("[sandbox.container]\nauto_pull = false\n").unwrap();

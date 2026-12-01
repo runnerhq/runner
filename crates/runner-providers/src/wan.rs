@@ -77,6 +77,8 @@ pub struct WorkerExecutor {
     timeout_cap: Duration,
     slice: CgroupSlice,
     state: SharedState,
+    workspaces: runner_core::config::SandboxWorkspacesConfig,
+    mirrors: runner_core::config::SandboxMirrorsConfig,
 }
 
 impl WorkerExecutor {
@@ -97,7 +99,20 @@ impl WorkerExecutor {
             timeout_cap,
             slice,
             state,
+            workspaces: runner_core::config::SandboxWorkspacesConfig::default(),
+            mirrors: runner_core::config::SandboxMirrorsConfig::default(),
         }
+    }
+
+    /// Use the host sandbox pool and mirror settings for peer jobs.
+    pub fn with_pool(
+        mut self,
+        workspaces: runner_core::config::SandboxWorkspacesConfig,
+        mirrors: runner_core::config::SandboxMirrorsConfig,
+    ) -> Self {
+        self.workspaces = workspaces;
+        self.mirrors = mirrors;
+        self
     }
 
     /// Assemble the worker config for one offer (pure assembly,
@@ -122,6 +137,9 @@ impl WorkerExecutor {
             timeout,
             pid_sinks,
             gpu_env,
+            repo_slug: offer.repo.clone(),
+            workspaces: self.workspaces.clone(),
+            mirrors: self.mirrors.clone(),
         }
     }
 

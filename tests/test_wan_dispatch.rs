@@ -579,6 +579,10 @@ async fn loopback_coordinator_loop_dispatches_to_peer() {
             enabled: false,
             ..runner_core::config::SandboxMirrorsConfig::default()
         },
+        workspaces: runner_core::config::SandboxWorkspacesConfig {
+            enabled: false,
+            ..runner_core::config::SandboxWorkspacesConfig::default()
+        },
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -849,6 +853,10 @@ async fn silent_peer_never_stalls_later_dispatches() {
             enabled: false,
             ..runner_core::config::SandboxMirrorsConfig::default()
         },
+        workspaces: runner_core::config::SandboxWorkspacesConfig {
+            enabled: false,
+            ..runner_core::config::SandboxWorkspacesConfig::default()
+        },
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -1003,6 +1011,10 @@ async fn silent_fleet(nodes: &[&'static str]) -> SilentFleet {
             enabled: false,
             ..runner_core::config::SandboxMirrorsConfig::default()
         },
+        workspaces: runner_core::config::SandboxWorkspacesConfig {
+            enabled: false,
+            ..runner_core::config::SandboxWorkspacesConfig::default()
+        },
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -1132,6 +1144,10 @@ async fn retry_timeout_prefix_skipped_on_next_wave() {
         mirrors: runner_core::config::SandboxMirrorsConfig {
             enabled: false,
             ..runner_core::config::SandboxMirrorsConfig::default()
+        },
+        workspaces: runner_core::config::SandboxWorkspacesConfig {
+            enabled: false,
+            ..runner_core::config::SandboxWorkspacesConfig::default()
         },
     };
     let coding = tokio::spawn(run_coordinator(

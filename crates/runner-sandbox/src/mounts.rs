@@ -733,6 +733,9 @@ pub struct SandboxSpec {
     /// Enforce network egress filtering in the child sandbox
     /// (Seatbelt network verbs on macOS; inert elsewhere).
     pub network_egress_filtering: bool,
+    /// Keep the host directory contents. The Linux child skips
+    /// only the empty tmpfs overmount.
+    pub prewarmed: bool,
 }
 
 impl SandboxSpec {
@@ -741,8 +744,21 @@ impl SandboxSpec {
         Ok(Self {
             workspace,
             network_egress_filtering: false,
+            prewarmed: false,
         })
     }
+
+    /// Mark this workspace as already populated (pool claim or CoW).
+    pub fn with_prewarmed(mut self) -> Self {
+        self.prewarmed = true;
+        self
+    }
+}
+
+/// `true` when the Linux child should hide the host directory
+/// under an empty tmpfs. Pre-warmed claims keep their files.
+pub fn mounts_empty_tmpfs(spec: &SandboxSpec) -> bool {
+    !spec.prewarmed
 }
 
 /// Child-side setup for `Command::pre_exec`: enter unprivileged namespaces,
@@ -776,13 +792,15 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
         std::fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
 
         std::fs::create_dir_all(&spec.workspace)?;
-        mount(
-            Some("tmpfs"),
-            &spec.workspace,
-            Some("tmpfs"),
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("size=80%,mode=755"),
-        )?;
+        if mounts_empty_tmpfs(spec) {
+            mount(
+                Some("tmpfs"),
+                &spec.workspace,
+                Some("tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some("size=80%,mode=755"),
+            )?;
+        }
         std::env::set_current_dir(&spec.workspace)?;
         Ok(())
     }
@@ -1136,6 +1154,47 @@ impl Workspace {
     pub fn sandbox_spec(&self) -> Result<SandboxSpec, String> {
         SandboxSpec::new(self.path.clone())
     }
+
+    /// Adopt an existing populated directory. Drop still scrubs it.
+    /// The directory is not created here.
+    pub fn from_prewarmed_dir(path: PathBuf) -> io::Result<Self> {
+        if contains_parent_dir(&path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to adopt workspace {}: parent references (..) never escape the job root",
+                    path.display()
+                ),
+            ));
+        }
+        validate_no_sensitive_mount(&[&path])
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("prewarmed workspace {}: {err}", path.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to adopt {}: prewarmed workspaces are real directories",
+                    path.display()
+                ),
+            ));
+        }
+        write_workspace_owner(&path)?;
+        Ok(Self {
+            path,
+            scrubbed_files: 0,
+        })
+    }
+
+    /// Sandbox spec that keeps the files already in this directory.
+    pub fn prewarmed_sandbox_spec(&self) -> Result<SandboxSpec, String> {
+        self.sandbox_spec().map(SandboxSpec::with_prewarmed)
+    }
 }
 
 /// Sidecar owner file for a workspace dir: `<leaf>.owner` BESIDE
@@ -1470,6 +1529,17 @@ mod tests {
     /// (Integration binaries are separate processes with their own
     /// environments, so only in-module mutators share this.)
     static JOB_ROOT_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn prewarmed_spec_skips_the_empty_tmpfs() {
+        let dir = runner_core::test_support::TempDir::new("mnt-prewarm").unwrap();
+        let spec = SandboxSpec::new(dir.path().to_path_buf()).unwrap();
+        assert!(!spec.prewarmed);
+        assert!(mounts_empty_tmpfs(&spec));
+        let kept = spec.with_prewarmed();
+        assert!(kept.prewarmed);
+        assert!(!mounts_empty_tmpfs(&kept));
+    }
 
     #[test]
     fn sensitive_mounts_are_rejected() {
