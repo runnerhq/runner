@@ -194,34 +194,35 @@ do not change `Cargo.toml`.
   `Virtualization.framework` guests stay in the Parked nested-virt
   section below.
 
-## Active Milestone: v2.21.0 — Candidate O (Verifiable Scoped Provenance, REAPI-Free CAS & OpenTelemetry Observability)
+### Candidate O — Verifiable Scoped Provenance, REAPI-Free CAS & OpenTelemetry Observability (v2.21.0 work)
 
-- Signed in-toto/SLSA build attestations cryptographically bound
-  to the sandbox digest, the eBPF/WFP/Seatbelt egress verdict, and
-  the OIDC identity via `runner audit`, scoped to Tier-1 MicroVM
-  L3 (L1/L2 on host/Tier-2).
-- Zero-dependency OTLP spans and a Prometheus `/metrics` endpoint
-  in `runner-telemetry`.
-- An optional REAPI-free HTTP/WebDAV `PUT`/`GET` CAS route on the
-  existing LAN proxy. No `sccache` and no Bazel REAPI gRPC.
-- Flake intelligence and MCP bisect bundles.
+- **Phase 1** (`10f9fcc`): zero-dependency OTLP traces and a
+  Prometheus `/metrics` endpoint in `runner-telemetry`.
+- **Phase 2** (`9f1d7a0`): `runner audit attest` and
+  `verify-statement` HMAC-SHA256 in-toto/SLSA provenance, plus
+  scoped `/cas/:sha256` routes on the LAN cache proxy.
+- **Phase 3** (`a83dd0e`): bounded flake intelligence (128 jobs,
+  32 samples) and the `get_flake_bisect` MCP bisect bundle.
+- macOS `Virtualization.framework` guests stay in the Parked
+  nested-virt section below.
+
+## Active Milestone: v2.22.0 — Candidate P (Active/Standby HA Coordinator Failover & Public Benchmark Certification)
+
+- Active/Standby and replicated HA coordinator failover (optional
+  SQLite/PostgreSQL backing, 1,000+ fleet nodes).
+- Multi-tenant org quotas and cost chargeback.
+- A reproducible cross-platform CI benchmark suite for latency
+  and throughput on Linux, macOS, WSL2, and native Windows.
 - macOS `Virtualization.framework` guests stay parked. Re-entry
   is still governed by the Parked CI nested-virt section below,
   not by this milestone.
 
-## Flagship Horizon (v2.22.0 - v2.23.0) — Future Planned
+## Flagship Horizon (v2.23.0) — Future Planned
 
 Serving Individual, community open-source/non-profit, Team, and
 Enterprise users across Linux, macOS, WSL2, and native Windows —
 always as a zero-dependency single static binary.
 
-- **v2.22.0 — Candidate P (Active/Standby HA Coordinator
-  Failover & Public Benchmark Certification):** Active/Standby +
-  replicated HA coordinator failover (optional SQLite/PostgreSQL
-  backing, 1,000+ fleet nodes), multi-tenant org quotas & cost
-  chargeback, and a reproducible cross-platform CI benchmark
-  suite proving latency/throughput leadership across Linux,
-  macOS, WSL2, and native Windows.
 - **v2.23.0 — Candidate Q (Offline Commercial Entitlement and
   Open-Core Enterprise Boundary):** asymmetric offline-verifiable
   license keys via `runner license activate` / `runner license

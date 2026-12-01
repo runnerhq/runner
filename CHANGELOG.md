@@ -55,6 +55,16 @@ Work below is on `main`. The crate version remains 2.16.1.
   attachment, plus a generic webhook signed with HMAC-SHA256.
   Air-gapped mode and the monthly spend cap are checked before
   any provider call.
+- Candidate O Phase 1: zero-dependency OTLP traces and a
+  Prometheus `/metrics` endpoint. Export stays off unless an
+  endpoint is configured; `/metrics` is on for Viewer auth.
+- Candidate O Phase 2: `runner audit attest` and
+  `verify-statement` sign and check HMAC-SHA256 in-toto/SLSA
+  provenance. The cache proxy stores and serves scoped objects
+  at `/cas/:sha256`.
+- Candidate O Phase 3: a bounded flake tracker (128 jobs, 32
+  samples each) and the `get_flake_bisect` MCP bundle (score,
+  bisect revisions, redacted logs, sandbox verdict, host pressure).
 
 ## [2.12.1] - 2026-11-24
 
