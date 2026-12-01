@@ -886,18 +886,18 @@ pub fn probe_userns() -> bool {
     ok
 }
 
-/// Non-Linux hosts have no user namespaces; Tier-2 always degrades to
-/// governed direct spawning (plus platform QoS where available).
+/// Non-Linux hosts have no user namespaces. macOS uses Seatbelt and
+/// Windows uses AppContainer; both still count as Tier-2.
 #[cfg(not(target_os = "linux"))]
 pub fn probe_userns() -> bool {
     false
 }
 
-/// Tier-2 availability for this host: the Seatbelt facility on
-/// macOS, the unprivileged userns probe elsewhere (always false off
-/// Linux — Windows has no Tier-2). The single probe every dispatch
-/// path consults; never call `probe_userns` directly for sandbox
-/// decisions.
+/// Tier-2 availability for this host: Seatbelt on macOS, AppContainer
+/// (`FWPM_CONDITION_ALE_PACKAGE_ID`, restricted-token fallback only
+/// when the job is not `--strict`) on Windows, and the unprivileged
+/// userns probe on Linux. The single probe every dispatch path
+/// consults; never call `probe_userns` directly for sandbox decisions.
 pub fn can_sandbox() -> bool {
     #[cfg(target_os = "macos")]
     {

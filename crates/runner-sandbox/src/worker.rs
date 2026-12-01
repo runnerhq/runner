@@ -1128,19 +1128,23 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("job");
-    let mut extra_dirs = vec![launch.work_dir.clone()];
+    let mut writable_dirs = Vec::new();
     if let Some((_, value)) = launch
         .env
         .iter()
         .find(|(key, _)| key == "RUNNER_TOOL_CACHE")
     {
-        extra_dirs.push(PathBuf::from(value));
+        writable_dirs.push(PathBuf::from(value));
     }
     let plan = crate::winbox::WindowsSandboxPlan::new(
         tag,
         spec.workspace.clone(),
-        extra_dirs,
-        crate::winbox::WindowsCapabilityFlags::default(),
+        launch.work_dir.clone(),
+        vec![launch.work_dir.clone()],
+        writable_dirs,
+        crate::winbox::WindowsCapabilityFlags {
+            internet_client: true,
+        },
     )
     .map_err(io::Error::other)?;
     let command = vec![
@@ -1163,7 +1167,21 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         launch.strict,
     )
     .map_err(io::Error::other)?;
-    let _cap = constrain_child_forks(confined.id());
+    if let Some(sinks) = launch.spawn_pids.as_ref() {
+        sinks
+            .pid
+            .store(confined.id(), std::sync::atomic::Ordering::Relaxed);
+    }
+    let per_job_cap = constrain_child_forks(confined.id()).map(std::sync::Arc::new);
+    let _clear_job_sink = ClearJobSinkOnExit {
+        sinks: launch.spawn_pids.clone(),
+    };
+    if let (Some(cap), Some(sinks)) = (per_job_cap.as_ref(), launch.spawn_pids.as_ref()) {
+        if let Ok(mut slot) = sinks.job_object.lock() {
+            *slot = Some(std::sync::Arc::clone(cap));
+        }
+    }
+    let _cap = per_job_cap;
     if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
         eprintln!("runner: windows job assign failed ({err})");
     }

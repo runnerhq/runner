@@ -450,14 +450,18 @@ async fn execute_process_confined(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("job");
-    let extra_dirs = tool_cache
+    let writable_dirs = tool_cache
         .map(|dir| vec![dir.to_path_buf()])
         .unwrap_or_default();
     let plan = crate::winbox::WindowsSandboxPlan::new(
         tag,
         workspace.path().to_path_buf(),
-        extra_dirs,
-        crate::winbox::WindowsCapabilityFlags::default(),
+        workspace.path().to_path_buf(),
+        Vec::new(),
+        writable_dirs,
+        crate::winbox::WindowsCapabilityFlags {
+            internet_client: true,
+        },
     )?;
     let env = tool_cache
         .map(crate::worker::tool_cache_pair)

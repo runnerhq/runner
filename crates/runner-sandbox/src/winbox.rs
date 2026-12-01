@@ -29,13 +29,16 @@ pub struct WindowsCapabilityFlags {
     pub internet_client: bool,
 }
 
-/// One confined launch. The workspace is the only directory that
-/// receives a full inherited grant.
+/// One confined launch. The workspace and tool cache are writable.
+/// The worker package directory is read and execute only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsSandboxPlan {
     pub job_tag: String,
     pub workspace: PathBuf,
-    pub extra_dirs: Vec<PathBuf>,
+    /// `lpCurrentDirectory` for the confined process.
+    pub cwd: PathBuf,
+    pub readonly_dirs: Vec<PathBuf>,
+    pub writable_dirs: Vec<PathBuf>,
     pub capabilities: WindowsCapabilityFlags,
 }
 
@@ -43,21 +46,173 @@ impl WindowsSandboxPlan {
     pub fn new(
         job_tag: &str,
         workspace: PathBuf,
-        extra_dirs: Vec<PathBuf>,
+        cwd: PathBuf,
+        readonly_dirs: Vec<PathBuf>,
+        writable_dirs: Vec<PathBuf>,
         capabilities: WindowsCapabilityFlags,
     ) -> Result<Self, String> {
         appcontainer_profile_name(job_tag)?;
-        validate_no_sensitive_mount(&[&workspace])?;
-        for extra in &extra_dirs {
-            validate_no_sensitive_mount(&[extra])?;
+        for path in std::iter::once(&workspace)
+            .chain(std::iter::once(&cwd))
+            .chain(readonly_dirs.iter())
+            .chain(writable_dirs.iter())
+        {
+            validate_no_sensitive_mount(&[path])?;
         }
         Ok(Self {
             job_tag: job_tag.to_string(),
             workspace,
-            extra_dirs,
+            cwd,
+            readonly_dirs,
+            writable_dirs,
             capabilities,
         })
     }
+}
+
+/// Internet Client capability (`S-1-15-3-1`). This is never the
+/// private-network capability `S-1-15-3-3`.
+pub const INTERNET_CLIENT_SUBAUTHORITIES: [u32; 2] = [3, 1];
+/// `SE_GROUP_ENABLED`. Set on a capability SID that is actually granted.
+pub const CAPABILITY_ATTRIBUTE_ENABLED: u32 = 0x4;
+
+/// How many capability SIDs a plan passes to AppContainer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilitySetup {
+    pub count: u32,
+    pub attributes: u32,
+}
+
+/// `count == 1` with `SE_GROUP_ENABLED` when Internet Client is on,
+/// otherwise `count == 0`.
+pub fn capability_setup(flags: WindowsCapabilityFlags) -> CapabilitySetup {
+    if flags.internet_client {
+        CapabilitySetup {
+            count: 1,
+            attributes: CAPABILITY_ATTRIBUTE_ENABLED,
+        }
+    } else {
+        CapabilitySetup {
+            count: 0,
+            attributes: 0,
+        }
+    }
+}
+
+/// Process environment keys an AppContainer still needs in order to
+/// find `cmd.exe` and the Windows directory.
+pub const INHERITED_ENV_KEYS: &[&str] = &[
+    "SystemRoot",
+    "ComSpec",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "ProgramFiles",
+    "USERPROFILE",
+];
+
+/// Keep the inherited Windows keys, replace any key case-insensitively
+/// from `overrides`, and sort by key without regard to case.
+pub fn merged_environment(
+    inherited: impl IntoIterator<Item = (String, String)>,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (key, value) in inherited {
+        if !INHERITED_ENV_KEYS
+            .iter()
+            .any(|want| want.eq_ignore_ascii_case(&key))
+        {
+            continue;
+        }
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&key))
+        {
+            *slot = (key, value);
+        } else {
+            merged.push((key, value));
+        }
+    }
+    for (key, value) in overrides {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            *slot = (key.clone(), value.clone());
+        } else {
+            merged.push((key.clone(), value.clone()));
+        }
+    }
+    merged.sort_by(|left, right| {
+        left.0
+            .to_ascii_lowercase()
+            .cmp(&right.0.to_ascii_lowercase())
+    });
+    merged
+}
+
+/// Wrap `.cmd` and `.bat` launchers in `ComSpec /d /c`. Other programs
+/// are returned unchanged. An empty `ComSpec` falls back to `cmd.exe`.
+pub fn resolve_windows_command(command: &[String], comspec: Option<&str>) -> Vec<String> {
+    let Some(program) = command.first() else {
+        return Vec::new();
+    };
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let shell = comspec
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("cmd.exe");
+        let mut wrapped = Vec::with_capacity(command.len() + 3);
+        wrapped.push(shell.to_string());
+        wrapped.push("/d".to_string());
+        wrapped.push("/c".to_string());
+        wrapped.extend(command.iter().cloned());
+        wrapped
+    } else {
+        command.to_vec()
+    }
+}
+
+/// `runner-{tag}-{nonce}`, at most 64 characters. The tag is shortened
+/// so a leftover profile from a crash cannot collide.
+pub fn appcontainer_profile_name_with_nonce(
+    job_tag: &str,
+    nonce_hex: &str,
+) -> Result<String, String> {
+    let base = appcontainer_profile_name(job_tag)?;
+    let nonce = nonce_hex.trim();
+    if nonce.is_empty() || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("appcontainer profile nonce must be hex".to_string());
+    }
+    let suffix = format!("-{nonce}");
+    if suffix.len() >= 64 {
+        return Err("appcontainer profile nonce is too long".to_string());
+    }
+    let room = 64 - suffix.len();
+    let mut stem: String = base.chars().take(room).collect();
+    while stem.ends_with('.') || stem.ends_with('-') {
+        stem.pop();
+    }
+    if !stem.starts_with("runner-") || stem.len() <= "runner-".len() {
+        return Err("appcontainer profile name has no room for a nonce".to_string());
+    }
+    let name = format!("{stem}{suffix}");
+    if name.len() > 64 || name.ends_with('.') {
+        return Err(format!(
+            "appcontainer profile name '{name}' exceeds 64 characters"
+        ));
+    }
+    Ok(name)
+}
+
+#[cfg(windows)]
+fn profile_nonce_hex() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `runner-` plus the tag, at most 64 ASCII characters.
@@ -180,38 +335,14 @@ fn spawn_appcontainer(
     app_path: Option<&str>,
     network_egress_filtering: bool,
 ) -> Result<ConfinedProcess, String> {
-    use windows_sys::Win32::Security::{
-        AllocateAndInitializeSid, FreeSid, SECURITY_APP_PACKAGE_AUTHORITY, SID_AND_ATTRIBUTES,
-    };
-    let profile = appcontainer_profile_name(&plan.job_tag)?;
+    use windows_sys::Win32::Security::{FreeSid, SID_AND_ATTRIBUTES};
+    let profile = appcontainer_profile_name_with_nonce(&plan.job_tag, &profile_nonce_hex())?;
     let name = wide(&profile);
     let mut capability = None;
-    if plan.capabilities.internet_client {
-        let mut sid = std::ptr::null_mut();
-        let ok = unsafe {
-            AllocateAndInitializeSid(
-                &SECURITY_APP_PACKAGE_AUTHORITY,
-                2,
-                3,
-                1,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                &mut sid,
-            )
-        };
-        if ok == 0 || sid.is_null() {
-            return Err("internet client capability SID was not allocated".to_string());
-        }
-        capability = Some(sid);
+    if capability_setup(plan.capabilities).count == 1 {
+        capability = Some(alloc_internet_client_sid()?);
     }
-    let cap_entry = capability.map(|sid| SID_AND_ATTRIBUTES {
-        Sid: sid,
-        Attributes: 0,
-    });
+    let cap_entry = capability.map(internet_capability_entry);
     let (cap_ptr, cap_count) = match cap_entry.as_ref() {
         Some(entry) => (entry as *const SID_AND_ATTRIBUTES, 1u32),
         None => (std::ptr::null(), 0u32),
@@ -252,8 +383,15 @@ fn spawn_appcontainer(
     }
     let read_exec = windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ
         | windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
-    for extra in &plan.extra_dirs {
+    let read_write_exec = read_exec | windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+    for extra in &plan.readonly_dirs {
         if let Err(err) = grant_sid(extra, raw_sid, read_exec) {
+            release_failed_profile(raw_sid, name.as_ptr());
+            return Err(err);
+        }
+    }
+    for extra in &plan.writable_dirs {
+        if let Err(err) = grant_sid(extra, raw_sid, read_write_exec) {
             release_failed_profile(raw_sid, name.as_ptr());
             return Err(err);
         }
@@ -378,16 +516,26 @@ fn launch_with_capabilities(
     env: &[(String, String)],
     sid: windows_sys::Win32::Security::PSID,
 ) -> Result<(u32, windows_sys::Win32::Foundation::HANDLE), String> {
-    use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+    use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::{
         DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
         UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
     };
+    let owned_cap = if capability_setup(plan.capabilities).count == 1 {
+        Some(alloc_internet_client_sid()?)
+    } else {
+        None
+    };
+    let cap_entry = owned_cap.map(internet_capability_entry);
+    let (cap_ptr, cap_count) = match cap_entry.as_ref() {
+        Some(entry) => (entry as *const SID_AND_ATTRIBUTES, 1u32),
+        None => (std::ptr::null(), 0u32),
+    };
     let mut caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: std::ptr::null_mut(),
-        CapabilityCount: 0,
+        Capabilities: cap_ptr as *mut SID_AND_ATTRIBUTES,
+        CapabilityCount: cap_count,
         Reserved: 0,
     };
     let mut size = 0usize;
@@ -398,6 +546,7 @@ fn launch_with_capabilities(
     let list =
         attr.as_mut_ptr() as windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
     if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        free_internet_client_sid(owned_cap);
         return Err(format!(
             "InitializeProcThreadAttributeList failed ({})",
             std::io::Error::last_os_error()
@@ -418,6 +567,7 @@ fn launch_with_capabilities(
         unsafe {
             DeleteProcThreadAttributeList(list);
         }
+        free_internet_client_sid(owned_cap);
         return Err(format!(
             "UpdateProcThreadAttribute failed ({})",
             std::io::Error::last_os_error()
@@ -439,6 +589,7 @@ fn launch_with_capabilities(
     unsafe {
         DeleteProcThreadAttributeList(list);
     }
+    free_internet_client_sid(owned_cap);
     result
 }
 
@@ -472,8 +623,9 @@ fn launch_with_token(
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..STARTUPINFOW::default()
     };
-    let mut cmdline = command_line(command);
-    let cwd = wide_path(&plan.workspace);
+    let resolved = resolve_windows_command(command, std::env::var("ComSpec").ok().as_deref());
+    let mut cmdline = command_line(&resolved);
+    let cwd = wide_path(&plan.cwd);
     let env_block = environment_block(env);
     let mut info = windows_sys::Win32::System::Threading::PROCESS_INFORMATION::default();
     let ok = unsafe {
@@ -516,8 +668,9 @@ fn create_process(
     };
     let CreateKind::Extended(startup_ex) = kind;
     let _ = (startup, _token);
-    let mut cmdline = command_line(command);
-    let cwd = wide_path(&plan.workspace);
+    let resolved = resolve_windows_command(command, std::env::var("ComSpec").ok().as_deref());
+    let mut cmdline = command_line(&resolved);
+    let cwd = wide_path(&plan.cwd);
     let env_block = environment_block(env);
     let mut info = PROCESS_INFORMATION::default();
     let ok = unsafe {
@@ -660,16 +813,68 @@ fn command_line(command: &[String]) -> Vec<u16> {
 
 #[cfg(windows)]
 fn environment_block(env: &[(String, String)]) -> Vec<u16> {
-    if env.is_empty() {
+    encode_environment_block(&merged_environment(std::env::vars(), env))
+}
+
+/// UTF-16 environment block: `KEY=VALUE\0` entries and a final `\0`.
+pub fn encode_environment_block(entries: &[(String, String)]) -> Vec<u16> {
+    if entries.is_empty() {
         return Vec::new();
     }
     let mut block = Vec::new();
-    for (key, value) in env {
+    for (key, value) in entries {
         block.extend(format!("{key}={value}").encode_utf16());
         block.push(0);
     }
     block.push(0);
     block
+}
+
+#[cfg(windows)]
+fn alloc_internet_client_sid() -> Result<windows_sys::Win32::Security::PSID, String> {
+    use windows_sys::Win32::Security::{AllocateAndInitializeSid, SECURITY_APP_PACKAGE_AUTHORITY};
+    let mut sid = std::ptr::null_mut();
+    let ok = unsafe {
+        AllocateAndInitializeSid(
+            &SECURITY_APP_PACKAGE_AUTHORITY,
+            2,
+            INTERNET_CLIENT_SUBAUTHORITIES[0],
+            INTERNET_CLIENT_SUBAUTHORITIES[1],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut sid,
+        )
+    };
+    if ok == 0 || sid.is_null() {
+        return Err("internet client capability SID was not allocated".to_string());
+    }
+    Ok(sid)
+}
+
+#[cfg(windows)]
+fn internet_capability_entry(
+    sid: windows_sys::Win32::Security::PSID,
+) -> windows_sys::Win32::Security::SID_AND_ATTRIBUTES {
+    // `SE_GROUP_ENABLED` (WinNT.h). The enabled `windows-sys` features
+    // do not re-export the constant.
+    const SE_GROUP_ENABLED: u32 = CAPABILITY_ATTRIBUTE_ENABLED;
+    windows_sys::Win32::Security::SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: SE_GROUP_ENABLED,
+    }
+}
+
+#[cfg(windows)]
+fn free_internet_client_sid(sid: Option<windows_sys::Win32::Security::PSID>) {
+    if let Some(sid) = sid {
+        unsafe {
+            windows_sys::Win32::Security::FreeSid(sid);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -718,5 +923,122 @@ mod tests {
         assert!(appcontainer_profile_name("job\\1").is_err());
         assert!(appcontainer_profile_name("job.").is_err());
         assert!(appcontainer_profile_name(&"a".repeat(60)).is_err());
+    }
+
+    #[test]
+    fn capability_setup_is_internet_client_or_empty() {
+        assert_eq!(INTERNET_CLIENT_SUBAUTHORITIES, [3, 1]);
+        let on = capability_setup(WindowsCapabilityFlags {
+            internet_client: true,
+        });
+        assert_eq!(on.count, 1);
+        assert_eq!(on.attributes, CAPABILITY_ATTRIBUTE_ENABLED);
+        let off = capability_setup(WindowsCapabilityFlags::default());
+        assert_eq!(off.count, 0);
+        assert_eq!(off.attributes, 0);
+    }
+
+    #[test]
+    fn environment_inherits_windows_keys_and_sorts() {
+        let inherited = [
+            ("PATH".to_string(), "C:\\Windows".to_string()),
+            ("unused".to_string(), "no".to_string()),
+            ("SystemRoot".to_string(), "C:\\Windows".to_string()),
+            ("TEMP".to_string(), "C:\\Temp".to_string()),
+        ];
+        let overrides = [
+            ("path".to_string(), "C:\\Tools".to_string()),
+            ("RUNNER_TOOL_CACHE".to_string(), "D:\\cache".to_string()),
+        ];
+        let merged = merged_environment(inherited, &overrides);
+        assert_eq!(
+            merged,
+            vec![
+                ("path".to_string(), "C:\\Tools".to_string()),
+                ("RUNNER_TOOL_CACHE".to_string(), "D:\\cache".to_string()),
+                ("SystemRoot".to_string(), "C:\\Windows".to_string()),
+                ("TEMP".to_string(), "C:\\Temp".to_string()),
+            ]
+        );
+        let block = encode_environment_block(&merged);
+        assert_eq!(*block.last().unwrap(), 0);
+        assert!(block.windows(2).any(|pair| pair == [0, 0]));
+    }
+
+    #[test]
+    fn cmd_and_bat_launchers_use_comspec() {
+        let wrapped = resolve_windows_command(
+            &[
+                "run.cmd".to_string(),
+                "--jitconfig".to_string(),
+                "blob".to_string(),
+            ],
+            Some("C:\\Windows\\System32\\cmd.exe"),
+        );
+        assert_eq!(
+            wrapped,
+            vec![
+                "C:\\Windows\\System32\\cmd.exe".to_string(),
+                "/d".to_string(),
+                "/c".to_string(),
+                "run.cmd".to_string(),
+                "--jitconfig".to_string(),
+                "blob".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_windows_command(&["tool.BAT".to_string()], Some("  ")),
+            vec![
+                "cmd.exe".to_string(),
+                "/d".to_string(),
+                "/c".to_string(),
+                "tool.BAT".to_string()
+            ]
+        );
+        assert_eq!(
+            resolve_windows_command(&["pwsh.exe".to_string()], Some("cmd.exe")),
+            vec!["pwsh.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn profile_nonce_stays_within_64_characters() {
+        let named = appcontainer_profile_name_with_nonce("job1", "ab12cd34").unwrap();
+        assert_eq!(named, "runner-job1-ab12cd34");
+        assert!(named.len() <= 64);
+        let long = appcontainer_profile_name_with_nonce(&"b".repeat(57), "abcd").unwrap();
+        assert!(long.len() <= 64, "{long}");
+        assert!(long.ends_with("-abcd"), "{long}");
+        assert!(long.starts_with("runner-"), "{long}");
+        assert!(appcontainer_profile_name_with_nonce("job1", "").is_err());
+        assert!(appcontainer_profile_name_with_nonce("job1", "zz").is_err());
+    }
+
+    #[test]
+    fn plan_splits_readonly_worker_dir_from_writable_toolcache() {
+        let plan = WindowsSandboxPlan::new(
+            "job1",
+            PathBuf::from("/tmp/runner-jobs/job1"),
+            PathBuf::from("/var/cache/runner/worker"),
+            vec![PathBuf::from("/var/cache/runner/worker")],
+            vec![PathBuf::from("/var/cache/runner/toolcache")],
+            WindowsCapabilityFlags {
+                internet_client: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.cwd, PathBuf::from("/var/cache/runner/worker"));
+        assert_eq!(plan.readonly_dirs.len(), 1);
+        assert_eq!(plan.writable_dirs.len(), 1);
+        assert!(plan.capabilities.internet_client);
+        assert!(WindowsSandboxPlan::new(
+            "job1",
+            PathBuf::from("/home/user/work"),
+            PathBuf::from("/tmp/runner-jobs/job1"),
+            Vec::new(),
+            Vec::new(),
+            WindowsCapabilityFlags::default(),
+        )
+        .is_err());
     }
 }

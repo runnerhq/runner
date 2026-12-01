@@ -2,9 +2,10 @@
 
 Two supported paths, pick one:
 
-- **Native Windows (Tier-3 + governor)**: `runner.exe`, direct
-  unprivileged subprocess dispatch governed by Job Objects (v2.0.0).
-  See below.
+- **Native Windows (Tier-2 AppContainer + governor)**: `runner.exe`
+  launches the worker inside an AppContainer (restricted token only
+  when the profile cannot be created and the job is not `--strict`),
+  governed by Job Objects. See below.
 - **Windows via WSL2**: full Linux guest with governor + sandbox.
   See "Windows via WSL2" further down.
 
@@ -29,7 +30,8 @@ processes keep that package SID, so WFP rules keyed by
 still launches the AppContainer. If the profile cannot be created
 and the job is not `--strict`, the launch falls back to
 `CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE` and `LUA_TOKEN`).
-`--strict` fails closed instead. App-id WFP scoping remains the
+`--strict` requires the AppContainer profile and fails closed when
+that profile cannot be created. App-id WFP scoping remains the
 fallback when no package SID exists, and unscoped filters remain
 the last fallback. Tier-1 microVMs (no Firecracker/KVM) still log
 as unsupported.
@@ -151,14 +153,14 @@ IPC over the named pipe and supervising workers governed by Job
 Objects. `runner stop` ends it via the `%LOCALAPPDATA%` PID file
 and Win32 `TerminateProcess`.
 
-Strict mode: Windows has no Tier-2 sandbox, so `--strict` (flag,
-`sandbox.strict`, or `RUNNER_STRICT=1`) always fails closed here:
-`runner exec --strict` and `runner start --strict` refuse with
-exit 1, and `runner doctor --strict` escalates guardrail warnings
-to failures.
+Strict mode: `--strict` (flag, `sandbox.strict`, or `RUNNER_STRICT=1`)
+requires the AppContainer profile. A restricted token is not accepted.
+`runner exec --strict` and `runner start --strict` exit 1 when that
+profile cannot be created, and `runner doctor --strict` escalates
+guardrail warnings to failures.
 
-Future: a native sandbox backend (Tier-2). Every remaining stub
-logs its feature name so the work can be harvested by grep.
+Tier-1 microVMs remain unsupported on native Windows. Every remaining
+stub logs its feature name so the work can be harvested by grep.
 
 ## Windows via WSL2
 
