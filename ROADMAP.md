@@ -24,6 +24,7 @@ milestone; the crate version is still 2.16.1):
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
+  -> v2.23.0 (Candidate Q)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -171,7 +172,7 @@ do not change `Cargo.toml`.
 - Pre-warmed CoW workspace pools.
 - No new workspace crates.
 
-## Flagship Horizon (v2.20.0 - v2.22.0) — Future Planned
+## Flagship Horizon (v2.20.0 - v2.23.0) — Future Planned
 
 Serving Individual, community open-source/non-profit, Team, and
 Enterprise users across Linux, macOS, WSL2, and native Windows —
@@ -203,6 +204,13 @@ always as a zero-dependency single static binary.
   chargeback, and a reproducible cross-platform CI benchmark
   suite proving latency/throughput leadership across Linux,
   macOS, WSL2, and native Windows.
+- **v2.23.0 — Candidate Q (Offline Commercial Entitlement and
+  Open-Core Enterprise Boundary):** asymmetric offline-verifiable
+  license keys via `runner license activate` / `runner license
+  status` and `RUNNER_LICENSE`, with zero phone-home DRM. An
+  optional closed Enterprise compliance/HA binary stays beside
+  the public open-core engine. Partner trademarks stay inside
+  their own boundary. The product remains self-hosted, not SaaS.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
