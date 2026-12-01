@@ -15,7 +15,7 @@
 //!   against a generated v1.0.2 bundle. Fails closed without a
 //!   runtime; execution itself lands after Phase 1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +71,7 @@ pub struct SandboxEngine {
     firecracker_bin: PathBuf,
     microvm_snapshots: bool,
     microvm_snapshot_dir: Option<PathBuf>,
+    tool_cache: Option<PathBuf>,
     strict: bool,
     network_egress_filtering: bool,
     container: crate::oci::ContainerLaunch,
@@ -85,6 +86,7 @@ impl SandboxEngine {
             firecracker_bin: PathBuf::from("firecracker"),
             microvm_snapshots: true,
             microvm_snapshot_dir: None,
+            tool_cache: None,
             strict: false,
             network_egress_filtering: false,
             container: crate::oci::ContainerLaunch::default(),
@@ -96,6 +98,12 @@ impl SandboxEngine {
     pub fn with_microvm(mut self, config: MicroVmConfig, firecracker_bin: PathBuf) -> Self {
         self.microvm = Some(config);
         self.firecracker_bin = firecracker_bin;
+        self
+    }
+
+    /// Inject `RUNNER_TOOL_CACHE` into process and container children.
+    pub fn with_tool_cache(mut self, dir: Option<PathBuf>) -> Self {
+        self.tool_cache = dir;
         self
     }
 
@@ -164,6 +172,7 @@ impl SandboxEngine {
                     self.strict,
                     self.network_egress_filtering,
                     self.cgroup.as_ref(),
+                    self.tool_cache.as_deref(),
                 )
                 .await
             }
@@ -174,6 +183,14 @@ impl SandboxEngine {
                 let mut launch = self.container.clone();
                 launch.command = command.to_vec();
                 launch.timeout = timeout;
+                if let Some(dir) = &self.tool_cache {
+                    let pair = crate::worker::tool_cache_pair(dir);
+                    let entry = format!("{}={}", pair.0, pair.1);
+                    match launch.env.as_mut() {
+                        Some(env) => env.push(entry),
+                        None => launch.env = Some(vec![entry]),
+                    }
+                }
                 crate::oci::execute_container(launch).await
             }
         }
@@ -310,6 +327,7 @@ async fn execute_process(
     strict: bool,
     network_egress_filtering: bool,
     cgroup: Option<&runner_core::governor::cgroup::CgroupSlice>,
+    tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("no command to execute".to_string());
@@ -319,7 +337,14 @@ async fn execute_process(
     // hide that scoping.
     #[cfg(windows)]
     if crate::winbox::probe_ready() {
-        return execute_process_confined(command, timeout, strict, network_egress_filtering).await;
+        return execute_process_confined(
+            command,
+            timeout,
+            strict,
+            network_egress_filtering,
+            tool_cache,
+        )
+        .await;
     }
     // Egress boundary: acquire before any setup and hold across the
     // job; any failure aborts instead of running unfiltered.
@@ -350,6 +375,10 @@ async fn execute_process(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    if let Some(dir) = tool_cache {
+        let (key, value) = crate::worker::tool_cache_pair(dir);
+        cmd.env(key, value);
+    }
     // QoS hook always installed (no-op off macOS); the sandbox setup
     // rides along when Tier-2 is available (userns on Linux, Seatbelt
     // on macOS). The job cwd is the workspace either way (child-side
@@ -412,6 +441,7 @@ async fn execute_process_confined(
     timeout: Duration,
     strict: bool,
     network_egress_filtering: bool,
+    tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
     let workspace = Workspace::create(&sanitize_job_id(&next_engine_job_id()))
         .map_err(|e| format!("workspace setup failed: {e}"))?;
@@ -420,14 +450,27 @@ async fn execute_process_confined(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("job");
+    let extra_dirs = tool_cache
+        .map(|dir| vec![dir.to_path_buf()])
+        .unwrap_or_default();
     let plan = crate::winbox::WindowsSandboxPlan::new(
         tag,
         workspace.path().to_path_buf(),
-        Vec::new(),
+        extra_dirs,
         crate::winbox::WindowsCapabilityFlags::default(),
     )?;
-    let confined =
-        crate::winbox::spawn_confined(command, &plan, &[], None, network_egress_filtering, strict)?;
+    let env = tool_cache
+        .map(crate::worker::tool_cache_pair)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let confined = crate::winbox::spawn_confined(
+        command,
+        &plan,
+        &env,
+        None,
+        network_egress_filtering,
+        strict,
+    )?;
     let _cap = crate::worker::constrain_child_forks(confined.id());
     if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
         eprintln!("runner: windows job assign failed ({err})");
@@ -611,6 +654,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_tier_propagates_tool_cache_env() {
+        let dir = runner_core::test_support::TempDir::new("engine-toolcache").unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let marker = cache.to_string_lossy().into_owned();
+        let engine = SandboxEngine::new(SandboxDriver::Process).with_tool_cache(Some(cache));
+        let command = if cfg!(windows) {
+            vec![
+                "cmd".to_string(),
+                "/c".to_string(),
+                format!("if \"%RUNNER_TOOL_CACHE%\"==\"{marker}\" (exit 0) else (exit 4)"),
+            ]
+        } else {
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("test \"$RUNNER_TOOL_CACHE\" = '{marker}'"),
+            ]
+        };
+        let code = engine
+            .execute(&command, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
     async fn process_spawns_apply_qos_best_effort() {
         use runner_core::governor::darwin::MockQos;
         let dir = runner_core::test_support::TempDir::new("driver-qos").unwrap();
@@ -622,6 +692,7 @@ mod tests {
             mock,
             false,
             false,
+            None,
             None,
         )
         .await
@@ -641,6 +712,7 @@ mod tests {
             failing,
             false,
             false,
+            None,
             None,
         )
         .await

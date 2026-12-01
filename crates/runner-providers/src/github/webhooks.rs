@@ -375,6 +375,8 @@ pub struct DispatchContext {
     pub mirrors: runner_core::config::SandboxMirrorsConfig,
     /// Pre-warmed workspace pool. A failed claim does not fail dispatch.
     pub workspaces: runner_core::config::SandboxWorkspacesConfig,
+    /// Resolved `RUNNER_TOOL_CACHE` directory, when one is usable.
+    pub tool_cache: Option<std::path::PathBuf>,
 }
 
 /// Worker run inputs shared by local dispatch (mints first) and peer
@@ -402,6 +404,8 @@ pub(crate) struct WorkerRunConfig {
     pub workspaces: runner_core::config::SandboxWorkspacesConfig,
     /// Mirror cache that holds the checkout the pool clones.
     pub mirrors: runner_core::config::SandboxMirrorsConfig,
+    /// Resolved `RUNNER_TOOL_CACHE` directory, when one is usable.
+    pub tool_cache: Option<std::path::PathBuf>,
 }
 
 /// Mint one JIT config for a job (shared by local + peer dispatch).
@@ -601,6 +605,10 @@ pub(crate) async fn run_worker_with_jit(
             );
         }
     }
+    if let Some(dir) = &cfg.tool_cache {
+        let (key, value) = runner_sandbox::worker::tool_cache_pair(dir);
+        launch = launch.env(key, value);
+    }
     // Extra child env: LAN cache endpoint (no cache_url means the
     // proxy failed to bind at boot) plus GPU placement pins. WAN
     // peers never receive the coordinator's LAN cache endpoint.
@@ -738,6 +746,7 @@ pub async fn dispatch_local(
             repo_slug: ctx.repo_slug.clone(),
             workspaces: ctx.workspaces.clone(),
             mirrors: ctx.mirrors.clone(),
+            tool_cache: ctx.tool_cache.clone(),
         },
         slice,
     )
@@ -2419,6 +2428,7 @@ mod tests {
                     enabled: false,
                     ..runner_core::config::SandboxWorkspacesConfig::default()
                 },
+                tool_cache: None,
             }),
             state: coord_state.clone(),
             req: runner_core::mesh::peer::JobRequirements::default(),
@@ -2502,6 +2512,7 @@ mod tests {
                 enabled: false,
                 ..runner_core::config::SandboxMirrorsConfig::default()
             },
+            tool_cache: None,
         };
         let err = run_worker_with_jit(&cfg, None)
             .await

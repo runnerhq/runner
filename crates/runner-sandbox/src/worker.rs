@@ -74,6 +74,70 @@ pub fn resolve_cache_root() -> PathBuf {
     user_cache_root().unwrap_or_else(|| PathBuf::from(WORKER_CACHE_ROOT))
 }
 
+/// Resolve `RUNNER_TOOL_CACHE`. Order: configured path, a non-empty
+/// environment variable, the platform user cache, then
+/// `.runner-toolcache`. A symlink is refused. The directory is created.
+pub fn resolve_tool_cache_dir(configured: Option<&Path>) -> Result<PathBuf, String> {
+    let path = if let Some(path) = configured {
+        path.to_path_buf()
+    } else if let Some(env) =
+        std::env::var_os("RUNNER_TOOL_CACHE").filter(|value| !value.is_empty())
+    {
+        PathBuf::from(env)
+    } else if let Some(base) = user_cache_base() {
+        base.join("runner").join("toolcache")
+    } else {
+        PathBuf::from(".runner-toolcache")
+    };
+    if is_symlink(&path) {
+        return Err(format!(
+            "tool cache path is a symlink, refusing: {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("tool cache dir: {err}"))?;
+        }
+    }
+    if !path.exists() {
+        std::fs::create_dir(&path).map_err(|err| format!("tool cache dir: {err}"))?;
+    }
+    if is_symlink(&path) || !path.is_dir() {
+        return Err(format!(
+            "tool cache path is not a directory, refusing: {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn user_cache_base() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(home).join(".cache"));
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// `RUNNER_TOOL_CACHE` pair for a resolved directory.
+pub fn tool_cache_pair(dir: &Path) -> (String, String) {
+    (
+        "RUNNER_TOOL_CACHE".to_string(),
+        dir.to_string_lossy().into_owned(),
+    )
+}
+
 /// Cache directory for one pinned worker version.
 pub fn cache_dir(version: &str) -> PathBuf {
     cache_dir_in(&resolve_cache_root(), version)
@@ -1064,10 +1128,18 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("job");
+    let mut extra_dirs = vec![launch.work_dir.clone()];
+    if let Some((_, value)) = launch
+        .env
+        .iter()
+        .find(|(key, _)| key == "RUNNER_TOOL_CACHE")
+    {
+        extra_dirs.push(PathBuf::from(value));
+    }
     let plan = crate::winbox::WindowsSandboxPlan::new(
         tag,
         spec.workspace.clone(),
-        vec![launch.work_dir.clone()],
+        extra_dirs,
         crate::winbox::WindowsCapabilityFlags::default(),
     )
     .map_err(io::Error::other)?;
@@ -1226,6 +1298,72 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use runner_core::governor::darwin::{DarwinQos, MockQos};
+
+    fn tool_cache_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn capture(key: &'static str) -> Self {
+            Self {
+                key,
+                prev: std::env::var_os(key),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn tool_cache_prefers_configured_then_env_then_default() {
+        let _lock = tool_cache_env_lock();
+        let _tool = EnvRestore::capture("RUNNER_TOOL_CACHE");
+        let _xdg = EnvRestore::capture("XDG_CACHE_HOME");
+        let dir = runner_core::test_support::TempDir::new("toolcache").unwrap();
+        let configured = dir.path().join("configured");
+        std::env::set_var("RUNNER_TOOL_CACHE", dir.path().join("ignored-env"));
+        let resolved = resolve_tool_cache_dir(Some(&configured)).unwrap();
+        assert_eq!(resolved, configured);
+        assert!(resolved.is_dir());
+        let from_env = dir.path().join("from-env");
+        std::env::set_var("RUNNER_TOOL_CACHE", &from_env);
+        let resolved = resolve_tool_cache_dir(None).unwrap();
+        assert_eq!(resolved, from_env);
+        let (key, value) = tool_cache_pair(&resolved);
+        assert_eq!(key, "RUNNER_TOOL_CACHE");
+        assert_eq!(value, resolved.to_string_lossy());
+        std::env::set_var("RUNNER_TOOL_CACHE", "");
+        let xdg = dir.path().join("xdg");
+        std::env::set_var("XDG_CACHE_HOME", &xdg);
+        let resolved = resolve_tool_cache_dir(None).unwrap();
+        assert_eq!(resolved, xdg.join("runner").join("toolcache"));
+        assert!(resolved.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_cache_refuses_a_symlink() {
+        let dir = runner_core::test_support::TempDir::new("toolcache-link").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = resolve_tool_cache_dir(Some(&link)).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
 
     /// Write a test script and force it to stable storage before launch,
     /// closing the ETXTBSY race on the writer side.

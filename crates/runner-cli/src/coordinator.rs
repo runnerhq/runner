@@ -193,6 +193,17 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
         .with_pool(
             config.sandbox.workspaces.clone(),
             config.sandbox.mirrors.clone(),
+        )
+        .with_tool_cache(
+            match runner_sandbox::worker::resolve_tool_cache_dir(
+                config.sandbox.tool_cache_dir.as_deref(),
+            ) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    eprintln!("runner: tool cache unavailable ({err})");
+                    None
+                }
+            },
         ),
     );
     let roles = Arc::new(MeshRoles::new(
@@ -692,6 +703,15 @@ async fn spawn_github(
         (guard.cache_base_url(), guard.cache_token())
     };
     // The polled repo is every job's true source (both JIT scopes).
+    let tool_cache = match runner_sandbox::worker::resolve_tool_cache_dir(
+        config.sandbox.tool_cache_dir.as_deref(),
+    ) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("runner: tool cache unavailable ({err})");
+            None
+        }
+    };
     let repo_slug = match (coord.repo_owner.clone(), coord.repo_name.clone()) {
         (Some(owner), Some(repo)) if !owner.trim().is_empty() && !repo.trim().is_empty() => {
             Some(format!("{owner}/{repo}"))
@@ -712,6 +732,7 @@ async fn spawn_github(
         repo_slug,
         mirrors: config.sandbox.mirrors.clone(),
         workspaces: config.sandbox.workspaces.clone(),
+        tool_cache: tool_cache.clone(),
     });
     tokio::spawn(run_coordinator(
         poller,

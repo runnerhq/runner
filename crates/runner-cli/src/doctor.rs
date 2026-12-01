@@ -198,7 +198,11 @@ fn check_userns() -> Check {
             available: runner_sandbox::seatbelt::probe_seatbelt(),
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows_tier2_verdict(runner_sandbox::winbox::probe_ready())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         if runner_sandbox::mounts::probe_userns() {
             Check::pass(
@@ -212,6 +216,37 @@ fn check_userns() -> Check {
                     .to_string(),
             )
         }
+    }
+}
+
+/// Pure Windows Tier-2 verdict. The check keeps the `"userns"` name.
+#[cfg(any(windows, test))]
+fn windows_tier2_verdict(ready: bool) -> Check {
+    if ready {
+        Check::pass(
+            "userns",
+            "active (AppContainer or restricted token): Tier-2 Windows confinement".to_string(),
+        )
+    } else {
+        Check::warn(
+            "userns",
+            "Windows Tier-2 confinement unavailable; jobs run governed-direct".to_string(),
+        )
+    }
+}
+
+/// Pure tool-cache verdict.
+fn tool_cache_verdict(resolved: Result<&std::path::Path, &str>) -> Check {
+    match resolved {
+        Ok(path) => Check::pass("toolcache", format!("RUNNER_TOOL_CACHE {}", path.display())),
+        Err(err) => Check::warn("toolcache", err.to_string()),
+    }
+}
+
+fn check_tool_cache() -> Check {
+    match runner_sandbox::worker::resolve_tool_cache_dir(None) {
+        Ok(path) => tool_cache_verdict(Ok(&path)),
+        Err(err) => tool_cache_verdict(Err(&err)),
     }
 }
 
@@ -1107,6 +1142,7 @@ pub async fn run_all(
         check_cgroup(),
         check_userns(),
         check_kvm(),
+        check_tool_cache(),
         check_gpu(),
         check_ebpf(),
         check_container_runtime(&runner_sandbox::oci::probe_oci_runtime(
@@ -1210,6 +1246,27 @@ pub fn render_json(checks: &[Check]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_tier2_and_tool_cache_verdicts() {
+        let ready = windows_tier2_verdict(true);
+        assert_eq!(ready.name, "userns");
+        assert!(matches!(ready.status, Status::Pass));
+        assert!(ready.detail.contains("AppContainer"), "{}", ready.detail);
+        let missing = windows_tier2_verdict(false);
+        assert_eq!(missing.name, "userns");
+        assert!(matches!(missing.status, Status::Warn));
+        let path = std::path::Path::new("/var/cache/runner/toolcache");
+        let ok = tool_cache_verdict(Ok(path));
+        assert_eq!(ok.name, "toolcache");
+        assert!(matches!(ok.status, Status::Pass));
+        assert!(ok.detail.contains("RUNNER_TOOL_CACHE"), "{}", ok.detail);
+        assert!(ok.detail.contains("toolcache"), "{}", ok.detail);
+        let bad = tool_cache_verdict(Err("tool cache path is a symlink, refusing"));
+        assert_eq!(bad.name, "toolcache");
+        assert!(matches!(bad.status, Status::Warn));
+        assert!(bad.detail.contains("symlink"), "{}", bad.detail);
+    }
 
     #[test]
     fn gpu_verdict_covers_known_and_unknown_free() {

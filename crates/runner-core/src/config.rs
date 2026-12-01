@@ -415,6 +415,9 @@ pub struct SandboxProfile {
     pub firecracker_bin: Option<PathBuf>,
     #[serde(default)]
     pub strict: Option<bool>,
+    /// Actions tool cache (`RUNNER_TOOL_CACHE`).
+    #[serde(default)]
+    pub tool_cache_dir: Option<PathBuf>,
     /// OCI tier knobs (`[sandbox.container]` in runner.toml).
     #[serde(default)]
     pub container: Option<SandboxContainerProfile>,
@@ -553,6 +556,9 @@ impl RunnerProfile {
                 }
                 if let Some(strict) = sandbox.strict {
                     config.sandbox.strict = strict;
+                }
+                if let Some(dir) = &sandbox.tool_cache_dir {
+                    config.sandbox.tool_cache_dir = Some(dir.clone());
                 }
                 if let Some(container) = &sandbox.container {
                     if let Some(path) = &container.runtime_path {
@@ -1044,6 +1050,9 @@ pub struct SandboxConfig {
     /// unavailable (see [`is_strict`]).
     #[serde(default)]
     pub strict: bool,
+    /// Actions tool cache directory (`RUNNER_TOOL_CACHE`).
+    #[serde(default)]
+    pub tool_cache_dir: Option<PathBuf>,
     /// OCI container tier settings (`[sandbox.container]`).
     #[serde(default)]
     pub container: SandboxContainerConfig,
@@ -1194,6 +1203,7 @@ impl Default for SandboxConfig {
             rootfs_path: None,
             firecracker_bin: None,
             strict: false,
+            tool_cache_dir: None,
             container: SandboxContainerConfig::default(),
             microvm: SandboxMicrovmConfig::default(),
             mirrors: SandboxMirrorsConfig::default(),
@@ -1432,6 +1442,7 @@ mod tests {
         assert_eq!(config.sandbox.container.default_image, None);
         assert_eq!(config.sandbox.container.cache_dir, None);
         assert!(config.sandbox.container.auto_pull);
+        assert!(config.sandbox.tool_cache_dir.is_none());
         assert!(config.sandbox.microvm.snapshots);
         assert!(config.sandbox.microvm.snapshot_dir.is_none());
         let config: RunnerConfig = toml::from_str(
@@ -1502,6 +1513,21 @@ mod tests {
         assert_eq!(
             applied.sandbox.workspaces.pool_dir,
             Some(PathBuf::from("/srv/pool"))
+        );
+        let config: RunnerConfig =
+            toml::from_str("[sandbox]\ntool_cache_dir = \"/var/cache/runner/toolcache\"\n")
+                .unwrap();
+        assert_eq!(
+            config.sandbox.tool_cache_dir,
+            Some(PathBuf::from("/var/cache/runner/toolcache"))
+        );
+        let mut applied = RunnerConfig::default();
+        let profile: RunnerProfile =
+            toml::from_str("[sandbox]\ntool_cache_dir = \"/srv/toolcache\"\n").unwrap();
+        let _ = profile.apply_to(&mut applied);
+        assert_eq!(
+            applied.sandbox.tool_cache_dir,
+            Some(PathBuf::from("/srv/toolcache"))
         );
         // Explicit opt-out sticks.
         let config: RunnerConfig =

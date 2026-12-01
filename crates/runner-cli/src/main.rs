@@ -1725,6 +1725,18 @@ fn cmd_hook_uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Fail-open tool cache: a bad path is logged and left unset so the
+/// job still runs. `runner doctor` reports the same failure.
+fn resolved_tool_cache(config: &RunnerConfig) -> Option<std::path::PathBuf> {
+    match runner_sandbox::worker::resolve_tool_cache_dir(config.sandbox.tool_cache_dir.as_deref()) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("runner: tool cache unavailable ({err})");
+            None
+        }
+    }
+}
+
 /// `runner exec --driver microvm`: route through the Tier-1 engine.
 /// Kernel/rootfs come from the sandbox config; exits nonzero with a clean
 /// message when KVM, images, or the Firecracker binary are unavailable.
@@ -1758,7 +1770,8 @@ async fn cmd_exec_microvm(
             config.sandbox.microvm.snapshots,
             config.sandbox.microvm.snapshot_dir.clone(),
         )
-        .with_strict(strict);
+        .with_strict(strict)
+        .with_tool_cache(resolved_tool_cache(config));
     match engine.execute(command, timeout).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
@@ -1870,7 +1883,9 @@ async fn cmd_exec_container(
         strict_devices,
         cdi_dirs: config.sandbox.container.cdi_dirs.clone(),
     };
-    let engine = SandboxEngine::new(SandboxDriver::Container).with_container_launch(launch);
+    let engine = SandboxEngine::new(SandboxDriver::Container)
+        .with_container_launch(launch)
+        .with_tool_cache(resolved_tool_cache(config));
     match engine.execute(command, timeout).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {

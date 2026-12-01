@@ -79,6 +79,7 @@ pub struct WorkerExecutor {
     state: SharedState,
     workspaces: runner_core::config::SandboxWorkspacesConfig,
     mirrors: runner_core::config::SandboxMirrorsConfig,
+    tool_cache: Option<std::path::PathBuf>,
 }
 
 impl WorkerExecutor {
@@ -101,7 +102,14 @@ impl WorkerExecutor {
             state,
             workspaces: runner_core::config::SandboxWorkspacesConfig::default(),
             mirrors: runner_core::config::SandboxMirrorsConfig::default(),
+            tool_cache: None,
         }
+    }
+
+    /// Pass the host tool cache into peer worker launches.
+    pub fn with_tool_cache(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.tool_cache = dir;
+        self
     }
 
     /// Use the host sandbox pool and mirror settings for peer jobs.
@@ -140,6 +148,7 @@ impl WorkerExecutor {
             repo_slug: offer.repo.clone(),
             workspaces: self.workspaces.clone(),
             mirrors: self.mirrors.clone(),
+            tool_cache: self.tool_cache.clone(),
         }
     }
 
