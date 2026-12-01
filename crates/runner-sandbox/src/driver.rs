@@ -69,6 +69,8 @@ pub struct SandboxEngine {
     driver: SandboxDriver,
     microvm: Option<MicroVmConfig>,
     firecracker_bin: PathBuf,
+    microvm_snapshots: bool,
+    microvm_snapshot_dir: Option<PathBuf>,
     strict: bool,
     network_egress_filtering: bool,
     container: crate::oci::ContainerLaunch,
@@ -81,6 +83,8 @@ impl SandboxEngine {
             driver,
             microvm: None,
             firecracker_bin: PathBuf::from("firecracker"),
+            microvm_snapshots: true,
+            microvm_snapshot_dir: None,
             strict: false,
             network_egress_filtering: false,
             container: crate::oci::ContainerLaunch::default(),
@@ -92,6 +96,15 @@ impl SandboxEngine {
     pub fn with_microvm(mut self, config: MicroVmConfig, firecracker_bin: PathBuf) -> Self {
         self.microvm = Some(config);
         self.firecracker_bin = firecracker_bin;
+        self
+    }
+
+    /// Enable the content-addressed Firecracker snapshot cache.
+    /// `dir` `None` uses the default cache directory. A failed
+    /// capture or load falls back to a cold boot.
+    pub fn with_microvm_snapshots(mut self, enabled: bool, dir: Option<PathBuf>) -> Self {
+        self.microvm_snapshots = enabled;
+        self.microvm_snapshot_dir = dir;
         self
     }
 
@@ -176,25 +189,79 @@ impl SandboxEngine {
         let config = self.microvm.clone().ok_or_else(|| {
             "microvm tier needs kernel/rootfs images (see sandbox config)".to_string()
         })?;
+        if self.microvm_snapshots {
+            match self.run_from_snapshot(&config, command, timeout).await {
+                Ok(code) => return Ok(code),
+                Err(err) => {
+                    eprintln!("runner: microvm snapshot path failed ({err}); cold boot");
+                }
+            }
+        }
         let mut supervisor = MicroVmSupervisor::new(config.clone());
         supervisor.launch(&self.firecracker_bin).await?;
-        let request = runner_guest_agent::ExecRequest {
-            argv: command.to_vec(),
-            cwd: "/".to_string(),
-            env: std::env::vars().collect(),
-            timeout_secs: timeout.as_secs().max(1),
-        };
-        let outcome = crate::vsock::dispatch(
-            &config.vsock_path,
-            &request,
-            timeout,
-            &mut tokio::io::stdout(),
-            &mut tokio::io::stderr(),
-        )
-        .await;
+        let code = dispatch_command(&config.vsock_path, command, timeout, true).await;
         supervisor.shutdown().await;
-        outcome
+        code
     }
+
+    async fn run_from_snapshot(
+        &self,
+        config: &MicroVmConfig,
+        command: &[String],
+        timeout: Duration,
+    ) -> Result<i32, String> {
+        use crate::microvm::{capture_golden_snapshot, open_restored_vm, MicrovmSnapshotCache};
+        let root = self
+            .microvm_snapshot_dir
+            .clone()
+            .unwrap_or_else(MicrovmSnapshotCache::default_dir);
+        let cache = MicrovmSnapshotCache::new(root);
+        let key = MicrovmSnapshotCache::key_for(&config.kernel_path, &config.rootfs_path)?;
+        if !cache.is_complete(&key) {
+            capture_golden_snapshot(
+                &cache,
+                &key,
+                &config.kernel_path,
+                &config.rootfs_path,
+                &self.firecracker_bin,
+            )
+            .await?;
+            if !cache.is_complete(&key) {
+                return Err("microvm snapshot was not published".to_string());
+            }
+        }
+        let (mut supervisor, vsock) =
+            open_restored_vm(&cache, &key, &config.kernel_path, &self.firecracker_bin).await?;
+        let code = dispatch_command(&vsock, command, timeout, true).await;
+        supervisor.shutdown().await;
+        code
+    }
+}
+
+async fn dispatch_command(
+    vsock: &std::path::Path,
+    command: &[String],
+    timeout: Duration,
+    inherit_env: bool,
+) -> Result<i32, String> {
+    let request = runner_guest_agent::ExecRequest {
+        argv: command.to_vec(),
+        cwd: "/".to_string(),
+        env: if inherit_env {
+            std::env::vars().collect()
+        } else {
+            Vec::new()
+        },
+        timeout_secs: timeout.as_secs().max(1),
+    };
+    crate::vsock::dispatch(
+        vsock,
+        &request,
+        timeout,
+        &mut tokio::io::stdout(),
+        &mut tokio::io::stderr(),
+    )
+    .await
 }
 
 fn next_engine_job_id() -> String {

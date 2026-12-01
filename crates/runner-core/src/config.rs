@@ -418,6 +418,9 @@ pub struct SandboxProfile {
     /// OCI tier knobs (`[sandbox.container]` in runner.toml).
     #[serde(default)]
     pub container: Option<SandboxContainerProfile>,
+    /// MicroVM snapshot knobs (`[sandbox.microvm]` in runner.toml).
+    #[serde(default)]
+    pub microvm: Option<SandboxMicrovmProfile>,
 }
 
 /// Intuitive OCI container knobs.
@@ -432,6 +435,15 @@ pub struct SandboxContainerProfile {
     /// CDI spec search roots (default: `/etc/cdi`, `/var/run/cdi`).
     #[serde(default)]
     pub cdi_dirs: Option<Vec<PathBuf>>,
+}
+
+/// Intuitive microVM snapshot knobs (`[sandbox.microvm]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMicrovmProfile {
+    #[serde(default)]
+    pub snapshots: Option<bool>,
+    #[serde(default)]
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 /// Intuitive security knobs.
@@ -526,6 +538,14 @@ impl RunnerProfile {
                     }
                     if let Some(dirs) = &container.cdi_dirs {
                         config.sandbox.container.cdi_dirs = Some(dirs.clone());
+                    }
+                }
+                if let Some(microvm) = &sandbox.microvm {
+                    if let Some(snapshots) = microvm.snapshots {
+                        config.sandbox.microvm.snapshots = snapshots;
+                    }
+                    if let Some(dir) = &microvm.snapshot_dir {
+                        config.sandbox.microvm.snapshot_dir = Some(dir.clone());
                     }
                 }
             }
@@ -977,6 +997,33 @@ pub struct SandboxConfig {
     /// OCI container tier settings (`[sandbox.container]`).
     #[serde(default)]
     pub container: SandboxContainerConfig,
+    /// Firecracker snapshot cache (`[sandbox.microvm]`).
+    #[serde(default)]
+    pub microvm: SandboxMicrovmConfig,
+}
+
+fn default_snapshots_true() -> bool {
+    true
+}
+
+/// Firecracker snapshot cache settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMicrovmConfig {
+    /// Capture and restore golden snapshots (default true).
+    #[serde(default = "default_snapshots_true")]
+    pub snapshots: bool,
+    /// Override the snapshot store directory.
+    #[serde(default)]
+    pub snapshot_dir: Option<PathBuf>,
+}
+
+impl Default for SandboxMicrovmConfig {
+    fn default() -> Self {
+        Self {
+            snapshots: true,
+            snapshot_dir: None,
+        }
+    }
 }
 
 fn default_auto_pull_true() -> bool {
@@ -1036,6 +1083,7 @@ impl Default for SandboxConfig {
             firecracker_bin: None,
             strict: false,
             container: SandboxContainerConfig::default(),
+            microvm: SandboxMicrovmConfig::default(),
         }
     }
 }
@@ -1270,6 +1318,27 @@ mod tests {
         assert_eq!(config.sandbox.container.default_image, None);
         assert_eq!(config.sandbox.container.cache_dir, None);
         assert!(config.sandbox.container.auto_pull);
+        assert!(config.sandbox.microvm.snapshots);
+        assert!(config.sandbox.microvm.snapshot_dir.is_none());
+        let config: RunnerConfig = toml::from_str(
+            "[sandbox.microvm]\nsnapshots = false\nsnapshot_dir = \"/var/cache/runner/fc\"\n",
+        )
+        .unwrap();
+        assert!(!config.sandbox.microvm.snapshots);
+        assert_eq!(
+            config.sandbox.microvm.snapshot_dir,
+            Some(std::path::PathBuf::from("/var/cache/runner/fc"))
+        );
+        let mut applied = RunnerConfig::default();
+        let profile: RunnerProfile =
+            toml::from_str("[sandbox.microvm]\nsnapshots = false\nsnapshot_dir = \"/srv/fc\"\n")
+                .unwrap();
+        let _ = profile.apply_to(&mut applied);
+        assert!(!applied.sandbox.microvm.snapshots);
+        assert_eq!(
+            applied.sandbox.microvm.snapshot_dir,
+            Some(std::path::PathBuf::from("/srv/fc"))
+        );
         // Explicit opt-out sticks.
         let config: RunnerConfig =
             toml::from_str("[sandbox.container]\nauto_pull = false\n").unwrap();

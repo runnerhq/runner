@@ -88,6 +88,49 @@ pub fn action_payload(action_type: &str) -> serde_json::Value {
     serde_json::json!({ "action_type": action_type })
 }
 
+/// `PATCH /vm` payload. `state` is `Paused` or `Resumed`.
+pub fn vm_state_payload(state: &str) -> serde_json::Value {
+    serde_json::json!({ "state": state })
+}
+
+/// `PUT /snapshot/create` payload. Full snapshots only. Firecracker
+/// has no drive override on load, so the drive path recorded here
+/// must stay the relative name used at restore.
+pub fn snapshot_create_payload(snapshot_path: &Path, mem_file_path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_type": "Full",
+        "snapshot_path": snapshot_path.to_string_lossy(),
+        "mem_file_path": mem_file_path.to_string_lossy(),
+    })
+}
+
+/// `PUT /snapshot/load` payload. `mem_backend` is a file copy of the
+/// golden memory image. `vsock_override` points at this job's UDS.
+/// There is no `drive_overrides` field in SnapshotLoadParams.
+pub fn snapshot_load_payload(
+    snapshot_path: &Path,
+    mem_file_path: &Path,
+    vsock_uds_path: &Path,
+    resume_vm: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_path": snapshot_path.to_string_lossy(),
+        "mem_backend": {
+            "backend_path": mem_file_path.to_string_lossy(),
+            "backend_type": "File",
+        },
+        "resume_vm": resume_vm,
+        "vsock_override": {
+            "uds_path": vsock_uds_path.to_string_lossy(),
+        },
+    })
+}
+
+/// Relative rootfs name inside a per-VM run directory.
+pub const RELATIVE_ROOTFS: &str = "rootfs.ext4";
+/// Relative vsock device name inside a per-VM run directory.
+pub const RELATIVE_VSOCK: &str = "v.sock";
+
 /// Default guest kernel cmdline. `init=/init` is required: the kernel's
 /// built-in init search does not include `/init`, where the injected
 /// guest agent lives. (`root=/dev/vda` is appended by Firecracker.)
@@ -109,23 +152,45 @@ impl FirecrackerClient {
     /// Raw `PUT <path>` with a JSON body; Ok on 2xx, Err otherwise.
     #[cfg(unix)]
     pub async fn put(&self, path: &str, body: &serde_json::Value) -> Result<(), String> {
-        self.put_inner(path, body).await
+        self.exchange("PUT", path, body).await
+    }
+
+    /// Raw `PATCH <path>` with a JSON body; Ok on 2xx, Err otherwise.
+    #[cfg(unix)]
+    pub async fn patch(&self, path: &str, body: &serde_json::Value) -> Result<(), String> {
+        self.exchange("PATCH", path, body).await
     }
 
     /// Windows has no Firecracker/KVM; Tier-1 calls fail loudly at the
     /// single choke point every setter delegates through.
     #[cfg(windows)]
     pub async fn put(&self, _path: &str, _body: &serde_json::Value) -> Result<(), String> {
+        self.unsupported()
+    }
+
+    /// Windows has no Firecracker/KVM.
+    #[cfg(windows)]
+    pub async fn patch(&self, _path: &str, _body: &serde_json::Value) -> Result<(), String> {
+        self.unsupported()
+    }
+
+    #[cfg(windows)]
+    fn unsupported(&self) -> Result<(), String> {
         eprintln!("[runner] unsupported on Windows: Tier-1 microVM (Firecracker)");
         Err("unsupported on Windows: Tier-1 microVM (Firecracker)".to_string())
     }
 
     #[cfg(unix)]
-    async fn put_inner(&self, path: &str, body: &serde_json::Value) -> Result<(), String> {
+    async fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         let body = serde_json::to_vec(body).map_err(|e| format!("encode: {e}"))?;
         let request = format!(
-            "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
@@ -170,6 +235,42 @@ impl FirecrackerClient {
     pub async fn send_ctrl_alt_del(&self) -> Result<(), String> {
         self.put("/actions", &action_payload("SendCtrlAltDel"))
             .await
+    }
+
+    /// Pause or resume the VM (`Paused` / `Resumed`).
+    pub async fn patch_vm_state(&self, state: &str) -> Result<(), String> {
+        self.patch("/vm", &vm_state_payload(state)).await
+    }
+
+    /// Write a full VM snapshot. Paths are host paths Firecracker
+    /// can create (absolute cache paths, not the shared baseline).
+    pub async fn create_snapshot(
+        &self,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+    ) -> Result<(), String> {
+        self.put(
+            "/snapshot/create",
+            &snapshot_create_payload(snapshot_path, mem_file_path),
+        )
+        .await
+    }
+
+    /// Load a full snapshot and resume. `vsock_uds_path` replaces the
+    /// UDS recorded at capture. The root drive stays the relative
+    /// `rootfs.ext4` from the snapshot, resolved in the process cwd.
+    pub async fn load_snapshot(
+        &self,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+        vsock_uds_path: &Path,
+        resume_vm: bool,
+    ) -> Result<(), String> {
+        self.put(
+            "/snapshot/load",
+            &snapshot_load_payload(snapshot_path, mem_file_path, vsock_uds_path, resume_vm),
+        )
+        .await
     }
 }
 
@@ -313,6 +414,7 @@ pub fn probe_kvm() -> bool {
 #[cfg(unix)]
 pub async fn wait_for_socket(path: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut pause = std::time::Duration::from_millis(1);
     loop {
         if tokio::net::UnixStream::connect(path).await.is_ok() {
             return Ok(());
@@ -320,7 +422,8 @@ pub async fn wait_for_socket(path: &Path, timeout: std::time::Duration) -> Resul
         if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for {}", path.display()));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(std::time::Duration::from_millis(10));
     }
 }
 
@@ -356,10 +459,59 @@ fn fc_stdio(path: Option<&std::path::Path>) -> (std::process::Stdio, std::proces
     }
 }
 
+/// Private directory for one Firecracker process. Dropped after the
+/// child so a live VM is not unlinked out from under the process.
+pub struct VmRunDir {
+    path: PathBuf,
+}
+
+impl VmRunDir {
+    /// Create `runner-fc-<pid>-<n>` under the temp dir.
+    pub fn create() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("runner-fc-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).map_err(|e| format!("microvm run dir: {e}"))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VmRunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Copy `src` onto `dst`. Native CoW when the destination directory
+/// proves it; otherwise a plain copy and a stderr note. The source
+/// bytes are never opened for write.
+pub fn materialize_private_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("microvm clone dir: {e}"))?;
+        if let Ok(runner_core::fs::cow::CowCapability::Native) =
+            runner_core::fs::cow::probe_cow_capability(parent)
+        {
+            return runner_core::fs::cow::cow_clone_file(src, dst)
+                .map_err(|e| format!("microvm cow clone: {e}"));
+        }
+    }
+    eprintln!("runner: CoW unavailable for {}; copying", dst.display());
+    std::fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("microvm copy {}: {e}", dst.display()))
+}
+
 /// MicroVM lifecycle supervisor: spawn, configure, start, stop, clean.
 pub struct MicroVmSupervisor {
     config: MicroVmConfig,
     child: Option<tokio::process::Child>,
+    /// Set when this process owns a private run directory.
+    run_dir: Option<VmRunDir>,
 }
 
 impl MicroVmSupervisor {
@@ -367,7 +519,14 @@ impl MicroVmSupervisor {
         Self {
             config,
             child: None,
+            run_dir: None,
         }
+    }
+
+    /// Own `dir` and use it as Firecracker's working directory.
+    pub fn with_run_dir(mut self, dir: VmRunDir) -> Self {
+        self.run_dir = Some(dir);
+        self
     }
 
     pub fn client(&self) -> FirecrackerClient {
@@ -382,16 +541,7 @@ impl MicroVmSupervisor {
             return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
-        let (log_out, log_err) = fc_stdio(self.config.fc_log_path.as_deref());
-        let mut child = tokio::process::Command::new(firecracker_bin)
-            .arg("--api-sock")
-            .arg(&self.config.socket_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(log_out)
-            .stderr(log_err)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("firecracker spawn: {e}"))?;
+        let mut child = self.spawn_firecracker(firecracker_bin)?;
         // Fail fast if the process exits during socket wait.
         let socket_path = self.config.socket_path.clone();
         let ready =
@@ -415,6 +565,56 @@ impl MicroVmSupervisor {
         Ok(())
     }
 
+    /// Spawn Firecracker in the run directory (when set) and load a
+    /// snapshot. Does not configure boot or drives: those are inside
+    /// the snapshot, with the root drive resolved as `rootfs.ext4`
+    /// relative to the process cwd.
+    pub async fn launch_restored(
+        &mut self,
+        firecracker_bin: &Path,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+        vsock_uds_path: &Path,
+    ) -> Result<(), String> {
+        if !probe_kvm() {
+            return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
+        }
+        let _ = std::fs::remove_file(&self.config.socket_path);
+        let mut child = self.spawn_firecracker(firecracker_bin)?;
+        let socket_path = self.config.socket_path.clone();
+        let ready =
+            async { wait_for_socket(&socket_path, std::time::Duration::from_secs(10)).await };
+        tokio::select! {
+            result = ready => result?,
+            status = child.wait() => {
+                return Err(format!(
+                    "firecracker exited during restore: {:?}",
+                    status.map(|s| s.code())
+                ));
+            }
+        }
+        self.client()
+            .load_snapshot(snapshot_path, mem_file_path, vsock_uds_path, true)
+            .await?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn spawn_firecracker(&self, firecracker_bin: &Path) -> Result<tokio::process::Child, String> {
+        let (log_out, log_err) = fc_stdio(self.config.fc_log_path.as_deref());
+        let mut cmd = tokio::process::Command::new(firecracker_bin);
+        cmd.arg("--api-sock")
+            .arg(&self.config.socket_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(log_out)
+            .stderr(log_err)
+            .kill_on_drop(true);
+        if let Some(dir) = &self.run_dir {
+            cmd.current_dir(dir.path());
+        }
+        cmd.spawn().map_err(|e| format!("firecracker spawn: {e}"))
+    }
+
     /// Graceful stop (CtrlAltDel + SIGKILL fallback) and socket cleanup.
     pub async fn shutdown(&mut self) {
         let _ = self.client().send_ctrl_alt_del().await;
@@ -427,7 +627,285 @@ impl MicroVmSupervisor {
             }
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
+        // Drop the run directory only after the process is gone.
+        self.run_dir.take();
     }
+}
+
+const SNAPSHOT_COMPLETE: &str = ".complete";
+
+/// Content-addressed Firecracker golden snapshots. The key is the
+/// SHA-256 of the kernel bytes, the rootfs bytes, the host arch, and
+/// the guest warmup sentinel, so an image change cannot reuse a
+/// stale snapshot.
+pub struct MicrovmSnapshotCache {
+    root: PathBuf,
+}
+
+impl MicrovmSnapshotCache {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Default store: `$XDG_CACHE_HOME/runner/microvm-snapshots`, else
+    /// `~/.cache/runner/microvm-snapshots`.
+    pub fn default_dir() -> PathBuf {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
+            return PathBuf::from(xdg).join("runner").join("microvm-snapshots");
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("runner")
+                .join("microvm-snapshots");
+        }
+        PathBuf::from(".runner-microvm-snapshots")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Hash kernel and rootfs contents. A changed byte changes the key.
+    pub fn key_for(kernel: &Path, rootfs: &Path) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hash_file(&mut hasher, kernel)?;
+        hash_file(&mut hasher, rootfs)?;
+        hasher.update(std::env::consts::ARCH.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(runner_guest_agent::SNAPSHOT_WARMUP_SENTINEL.as_bytes());
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    fn slot(&self, key: &str) -> Result<PathBuf, String> {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("microvm snapshot key is not hex: {key}"));
+        }
+        let dir = self.root.join(key);
+        refuse_symlink(&self.root)?;
+        refuse_symlink(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn is_complete(&self, key: &str) -> bool {
+        self.slot(key)
+            .map(|dir| {
+                let marker = dir.join(SNAPSHOT_COMPLETE);
+                marker.is_file() && !is_symlink(&marker)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn snapshot_file(&self, key: &str) -> Result<PathBuf, String> {
+        Ok(self.slot(key)?.join("snapshot.json"))
+    }
+
+    pub fn mem_file(&self, key: &str) -> Result<PathBuf, String> {
+        Ok(self.slot(key)?.join("vm.mem"))
+    }
+
+    pub fn rootfs_file(&self, key: &str) -> Result<PathBuf, String> {
+        Ok(self.slot(key)?.join(RELATIVE_ROOTFS))
+    }
+
+    /// Exclusive staging directory. `None` when a publish is already
+    /// in flight or the snapshot is complete.
+    pub fn begin_publish(&self, key: &str) -> Result<Option<PathBuf>, String> {
+        self.slot(key)?;
+        if self.is_complete(key) {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&self.root).map_err(|e| format!("microvm snapshot root: {e}"))?;
+        let staging = self.root.join(format!(".{key}.tmp"));
+        refuse_symlink(&staging)?;
+        match std::fs::create_dir(&staging) {
+            Ok(()) => Ok(Some(staging)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) => Err(format!("microvm snapshot staging: {err}")),
+        }
+    }
+
+    /// Publish `staging` under `key`. `.complete` must already exist
+    /// inside staging so a crash cannot expose a partial tree.
+    pub fn commit_publish(&self, key: &str, staging: &Path) -> Result<PathBuf, String> {
+        let marker = staging.join(SNAPSHOT_COMPLETE);
+        if !marker.is_file() {
+            return Err("microvm snapshot staging is missing .complete".to_string());
+        }
+        let dest = self.slot(key)?;
+        std::fs::rename(staging, &dest).map_err(|e| format!("microvm snapshot publish: {e}"))?;
+        Ok(dest)
+    }
+
+    pub fn abandon(&self, staging: &Path) {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if is_symlink(path) {
+        return Err(format!(
+            "microvm snapshot path is a symlink, refusing: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn hash_file(hasher: &mut sha2::Sha256, path: &Path) -> Result<(), String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("microvm snapshot hash {}: {e}", path.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .map_err(|e| format!("microvm snapshot hash {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// `true` when a snapshot load error should fall back to cold boot.
+/// Every load or capture failure qualifies: a bad snapshot must not
+/// fail a job that can still boot.
+pub fn cold_boot_after_snapshot_error(err: &str) -> bool {
+    !err.is_empty()
+}
+
+/// Boot a private VM, accept only the warmup sentinel, and publish a
+/// golden snapshot. The user command is not run here.
+pub async fn capture_golden_snapshot(
+    cache: &MicrovmSnapshotCache,
+    key: &str,
+    kernel: &Path,
+    rootfs_image: &Path,
+    firecracker_bin: &Path,
+) -> Result<(), String> {
+    let Some(staging) = cache.begin_publish(key)? else {
+        return Ok(());
+    };
+    if let Err(err) = capture_into(kernel, rootfs_image, firecracker_bin, &staging).await {
+        cache.abandon(&staging);
+        return Err(err);
+    }
+    if let Err(err) = cache.commit_publish(key, &staging) {
+        cache.abandon(&staging);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn capture_into(
+    kernel: &Path,
+    rootfs_image: &Path,
+    firecracker_bin: &Path,
+    staging: &Path,
+) -> Result<(), String> {
+    let run = VmRunDir::create()?;
+    let rootfs = run.path().join(RELATIVE_ROOTFS);
+    let vsock = run.path().join(RELATIVE_VSOCK);
+    materialize_private_file(rootfs_image, &rootfs)?;
+    let config = MicroVmConfig::new(
+        run.path().join("api.sock"),
+        kernel.to_path_buf(),
+        PathBuf::from(RELATIVE_ROOTFS),
+        PathBuf::from(RELATIVE_VSOCK),
+    );
+    let mut supervisor = MicroVmSupervisor::new(config).with_run_dir(run);
+    let launched = supervisor.launch(firecracker_bin).await;
+    if let Err(err) = launched {
+        supervisor.shutdown().await;
+        return Err(err);
+    }
+    let request = runner_guest_agent::ExecRequest {
+        argv: vec![runner_guest_agent::SNAPSHOT_WARMUP_SENTINEL.to_string()],
+        cwd: "/".to_string(),
+        env: Vec::new(),
+        timeout_secs: 30,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = crate::vsock::dispatch(
+        &vsock,
+        &request,
+        std::time::Duration::from_secs(30),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    let code = match code {
+        Ok(code) => code,
+        Err(err) => {
+            supervisor.shutdown().await;
+            return Err(err);
+        }
+    };
+    if code != 0 {
+        supervisor.shutdown().await;
+        return Err(format!("snapshot warmup exited {code}"));
+    }
+    if let Err(err) = supervisor.client().patch_vm_state("Paused").await {
+        supervisor.shutdown().await;
+        return Err(err);
+    }
+    let snapshot = staging.join("snapshot.json");
+    let mem = staging.join("vm.mem");
+    if let Err(err) = supervisor.client().create_snapshot(&snapshot, &mem).await {
+        supervisor.shutdown().await;
+        return Err(err);
+    }
+    if let Err(err) = materialize_private_file(&rootfs, &staging.join(RELATIVE_ROOTFS)) {
+        supervisor.shutdown().await;
+        return Err(err);
+    }
+    if let Err(err) = std::fs::write(staging.join(SNAPSHOT_COMPLETE), b"ok") {
+        supervisor.shutdown().await;
+        return Err(format!("microvm snapshot marker: {err}"));
+    }
+    supervisor.shutdown().await;
+    Ok(())
+}
+
+/// CoW the golden drive and memory into a fresh run directory and
+/// load the snapshot. The returned vsock path is absolute so the
+/// host listener does not depend on process cwd.
+pub async fn open_restored_vm(
+    cache: &MicrovmSnapshotCache,
+    key: &str,
+    kernel: &Path,
+    firecracker_bin: &Path,
+) -> Result<(MicroVmSupervisor, PathBuf), String> {
+    let run = VmRunDir::create()?;
+    let rootfs = run.path().join(RELATIVE_ROOTFS);
+    let mem = run.path().join("vm.mem");
+    let vsock = run.path().join(RELATIVE_VSOCK);
+    materialize_private_file(&cache.rootfs_file(key)?, &rootfs)?;
+    materialize_private_file(&cache.mem_file(key)?, &mem)?;
+    let config = MicroVmConfig::new(
+        run.path().join("api.sock"),
+        kernel.to_path_buf(),
+        PathBuf::from(RELATIVE_ROOTFS),
+        PathBuf::from(RELATIVE_VSOCK),
+    );
+    let mut supervisor = MicroVmSupervisor::new(config).with_run_dir(run);
+    if let Err(err) = supervisor
+        .launch_restored(firecracker_bin, &cache.snapshot_file(key)?, &mem, &vsock)
+        .await
+    {
+        supervisor.shutdown().await;
+        return Err(err);
+    }
+    Ok((supervisor, vsock))
 }
 
 #[cfg(test)]
@@ -447,6 +925,74 @@ mod tests {
             action_payload("InstanceStart")["action_type"],
             "InstanceStart"
         );
+        let paused = vm_state_payload("Paused");
+        assert_eq!(paused["state"], "Paused");
+        assert!(paused.get("drive_overrides").is_none());
+        let created =
+            snapshot_create_payload(Path::new("/snap/vm.json"), Path::new("/snap/vm.mem"));
+        assert_eq!(created["snapshot_type"], "Full");
+        assert_eq!(created["snapshot_path"], "/snap/vm.json");
+        assert_eq!(created["mem_file_path"], "/snap/vm.mem");
+        let loaded = snapshot_load_payload(
+            Path::new("/snap/vm.json"),
+            Path::new("/run/vm.mem"),
+            Path::new("/run/v.sock"),
+            true,
+        );
+        assert_eq!(loaded["resume_vm"], true);
+        assert_eq!(loaded["mem_backend"]["backend_type"], "File");
+        assert_eq!(loaded["mem_backend"]["backend_path"], "/run/vm.mem");
+        assert_eq!(loaded["vsock_override"]["uds_path"], "/run/v.sock");
+        assert!(loaded.get("drive_overrides").is_none());
+    }
+
+    #[test]
+    fn snapshot_key_changes_when_rootfs_bytes_change() {
+        let dir = runner_core::test_support::TempDir::new("fc-key").unwrap();
+        let kernel = dir.path().join("vmlinux");
+        let rootfs = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"kernel-v1").unwrap();
+        std::fs::write(&rootfs, b"root-v1").unwrap();
+        let first = MicrovmSnapshotCache::key_for(&kernel, &rootfs).unwrap();
+        std::fs::write(&rootfs, b"root-v2").unwrap();
+        let second = MicrovmSnapshotCache::key_for(&kernel, &rootfs).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn snapshot_cache_refuses_a_symlink_slot() {
+        let dir = runner_core::test_support::TempDir::new("fc-symlink").unwrap();
+        let cache = MicrovmSnapshotCache::new(dir.path().to_path_buf());
+        let key = "ab".repeat(32);
+        let slot = dir.path().join(&key);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &slot).unwrap();
+            let err = cache.begin_publish(&key).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cache, slot, outside);
+        }
+        assert!(cold_boot_after_snapshot_error(
+            "firecracker /snapshot/load: HTTP 400"
+        ));
+    }
+
+    #[test]
+    fn private_file_clone_does_not_mutate_the_source() {
+        let dir = runner_core::test_support::TempDir::new("fc-cow").unwrap();
+        let src = dir.path().join("golden.ext4");
+        std::fs::write(&src, b"golden-bytes").unwrap();
+        let dst = dir.path().join("run").join(RELATIVE_ROOTFS);
+        materialize_private_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"golden-bytes");
+        std::fs::write(&dst, b"job-bytes").unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"golden-bytes");
     }
 
     #[test]

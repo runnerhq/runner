@@ -53,14 +53,15 @@ fn run_inner() -> Result<(), String> {
         if args.next().is_some() {
             return Err("unexpected extra arguments".to_string());
         }
-        let stream = std::os::unix::net::UnixStream::connect(&path)
-            .map_err(|e| format!("connect {path}: {e}"))?;
-        return runner_guest_agent::run_agent(stream);
+        let uds = path.clone();
+        return runner_guest_agent::run_until_executed(move || {
+            std::os::unix::net::UnixStream::connect(&uds)
+        });
     }
-    let stream = runner_guest_agent::connect_host(
-        runner_guest_agent::HOST_CID,
-        runner_guest_agent::GUEST_VSOCK_PORT,
-    )
-    .map_err(|e| format!("connect host vsock: {e}"))?;
-    runner_guest_agent::run_agent(stream)
+    runner_guest_agent::run_until_executed(|| {
+        runner_guest_agent::connect_host(
+            runner_guest_agent::HOST_CID,
+            runner_guest_agent::GUEST_VSOCK_PORT,
+        )
+    })
 }

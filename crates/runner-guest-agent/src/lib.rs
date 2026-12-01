@@ -27,6 +27,24 @@ pub const GUEST_VSOCK_PORT: u32 = 5000;
 pub const HOST_CID: u32 = 2;
 /// Exit code reported after killing an overrunning command.
 pub const EXIT_TIMEOUT: i32 = 124;
+/// argv the host sends before it pauses a VM for a golden snapshot.
+/// The agent must not spawn this string and must not power off.
+pub const SNAPSHOT_WARMUP_SENTINEL: &str = "__runner_snapshot_warmup__";
+
+/// What one accepted session did. Warmup keeps PID 1 alive so it
+/// can dial the vsock listener that appears after snapshot resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSession {
+    /// Sentinel served. The caller dials again.
+    Warmup,
+    /// A real command finished.
+    Executed,
+}
+
+/// `true` when `argv` is exactly the snapshot warmup sentinel.
+pub fn is_snapshot_warmup(argv: &[String]) -> bool {
+    argv.len() == 1 && argv[0] == SNAPSHOT_WARMUP_SENTINEL
+}
 /// Stdio read size per chunk (matches the daemon's 8 KiB capture chunks).
 pub const CHUNK_READ_BYTES: usize = 8 * 1024;
 /// [`ExecChunk::stream`] value for stdout.
@@ -188,7 +206,7 @@ impl ShutdownWrite for std::os::unix::net::UnixStream {
 /// it, stream chunks, send the result. Blocking; call on a thread.
 pub fn run_agent<S: Read + Write + ShutdownWrite + Send + 'static>(
     mut stream: S,
-) -> Result<(), String> {
+) -> Result<AgentSession, String> {
     let request: ExecRequest = {
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
@@ -202,6 +220,19 @@ pub fn run_agent<S: Read + Write + ShutdownWrite + Send + 'static>(
     };
     if request.argv.is_empty() {
         return Err("empty argv in exec request".to_string());
+    }
+    if is_snapshot_warmup(&request.argv) {
+        let line = encode_line(&ExecResult { exit_code: 0 })?;
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("send warmup result: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("flush warmup result: {e}"))?;
+        stream
+            .shutdown_write()
+            .map_err(|e| format!("shutdown warmup stream: {e}"))?;
+        return Ok(AgentSession::Warmup);
     }
     let mut child = Command::new(&request.argv[0])
         .args(&request.argv[1..])
@@ -259,7 +290,40 @@ pub fn run_agent<S: Read + Write + ShutdownWrite + Send + 'static>(
         .shutdown_write()
         .map_err(|e| format!("shutdown result stream: {e}"))?;
     std::thread::sleep(Duration::from_millis(50));
-    Ok(())
+    Ok(AgentSession::Executed)
+}
+
+/// Dial, serve, and on a warmup session dial again. Connect errors
+/// back off from 1 ms to 10 ms and give up after 5 seconds so a
+/// resume that never publishes a listener cannot spin. A real exec
+/// returns; PID 1 poweroff stays the caller's job.
+pub fn run_until_executed<F, S>(mut connect: F) -> Result<(), String>
+where
+    F: FnMut() -> std::io::Result<S>,
+    S: Read + Write + ShutdownWrite + Send + 'static,
+{
+    let mut backoff = Duration::from_millis(1);
+    let mut deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match connect() {
+            Ok(stream) => {
+                backoff = Duration::from_millis(1);
+                match run_agent(stream)? {
+                    AgentSession::Warmup => {
+                        deadline = Instant::now() + Duration::from_secs(5);
+                    }
+                    AgentSession::Executed => return Ok(()),
+                }
+            }
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("guest dial failed: {err}"));
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +410,64 @@ mod tests {
         assert!(saw_chunk, "expected at least one stdout chunk");
         assert!(saw_result, "expected a final result frame");
         assert!(lines.next().is_none(), "expected EOF after result");
+        assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    /// Warmup answers exit 0 without spawning, then a second session
+    /// runs a real command. This is the snapshot resume shape.
+    #[cfg(unix)]
+    #[test]
+    fn warmup_then_exec_over_loopback() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = std::env::temp_dir().join(format!(
+            "runner-warmup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let dial = path.clone();
+        let agent = std::thread::spawn(move || run_until_executed(|| UnixStream::connect(&dial)));
+
+        let (mut host, _addr) = listener.accept().unwrap();
+        let warmup = ExecRequest {
+            argv: vec![SNAPSHOT_WARMUP_SENTINEL.to_string()],
+            cwd: "/".to_string(),
+            env: Vec::new(),
+            timeout_secs: 5,
+        };
+        std::io::Write::write_all(&mut host, encode_line(&warmup).unwrap().as_bytes()).unwrap();
+        let mut lines = std::io::BufReader::new(host).lines();
+        let result = decode_line::<ExecResult>(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert!(lines.next().is_none(), "warmup must EOF without chunks");
+
+        let (mut host, _addr) = listener.accept().unwrap();
+        let request = ExecRequest {
+            argv: vec!["/bin/echo".to_string(), "hi".to_string()],
+            cwd: "/".to_string(),
+            env: Vec::new(),
+            timeout_secs: 10,
+        };
+        std::io::Write::write_all(&mut host, encode_line(&request).unwrap().as_bytes()).unwrap();
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut saw_result = false;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                assert_eq!(result.exit_code, 0);
+                saw_result = true;
+                break;
+            }
+        }
+        assert!(saw_result);
         agent.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

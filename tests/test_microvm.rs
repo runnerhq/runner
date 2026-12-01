@@ -2,8 +2,8 @@
 //! and graceful KVM-absent behavior (no hardware required).
 
 use runner::sandbox::microvm::{
-    action_payload, boot_source_payload, drive_payload, probe_kvm, vsock_payload, MicroVmConfig,
-    MicroVmSupervisor,
+    action_payload, boot_source_payload, cold_boot_after_snapshot_error, drive_payload, probe_kvm,
+    snapshot_load_payload, vsock_payload, MicroVmConfig, MicroVmSupervisor,
 };
 #[cfg(unix)]
 use runner::sandbox::microvm::{wait_for_socket, FirecrackerClient};
@@ -76,6 +76,145 @@ fn payload_structures_match_api() {
     assert_eq!(
         action_payload("SendCtrlAltDel")["action_type"],
         "SendCtrlAltDel"
+    );
+    let loaded = snapshot_load_payload(
+        Path::new("/snap/vm.json"),
+        Path::new("/run/vm.mem"),
+        Path::new("/run/v.sock"),
+        true,
+    );
+    assert!(loaded.get("drive_overrides").is_none());
+    assert!(cold_boot_after_snapshot_error(
+        "firecracker /snapshot/load: HTTP 400"
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_load_http_400_falls_back_to_cold_boot() {
+    let dir = runner::test_support::TempDir::new("fc-load-400").unwrap();
+    let sock = dir.path().join("fc.sock");
+    let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let bind = sock.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = std::fs::remove_file(&bind);
+        let listener = tokio::net::UnixListener::bind(&bind).unwrap();
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let record = record.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                record.lock().await.push(path.clone());
+                let status = if path == "/snapshot/load" {
+                    "400"
+                } else {
+                    "204"
+                };
+                let body = if path == "/snapshot/load" {
+                    b"{\"fault_message\":\"corrupt\"}".to_vec()
+                } else {
+                    Vec::new()
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    wait_for_socket(&sock, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let client = FirecrackerClient::new(sock);
+    let err = client
+        .load_snapshot(
+            Path::new("/snap/vm.json"),
+            Path::new("/run/vm.mem"),
+            Path::new("/run/v.sock"),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("400"), "{err}");
+    assert!(cold_boot_after_snapshot_error(&err));
+    let seen = seen.lock().await.clone();
+    assert!(seen.iter().any(|path| path == "/snapshot/load"), "{seen:?}");
+    let payload = snapshot_load_payload(
+        Path::new("/snap/vm.json"),
+        Path::new("/run/vm.mem"),
+        Path::new("/run/v.sock"),
+        true,
+    );
+    assert!(payload.get("drive_overrides").is_none());
+}
+
+/// Live KVM timing. Ignored in the default suite: it needs
+/// `/dev/kvm`, a kernel, and a rootfs (`RUNNER_MICROVM_KERNEL`,
+/// `RUNNER_MICROVM_ROOTFS`) and measures restore, not CI.
+#[tokio::test]
+#[ignore]
+async fn kvm_snapshot_restore_under_25ms() {
+    if !probe_kvm() {
+        eprintln!("kvm_snapshot_restore_under_25ms: no /dev/kvm");
+        return;
+    }
+    let kernel = std::env::var_os("RUNNER_MICROVM_KERNEL");
+    let rootfs = std::env::var_os("RUNNER_MICROVM_ROOTFS");
+    let (Some(kernel), Some(rootfs)) = (kernel, rootfs) else {
+        eprintln!(
+            "kvm_snapshot_restore_under_25ms: set RUNNER_MICROVM_KERNEL and RUNNER_MICROVM_ROOTFS"
+        );
+        return;
+    };
+    let dir = runner::test_support::TempDir::new("fc-25ms").unwrap();
+    let bin = std::env::var_os("RUNNER_FIRECRACKER").unwrap_or_else(|| "firecracker".into());
+    let cache = runner::sandbox::microvm::MicrovmSnapshotCache::new(dir.path().join("cache"));
+    let key = runner::sandbox::microvm::MicrovmSnapshotCache::key_for(
+        Path::new(&kernel),
+        Path::new(&rootfs),
+    )
+    .unwrap();
+    if !cache.is_complete(&key) {
+        runner::sandbox::microvm::capture_golden_snapshot(
+            &cache,
+            &key,
+            Path::new(&kernel),
+            Path::new(&rootfs),
+            Path::new(&bin),
+        )
+        .await
+        .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let (mut supervisor, _vsock) = runner::sandbox::microvm::open_restored_vm(
+        &cache,
+        &key,
+        Path::new(&kernel),
+        Path::new(&bin),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    supervisor.shutdown().await;
+    assert!(
+        elapsed <= Duration::from_millis(25),
+        "snapshot restore took {elapsed:?}"
     );
 }
 

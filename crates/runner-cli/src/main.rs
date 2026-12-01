@@ -1754,6 +1754,10 @@ async fn cmd_exec_microvm(
         .unwrap_or_else(|| std::path::PathBuf::from("firecracker"));
     let engine = SandboxEngine::new(SandboxDriver::MicroVm)
         .with_microvm(MicroVmConfig::new(socket, kernel, rootfs, vsock), bin)
+        .with_microvm_snapshots(
+            config.sandbox.microvm.snapshots,
+            config.sandbox.microvm.snapshot_dir.clone(),
+        )
         .with_strict(strict);
     match engine.execute(command, timeout).await {
         Ok(code) => std::process::exit(code),
