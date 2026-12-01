@@ -176,6 +176,11 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                 "providers": {
                     "digitalocean": pool.as_ref().is_some_and(|p| p.has_provider("digitalocean")),
                     "render": pool.as_ref().is_some_and(|p| p.has_provider("render")),
+                    "hetzner": pool.as_ref().is_some_and(|p| p.has_provider("hetzner")),
+                    "aws": pool.as_ref().is_some_and(|p| p.has_provider("aws")),
+                    "gcp": pool.as_ref().is_some_and(|p| p.has_provider("gcp")),
+                    "azure": pool.as_ref().is_some_and(|p| p.has_provider("azure")),
+                    "webhook": pool.as_ref().is_some_and(|p| p.has_provider("webhook")),
                 },
                 "max_monthly_spend_usd": guard.cloud_spend_cap(),
                 "spend_usd": spend_usd,

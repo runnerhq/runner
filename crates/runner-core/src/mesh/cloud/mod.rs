@@ -1,9 +1,29 @@
 //! Ephemeral cloud credit bursting with scale-to-zero.
 
 pub mod autoscale;
+pub mod aws;
+pub mod azure;
 pub mod digitalocean;
+pub mod gcp;
+pub mod hetzner;
 pub mod ledger;
+pub mod redact;
 pub mod render;
+pub mod webhook;
+
+#[cfg(test)]
+mod burst_http;
+
+/// Burst provider ids, DigitalOcean first.
+pub const BURST_PROVIDERS: &[&str] = &[
+    "digitalocean",
+    "render",
+    "hetzner",
+    "aws",
+    "gcp",
+    "azure",
+    "webhook",
+];
 
 pub use ledger::{hourly_rate, SpendLedger};
 
@@ -21,6 +41,16 @@ pub struct CloudNode {
     /// Provider-side name (`runner-ci-{run}-{job}` for our nodes).
     #[serde(default)]
     pub name: String,
+}
+
+fn env_secret(primary: &str, fallback: Option<&str>) -> Option<String> {
+    let read = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    read(primary).or_else(|| fallback.and_then(read))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -66,8 +96,15 @@ pub fn format_uptime(secs: u64) -> String {
 pub struct CloudPool {
     digitalocean: Option<digitalocean::DoClient>,
     render: Option<(render::RenderClient, String)>,
+    hetzner: Option<hetzner::HetznerClient>,
+    aws: Option<aws::AwsClient>,
+    gcp: Option<gcp::GcpClient>,
+    azure: Option<azure::AzureClient>,
+    webhook: Option<webhook::WebhookClient>,
     air_gapped: bool,
     ledger: Option<SpendLedger>,
+    spend_cap: f64,
+    rate_overrides: std::collections::HashMap<String, f64>,
 }
 
 impl CloudPool {
@@ -87,11 +124,61 @@ impl CloudPool {
                     .ok()
                     .map(|client| (client, owner.to_string()))
             });
+        let hetzner = env_secret("RUNNER_HETZNER_TOKEN", None).and_then(|token| {
+            hetzner::HetznerClient::new(token, config.cloud.hetzner.clone()).ok()
+        });
+        let aws = match (
+            env_secret("RUNNER_AWS_ACCESS_KEY_ID", Some("AWS_ACCESS_KEY_ID")),
+            env_secret(
+                "RUNNER_AWS_SECRET_ACCESS_KEY",
+                Some("AWS_SECRET_ACCESS_KEY"),
+            ),
+        ) {
+            (Some(access_key), Some(secret_key)) => aws::AwsClient::new(
+                aws::AwsCreds {
+                    access_key,
+                    secret_key,
+                    session_token: env_secret(
+                        "RUNNER_AWS_SESSION_TOKEN",
+                        Some("AWS_SESSION_TOKEN"),
+                    ),
+                },
+                config.cloud.aws.clone(),
+            )
+            .ok(),
+            _ => None,
+        };
+        let gcp = env_secret("RUNNER_GCP_ACCESS_TOKEN", None)
+            .and_then(|token| gcp::GcpClient::new(token, config.cloud.gcp.clone()).ok());
+        let azure = env_secret("RUNNER_AZURE_ACCESS_TOKEN", None)
+            .and_then(|token| azure::AzureClient::new(token, config.cloud.azure.clone()).ok());
+        let webhook = env_secret("RUNNER_CLOUD_WEBHOOK_SECRET", None).and_then(|secret| {
+            webhook::WebhookClient::new(secret, config.cloud.webhook.clone()).ok()
+        });
+        let mut rate_overrides = std::collections::HashMap::new();
+        for (provider, rate) in [
+            ("hetzner", config.cloud.hetzner.hourly_rate_usd),
+            ("aws", config.cloud.aws.hourly_rate_usd),
+            ("gcp", config.cloud.gcp.hourly_rate_usd),
+            ("azure", config.cloud.azure.hourly_rate_usd),
+            ("webhook", config.cloud.webhook.hourly_rate_usd),
+        ] {
+            if let Some(rate) = rate {
+                rate_overrides.insert(provider.to_string(), rate);
+            }
+        }
         Self {
             digitalocean,
             render,
+            hetzner,
+            aws,
+            gcp,
+            azure,
+            webhook,
             air_gapped: config.security.air_gapped,
             ledger: ledger::default_ledger_path().map(SpendLedger::new),
+            spend_cap: config.cloud.max_monthly_spend,
+            rate_overrides,
         }
     }
 
@@ -104,9 +191,48 @@ impl CloudPool {
         Self {
             digitalocean,
             render,
+            hetzner: None,
+            aws: None,
+            gcp: None,
+            azure: None,
+            webhook: None,
             air_gapped: false,
             ledger: None,
+            // Harness pools assert API traffic. The operator cap is
+            // applied by `from_config` and `with_spend_cap`.
+            spend_cap: f64::MAX,
+            rate_overrides: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn with_hetzner(mut self, client: hetzner::HetznerClient) -> Self {
+        self.hetzner = Some(client);
+        self
+    }
+
+    pub fn with_aws(mut self, client: aws::AwsClient) -> Self {
+        self.aws = Some(client);
+        self
+    }
+
+    pub fn with_gcp(mut self, client: gcp::GcpClient) -> Self {
+        self.gcp = Some(client);
+        self
+    }
+
+    pub fn with_azure(mut self, client: azure::AzureClient) -> Self {
+        self.azure = Some(client);
+        self
+    }
+
+    pub fn with_webhook(mut self, client: webhook::WebhookClient) -> Self {
+        self.webhook = Some(client);
+        self
+    }
+
+    pub fn with_spend_cap(mut self, cap: f64) -> Self {
+        self.spend_cap = cap;
+        self
     }
 
     /// Attach a spend ledger (tests point this at a temp path).
@@ -140,7 +266,12 @@ impl CloudPool {
         let result = if terminated {
             ledger.record_termination(&node.id, now)
         } else {
-            ledger.record_launch(&node.id, &node.provider, node.launched_at)
+            ledger.record_launch_with_rate(
+                &node.id,
+                &node.provider,
+                node.launched_at,
+                Some(self.rate_for(&node.provider)),
+            )
         };
         if let Err(e) = result {
             eprintln!("runner: spend ledger write failed ({e})");
@@ -151,17 +282,48 @@ impl CloudPool {
         match provider {
             "digitalocean" => self.digitalocean.is_some(),
             "render" => self.render.is_some(),
+            "hetzner" => self.hetzner.is_some(),
+            "aws" => self.aws.is_some(),
+            "gcp" => self.gcp.is_some(),
+            "azure" => self.azure.is_some(),
+            "webhook" => self.webhook.is_some(),
             _ => false,
         }
     }
 
-    /// First configured burst provider (DigitalOcean preferred, Render
-    /// fallback). `None` when no provider client is configured.
+    /// First configured burst provider. DigitalOcean, then Render, then
+    /// the REST providers. `None` when no client is configured.
     pub fn preferred_provider(&self) -> Option<String> {
-        ["digitalocean", "render"]
-            .into_iter()
-            .find(|p| self.has_provider(p))
+        BURST_PROVIDERS
+            .iter()
+            .copied()
+            .find(|provider| self.has_provider(provider))
             .map(str::to_string)
+    }
+
+    fn rate_for(&self, provider: &str) -> f64 {
+        self.rate_overrides
+            .get(provider)
+            .copied()
+            .unwrap_or_else(|| ledger::hourly_rate(provider))
+    }
+
+    /// Refuse before any provider HTTP when spend is not approved or
+    /// the month is already at the cap.
+    fn ensure_budget(&self) -> Result<(), String> {
+        if self.spend_cap <= 0.0 {
+            return Err(
+                "no cloud spend pre-approved: cloud.max_monthly_spend must be > 0".to_string(),
+            );
+        }
+        let spend = self.month_spend()?;
+        if spend >= self.spend_cap {
+            return Err(format!(
+                "monthly cloud spend ${spend:.2} has reached the ${:.2} cap",
+                self.spend_cap
+            ));
+        }
+        Ok(())
     }
 
     /// Provision one ephemeral worker on the named provider.
@@ -176,39 +338,82 @@ impl CloudPool {
                     .digitalocean
                     .as_ref()
                     .ok_or_else(|| "digitalocean token not configured".to_string())?;
+                self.ensure_budget()?;
                 let id = client
                     .create_droplet(&digitalocean::CreateDroplet::ci_worker(name))
                     .await?;
-                let node = CloudNode {
-                    id: id.to_string(),
-                    provider: provider.to_string(),
-                    status: "provisioning".to_string(),
-                    launched_at: now_epoch_secs(),
-                    name: name.to_string(),
-                };
-                self.record(&node, false);
-                Ok(node)
+                Ok(self.launched(provider, id.to_string(), name))
             }
             "render" => {
                 let (client, owner) = self
                     .render
                     .as_ref()
                     .ok_or_else(|| "render token/owner not configured".to_string())?;
+                self.ensure_budget()?;
                 let id = client
                     .create_worker(&render::CreateWorker::ci_worker(name, owner))
                     .await?;
-                let node = CloudNode {
-                    id,
-                    provider: provider.to_string(),
-                    status: "provisioning".to_string(),
-                    launched_at: now_epoch_secs(),
-                    name: name.to_string(),
-                };
-                self.record(&node, false);
-                Ok(node)
+                Ok(self.launched(provider, id, name))
+            }
+            "hetzner" => {
+                let client = self
+                    .hetzner
+                    .as_ref()
+                    .ok_or_else(|| "hetzner token not configured".to_string())?;
+                self.ensure_budget()?;
+                let id = client.create_server(name).await?;
+                Ok(self.launched(provider, id, name))
+            }
+            "aws" => {
+                let client = self
+                    .aws
+                    .as_ref()
+                    .ok_or_else(|| "aws credentials not configured".to_string())?;
+                self.ensure_budget()?;
+                let id = client.run_instances(name).await?;
+                Ok(self.launched(provider, id, name))
+            }
+            "gcp" => {
+                let client = self
+                    .gcp
+                    .as_ref()
+                    .ok_or_else(|| "gcp access token not configured".to_string())?;
+                self.ensure_budget()?;
+                let id = client.insert_instance(name).await?;
+                Ok(self.launched(provider, id, name))
+            }
+            "azure" => {
+                let client = self
+                    .azure
+                    .as_ref()
+                    .ok_or_else(|| "azure access token not configured".to_string())?;
+                self.ensure_budget()?;
+                let id = client.put_vm(name).await?;
+                Ok(self.launched(provider, id, name))
+            }
+            "webhook" => {
+                let client = self
+                    .webhook
+                    .as_ref()
+                    .ok_or_else(|| "webhook secret not configured".to_string())?;
+                self.ensure_budget()?;
+                let id = client.provision(name).await?;
+                Ok(self.launched(provider, id, name))
             }
             _ => Err(format!("unknown provider: {provider}")),
         }
+    }
+
+    fn launched(&self, provider: &str, id: String, name: &str) -> CloudNode {
+        let node = CloudNode {
+            id,
+            provider: provider.to_string(),
+            status: "provisioning".to_string(),
+            launched_at: now_epoch_secs(),
+            name: name.to_string(),
+        };
+        self.record(&node, false);
+        node
     }
 
     /// Name prefix for nodes this daemon created (`runner-ci-{run}-{job}`).
@@ -268,7 +473,106 @@ impl CloudPool {
                 Err(e) => eprintln!("runner: reconcile render failed ({e})"),
             }
         }
+        if let Some(client) = self.hetzner.as_ref() {
+            match client.list_servers().await {
+                Ok(servers) => {
+                    for server in servers {
+                        self.push_reconciled(
+                            &mut nodes,
+                            "hetzner",
+                            server.id,
+                            server.name,
+                            server.status,
+                        );
+                    }
+                }
+                Err(e) => eprintln!("runner: reconcile hetzner failed ({e})"),
+            }
+        }
+        if let Some(client) = self.aws.as_ref() {
+            match client.describe_runner_instances().await {
+                Ok(ids) => {
+                    for id in ids {
+                        self.push_reconciled(
+                            &mut nodes,
+                            "aws",
+                            id.clone(),
+                            id,
+                            "running".to_string(),
+                        );
+                    }
+                }
+                Err(e) => eprintln!("runner: reconcile aws failed ({e})"),
+            }
+        }
+        if let Some(client) = self.gcp.as_ref() {
+            match client.list_instances().await {
+                Ok(instances) => {
+                    for instance in instances {
+                        self.push_reconciled(
+                            &mut nodes,
+                            "gcp",
+                            instance.name.clone(),
+                            instance.name,
+                            instance.status,
+                        );
+                    }
+                }
+                Err(e) => eprintln!("runner: reconcile gcp failed ({e})"),
+            }
+        }
+        if let Some(client) = self.azure.as_ref() {
+            match client.list_vms().await {
+                Ok(vms) => {
+                    for vm in vms {
+                        self.push_reconciled(
+                            &mut nodes,
+                            "azure",
+                            vm.name.clone(),
+                            vm.name,
+                            vm.status,
+                        );
+                    }
+                }
+                Err(e) => eprintln!("runner: reconcile azure failed ({e})"),
+            }
+        }
+        if let Some(client) = self.webhook.as_ref() {
+            match client.list().await {
+                Ok(listed) => {
+                    for node in listed {
+                        self.push_reconciled(
+                            &mut nodes,
+                            "webhook",
+                            node.id,
+                            node.name,
+                            node.status,
+                        );
+                    }
+                }
+                Err(e) => eprintln!("runner: reconcile webhook failed ({e})"),
+            }
+        }
         Ok(nodes)
+    }
+
+    fn push_reconciled(
+        &self,
+        nodes: &mut Vec<CloudNode>,
+        provider: &str,
+        id: String,
+        name: String,
+        status: String,
+    ) {
+        let node = CloudNode {
+            id,
+            provider: provider.to_string(),
+            status,
+            launched_at: now_epoch_secs(),
+            name,
+        };
+        self.record(&node, false);
+        nodes.push(node);
     }
 
     /// Terminate one worker (full cleanup on DigitalOcean).
@@ -291,6 +595,46 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "render token not configured".to_string())?;
                 client.delete(&node.id).await?;
+                Ok(Vec::new())
+            }
+            "hetzner" => {
+                let client = self
+                    .hetzner
+                    .as_ref()
+                    .ok_or_else(|| "hetzner token not configured".to_string())?;
+                client.delete_server(&node.id).await?;
+                Ok(Vec::new())
+            }
+            "aws" => {
+                let client = self
+                    .aws
+                    .as_ref()
+                    .ok_or_else(|| "aws credentials not configured".to_string())?;
+                client.terminate_instances(&node.id).await?;
+                Ok(Vec::new())
+            }
+            "gcp" => {
+                let client = self
+                    .gcp
+                    .as_ref()
+                    .ok_or_else(|| "gcp access token not configured".to_string())?;
+                client.delete_instance(&node.id).await?;
+                Ok(Vec::new())
+            }
+            "azure" => {
+                let client = self
+                    .azure
+                    .as_ref()
+                    .ok_or_else(|| "azure access token not configured".to_string())?;
+                client.delete_vm(&node.id).await?;
+                Ok(Vec::new())
+            }
+            "webhook" => {
+                let client = self
+                    .webhook
+                    .as_ref()
+                    .ok_or_else(|| "webhook secret not configured".to_string())?;
+                client.terminate(&node.id).await?;
                 Ok(Vec::new())
             }
             _ => Err(format!("unknown provider: {}", node.provider)),

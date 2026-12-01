@@ -105,7 +105,7 @@ async fn mcp_tools_list_pins_fifteen_names_and_schemas() {
         "request_cloud_capacity",
         serde_json::json!({"type": "object",
             "properties": {
-                "provider": { "type": "string", "enum": ["digitalocean", "render"] },
+                "provider": { "type": "string", "enum": ["digitalocean", "render", "hetzner", "aws", "gcp", "azure", "webhook"] },
                 "max_instances": { "type": "integer" },
                 "duration_hours": { "type": "number" },
                 "reason": { "type": "string" }},

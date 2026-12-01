@@ -91,7 +91,7 @@ pub struct ThrottleRunnerArgs {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestCloudCapacityArgs {
-    /// `"digitalocean"` or `"render"`.
+    /// One of [`BURST_PROVIDERS`](crate::mesh::cloud::BURST_PROVIDERS).
     pub provider: String,
     pub max_instances: u32,
     pub duration_hours: f64,
@@ -557,9 +557,10 @@ pub(crate) fn validate_cloud_request(
     max_instances: u32,
     duration_hours: f64,
 ) -> Result<(), String> {
-    if provider != "digitalocean" && provider != "render" {
+    if !crate::mesh::cloud::BURST_PROVIDERS.contains(&provider) {
         return Err(format!(
-            "provider must be \"digitalocean\" or \"render\", got {provider:?}"
+            "provider must be one of {}, got {provider:?}",
+            crate::mesh::cloud::BURST_PROVIDERS.join(", ")
         ));
     }
     if max_instances == 0 {
@@ -1171,7 +1172,7 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
         ),
         TOOL_REQUEST_CLOUD_CAPACITY => (
             serde_json::json!({
-                "provider": { "type": "string", "enum": ["digitalocean", "render"] },
+                "provider": { "type": "string", "enum": ["digitalocean", "render", "hetzner", "aws", "gcp", "azure", "webhook"] },
                 "max_instances": { "type": "integer" },
                 "duration_hours": { "type": "number" },
                 "reason": { "type": "string" },
@@ -1311,6 +1312,7 @@ mod tests {
                 provider: "digitalocean".to_string(),
                 launched_at: now,
                 terminated_at: Some(now + 7200),
+                rate_usd: None,
             }])
             .unwrap();
         let pool =

@@ -25,6 +25,21 @@ pub struct CloudPolicy {
     /// Render workspace owner id (required alongside `render_token`).
     #[serde(default)]
     pub render_owner_id: Option<String>,
+    /// Hetzner non-secret shape. The token is `RUNNER_HETZNER_TOKEN`.
+    #[serde(default)]
+    pub hetzner: crate::mesh::cloud::hetzner::HetznerConfig,
+    /// AWS non-secret shape. Credentials stay in the environment.
+    #[serde(default)]
+    pub aws: crate::mesh::cloud::aws::AwsConfig,
+    /// GCP non-secret shape. The token is `RUNNER_GCP_ACCESS_TOKEN`.
+    #[serde(default)]
+    pub gcp: crate::mesh::cloud::gcp::GcpConfig,
+    /// Azure non-secret shape. The token is `RUNNER_AZURE_ACCESS_TOKEN`.
+    #[serde(default)]
+    pub azure: crate::mesh::cloud::azure::AzureConfig,
+    /// Generic burst webhook. The secret is `RUNNER_CLOUD_WEBHOOK_SECRET`.
+    #[serde(default)]
+    pub webhook: crate::mesh::cloud::webhook::WebhookConfig,
 }
 
 fn default_max_spend() -> f64 {
@@ -38,6 +53,11 @@ impl Default for CloudPolicy {
             digitalocean_token: None,
             render_token: None,
             render_owner_id: None,
+            hetzner: crate::mesh::cloud::hetzner::HetznerConfig::default(),
+            aws: crate::mesh::cloud::aws::AwsConfig::default(),
+            gcp: crate::mesh::cloud::gcp::GcpConfig::default(),
+            azure: crate::mesh::cloud::azure::AzureConfig::default(),
+            webhook: crate::mesh::cloud::webhook::WebhookConfig::default(),
         }
     }
 }
@@ -1346,6 +1366,24 @@ impl RunnerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_sections_default_and_parse() {
+        let config: RunnerConfig = toml::from_str("[cloud]\nmax_monthly_spend = 12\n").unwrap();
+        assert_eq!(config.cloud.max_monthly_spend, 12.0);
+        assert_eq!(config.cloud.hetzner.server_type, "cx22");
+        assert_eq!(config.cloud.gcp.provisioning_model, "SPOT");
+        assert_eq!(config.cloud.azure.priority, "Spot");
+        assert!(config.cloud.webhook.endpoint.is_empty());
+        let config: RunnerConfig = toml::from_str(
+            "[cloud.aws]\nregion = \"eu-west-1\"\nami_id = \"ami-1\"\nhourly_rate_usd = 0.02\n[cloud.webhook]\nendpoint = \"https://burst.example/hook\"\ntimeout_secs = 5\n",
+        )
+        .unwrap();
+        assert_eq!(config.cloud.aws.region, "eu-west-1");
+        assert_eq!(config.cloud.aws.hourly_rate_usd, Some(0.02));
+        assert_eq!(config.cloud.webhook.endpoint, "https://burst.example/hook");
+        assert_eq!(config.cloud.webhook.timeout_secs, 5);
+    }
 
     #[test]
     fn legacy_donor_and_peer_records_parse_without_vram() {

@@ -21,6 +21,16 @@ use std::path::{Path, PathBuf};
 pub const RATE_DIGITALOCEAN_PER_HOUR: f64 = 0.009;
 /// Standard hourly rate, USD, for Render background workers.
 pub const RATE_RENDER_PER_HOUR: f64 = 0.01;
+/// Standard hourly rate, USD, for a small Hetzner cloud server.
+pub const RATE_HETZNER_PER_HOUR: f64 = 0.008;
+/// Standard hourly rate, USD, for a small AWS spot instance.
+pub const RATE_AWS_PER_HOUR: f64 = 0.01;
+/// Standard hourly rate, USD, for a small GCP spot instance.
+pub const RATE_GCP_PER_HOUR: f64 = 0.01;
+/// Standard hourly rate, USD, for a small Azure spot VM.
+pub const RATE_AZURE_PER_HOUR: f64 = 0.01;
+/// Standard hourly rate, USD, for a webhook-provisioned burst node.
+pub const RATE_WEBHOOK_PER_HOUR: f64 = 0.01;
 
 /// Hourly rate for a provider id. Unknown providers bill 0.0 (tracked
 /// as nodes, never as spend) rather than failing the ledger.
@@ -28,12 +38,22 @@ pub fn hourly_rate(provider: &str) -> f64 {
     match provider {
         "digitalocean" => RATE_DIGITALOCEAN_PER_HOUR,
         "render" => RATE_RENDER_PER_HOUR,
+        "hetzner" => RATE_HETZNER_PER_HOUR,
+        "aws" => RATE_AWS_PER_HOUR,
+        "gcp" => RATE_GCP_PER_HOUR,
+        "azure" => RATE_AZURE_PER_HOUR,
+        "webhook" => RATE_WEBHOOK_PER_HOUR,
         _ => 0.0,
     }
 }
 
+/// Configured rate when the operator set one, otherwise the default.
+pub fn hourly_rate_or(provider: &str, override_usd: Option<f64>) -> f64 {
+    override_usd.unwrap_or_else(|| hourly_rate(provider))
+}
+
 /// One node's billable lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LedgerEntry {
     pub node_id: String,
     pub provider: String,
@@ -41,6 +61,10 @@ pub struct LedgerEntry {
     /// Unix epoch seconds, or `None` while the node runs.
     #[serde(default)]
     pub terminated_at: Option<u64>,
+    /// USD per hour captured at launch. Absent on older rows, which
+    /// fall back to [`hourly_rate`].
+    #[serde(default)]
+    pub rate_usd: Option<f64>,
 }
 
 impl LedgerEntry {
@@ -53,13 +77,24 @@ impl LedgerEntry {
 
     /// Accrued USD through `now_secs`.
     pub fn cost_usd(&self, now_secs: u64) -> f64 {
-        self.billable_hours(now_secs) as f64 * hourly_rate(&self.provider)
+        let rate = self.rate_usd.unwrap_or_else(|| hourly_rate(&self.provider));
+        self.billable_hours(now_secs) as f64 * rate
     }
 }
 
 /// Convert Unix epoch seconds to (year, month). Proleptic Gregorian;
 /// valid for all non-negative inputs.
 pub fn year_month(epoch_secs: u64) -> (i32, u32) {
+    let (year, month, _, _, _, _) = civil_utc(epoch_secs);
+    (year, month)
+}
+
+/// UTC civil date and time from Unix epoch seconds (Hinnant).
+pub fn civil_utc(epoch_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let tod = (epoch_secs % 86_400) as u32;
+    let hour = tod / 3_600;
+    let min = (tod % 3_600) / 60;
+    let sec = tod % 60;
     let days = (epoch_secs / 86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
@@ -68,13 +103,26 @@ pub fn year_month(epoch_secs: u64) -> (i32, u32) {
     let year = year_of_era + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = if month_prime < 10 {
-        (month_prime + 3) as u32
+        month_prime + 3
     } else {
-        (month_prime - 9) as u32
+        month_prime - 9
     };
     let year = if month <= 2 { year + 1 } else { year };
-    (year as i32, month)
+    (year as i32, month as u32, day as u32, hour, min, sec)
+}
+
+/// `YYYYMMDD` in UTC.
+pub fn format_yyyymmdd(epoch_secs: u64) -> String {
+    let (year, month, day, _, _, _) = civil_utc(epoch_secs);
+    format!("{year:04}{month:02}{day:02}")
+}
+
+/// `YYYYMMDDTHHMMSSZ` in UTC.
+pub fn format_amz_date(epoch_secs: u64) -> String {
+    let (year, month, day, hour, min, sec) = civil_utc(epoch_secs);
+    format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}{sec:02}Z")
 }
 
 /// Days since the Unix epoch for a civil date (Hinnant's
@@ -185,6 +233,17 @@ impl SpendLedger {
         provider: &str,
         launched_at: u64,
     ) -> Result<(), String> {
+        self.record_launch_with_rate(node_id, provider, launched_at, None)
+    }
+
+    /// Record a launch and freeze the hourly rate used for billing.
+    pub fn record_launch_with_rate(
+        &self,
+        node_id: &str,
+        provider: &str,
+        launched_at: u64,
+        rate_usd: Option<f64>,
+    ) -> Result<(), String> {
         let mut entries = self.load()?;
         if !entries.iter().any(|e| e.node_id == node_id) {
             entries.push(LedgerEntry {
@@ -192,6 +251,7 @@ impl SpendLedger {
                 provider: provider.to_string(),
                 launched_at,
                 terminated_at: None,
+                rate_usd,
             });
             self.store(&entries)?;
         }
@@ -247,6 +307,10 @@ mod tests {
     fn rfc3339_round_trips_known_dates() {
         assert_eq!(parse_rfc3339_utc("2026-11-16T00:00:00Z"), Some(NOV_16));
         assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
+        let sigv4 = parse_rfc3339_utc("2015-08-30T12:36:00Z").unwrap();
+        assert_eq!(format_yyyymmdd(sigv4), "20150830");
+        assert_eq!(format_amz_date(sigv4), "20150830T123600Z");
+        assert_eq!(format_amz_date(NOV_16), "20261116T000000Z");
         // Fractional seconds tolerated.
         assert_eq!(
             parse_rfc3339_utc("2026-11-16T00:00:00.123456Z"),
@@ -276,6 +340,7 @@ mod tests {
             provider: "digitalocean".to_string(),
             launched_at: 1_000,
             terminated_at: Some(1_001),
+            rate_usd: None,
         };
         assert_eq!(entry.billable_hours(9_999), 1);
         assert!((entry.cost_usd(9_999) - 0.009).abs() < 1e-9);

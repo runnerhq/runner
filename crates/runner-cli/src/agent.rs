@@ -258,9 +258,10 @@ impl AgentTools for CliAgentTools {
         let result = res["result"].clone();
         if action == "list" {
             let nodes = result["nodes"].as_array().cloned().unwrap_or_default();
-            let providers = ["digitalocean", "render"]
-                .into_iter()
-                .filter(|p| result["providers"][p].as_bool().unwrap_or(false))
+            let providers = runner_core::mesh::cloud::BURST_PROVIDERS
+                .iter()
+                .copied()
+                .filter(|provider| result["providers"][provider].as_bool().unwrap_or(false))
                 .collect::<Vec<_>>();
             return Ok(serde_json::json!({
                 "action": action,
