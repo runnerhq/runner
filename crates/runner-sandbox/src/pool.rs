@@ -157,44 +157,52 @@ impl WorkspacePool {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("workspace pool read: {err}")),
         };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if !name.starts_with("ready-") {
+        let slots: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("ready-"))
+            })
+            .collect();
+        for slot in &slots {
+            if is_symlink(slot) {
                 continue;
             }
-            let slot = entry.path();
-            if is_symlink(&slot) {
+            let marker = slot.join(".complete");
+            let work = slot.join("work");
+            let broken =
+                is_symlink(&marker) || !marker.is_file() || is_symlink(&work) || !work.is_dir();
+            if broken {
+                let _ = std::fs::remove_dir_all(slot);
+            }
+        }
+        for slot in slots {
+            if is_symlink(&slot) || !slot.exists() {
                 continue;
             }
             if read_revision(&slot) != Some(expected.to_string()) {
                 continue;
             }
-            let marker = slot.join(".complete");
-            if is_symlink(&marker) || !marker.is_file() {
-                continue;
-            }
             let work = slot.join("work");
-            if is_symlink(&work) || !work.is_dir() {
-                continue;
-            }
             let dest = self.active_dest(job_tag)?;
             if std::fs::rename(&work, &dest).is_err() {
                 continue;
             }
             let _ = std::fs::remove_dir_all(&slot);
-            let workspace = Workspace::from_prewarmed_dir(dest)
-                .map_err(|err| format!("workspace adopt: {err}"))?;
-            return Ok(Some(workspace));
+            return Ok(Some(adopt_prewarmed(dest)?));
         }
         Ok(None)
     }
 
     fn cow_into_active(&self, baseline: &Path, job_tag: &str) -> Result<Workspace, String> {
         let dest = self.active_dest(job_tag)?;
-        cow_clone_tree(baseline, &dest).map_err(|err| format!("workspace cow: {err}"))?;
-        Workspace::from_prewarmed_dir(dest).map_err(|err| format!("workspace adopt: {err}"))
+        if let Err(err) = cow_clone_tree(baseline, &dest) {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(format!("workspace cow: {err}"));
+        }
+        adopt_prewarmed(dest)
     }
 
     fn stage_slot(&self, repo_dir: &Path, baseline: &Path, sha: &str) -> Result<(), String> {
@@ -292,6 +300,16 @@ pub fn resolve_pool_root(configured: Option<&Path>, mirror_root: &Path) -> PathB
     }
 }
 
+fn adopt_prewarmed(dest: PathBuf) -> Result<Workspace, String> {
+    match Workspace::from_prewarmed_dir(dest.clone()) {
+        Ok(workspace) => Ok(workspace),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            Err(format!("workspace adopt: {err}"))
+        }
+    }
+}
+
 fn read_revision(slot: &Path) -> Option<String> {
     let text = std::fs::read_to_string(slot.join(".revision")).ok()?;
     let trimmed = text.trim();
@@ -312,10 +330,14 @@ fn count_matching(repo_dir: &Path, sha: &str) -> usize {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 return false;
             };
+            let work = entry.path().join("work");
             name.starts_with("ready-")
                 && !is_symlink(&entry.path())
+                && !is_symlink(&work)
+                && work.is_dir()
                 && read_revision(&entry.path()).as_deref() == Some(sha)
                 && entry.path().join(".complete").is_file()
+                && !is_symlink(&entry.path().join(".complete"))
         })
         .count()
 }
@@ -413,6 +435,39 @@ mod tests {
         assert_eq!(
             resolve_pool_root(None, Path::new("/home/alice/mirrors")),
             job_root().join(".pool")
+        );
+    }
+
+    #[test]
+    fn broken_ready_shell_is_removed_and_does_not_fill_the_pool() {
+        let dir = runner_core::test_support::TempDir::new("pool-shell").unwrap();
+        let sha = "cd".repeat(20);
+        let base = baseline(dir.path(), b"fresh", &sha);
+        let pool = WorkspacePool::new(dir.path().join("pool"), 1);
+        let slot = pool.root().join("acme").join("widget").join("ready-broken");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join(".revision"), &sha).unwrap();
+        std::fs::write(slot.join(".complete"), b"ok").unwrap();
+        pool.warm_pool(&base).unwrap();
+        let real = std::fs::read_dir(slot.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("ready-") && name != "ready-broken")
+            })
+            .count();
+        assert_eq!(real, 1, "an empty shell counted as a full slot");
+        let claimed = pool
+            .claim_workspace("acme/widget", Some(&sha), Some(&base.work), "shell")
+            .unwrap();
+        assert!(claimed.is_populated());
+        assert!(!slot.exists(), "broken ready shell was kept");
+        assert_eq!(
+            std::fs::read(claimed.workspace().path().join("hello.txt")).unwrap(),
+            b"fresh"
         );
     }
 

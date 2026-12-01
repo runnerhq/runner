@@ -35,6 +35,15 @@ pub struct MirrorBaseline {
     pub head_sha: Option<String>,
 }
 
+/// Checkout observed while the slug lock was free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineSnapshot {
+    /// Materialized `<owner>/<repo>.work`.
+    pub work: PathBuf,
+    /// `HEAD` at the moment the lock was free.
+    pub head_sha: Option<String>,
+}
+
 /// Cache root for bare mirrors and their checkouts.
 #[derive(Debug, Clone)]
 pub struct GitMirrorCache {
@@ -118,6 +127,24 @@ impl GitMirrorCache {
         Ok(read_head_sha(&work.join(".git")))
     }
 
+    /// Read the checkout only when no warm holds the slug lock.
+    /// `Ok(None)` when the lock is busy or the checkout is absent.
+    /// Does not wait.
+    pub fn try_baseline_snapshot(&self, slug: &str) -> Result<Option<BaselineSnapshot>, String> {
+        let key = slug_key(slug)?;
+        let mutex = slug_mutex(&key);
+        let Ok(_guard) = mutex.try_lock() else {
+            return Ok(None);
+        };
+        let Some(work) = self.baseline_work(slug)? else {
+            return Ok(None);
+        };
+        Ok(Some(BaselineSnapshot {
+            head_sha: read_head_sha(&work.join(".git")),
+            work,
+        }))
+    }
+
     /// Fetch `origin` into the bare mirror and refresh the checkout.
     /// `origin` `None` is `https://github.com/{owner}/{repo}.git`.
     /// A token is attached only for that GitHub origin, and only
@@ -135,7 +162,7 @@ impl GitMirrorCache {
             .acquire()
             .await
             .map_err(|err| redact_secrets(&format!("git mirror permits closed: {err}"), token))?;
-        let _slug_guard = lock_slug(&slug_key).await;
+        let _slug_guard = acquire_slug(&slug_key).await;
         let origin = match origin {
             Some(url) => url.to_string(),
             None => format!("https://github.com/{owner}/{repo}.git"),
@@ -326,14 +353,27 @@ fn slug_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> 
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn lock_slug(slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let mutex = {
-        let mut map = slug_locks().lock().unwrap_or_else(|err| err.into_inner());
-        map.entry(slug.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    mutex.lock_owned().await
+fn slug_key(slug: &str) -> Result<String, String> {
+    let (owner, repo) = validate_repo_slug(slug)?;
+    Ok(format!("{owner}/{repo}"))
+}
+
+fn slug_mutex(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = slug_locks().lock().unwrap_or_else(|err| err.into_inner());
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+async fn acquire_slug(key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    slug_mutex(key).lock_owned().await
+}
+
+/// Hold the per-slug lock across a background refill so a clone
+/// cannot overlap `git reset` on `.work`.
+pub async fn lock_slug(slug: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let key = slug_key(slug)?;
+    Ok(acquire_slug(&key).await)
 }
 
 /// Remove a killed clone. A directory that exists without `marker`
@@ -751,6 +791,25 @@ mod tests {
             b"race"
         );
         assert_eq!(first.work, second.work);
+    }
+
+    #[tokio::test]
+    async fn try_baseline_snapshot_yields_while_the_slug_lock_is_held() {
+        let dir = crate::test_support::TempDir::new("mirror-lock").unwrap();
+        let cache = GitMirrorCache::new(dir.path().to_path_buf(), 20);
+        let sha = "ab".repeat(20);
+        let work = dir.path().join("acme").join("widget.work");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::write(work.join(".git").join("HEAD"), format!("{sha}\n")).unwrap();
+        let guard = lock_slug("acme/widget").await.unwrap();
+        assert!(cache
+            .try_baseline_snapshot("acme/widget")
+            .unwrap()
+            .is_none());
+        drop(guard);
+        let shot = cache.try_baseline_snapshot("acme/widget").unwrap().unwrap();
+        assert_eq!(shot.work, work);
+        assert_eq!(shot.head_sha.as_deref(), Some(sha.as_str()));
     }
 
     #[cfg(unix)]

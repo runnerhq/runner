@@ -1542,6 +1542,25 @@ mod tests {
     }
 
     #[test]
+    fn from_prewarmed_dir_adopts_a_real_directory() {
+        let dir = runner_core::test_support::TempDir::new("mnt-adopt").unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), b"kept").unwrap();
+        let workspace = Workspace::from_prewarmed_dir(work).unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("hello.txt")).unwrap(),
+            b"kept"
+        );
+        let path = workspace.path().to_path_buf();
+        drop(workspace);
+        assert!(!path.exists());
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(Workspace::from_prewarmed_dir(file).is_err());
+    }
+
+    #[test]
     fn sensitive_mounts_are_rejected() {
         assert!(validate_no_sensitive_mount(&[Path::new("/home/linux")]).is_err());
         assert!(validate_no_sensitive_mount(&[Path::new("/home/linux/.ssh")]).is_err());

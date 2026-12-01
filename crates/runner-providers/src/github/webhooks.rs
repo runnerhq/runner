@@ -490,12 +490,17 @@ async fn open_dispatch_workspace(
     let pool = runner_sandbox::pool::WorkspacePool::new(pool_root, cfg.workspaces.pool_size);
     let cache =
         runner_core::fs::mirror::GitMirrorCache::new(mirror_root, cfg.mirrors.fetch_timeout_secs);
-    let revision = cache.work_revision(slug).ok().flatten();
-    let baseline = cache.baseline_work(slug).ok().flatten();
+    let snapshot = match cache.try_baseline_snapshot(slug) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            eprintln!("runner: git mirror snapshot skipped ({err}); cold workspace");
+            None
+        }
+    };
     let slug_owned = slug.to_string();
     let job_tag = cfg.job_tag.clone();
-    let claim_baseline = baseline.clone();
-    let claim_revision = revision.clone();
+    let claim_baseline = snapshot.as_ref().map(|shot| shot.work.clone());
+    let claim_revision = snapshot.as_ref().and_then(|shot| shot.head_sha.clone());
     let claimed = tokio::task::spawn_blocking(move || {
         pool.claim_workspace(
             &slug_owned,
@@ -513,7 +518,7 @@ async fn open_dispatch_workspace(
             return Ok((open_job_workspace(&cfg.job_tag)?, false));
         }
     };
-    if let Some(work) = baseline.clone() {
+    if let Some(snapshot) = snapshot {
         let refill = runner_sandbox::pool::WorkspacePool::new(
             runner_sandbox::pool::resolve_pool_root(
                 cfg.workspaces.pool_dir.as_deref(),
@@ -526,10 +531,14 @@ async fn open_dispatch_workspace(
         );
         let baseline = runner_sandbox::pool::PoolBaseline {
             slug: slug.to_string(),
-            work,
-            head_sha: revision,
+            work: snapshot.work,
+            head_sha: snapshot.head_sha,
         };
+        let slug_for_lock = slug.to_string();
         tokio::spawn(async move {
+            let Ok(_guard) = runner_core::fs::mirror::lock_slug(&slug_for_lock).await else {
+                return;
+            };
             let _ = tokio::task::spawn_blocking(move || refill.warm_pool(&baseline)).await;
         });
     }
@@ -586,7 +595,10 @@ pub(crate) async fn run_worker_with_jit(
         };
         launch = launch.sandboxed(spec);
         if populated {
-            launch = launch.env("RUNNER_PREWARMED_WORKSPACE", "1");
+            launch = launch.env(
+                "RUNNER_PREWARMED_WORKSPACE",
+                workspace.path().to_string_lossy().to_string(),
+            );
         }
     }
     // Extra child env: LAN cache endpoint (no cache_url means the
