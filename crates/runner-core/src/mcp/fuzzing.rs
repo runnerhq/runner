@@ -1,7 +1,7 @@
 //! Side-effect-free MCP invariant driver. Every agent operation is
 //! mocked: no process spawn and no snapshot disk walk.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -15,10 +15,7 @@ use crate::governor::supervisor::new_shared_state;
 /// newline server. Responses are JSON-RPC 2.0 envelopes.
 /// Container-only `exec_command` fields are rejected on `process`.
 pub fn mcp_jsonrpc(data: &[u8]) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Some(runtime) = shared_runtime() else {
         return;
     };
     runtime.block_on(async move {
@@ -30,8 +27,24 @@ pub fn mcp_jsonrpc(data: &[u8]) {
             }
         }
         assert_canned_exec_rejection(&server).await;
+        assert_throttle_overflow_rejected(&server).await;
         exercise_serve(data).await;
     });
+}
+
+/// One runtime for every fuzz input. Building a runtime per call
+/// dominated the stable mutation gate.
+fn shared_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Some(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let _ = RUNTIME.set(runtime);
+    RUNTIME.get()
 }
 
 fn fuzz_server() -> McpServer {
@@ -70,6 +83,39 @@ async fn assert_canned_exec_rejection(server: &McpServer) {
     assert!(
         message.contains("container"),
         "process driver accepted container flags: {response}"
+    );
+}
+
+async fn assert_throttle_overflow_rejected(server: &McpServer) {
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "throttle_runner",
+            "arguments": {
+                "level": "warning",
+                "duration_minutes": u64::MAX
+            }
+        }
+    });
+    let Some(response) = server.handle_value(call).await else {
+        panic!("overflowing throttle produced no response");
+    };
+    assert_envelope(&response);
+    let code = response
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64);
+    assert_eq!(code, Some(-32602), "{response}");
+    let message = response
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        message.contains("overflows the seconds range"),
+        "throttle overflow was not rejected: {response}"
     );
 }
 
@@ -149,19 +195,19 @@ impl AgentTools for FuzzAgentTools {
     }
 
     async fn reserve(&self, _request: ReservationRequest) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "reservation_id": "fuzz" }))
+        Err(ToolError::offline("fuzz offline"))
     }
 
-    async fn release(&self, reservation_id: &str) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "released": reservation_id }))
+    async fn release(&self, _reservation_id: &str) -> Result<Value, ToolError> {
+        Err(ToolError::offline("fuzz offline"))
     }
 
-    async fn throttle(&self, level: &str, duration_minutes: u64) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "level": level, "duration_minutes": duration_minutes }))
+    async fn throttle(&self, _level: &str, _duration_minutes: u64) -> Result<Value, ToolError> {
+        Err(ToolError::offline("fuzz offline"))
     }
 
-    async fn drain(&self, node_id: &str, _reason: &str) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "drained": node_id }))
+    async fn drain(&self, _node_id: &str, _reason: &str) -> Result<Value, ToolError> {
+        Err(ToolError::offline("fuzz offline"))
     }
 
     async fn request_cloud(
@@ -175,11 +221,11 @@ impl AgentTools for FuzzAgentTools {
     }
 
     async fn ci_status(&self) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "ok": true }))
+        Err(ToolError::offline("fuzz offline"))
     }
 
     async fn fleet_topology(&self) -> Result<Value, ToolError> {
-        Ok(serde_json::json!({ "nodes": [] }))
+        Err(ToolError::offline("fuzz offline"))
     }
 
     async fn snapshot(&self, args: &RunnerSnapshotArgs) -> Result<Value, ToolError> {

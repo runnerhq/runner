@@ -66,7 +66,7 @@ pub fn parse_credential_request(input: &str) -> CredentialRequest {
 /// Loopback test for credential emission: tokens ride cleartext
 /// HTTP only to the loopback device (hermetic tests). Ports strip
 /// before comparing; bracketed and bare IPv6 both spell `::1`.
-fn host_is_loopback(host: &str) -> bool {
+pub(crate) fn host_is_loopback(host: &str) -> bool {
     let bare = match host.strip_prefix('[') {
         Some(rest) => rest.split_once(']').map(|(inner, _)| inner).unwrap_or(host),
         None => host,

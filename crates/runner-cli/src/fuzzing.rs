@@ -6,7 +6,7 @@ use std::io::Cursor;
 use runner_core::auth::store::DeviceCredential;
 
 use crate::commands::git_credential::{
-    git_credential_lookup, parse_credential_request, read_credential_block,
+    git_credential_lookup, host_is_loopback, parse_credential_request, read_credential_block,
     render_credential_answer, CredentialRequest,
 };
 
@@ -32,6 +32,7 @@ fn fixtures() -> Vec<(String, DeviceCredential)> {
         entry("127.0.0.1", "loop", "loop-token"),
         entry("github.com/acme", "tenant", "tenant-token"),
         entry("example.com", "remote", "cleartext-token"),
+        entry("127.0.0.1.evil.com", "look", "lookalike-token"),
     ]
 }
 
@@ -56,11 +57,8 @@ fn check_request(entries: &[(String, DeviceCredential)], request: &CredentialReq
         .map(|protocol| protocol.to_ascii_lowercase());
     if scheme.as_deref() == Some("http") {
         let host = request.host.as_deref().unwrap_or("");
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host.contains("127.0.0.1")
-            || host.contains("::1");
-        if !loopback {
-            assert!(found.is_none(), "http token disclosed for {}", host);
+        if !host_is_loopback(host) {
+            assert!(found.is_none(), "http token disclosed for {host}");
         }
     }
     let remote = request
@@ -126,6 +124,16 @@ fn check_canned(entries: &[(String, DeviceCredential)]) {
     assert_eq!(
         git_credential_lookup(entries, &local).map(|credential| credential.access_token.as_str()),
         Some("loop-token")
+    );
+    assert!(!host_is_loopback("127.0.0.1.evil.com"));
+    let lookalike = CredentialRequest {
+        protocol: Some("http".to_string()),
+        host: Some("127.0.0.1.evil.com".to_string()),
+        path: None,
+    };
+    assert!(
+        git_credential_lookup(entries, &lookalike).is_none(),
+        "lookalike http host received a token"
     );
 }
 
