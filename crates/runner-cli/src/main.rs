@@ -518,6 +518,51 @@ enum AuditCommands {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Build and HMAC-sign an in-toto / SLSA provenance statement
+    Attest {
+        /// Artifact name
+        #[arg(long)]
+        name: String,
+        /// 64 lowercase hex SHA-256 of the artifact
+        #[arg(long)]
+        digest: String,
+        /// MicroVm, Tier2Sandbox, or HostGoverned
+        #[arg(long)]
+        tier: String,
+        /// Rootfs or image digest bound into the sandbox claim
+        #[arg(long)]
+        rootfs_digest: String,
+        /// ebpf, nftables, seatbelt, wfp-package, wfp-app, or none
+        #[arg(long)]
+        egress_driver: String,
+        /// Egress rules were installed
+        #[arg(long)]
+        enforced: bool,
+        /// Host is air-gapped
+        #[arg(long)]
+        air_gapped: bool,
+        /// Number of egress rules installed
+        #[arg(long, default_value_t = 0)]
+        rules: usize,
+        /// Verified OIDC actor (email or subject)
+        #[arg(long)]
+        actor: Option<String>,
+        /// OIDC issuer
+        #[arg(long)]
+        issuer: Option<String>,
+        /// Signed envelope path
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Audit trail to append (optional)
+        #[arg(long)]
+        audit_log: Option<std::path::PathBuf>,
+    },
+    /// Verify an HMAC-SHA256 provenance envelope
+    VerifyStatement {
+        /// Signed envelope path
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1189,6 +1234,60 @@ fn cmd_auth_bitbucket(client_id: Option<String>, client_secret: Option<String>) 
         path.display()
     );
     Ok(())
+}
+
+/// `runner audit attest`: sign a scoped provenance statement.
+fn cmd_audit_attest(
+    provenance: runner_enterprise::provenance::Provenance,
+    out: &std::path::Path,
+    audit_log: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use runner_enterprise::audit::AuditLog;
+    use runner_enterprise::provenance::sign_statement;
+
+    let secret = std::env::var("RUNNER_AUDIT_SECRET").unwrap_or_default();
+    let envelope = sign_statement(&secret, &provenance).map_err(|err| anyhow::anyhow!(err))?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out, serde_json::to_vec_pretty(&envelope)?)?;
+    if let Some(path) = audit_log {
+        let mut log = AuditLog::open(&path).map_err(|err| anyhow::anyhow!(err))?;
+        log.append(
+            runner_enterprise::audit::LogLevel::Info,
+            "provenance",
+            &envelope.to_string(),
+        );
+    }
+    println!("wrote {}", out.display());
+    Ok(())
+}
+
+/// `runner audit verify-statement`: check HMAC and the SLSA level.
+fn cmd_audit_verify_statement(file: &std::path::Path) -> Result<()> {
+    use runner_enterprise::provenance::verify_statement;
+
+    let secret = std::env::var("RUNNER_AUDIT_SECRET").unwrap_or_default();
+    let text = std::fs::read_to_string(file)?;
+    let envelope: serde_json::Value =
+        serde_json::from_str(&text).map_err(|err| anyhow::anyhow!("statement json: {err}"))?;
+    match verify_statement(&secret, &envelope) {
+        Ok(provenance) => {
+            println!(
+                "ok tier={} level={} subjects={}",
+                provenance.sandbox.tier.as_str(),
+                provenance.sandbox.tier.slsa_level(),
+                provenance.subjects.len()
+            );
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("statement rejected: {err}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// `runner audit verify`: report chain integrity; exit 1 on tamper.
@@ -2336,6 +2435,44 @@ async fn main() -> Result<()> {
         Commands::Audit { command } => match command {
             AuditCommands::Verify { file } => cmd_audit_verify(file)?,
             AuditCommands::Export { file, format, out } => cmd_audit_export(file, &format, out)?,
+            AuditCommands::Attest {
+                name,
+                digest,
+                tier,
+                rootfs_digest,
+                egress_driver,
+                enforced,
+                air_gapped,
+                rules,
+                actor,
+                issuer,
+                out,
+                audit_log,
+            } => {
+                use runner_enterprise::provenance::{
+                    EgressClaim, Provenance, SandboxClaim, SandboxTier, Subject,
+                };
+                let provenance = Provenance {
+                    subjects: vec![Subject {
+                        name,
+                        sha256: digest,
+                    }],
+                    sandbox: SandboxClaim {
+                        tier: SandboxTier::parse(&tier).map_err(|err| anyhow::anyhow!(err))?,
+                        rootfs_or_image_digest: rootfs_digest,
+                    },
+                    egress: EgressClaim {
+                        driver: egress_driver,
+                        enforced,
+                        air_gapped,
+                        rules_installed: rules,
+                    },
+                    actor,
+                    issuer,
+                };
+                cmd_audit_attest(provenance, &out, audit_log)?
+            }
+            AuditCommands::VerifyStatement { file } => cmd_audit_verify_statement(&file)?,
         },
         Commands::Policy { command } => match command {
             PolicyCommands::Inspect => cmd_policy_inspect(&config),

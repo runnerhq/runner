@@ -204,6 +204,8 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                         "remote_hits": stats.remote_hits,
                         "remote_bytes_imported": stats.remote_bytes_imported,
                         "remote_bytes_served": stats.remote_bytes_served,
+                        "cas_puts": stats.cas_puts,
+                        "cas_gets": stats.cas_gets,
                     } })
                 }
                 None => serde_json::json!({ "jsonrpc": "2.0", "id": id,

@@ -399,9 +399,22 @@ async fn prometheus_metrics(
     let governor_cpu_ratio = runner_core::governor::psi::read_snapshot()
         .map(|psi| psi.cpu.some.avg10 / 100.0)
         .unwrap_or(0.0);
+    let cache = cache_stats().await;
+    let cas_puts = cache
+        .as_ref()
+        .and_then(|value| value.get("cas_puts"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let cas_gets = cache
+        .as_ref()
+        .and_then(|value| value.get("cas_gets"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
     let snapshot = runner_telemetry::MetricsSnapshot {
         mesh_peers,
         governor_cpu_ratio,
+        cas_puts,
+        cas_gets,
         ..runner_telemetry::MetricsSnapshot::default()
     };
     let body = runner_telemetry::render_prometheus_metrics(&snapshot);

@@ -1238,6 +1238,203 @@ fn range_not_satisfiable(total: u64) -> axum::response::Response {
         .into_response()
 }
 
+fn valid_cas_digest(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+async fn cas_put(
+    State(state): State<CacheServerState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    cas_put_for(&state, headers, body, GLOBAL_SCOPE, &sha256).await
+}
+
+async fn cas_put_scoped(
+    State(state): State<CacheServerState>,
+    Path((owner, repo, sha256)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    let Some(scope) = scope_for(&owner, &repo) else {
+        return bad_request("invalid repo scope");
+    };
+    cas_put_for(&state, headers, body, &scope, &sha256).await
+}
+
+async fn cas_get(
+    State(state): State<CacheServerState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    cas_read_for(&state, headers, GLOBAL_SCOPE, &sha256, true).await
+}
+
+async fn cas_head(
+    State(state): State<CacheServerState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    cas_read_for(&state, headers, GLOBAL_SCOPE, &sha256, false).await
+}
+
+async fn cas_get_scoped(
+    State(state): State<CacheServerState>,
+    Path((owner, repo, sha256)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(scope) = scope_for(&owner, &repo) else {
+        return bad_request("invalid repo scope");
+    };
+    cas_read_for(&state, headers, &scope, &sha256, true).await
+}
+
+async fn cas_head_scoped(
+    State(state): State<CacheServerState>,
+    Path((owner, repo, sha256)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(scope) = scope_for(&owner, &repo) else {
+        return bad_request("invalid repo scope");
+    };
+    cas_read_for(&state, headers, &scope, &sha256, false).await
+}
+
+async fn cas_put_for(
+    state: &CacheServerState,
+    headers: HeaderMap,
+    body: axum::body::Body,
+    scope: &str,
+    sha256: &str,
+) -> axum::response::Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized();
+    }
+    if !valid_cas_digest(sha256) {
+        return bad_request("sha256 must be 64 lowercase hex characters");
+    }
+    let max_bytes = state.store.max_bytes();
+    if let Some(declared) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if declared > max_bytes {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
+            )
+                .into_response();
+        }
+    }
+    let limit = usize::try_from(max_bytes.saturating_add(1)).unwrap_or(usize::MAX);
+    let bytes = match axum::body::to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
+            )
+                .into_response();
+        }
+    };
+    if bytes.len() as u64 > max_bytes {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
+        )
+            .into_response();
+    }
+    match state.store.put_cas(scope, sha256, &bytes) {
+        Ok(true) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "sha256": sha256 })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "sha256": sha256 })),
+        )
+            .into_response(),
+        Err(err) if err.contains("digest mismatch") => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) if err.contains("too large") => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn cas_read_for(
+    state: &CacheServerState,
+    headers: HeaderMap,
+    scope: &str,
+    sha256: &str,
+    body: bool,
+) -> axum::response::Response {
+    if !authorized(&headers, &state.token) {
+        return unauthorized();
+    }
+    if !valid_cas_digest(sha256) {
+        return bad_request("sha256 must be 64 lowercase hex characters");
+    }
+    let etag = format!("\"{sha256}\"");
+    if !body {
+        let Some(size) = state.store.head_cas(scope, sha256) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "cas object not found" })),
+            )
+                .into_response();
+        };
+        return (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_LENGTH, size.to_string()),
+                (axum::http::header::ETAG, etag),
+            ],
+            Vec::<u8>::new(),
+        )
+            .into_response();
+    }
+    let Some((path, size)) = state.store.get_cas(scope, sha256) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "cas object not found" })),
+        )
+            .into_response();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_LENGTH, size.to_string()),
+                (axum::http::header::ETAG, etag),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn router(state: CacheServerState) -> axum::Router {
     axum::Router::new()
         .route("/_apis/artifactcache/cache", get(lookup_cache))
@@ -1250,6 +1447,13 @@ pub fn router(state: CacheServerState) -> axum::Router {
             axum::routing::patch(upload_chunk).post(commit_cache),
         )
         .route("/_apis/artifactcache/artifacts/:id", get(download_artifact))
+        .route("/cas/:sha256", get(cas_get).put(cas_put).head(cas_head))
+        .route(
+            "/repos/:owner/:repo/cas/:sha256",
+            get(cas_get_scoped)
+                .put(cas_put_scoped)
+                .head(cas_head_scoped),
+        )
         // Scoped twins: same handlers, namespaced to one repo. Downloads
         // stay unscoped-only (lookup mints an absolute `archiveLocation`;
         // the HMAC token minted at scoped lookup time is the gate).
@@ -1299,6 +1503,104 @@ pub fn public_base_url(listen: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cas_routes_enforce_auth_digest_and_scope() {
+        use sha2::Digest;
+        let dir = crate::test_support::TempDir::new("cas-http").unwrap();
+        let store = CacheStore::open(dir.path(), 8).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let http = reqwest::Client::new();
+        let bytes = b"hello";
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        let url = format!("{base}/cas/{digest}");
+        let missing = http.put(&url).body(bytes.to_vec()).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let bad = http
+            .put(format!("{base}/cas/abcd"))
+            .bearer_auth(&token)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        let mismatch = http
+            .put(&url)
+            .bearer_auth(&token)
+            .body(b"world".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let huge = http
+            .put(&url)
+            .bearer_auth(&token)
+            .body(vec![1u8; 9])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let created = http
+            .put(&url)
+            .bearer_auth(&token)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+        let again = http
+            .put(&url)
+            .bearer_auth(&token)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), reqwest::StatusCode::OK);
+        let got = http.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(got.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            got.headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            Some(format!("\"{digest}\""))
+        );
+        assert_eq!(got.bytes().await.unwrap().as_ref(), bytes);
+        let head = http.head(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let scoped = format!("{base}/repos/acme/app/cas/{digest}");
+        let scoped_put = http
+            .put(&scoped)
+            .bearer_auth(&token)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped_put.status(), reqwest::StatusCode::CREATED);
+        let scoped_get = http.get(&scoped).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(scoped_get.status(), reqwest::StatusCode::OK);
+        let bad_scope = http
+            .get(format!("{base}/repos/bad!/app/cas/{digest}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_scope.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn content_range_parses_strictly() {

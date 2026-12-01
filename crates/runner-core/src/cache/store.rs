@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_MAX_SIZE_GB: u64 = 10;
 /// Namespace for legacy unscoped entries and clients (`global`).
 pub const GLOBAL_SCOPE: &str = "global";
+/// Index version used by content-addressed objects.
+pub const CAS_VERSION: &str = "cas";
 
 fn default_scope() -> String {
     GLOBAL_SCOPE.to_string()
@@ -64,6 +66,12 @@ pub struct CacheStatsData {
     /// Archive bytes served to LAN peers (non-loopback downloads).
     #[serde(default)]
     pub remote_bytes_served: u64,
+    /// Content-addressed objects newly stored.
+    #[serde(default)]
+    pub cas_puts: u64,
+    /// Content-addressed objects read.
+    #[serde(default)]
+    pub cas_gets: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +95,8 @@ pub struct CacheStatsSnapshot {
     pub remote_hits: u64,
     pub remote_bytes_imported: u64,
     pub remote_bytes_served: u64,
+    pub cas_puts: u64,
+    pub cas_gets: u64,
 }
 
 #[derive(Debug)]
@@ -592,7 +602,136 @@ impl CacheStore {
             remote_hits: stats.remote_hits,
             remote_bytes_imported: stats.remote_bytes_imported,
             remote_bytes_served: stats.remote_bytes_served,
+            cas_puts: stats.cas_puts,
+            cas_gets: stats.cas_gets,
         }
+    }
+
+    /// Store bytes whose SHA-256 must equal `expected`. `Ok(true)` is a
+    /// new object. `Ok(false)` means that digest was already present.
+    pub fn put_cas(&self, scope: &str, expected: &str, bytes: &[u8]) -> Result<bool, String> {
+        let size = bytes.len() as u64;
+        if size > self.max_bytes {
+            return Err(format!(
+                "cas object too large: {size} bytes exceeds {} byte ceiling",
+                self.max_bytes
+            ));
+        }
+        let tmp = self.dir.join(format!("cas-{expected}.tmp"));
+        std::fs::write(&tmp, bytes).map_err(|err| format!("cas stage: {err}"))?;
+        let actual = match hash_file_hex(&tmp) {
+            Ok(digest) => digest,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("cas hash: {err}"));
+            }
+        };
+        if actual != expected {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("cas digest mismatch".to_string());
+        }
+        let already = self.inner.lock().ok().is_some_and(|inner| {
+            inner.entries.values().any(|entry| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
+            })
+        });
+        if already {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        let file = entry_filename(scope, CAS_VERSION, expected);
+        std::fs::rename(&tmp, self.dir.join(&file)).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cas commit: {err}")
+        })?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "cache index lock poisoned".to_string())?;
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.saturating_add(1);
+        let displaced: Vec<u64> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for old_id in displaced {
+            if let Some(old) = inner.entries.remove(&old_id) {
+                let _ = std::fs::remove_file(self.dir.join(&old.file));
+            }
+        }
+        let now = now_unix_secs();
+        inner.entries.insert(
+            id,
+            CacheEntryMeta {
+                id,
+                scope: scope.to_string(),
+                key: expected.to_string(),
+                version: CAS_VERSION.to_string(),
+                file: file.clone(),
+                size,
+                created_unix_secs: now,
+                accessed_unix_secs: now,
+                hits: 0,
+                sha256: Some(expected.to_string()),
+            },
+        );
+        inner.stats.cas_puts += 1;
+        loop {
+            let total: u64 = inner.entries.values().map(|entry| entry.size).sum();
+            if total <= self.max_bytes {
+                break;
+            }
+            let victim = inner
+                .entries
+                .values()
+                .filter(|entry| entry.id != id)
+                .min_by_key(|entry| (entry.accessed_unix_secs, entry.id))
+                .map(|entry| entry.id);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(evicted) = inner.entries.remove(&victim) {
+                let _ = std::fs::remove_file(self.dir.join(&evicted.file));
+            }
+        }
+        drop(inner);
+        self.persist()?;
+        Ok(true)
+    }
+
+    /// Read a stored object. A hit increments `cas_gets`.
+    pub fn get_cas(&self, scope: &str, digest: &str) -> Option<(PathBuf, u64)> {
+        let mut inner = self.inner.lock().ok()?;
+        let id = inner
+            .entries
+            .values()
+            .find(|entry| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == digest
+            })
+            .map(|entry| entry.id)?;
+        inner.stats.cas_gets += 1;
+        if let Some(entry) = inner.entries.get_mut(&id) {
+            entry.accessed_unix_secs = now_unix_secs();
+        }
+        let size = inner.entries.get(&id)?.size;
+        let file = inner.entries.get(&id)?.file.clone();
+        Some((self.dir.join(file), size))
+    }
+
+    /// Object length without counting a get.
+    pub fn head_cas(&self, scope: &str, digest: &str) -> Option<u64> {
+        let inner = self.inner.lock().ok()?;
+        inner
+            .entries
+            .values()
+            .find(|entry| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == digest
+            })
+            .map(|entry| entry.size)
     }
 
     /// Record a federated hit: peer served us `imported` bytes.
@@ -716,6 +855,29 @@ pub enum ReserveOutcome {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn cas_put_rejects_a_mismatch_and_counts_gets() {
+        use sha2::Digest;
+        let (_dir, store) = store(32);
+        let bytes = b"hello";
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        assert!(store.put_cas(GLOBAL_SCOPE, &digest, bytes).unwrap());
+        assert!(!store.put_cas(GLOBAL_SCOPE, &digest, bytes).unwrap());
+        assert_eq!(store.stats().cas_puts, 1);
+        assert!(store.put_cas(GLOBAL_SCOPE, &digest, b"world").is_err());
+        assert!(store
+            .put_cas(GLOBAL_SCOPE, &"ab".repeat(32), &[0u8; 33])
+            .is_err());
+        let (path, size) = store.get_cas(GLOBAL_SCOPE, &digest).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(store.head_cas(GLOBAL_SCOPE, &digest), Some(5));
+        assert_eq!(store.stats().cas_gets, 1);
+        assert!(store.get_cas("other", &digest).is_none());
+    }
 
     fn store(max_bytes: u64) -> (TempDir, CacheStore) {
         let dir = TempDir::new("cache-store").unwrap();
