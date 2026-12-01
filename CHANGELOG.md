@@ -8,6 +8,23 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+Work below is on `main`. The crate version remains 2.16.1.
+
+- Candidate L Phase 1–3: sensitive-mount and whiteout containment,
+  mapped-v6 egress parity, traced mount admission, and
+  resource-exhaustion / credential-hygiene limits (`pids.max`,
+  streaming aborts, ZIP preflight, token file mode).
+- Candidate L Phase 4: MCP `throttle_runner` rejects a
+  `duration_minutes` that overflows `u64` or the reservation cap
+  (`-32602`) instead of aborting, and Actions cache `Content-Range`
+  rejects an overflowing span (400) or a span over 32 MiB (413)
+  before streaming. `tests/test_fuzz_corpus.rs` replays `fuzz/corpus/`
+  and 2_000 SplitMix64 mutations on stable. `fuzz/` is an isolated
+  workspace ready for `cargo +nightly fuzz` (see `SECURITY.md`).
+- Candidate L Phase 5: `SECURITY.md` records reporting, the tier
+  boundaries, and the Phase 4 overflows.
+- Candidate J Phase 1–2: capability routing, VRAM telemetry, donor
+  caps, Linux OCI CDI GPU isolation, and bounded `/dev/kvm`.
 - Candidate J Phase 3: `runner exec --driver container` accepts
   repeatable `--gpu` and `--kvm`, and `--strict` fails closed on
   device verification. CDI spec-level edits apply once per selected

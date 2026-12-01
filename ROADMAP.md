@@ -18,7 +18,8 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
-Milestone progression:
+Milestone progression (L and J are on `main`; M is the active
+milestone; the crate version is still 2.16.1):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -130,46 +131,52 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Active Milestone: v2.17.0 — Candidate L (Fortress Runner)
+## Completed on main (release string still v2.16.1)
 
-Internal adversarial pentest & continuous fuzzing ("Fortress Runner"):
+These commits are on `main`. They are not a tagged release and they
+do not change `Cargo.toml`.
 
-- **Phase 1** (committed `6e371ef`): sandbox escape &
-  filesystem containment exploit suite — sensitive-mount and
-  whiteout boundaries with adversarial coverage.
-- **Phase 2** (committed `7a5a160`): network egress hardening —
-  mapped-v6 egress parity across eBPF/nftables/WFP plus O(N)
-  symlink-traced waitable mount admission.
-- **Phase 3** (planned): resource-exhaustion & credential hygiene —
-  cgroup `pids.max` / Windows `ActiveProcessLimit` /
-  `OciLinuxPids`, streaming download byte aborts, zip-bomb
-  stress, `TokenStore` `0600`/DACL hygiene.
-- **Phase 4** (planned): continuous fuzz testing (`cargo-fuzz` /
-  `libFuzzer`) — OCI layer Tar unpacker and whiteout resolver,
-  git credential helper protocol parser, JSON-RPC MCP dispatch,
-  registry manifest parser and HTTP chunk framing.
-- **Phase 5** (planned): Security Advisory & v2.17.0 release.
+### Candidate L — Fortress Runner (v2.17.0 work)
 
-## Flagship Horizon (v2.18.0 - v2.22.0) — Future Planned
+- **Phase 1** (`6e371ef`): sensitive-mount and whiteout boundaries
+  with an adversarial suite.
+- **Phase 2** (`7a5a160`, follow-up `b1c6407`): mapped-v6 egress
+  parity and linear symlink-traced mount admission.
+- **Phase 3** (`43fe4a0`): resource exhaustion and credential
+  hygiene (`pids.max`, streaming aborts, ZIP preflight, token
+  file mode).
+- **Phase 4** (`0a5d142`, `7ad83ed`): throttle and Content-Range
+  overflow fixes, shared invariant drivers, and an isolated `fuzz/`
+  workspace. Stable coverage is `tests/test_fuzz_corpus.rs`
+  (curated seeds plus 2_000 SplitMix64 mutations). Nightly
+  libFuzzer runs are documented in `SECURITY.md`.
+- **Phase 5**: `SECURITY.md` plus this roadmap and changelog sync.
+
+### Candidate J — Accelerator routing and HTTP relay (v2.18.0 work)
+
+- **Phase 1** (`525211c`): capability routing, VRAM telemetry, and
+  donor caps.
+- **Phase 2** (`6da945b`): Linux OCI CDI GPU isolation and bounded
+  `/dev/kvm`.
+- **Phase 3** (`231b614`, `9fd59ef`, `2af879d`): container `--gpu`
+  / `--kvm` / strict devices, CDI edit dedup, and the HTTP relay
+  fallback for a blocked UDP handshake.
+
+## Active Milestone: v2.19.0 — Candidate M (Hyperspeed Cold Starts)
+
+- Firecracker memory and rootfs snapshot restore (`<= 25 ms`).
+- CoW snapshots for warm baselines (`< 5 ms`; no FUSE/eStargz lazy
+  OCI streaming).
+- Predictive bare git mirrors.
+- Pre-warmed CoW workspace pools.
+- No new workspace crates.
+
+## Flagship Horizon (v2.20.0 - v2.22.0) — Future Planned
 
 Serving Individual, community open-source/non-profit, Team, and
 Enterprise users across Linux, macOS, WSL2, and native Windows —
 always as a zero-dependency single static binary.
 
-- **v2.18.0 — Candidate J (Hardware Accelerator Engine &
-  Zero-Relay Tunnels):** Linux OCI CDI GPU isolation (NVIDIA
-  MIG, AMD ROCm; fail-closed under `--strict`) with
-  cross-platform read-only VRAM telemetry (NVML/Metal/DXCore) &
-  donor caps in the Zero-Freeze Governor, capability routing
-  (`gpu`, `cuda`, `metal`, `rocm`, `vram-*`, `kvm`), bounded
-  `/dev/kvm` nested virt, and QUIC/TLS-relay Noise traversal
-  (no full browser WebRTC, no WHPX, no unenforceable
-  per-process Apple ANE / D3D12 VRAM isolation).
-- **v2.19.0 — Candidate M (Hyperspeed Cold Starts):**
-  Firecracker memory + CoW snapshot restore (`<= 25 ms`; `< 5 ms`
-  CoW snapshots cover warm baselines, no FUSE/eStargz lazy OCI
-  streaming), predictive bare git mirrors, and pre-warmed CoW
-  workspace pools.
 - **v2.20.0 — Candidate N (Universal Cross-Platform Sandbox
   Parity & Multi-Cloud Elasticity):** native Windows Tier-2
   Restricted Token + AppContainer process-tree confinement
