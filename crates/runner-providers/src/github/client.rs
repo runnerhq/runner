@@ -101,6 +101,12 @@ impl GithubClient {
         format!("Bearer {}", self.token)
     }
 
+    /// Raw token for a child process environment. Callers must not
+    /// log it or place it on a command line.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
     pub(crate) fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // Belt-and-suspenders: the builder already sets the UA client-wide,
         // the per-request header guarantees it on every call.

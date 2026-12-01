@@ -370,6 +370,9 @@ pub struct DispatchContext {
     /// JIT scopes, used for cache namespacing + WAN offers (None when
     /// unconfigured → `global` namespace).
     pub repo_slug: Option<String>,
+    /// Predictive bare git mirror settings. A failed warm does not
+    /// fail the dispatch.
+    pub mirrors: runner_core::config::SandboxMirrorsConfig,
 }
 
 /// Worker run inputs shared by local dispatch (mints first) and peer
@@ -516,6 +519,43 @@ pub(crate) async fn run_worker_with_jit(
     Ok(outcome)
 }
 
+/// Warm the predictive mirror for `ctx.repo_slug` when mirrors are
+/// enabled. Timeout, missing git, and an invalid slug are logged
+/// and ignored so JIT mint still runs.
+async fn warm_repo_mirror(ctx: &DispatchContext) {
+    if !ctx.mirrors.enabled {
+        return;
+    }
+    let Some(slug) = ctx.repo_slug.as_deref() else {
+        return;
+    };
+    if runner_core::fs::mirror::validate_repo_slug(slug).is_err() {
+        eprintln!("runner: git mirror skipped for invalid repo slug");
+        return;
+    }
+    let root = ctx
+        .mirrors
+        .cache_dir
+        .clone()
+        .unwrap_or_else(runner_core::fs::mirror::GitMirrorCache::default_dir);
+    let cache = runner_core::fs::mirror::GitMirrorCache::new(root, ctx.mirrors.fetch_timeout_secs);
+    match cache
+        .warm_mirror(slug, None, Some(ctx.github.token()))
+        .await
+    {
+        Ok(baseline) => {
+            eprintln!(
+                "runner: git mirror ready for {} at {}",
+                baseline.slug,
+                baseline.work.display()
+            );
+        }
+        Err(err) => {
+            eprintln!("runner: git mirror warmup failed ({err}); dispatch continues");
+        }
+    }
+}
+
 /// Dispatch one job locally: mint JIT → cache worker → sandbox → supervise.
 pub async fn dispatch_local(
     job: &QueuedJob,
@@ -524,6 +564,7 @@ pub async fn dispatch_local(
     pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
     gpu_env: Vec<(String, String)>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
+    warm_repo_mirror(ctx).await;
     let req = JitRequest {
         name: jit_runner_name(
             "runner",
@@ -2191,6 +2232,10 @@ mod tests {
                 cache_url: None,
                 cache_token: None,
                 repo_slug: None,
+                mirrors: runner_core::config::SandboxMirrorsConfig {
+                    enabled: false,
+                    ..runner_core::config::SandboxMirrorsConfig::default()
+                },
             }),
             state: coord_state.clone(),
             req: runner_core::mesh::peer::JobRequirements::default(),

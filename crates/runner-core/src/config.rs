@@ -421,6 +421,9 @@ pub struct SandboxProfile {
     /// MicroVM snapshot knobs (`[sandbox.microvm]` in runner.toml).
     #[serde(default)]
     pub microvm: Option<SandboxMicrovmProfile>,
+    /// Predictive git mirror knobs (`[sandbox.mirrors]` in runner.toml).
+    #[serde(default)]
+    pub mirrors: Option<SandboxMirrorsProfile>,
 }
 
 /// Intuitive OCI container knobs.
@@ -444,6 +447,17 @@ pub struct SandboxMicrovmProfile {
     pub snapshots: Option<bool>,
     #[serde(default)]
     pub snapshot_dir: Option<PathBuf>,
+}
+
+/// Intuitive predictive git-mirror knobs (`[sandbox.mirrors]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMirrorsProfile {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub fetch_timeout_secs: Option<u64>,
 }
 
 /// Intuitive security knobs.
@@ -546,6 +560,17 @@ impl RunnerProfile {
                     }
                     if let Some(dir) = &microvm.snapshot_dir {
                         config.sandbox.microvm.snapshot_dir = Some(dir.clone());
+                    }
+                }
+                if let Some(mirrors) = &sandbox.mirrors {
+                    if let Some(enabled) = mirrors.enabled {
+                        config.sandbox.mirrors.enabled = enabled;
+                    }
+                    if let Some(dir) = &mirrors.cache_dir {
+                        config.sandbox.mirrors.cache_dir = Some(dir.clone());
+                    }
+                    if let Some(secs) = mirrors.fetch_timeout_secs {
+                        config.sandbox.mirrors.fetch_timeout_secs = secs;
                     }
                 }
             }
@@ -1000,10 +1025,17 @@ pub struct SandboxConfig {
     /// Firecracker snapshot cache (`[sandbox.microvm]`).
     #[serde(default)]
     pub microvm: SandboxMicrovmConfig,
+    /// Predictive bare git mirrors (`[sandbox.mirrors]`).
+    #[serde(default)]
+    pub mirrors: SandboxMirrorsConfig,
 }
 
 fn default_snapshots_true() -> bool {
     true
+}
+
+fn default_fetch_timeout_secs() -> u64 {
+    20
 }
 
 /// Firecracker snapshot cache settings.
@@ -1022,6 +1054,30 @@ impl Default for SandboxMicrovmConfig {
         Self {
             snapshots: true,
             snapshot_dir: None,
+        }
+    }
+}
+
+/// Predictive bare git mirror settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMirrorsConfig {
+    /// Warm a bare mirror before local dispatch (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Override the mirror store directory.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Bound on one git fetch, in seconds (default 20).
+    #[serde(default = "default_fetch_timeout_secs")]
+    pub fetch_timeout_secs: u64,
+}
+
+impl Default for SandboxMirrorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cache_dir: None,
+            fetch_timeout_secs: default_fetch_timeout_secs(),
         }
     }
 }
@@ -1084,6 +1140,7 @@ impl Default for SandboxConfig {
             strict: false,
             container: SandboxContainerConfig::default(),
             microvm: SandboxMicrovmConfig::default(),
+            mirrors: SandboxMirrorsConfig::default(),
         }
     }
 }
@@ -1339,6 +1396,31 @@ mod tests {
             applied.sandbox.microvm.snapshot_dir,
             Some(std::path::PathBuf::from("/srv/fc"))
         );
+        assert!(config.sandbox.mirrors.enabled);
+        assert!(config.sandbox.mirrors.cache_dir.is_none());
+        assert_eq!(config.sandbox.mirrors.fetch_timeout_secs, 20);
+        let config: RunnerConfig = toml::from_str(
+            "[sandbox.mirrors]\nenabled = false\ncache_dir = \"/var/cache/runner/mirrors\"\nfetch_timeout_secs = 5\n",
+        )
+        .unwrap();
+        assert!(!config.sandbox.mirrors.enabled);
+        assert_eq!(
+            config.sandbox.mirrors.cache_dir,
+            Some(PathBuf::from("/var/cache/runner/mirrors"))
+        );
+        assert_eq!(config.sandbox.mirrors.fetch_timeout_secs, 5);
+        let mut applied = RunnerConfig::default();
+        let profile: RunnerProfile = toml::from_str(
+            "[sandbox.mirrors]\nenabled = false\ncache_dir = \"/srv/mirrors\"\nfetch_timeout_secs = 8\n",
+        )
+        .unwrap();
+        let _ = profile.apply_to(&mut applied);
+        assert!(!applied.sandbox.mirrors.enabled);
+        assert_eq!(
+            applied.sandbox.mirrors.cache_dir,
+            Some(PathBuf::from("/srv/mirrors"))
+        );
+        assert_eq!(applied.sandbox.mirrors.fetch_timeout_secs, 8);
         // Explicit opt-out sticks.
         let config: RunnerConfig =
             toml::from_str("[sandbox.container]\nauto_pull = false\n").unwrap();

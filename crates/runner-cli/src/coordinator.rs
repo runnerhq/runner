@@ -704,6 +704,7 @@ async fn spawn_github(
         cache_url,
         cache_token,
         repo_slug,
+        mirrors: config.sandbox.mirrors.clone(),
     });
     tokio::spawn(run_coordinator(
         poller,
