@@ -1,0 +1,1064 @@
+//! Fenced Active/Standby coordinator lease.
+//!
+//! The [`HaBackend`] trait is the only storage seam. The default
+//! backend is an atomic file checkpoint (temp file, `sync_all`,
+//! rename, then a one-line WAL). SQLite and PostgreSQL can implement
+//! the same trait later without joining the default build.
+//!
+//! A term is a fencing epoch. It increases when a new holder takes
+//! the lease or the current holder steps down. [`HaCoordinator::validate_fence`]
+//! fails closed for every other combination of holder, term, role,
+//! and expiry.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::control_plane::fleet::FleetCheckpoint;
+
+/// Who may serve jobs for the current term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HaRole {
+    Active,
+    #[default]
+    Standby,
+    Fenced,
+}
+
+/// One fenced lease. `term` is the epoch a primary must present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaLease {
+    pub term: u64,
+    pub holder_id: String,
+    pub role: HaRole,
+    /// Exclusive expiry: valid while `now_ms < leased_until_ms`.
+    pub leased_until_ms: u64,
+}
+
+impl Default for HaLease {
+    fn default() -> Self {
+        Self {
+            term: 0,
+            holder_id: String::new(),
+            role: HaRole::Standby,
+            leased_until_ms: 0,
+        }
+    }
+}
+
+/// One in-flight job carried across a failover. Ages are relative so
+/// a restarted process does not need the original `Instant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightJobCheckpoint {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub started_age_ms: u64,
+}
+
+/// One peer-dispatch lease. The deadline is time remaining, not a
+/// wall-clock instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLeaseCheckpoint {
+    pub provider: String,
+    pub job_id: String,
+    pub node_id: String,
+    pub deadline_remaining_ms: u64,
+}
+
+/// One cancelled-job cooldown still in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CooldownCheckpoint {
+    pub provider: String,
+    pub job_id: String,
+    pub remaining_ms: u64,
+}
+
+/// State a standby hydrates. Runner bearer tokens are not stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CoordinatorSnapshot {
+    pub term: u64,
+    /// Publisher of this checkpoint. Empty when nobody has written one.
+    #[serde(default)]
+    pub holder_id: String,
+    #[serde(default)]
+    pub fleet_runners: Vec<FleetCheckpoint>,
+    #[serde(default)]
+    pub in_flight_jobs: Vec<InFlightJobCheckpoint>,
+    #[serde(default)]
+    pub peer_leases: Vec<PeerLeaseCheckpoint>,
+    #[serde(default)]
+    pub cooldowns: Vec<CooldownCheckpoint>,
+}
+
+/// Why a fence or replication write was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaReject {
+    Disabled,
+    StaleTerm { have: u64, got: u64 },
+    ForeignHolder { holder: String },
+    NotHolder,
+    Backend(String),
+}
+
+impl HaReject {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Disabled => "ha is disabled".to_string(),
+            Self::StaleTerm { have, got } => {
+                format!("stale ha term {got}; current term is {have}")
+            }
+            Self::ForeignHolder { holder } => {
+                format!("ha lease is held by '{holder}'")
+            }
+            Self::NotHolder => "ha step-down requires the current holder".to_string(),
+            Self::Backend(message) => message.clone(),
+        }
+    }
+
+    /// Stale epochs and a live foreign primary are split-brain attempts.
+    pub fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Disabled | Self::StaleTerm { .. } | Self::ForeignHolder { .. } | Self::NotHolder
+        )
+    }
+}
+
+/// Persistence seam for the lease and the coordinator checkpoint.
+pub trait HaBackend: Send {
+    fn load_lease(&self) -> Result<Option<HaLease>, String>;
+    fn store_lease(&mut self, lease: &HaLease) -> Result<(), String>;
+    fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String>;
+    fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String>;
+}
+
+/// In-memory backend for unit tests and for HA that has no checkpoint path.
+#[derive(Debug, Default)]
+pub struct MemoryHaBackend {
+    lease: Option<HaLease>,
+    snapshot: Option<CoordinatorSnapshot>,
+}
+
+impl HaBackend for MemoryHaBackend {
+    fn load_lease(&self) -> Result<Option<HaLease>, String> {
+        Ok(self.lease.clone())
+    }
+
+    fn store_lease(&mut self, lease: &HaLease) -> Result<(), String> {
+        self.lease = Some(lease.clone());
+        Ok(())
+    }
+
+    fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String> {
+        Ok(self.snapshot.clone())
+    }
+
+    fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        self.snapshot = Some(snapshot.clone());
+        Ok(())
+    }
+}
+
+/// Atomic file checkpoint. `lease.json` and `snapshot.json` are replaced
+/// by rename. `wal.jsonl` records the term that the rename committed.
+/// A leftover `*.tmp` is never read back.
+#[derive(Debug)]
+pub struct FileHaBackend {
+    dir: PathBuf,
+}
+
+impl FileHaBackend {
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|err| format!("ha checkpoint dir: {err}"))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+impl HaBackend for FileHaBackend {
+    fn load_lease(&self) -> Result<Option<HaLease>, String> {
+        load_json(&self.path("lease.json"))
+    }
+
+    fn store_lease(&mut self, lease: &HaLease) -> Result<(), String> {
+        store_json(&self.dir, "lease.json", lease, lease.term)
+    }
+
+    fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String> {
+        load_json(&self.path("snapshot.json"))
+    }
+
+    fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        store_json(&self.dir, "snapshot.json", snapshot, snapshot.term)
+    }
+}
+
+fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(path).map_err(|err| format!("ha read {}: {err}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|err| format!("ha decode {}: {err}", path.display()))
+}
+
+fn store_json<T: Serialize>(dir: &Path, name: &str, value: &T, term: u64) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|err| format!("ha encode {name}: {err}"))?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let dest = dir.join(name);
+    {
+        let mut file = File::create(&tmp).map_err(|err| format!("ha temp {name}: {err}"))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("ha write {name}: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("ha sync {name}: {err}"))?;
+    }
+    replace_file(&tmp, &dest)?;
+    sync_dir(dir)?;
+    append_wal(dir, name, term)?;
+    Ok(())
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::remove_file(dest).map_err(|err| format!("ha replace {}: {err}", dest.display()))?;
+            fs::rename(tmp, dest).map_err(|err| format!("ha rename {}: {err}", dest.display()))
+        }
+        Err(err) => Err(format!("ha rename {}: {err}", dest.display())),
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| format!("ha sync dir: {err}"))
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn append_wal(dir: &Path, file_name: &str, term: u64) -> Result<(), String> {
+    let record = serde_json::json!({ "file": file_name, "term": term });
+    let line = serde_json::to_string(&record).map_err(|err| format!("ha wal encode: {err}"))?;
+    let mut wal = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("wal.jsonl"))
+        .map_err(|err| format!("ha wal open: {err}"))?;
+    writeln!(wal, "{line}").map_err(|err| format!("ha wal write: {err}"))?;
+    wal.sync_all().map_err(|err| format!("ha wal sync: {err}"))
+}
+
+/// Shared lease machine. Cloning shares the backend.
+#[derive(Clone)]
+pub struct HaCoordinator {
+    inner: Arc<Mutex<HaInner>>,
+}
+
+struct HaInner {
+    backend: Box<dyn HaBackend>,
+    lease: HaLease,
+    snapshot: CoordinatorSnapshot,
+    node_id: String,
+    configured_role: String,
+    ttl_ms: u64,
+    enabled: bool,
+}
+
+impl HaCoordinator {
+    /// HA off. Mutating calls fail closed. Single-node servers use this.
+    pub fn disabled() -> Self {
+        Self::from_parts(
+            Box::new(MemoryHaBackend::default()),
+            "",
+            "standby",
+            15_000,
+            false,
+        )
+    }
+
+    /// In-memory lease for tests and for an enabled node with no checkpoint path.
+    pub fn memory(node_id: impl Into<String>, ttl_ms: u64) -> Self {
+        Self::from_parts(
+            Box::new(MemoryHaBackend::default()),
+            node_id.into(),
+            "standby",
+            ttl_ms.max(1),
+            true,
+        )
+    }
+
+    /// File checkpoint. An existing lease and snapshot are reloaded.
+    pub fn open_file(
+        dir: impl Into<PathBuf>,
+        node_id: impl Into<String>,
+        ttl_ms: u64,
+    ) -> Result<Self, String> {
+        let backend = FileHaBackend::open(dir)?;
+        Self::open(
+            Box::new(backend),
+            node_id.into(),
+            "standby",
+            ttl_ms.max(1),
+            true,
+        )
+    }
+
+    fn open(
+        backend: Box<dyn HaBackend>,
+        node_id: String,
+        configured_role: &str,
+        ttl_ms: u64,
+        enabled: bool,
+    ) -> Result<Self, String> {
+        let lease = backend.load_lease()?.unwrap_or_default();
+        let snapshot = backend.load_snapshot()?.unwrap_or_default();
+        Ok(Self {
+            inner: Arc::new(Mutex::new(HaInner {
+                backend,
+                lease,
+                snapshot,
+                node_id,
+                configured_role: configured_role.to_string(),
+                ttl_ms,
+                enabled,
+            })),
+        })
+    }
+
+    fn from_parts(
+        backend: Box<dyn HaBackend>,
+        node_id: impl Into<String>,
+        configured_role: &str,
+        ttl_ms: u64,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HaInner {
+                backend,
+                lease: HaLease::default(),
+                snapshot: CoordinatorSnapshot::default(),
+                node_id: node_id.into(),
+                configured_role: configured_role.to_string(),
+                ttl_ms,
+                enabled,
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HaInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.lock().enabled
+    }
+
+    pub fn node_id(&self) -> String {
+        self.lock().node_id.clone()
+    }
+
+    pub fn lease(&self) -> HaLease {
+        self.lock().lease.clone()
+    }
+
+    pub fn snapshot(&self) -> CoordinatorSnapshot {
+        self.lock().snapshot.clone()
+    }
+
+    /// Public view for `GET /api/v1/ha/status`. No tokens.
+    pub fn status(&self) -> serde_json::Value {
+        let guard = self.lock();
+        let local_role = local_role(&guard.lease, &guard.node_id);
+        serde_json::json!({
+            "enabled": guard.enabled,
+            "node_id": guard.node_id,
+            "configured_role": guard.configured_role,
+            "term": guard.lease.term,
+            "holder_id": guard.lease.holder_id,
+            "role": guard.lease.role,
+            "local_role": local_role,
+            "leased_until_ms": guard.lease.leased_until_ms,
+            "runners": guard.snapshot.fleet_runners.len(),
+            "in_flight_jobs": guard.snapshot.in_flight_jobs.len(),
+            "peer_leases": guard.snapshot.peer_leases.len(),
+            "cooldowns": guard.snapshot.cooldowns.len(),
+        })
+    }
+
+    /// Renew our lease, or take it over when it is free or expired.
+    /// A live lease held by someone else is rejected and not written.
+    pub fn acquire_or_renew(
+        &self,
+        candidate_id: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<HaLease, HaReject> {
+        self.acquire(candidate_id, None, now_ms, ttl_ms)
+    }
+
+    fn acquire(
+        &self,
+        candidate_id: &str,
+        expected_term: Option<u64>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<HaLease, HaReject> {
+        let mut guard = self.lock();
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        if let Some(expected) = expected_term {
+            if expected != guard.lease.term {
+                return Err(HaReject::StaleTerm {
+                    have: guard.lease.term,
+                    got: expected,
+                });
+            }
+        }
+        let ttl_ms = ttl_ms.max(1);
+        let mut next = guard.lease.clone();
+        if lease_live(&next, now_ms) && next.holder_id != candidate_id {
+            return Err(HaReject::ForeignHolder {
+                holder: next.holder_id,
+            });
+        }
+        let renewing = lease_live(&next, now_ms) && next.holder_id == candidate_id;
+        if !renewing {
+            next.term = next.term.saturating_add(1);
+        }
+        next.holder_id = candidate_id.to_string();
+        next.role = HaRole::Active;
+        next.leased_until_ms = now_ms.saturating_add(ttl_ms);
+        guard.lease = next.clone();
+        guard.snapshot.term = next.term;
+        guard.snapshot.holder_id = next.holder_id.clone();
+        guard.persist()?;
+        Ok(next)
+    }
+
+    /// Current holder yields. The term advances so the old primary is fenced.
+    pub fn step_down(&self, holder_id: &str) -> Result<HaLease, HaReject> {
+        let mut guard = self.lock();
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        if guard.lease.role != HaRole::Active || guard.lease.holder_id != holder_id {
+            return Err(HaReject::NotHolder);
+        }
+        let mut next = guard.lease.clone();
+        next.term = next.term.saturating_add(1);
+        next.role = HaRole::Standby;
+        next.holder_id.clear();
+        next.leased_until_ms = 0;
+        guard.lease = next.clone();
+        guard.snapshot.term = next.term;
+        guard.snapshot.holder_id.clear();
+        guard.persist()?;
+        Ok(next)
+    }
+
+    /// Fail closed unless `holder_id` is the live Active primary at `expected_term`.
+    /// A matching holder whose term or expiry is wrong is marked [`HaRole::Fenced`].
+    pub fn validate_fence(
+        &self,
+        holder_id: &str,
+        expected_term: u64,
+        now_ms: u64,
+    ) -> Result<HaLease, HaReject> {
+        let mut guard = self.lock();
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        let live = guard.lease.role == HaRole::Active
+            && guard.lease.holder_id == holder_id
+            && guard.lease.term == expected_term
+            && now_ms < guard.lease.leased_until_ms;
+        if live {
+            return Ok(guard.lease.clone());
+        }
+        let holder_matches = guard.lease.holder_id == holder_id && !holder_id.is_empty();
+        let stale = guard.lease.term != expected_term || now_ms >= guard.lease.leased_until_ms;
+        if holder_matches && stale && guard.lease.role == HaRole::Active {
+            guard.lease.role = HaRole::Fenced;
+            let stored = guard.lease.clone();
+            if let Err(err) = guard.backend.store_lease(&stored) {
+                return Err(HaReject::Backend(err));
+            }
+        }
+        if guard.lease.term != expected_term {
+            return Err(HaReject::StaleTerm {
+                have: guard.lease.term,
+                got: expected_term,
+            });
+        }
+        if guard.lease.holder_id != holder_id {
+            return Err(HaReject::ForeignHolder {
+                holder: guard.lease.holder_id.clone(),
+            });
+        }
+        Err(HaReject::NotHolder)
+    }
+
+    /// Accept a checkpoint. A lower term, or the same term from a
+    /// different holder while the lease is live, is a conflict.
+    pub fn replicate(
+        &self,
+        snapshot: CoordinatorSnapshot,
+        now_ms: u64,
+    ) -> Result<HaLease, HaReject> {
+        let mut guard = self.lock();
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        if snapshot.term < guard.lease.term {
+            return Err(HaReject::StaleTerm {
+                have: guard.lease.term,
+                got: snapshot.term,
+            });
+        }
+        if snapshot.term == guard.lease.term
+            && lease_live(&guard.lease, now_ms)
+            && !guard.lease.holder_id.is_empty()
+            && guard.lease.holder_id != snapshot.holder_id
+        {
+            return Err(HaReject::ForeignHolder {
+                holder: guard.lease.holder_id.clone(),
+            });
+        }
+        if snapshot.term > guard.lease.term || !lease_live(&guard.lease, now_ms) {
+            guard.lease.term = snapshot.term;
+            guard.lease.holder_id = snapshot.holder_id.clone();
+            if snapshot.holder_id.is_empty() {
+                guard.lease.role = HaRole::Standby;
+                guard.lease.leased_until_ms = 0;
+            } else {
+                guard.lease.role = HaRole::Active;
+                guard.lease.leased_until_ms = now_ms.saturating_add(guard.ttl_ms.max(1));
+            }
+        }
+        guard.snapshot = snapshot;
+        guard.snapshot.term = guard.lease.term;
+        guard.persist()?;
+        Ok(guard.lease.clone())
+    }
+
+    /// Promote `candidate_id`. `expected_term` must match when supplied.
+    /// Job leases and the runner table already on the snapshot are kept.
+    pub fn promote(
+        &self,
+        candidate_id: &str,
+        expected_term: Option<u64>,
+        now_ms: u64,
+    ) -> Result<HaLease, HaReject> {
+        let ttl_ms = self.lock().ttl_ms;
+        self.acquire(candidate_id, expected_term, now_ms, ttl_ms)
+    }
+}
+
+impl HaInner {
+    fn persist(&mut self) -> Result<(), HaReject> {
+        self.backend
+            .store_lease(&self.lease)
+            .map_err(HaReject::Backend)?;
+        self.backend
+            .store_snapshot(&self.snapshot)
+            .map_err(HaReject::Backend)?;
+        Ok(())
+    }
+}
+
+fn lease_live(lease: &HaLease, now_ms: u64) -> bool {
+    lease.role == HaRole::Active && !lease.holder_id.is_empty() && now_ms < lease.leased_until_ms
+}
+
+fn local_role(lease: &HaLease, node_id: &str) -> &'static str {
+    if lease.role == HaRole::Fenced && lease.holder_id == node_id {
+        "fenced"
+    } else if lease.role == HaRole::Active && lease.holder_id == node_id && !node_id.is_empty() {
+        "active"
+    } else {
+        "standby"
+    }
+}
+
+/// Build the coordinator described by `[ha]`. Disabled config does not
+/// open a checkpoint and does not touch the network.
+pub fn coordinator_from_config(
+    config: &runner_core::config::RunnerConfig,
+) -> Result<HaCoordinator, String> {
+    if !config.ha.enabled {
+        return Ok(HaCoordinator::disabled());
+    }
+    let node_id = if config.ha.node_id.trim().is_empty() {
+        "local".to_string()
+    } else {
+        config.ha.node_id.trim().to_string()
+    };
+    let ttl_ms = if config.ha.lease_ttl_ms == 0 {
+        15_000
+    } else {
+        config.ha.lease_ttl_ms
+    };
+    let role = if config.ha.role.trim().is_empty() {
+        "standby"
+    } else {
+        config.ha.role.trim()
+    };
+    let coordinator = match &config.ha.checkpoint_path {
+        Some(path) => {
+            let backend = FileHaBackend::open(path)?;
+            HaCoordinator::open(Box::new(backend), node_id, role, ttl_ms, true)?
+        }
+        None => HaCoordinator::open(
+            Box::new(MemoryHaBackend::default()),
+            node_id,
+            role,
+            ttl_ms,
+            true,
+        )?,
+    };
+    Ok(coordinator)
+}
+
+/// Push a checkpoint to a standby. Air-gapped mode returns before any
+/// socket is created.
+pub async fn push_standby(
+    url: &str,
+    air_gapped: bool,
+    body: &CoordinatorSnapshot,
+) -> Result<(), String> {
+    if air_gapped {
+        return Err("air-gapped: refusing HA replication".to_string());
+    }
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("ha standby url is empty".to_string());
+    }
+    let endpoint = format!("{}/api/v1/ha/replicate", url.trim_end_matches('/'));
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|err| format!("ha replicate client: {err}"))?
+        .post(endpoint)
+        .json(body)
+        .send()
+        .await
+        .map_err(|err| format!("ha replicate: {err}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("ha replicate: HTTP {status} {text}"));
+    }
+    Ok(())
+}
+
+/// Milliseconds since the Unix epoch. Zero when the clock is before the epoch.
+pub fn unix_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::fleet::{
+        FleetCheckpoint, FleetRegistry, HeartbeatPayload, RunnerRegistration,
+    };
+
+    fn job(id: &str) -> InFlightJobCheckpoint {
+        InFlightJobCheckpoint {
+            id: id.to_string(),
+            provider: "github".to_string(),
+            name: "test".to_string(),
+            started_age_ms: 5,
+        }
+    }
+
+    fn lease_row() -> PeerLeaseCheckpoint {
+        PeerLeaseCheckpoint {
+            provider: "github".to_string(),
+            job_id: "j-1".to_string(),
+            node_id: "peer-a".to_string(),
+            deadline_remaining_ms: 30_000,
+        }
+    }
+
+    fn cooldown() -> CooldownCheckpoint {
+        CooldownCheckpoint {
+            provider: "github".to_string(),
+            job_id: "j-9".to_string(),
+            remaining_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn fence_rejects_stale_term_and_expired_lease() {
+        let ha = HaCoordinator::memory("a", 1_000);
+        let acquired = ha.acquire_or_renew("a", 1_000, 100).unwrap();
+        assert_eq!(acquired.term, 1);
+        assert!(ha.validate_fence("a", 1, 1_050).is_ok());
+        let stale = ha.validate_fence("a", 0, 1_050).unwrap_err();
+        assert!(matches!(stale, HaReject::StaleTerm { have: 1, got: 0 }));
+        assert_eq!(ha.lease().role, HaRole::Fenced);
+
+        let ha = HaCoordinator::memory("a", 1_000);
+        ha.acquire_or_renew("a", 1_000, 100).unwrap();
+        let expired = ha.validate_fence("a", 1, 1_100).unwrap_err();
+        assert!(matches!(expired, HaReject::NotHolder));
+        assert_eq!(ha.lease().role, HaRole::Fenced);
+        let taken = ha.acquire_or_renew("b", 1_100, 100).unwrap();
+        assert_eq!(taken.term, 2);
+        assert_eq!(taken.holder_id, "b");
+        assert!(ha.validate_fence("a", 1, 1_150).is_err());
+        assert!(ha.validate_fence("b", 2, 1_150).is_ok());
+        assert!(ha.acquire_or_renew("c", 1_150, 100).is_err());
+    }
+
+    #[test]
+    fn step_down_then_promote_keeps_jobs_and_runners() {
+        let ha = HaCoordinator::memory("a", 5_000);
+        ha.acquire_or_renew("a", 0, 5_000).unwrap();
+        let snapshot = CoordinatorSnapshot {
+            term: 1,
+            holder_id: "a".to_string(),
+            fleet_runners: vec![FleetCheckpoint {
+                registration: RunnerRegistration {
+                    runner_id: "r1".to_string(),
+                    hostname: "host".to_string(),
+                    capacity: 4,
+                    supported_providers: vec!["github".to_string()],
+                },
+                cpu_usage: 0.25,
+                psi_pressure: 3.0,
+                active_jobs: 1,
+                last_heartbeat_age_ms: 10,
+            }],
+            in_flight_jobs: vec![job("j-1")],
+            peer_leases: vec![lease_row()],
+            cooldowns: vec![cooldown()],
+        };
+        ha.replicate(snapshot, 10).unwrap();
+        let stepped = ha.step_down("a").unwrap();
+        assert_eq!(stepped.role, HaRole::Standby);
+        assert!(ha.validate_fence("a", 1, 20).is_err());
+        let promoted = ha.promote("b", Some(stepped.term), 20).unwrap();
+        assert_eq!(promoted.role, HaRole::Active);
+        assert_eq!(promoted.holder_id, "b");
+        let kept = ha.snapshot();
+        assert_eq!(kept.in_flight_jobs.len(), 1);
+        assert_eq!(kept.peer_leases[0].node_id, "peer-a");
+        assert_eq!(kept.cooldowns[0].job_id, "j-9");
+        assert_eq!(kept.fleet_runners[0].registration.runner_id, "r1");
+        assert!(ha.promote("c", Some(0), 30).is_err());
+    }
+
+    #[test]
+    fn file_backend_reloads_and_ignores_a_torn_temp() {
+        let dir =
+            std::env::temp_dir().join(format!("runner-ha-{}-{}", std::process::id(), unix_ms()));
+        let ha = HaCoordinator::open_file(&dir, "a", 1_000).unwrap();
+        ha.acquire_or_renew("a", 50, 1_000).unwrap();
+        ha.replicate(
+            CoordinatorSnapshot {
+                term: ha.lease().term,
+                holder_id: "a".to_string(),
+                in_flight_jobs: vec![job("kept")],
+                ..CoordinatorSnapshot::default()
+            },
+            60,
+        )
+        .unwrap();
+        drop(ha);
+        fs::write(dir.join("snapshot.json.tmp"), b"{\"term\":999}").unwrap();
+        let reloaded = HaCoordinator::open_file(&dir, "b", 1_000).unwrap();
+        assert_eq!(reloaded.lease().term, 1);
+        assert_eq!(reloaded.lease().holder_id, "a");
+        assert_eq!(reloaded.snapshot().in_flight_jobs[0].id, "kept");
+        let wal = fs::read_to_string(dir.join("wal.jsonl")).unwrap();
+        assert!(wal.contains("\"term\":1"));
+        assert!(!wal.contains("999"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn air_gapped_replication_does_not_dial() {
+        let err = push_standby("http://127.0.0.1:1", true, &CoordinatorSnapshot::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("air-gapped"), "{err}");
+        assert!(!err.contains("connection"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fleet_of_1024_survives_snapshot_and_standby_promote() {
+        let fleet = FleetRegistry::new();
+        let mut first_token = String::new();
+        for index in 0..1024 {
+            let id = format!("n-{index}");
+            let token = fleet
+                .register(RunnerRegistration {
+                    runner_id: id.clone(),
+                    hostname: format!("host-{index}"),
+                    capacity: 2,
+                    supported_providers: vec!["github".to_string()],
+                })
+                .await;
+            if index == 0 {
+                first_token = token;
+            }
+            fleet
+                .heartbeat(&HeartbeatPayload {
+                    runner_id: id,
+                    cpu_usage: 0.1,
+                    psi_pressure: 1.0,
+                    active_jobs: 0,
+                })
+                .await
+                .unwrap();
+        }
+        let rows = fleet.export_snapshot().await;
+        assert_eq!(rows.len(), 1024);
+        let encoded = serde_json::to_string(&rows).unwrap();
+        assert!(!encoded.contains(&first_token));
+        let standby_fleet = FleetRegistry::new();
+        assert_eq!(standby_fleet.restore_snapshot(&rows).await, 1024);
+        assert_eq!(standby_fleet.restore_snapshot(&rows).await, 1024);
+        assert_eq!(standby_fleet.active_runners().await.len(), 1024);
+        assert!(!standby_fleet.authenticate("n-0", &first_token).await);
+        let sample = standby_fleet
+            .active_runners()
+            .await
+            .into_iter()
+            .find(|runner| runner.registration.runner_id == "n-7")
+            .unwrap();
+        assert_eq!(sample.cpu_usage, 0.1);
+        assert_eq!(sample.registration.hostname, "host-7");
+
+        let ha = HaCoordinator::memory("active", 10_000);
+        ha.acquire_or_renew("active", 0, 10_000).unwrap();
+        ha.replicate(
+            CoordinatorSnapshot {
+                term: 1,
+                holder_id: "active".to_string(),
+                fleet_runners: rows,
+                in_flight_jobs: vec![job("fleet-job")],
+                peer_leases: vec![lease_row()],
+                cooldowns: vec![cooldown()],
+            },
+            5,
+        )
+        .unwrap();
+        ha.step_down("active").unwrap();
+        let promoted = ha.promote("standby", None, 6).unwrap();
+        assert_eq!(promoted.holder_id, "standby");
+        assert!(promoted.term > 1);
+        let snap = ha.snapshot();
+        assert_eq!(snap.fleet_runners.len(), 1024);
+        assert_eq!(snap.in_flight_jobs[0].id, "fleet-job");
+        assert_eq!(snap.peer_leases.len(), 1);
+        assert_eq!(snap.cooldowns.len(), 1);
+        assert!(ha.validate_fence("active", 1, 7).is_err());
+        assert!(ha.validate_fence("standby", promoted.term, 7).is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_fence_rejects_stale_term_and_keeps_jobs() {
+        use crate::control_plane::auth::SessionStore;
+        use crate::control_plane::server::{serve_on, AppState};
+
+        let audit = std::env::temp_dir().join(format!(
+            "runner-ha-audit-{}-{}.jsonl",
+            std::process::id(),
+            unix_ms()
+        ));
+        let sessions = SessionStore::new(Duration::from_secs(60));
+        let viewer = sessions
+            .create(Some("view@example".to_string()), vec![])
+            .await;
+        let operator = sessions
+            .create(
+                Some("ops@example".to_string()),
+                vec!["operator".to_string()],
+            )
+            .await;
+        let admin = sessions
+            .create(Some("admin@example".to_string()), vec!["admin".to_string()])
+            .await;
+        let mut state = AppState::new(
+            FleetRegistry::new(),
+            sessions,
+            None,
+            None,
+            None,
+            Some(audit.clone()),
+        )
+        .with_ha(HaCoordinator::memory("node-a", 30_000));
+        state.audit_log = Some(audit.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = serve_on(listener, state).await;
+        });
+        let http = reqwest::Client::new();
+        let auth = |token: &str| format!("Bearer {token}");
+
+        let status: serde_json::Value = http
+            .get(format!("{base}/api/v1/ha/status"))
+            .header("authorization", auth(&viewer.token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["local_role"], "standby");
+
+        let denied = http
+            .post(format!("{base}/api/v1/ha/replicate"))
+            .header("authorization", auth(&viewer.token))
+            .json(&CoordinatorSnapshot::default())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let denied = http
+            .post(format!("{base}/api/v1/ha/promote"))
+            .header("authorization", auth(&operator.token))
+            .json(&serde_json::json!({ "candidate_id": "node-a" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let promoted = http
+            .post(format!("{base}/api/v1/ha/promote"))
+            .header("authorization", auth(&admin.token))
+            .json(&serde_json::json!({ "candidate_id": "node-a" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promoted.status(), reqwest::StatusCode::OK);
+        let promoted: serde_json::Value = promoted.json().await.unwrap();
+        assert_eq!(promoted["term"], 1);
+        assert_eq!(promoted["holder_id"], "node-a");
+
+        let checkpoint = CoordinatorSnapshot {
+            term: 1,
+            holder_id: "node-a".to_string(),
+            fleet_runners: vec![FleetCheckpoint {
+                registration: RunnerRegistration {
+                    runner_id: "kept".to_string(),
+                    hostname: "host".to_string(),
+                    capacity: 2,
+                    supported_providers: vec!["github".to_string()],
+                },
+                cpu_usage: 0.2,
+                psi_pressure: 1.5,
+                active_jobs: 1,
+                last_heartbeat_age_ms: 0,
+            }],
+            in_flight_jobs: vec![job("live")],
+            peer_leases: vec![lease_row()],
+            cooldowns: vec![cooldown()],
+        };
+        let replicated = http
+            .post(format!("{base}/api/v1/ha/replicate"))
+            .header("authorization", auth(&operator.token))
+            .json(&checkpoint)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replicated.status(), reqwest::StatusCode::OK);
+
+        let stale = http
+            .post(format!("{base}/api/v1/ha/replicate"))
+            .header("authorization", auth(&operator.token))
+            .json(&CoordinatorSnapshot {
+                term: 0,
+                holder_id: "other".to_string(),
+                ..CoordinatorSnapshot::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
+        let split = http
+            .post(format!("{base}/api/v1/ha/promote"))
+            .header("authorization", auth(&admin.token))
+            .json(&serde_json::json!({ "candidate_id": "node-b", "expected_term": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(split.status(), reqwest::StatusCode::CONFLICT);
+
+        let down = http
+            .post(format!("{base}/api/v1/ha/step-down"))
+            .header("authorization", auth(&admin.token))
+            .json(&serde_json::json!({ "holder_id": "node-a" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(down.status(), reqwest::StatusCode::OK);
+
+        let next = http
+            .post(format!("{base}/api/v1/ha/promote"))
+            .header("authorization", auth(&admin.token))
+            .json(&serde_json::json!({ "candidate_id": "node-b" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next.status(), reqwest::StatusCode::OK);
+        let next: serde_json::Value = next.json().await.unwrap();
+        assert_eq!(next["holder_id"], "node-b");
+        assert_eq!(next["in_flight_jobs"], 1);
+        assert_eq!(next["peer_leases"], 1);
+        assert_eq!(next["runners"], 1);
+
+        let fleet = http
+            .get(format!("{base}/api/v1/fleet"))
+            .header("authorization", auth(&viewer.token))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let runners = fleet["runners"].as_array().unwrap();
+        assert_eq!(runners.len(), 1);
+        assert_eq!(runners[0]["runner_id"], "kept");
+
+        let trail = std::fs::read_to_string(&audit).unwrap();
+        assert!(trail.contains("ha promote"));
+        assert!(trail.contains("ha step-down"));
+        assert!(trail.contains("ha replicate"));
+        let _ = std::fs::remove_file(&audit);
+    }
+}

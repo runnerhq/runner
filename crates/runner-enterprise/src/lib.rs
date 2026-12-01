@@ -3,6 +3,7 @@
 
 pub mod audit;
 pub mod control_plane;
+pub mod ha;
 pub mod policy;
 pub mod provenance;
 pub mod spend;

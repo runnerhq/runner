@@ -707,6 +707,49 @@ pub struct RunnerConfig {
     /// OTLP export and the dashboard Prometheus endpoint.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Active/Standby coordinator. Off unless `[ha] enabled` is set,
+    /// so a single-node config keeps today's behavior.
+    #[serde(default)]
+    pub ha: HaConfig,
+}
+
+fn default_ha_role() -> String {
+    "standby".to_string()
+}
+
+fn default_lease_ttl_ms() -> u64 {
+    15_000
+}
+
+/// Fenced Active/Standby settings. Every field has a default so an
+/// old `config.toml` with no `[ha]` table still parses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HaConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default = "default_ha_role")]
+    pub role: String,
+    #[serde(default = "default_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    #[serde(default)]
+    pub standby_url: Option<String>,
+    #[serde(default)]
+    pub checkpoint_path: Option<PathBuf>,
+}
+
+impl Default for HaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: String::new(),
+            role: default_ha_role(),
+            lease_ttl_ms: default_lease_ttl_ms(),
+            standby_url: None,
+            checkpoint_path: None,
+        }
+    }
 }
 
 fn default_service_name() -> String {
@@ -1438,6 +1481,32 @@ mod tests {
         );
         assert_eq!(config.telemetry.service_name, "ci");
         assert!(!config.telemetry.prometheus_enabled);
+    }
+
+    #[test]
+    fn ha_defaults_off_and_parses() {
+        let config = RunnerConfig::default();
+        assert!(!config.ha.enabled);
+        assert!(config.ha.standby_url.is_none());
+        assert_eq!(config.ha.role, "standby");
+        assert_eq!(config.ha.lease_ttl_ms, 15_000);
+        let config: RunnerConfig = toml::from_str("[cloud]\n").unwrap();
+        assert!(!config.ha.enabled);
+        let config: RunnerConfig = toml::from_str(
+            "[ha]\nenabled = true\nnode_id = \"standby-1\"\nrole = \"standby\"\nlease_ttl_ms = 5000\nstandby_url = \"http://10.0.0.8:8080\"\ncheckpoint_path = \"/var/lib/runner/ha\"\n",
+        )
+        .unwrap();
+        assert!(config.ha.enabled);
+        assert_eq!(config.ha.node_id, "standby-1");
+        assert_eq!(config.ha.lease_ttl_ms, 5_000);
+        assert_eq!(
+            config.ha.standby_url.as_deref(),
+            Some("http://10.0.0.8:8080")
+        );
+        assert_eq!(
+            config.ha.checkpoint_path.as_deref(),
+            Some(std::path::Path::new("/var/lib/runner/ha"))
+        );
     }
 
     #[test]

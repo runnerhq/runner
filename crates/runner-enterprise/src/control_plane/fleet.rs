@@ -24,6 +24,19 @@ pub struct HeartbeatPayload {
     pub active_jobs: u32,
 }
 
+/// Serializable runner row for an HA checkpoint. The bearer token is
+/// omitted so a copied snapshot cannot authenticate as the node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetCheckpoint {
+    pub registration: RunnerRegistration,
+    pub cpu_usage: f64,
+    pub psi_pressure: f64,
+    pub active_jobs: u32,
+    /// Age at export. Restore rebases this onto `Instant::now()` and
+    /// clamps it inside the registry TTL so the node stays live.
+    pub last_heartbeat_age_ms: u64,
+}
+
 /// Live view of one fleet member.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunnerSnapshot {
@@ -121,6 +134,58 @@ impl FleetRegistry {
                 last_heartbeat_secs_ago: now.duration_since(record.last_heartbeat).as_secs(),
             })
             .collect()
+    }
+
+    /// Checkpoint rows for every registered runner, including ones
+    /// already past the TTL. Tokens are not included.
+    pub async fn export_snapshot(&self) -> Vec<FleetCheckpoint> {
+        let now = Instant::now();
+        self.runners
+            .read()
+            .await
+            .values()
+            .map(|record| {
+                let age = now
+                    .checked_duration_since(record.last_heartbeat)
+                    .unwrap_or(Duration::ZERO);
+                let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                FleetCheckpoint {
+                    registration: record.registration.clone(),
+                    cpu_usage: record.cpu_usage,
+                    psi_pressure: record.psi_pressure,
+                    active_jobs: record.active_jobs,
+                    last_heartbeat_age_ms: age_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Insert or replace each row. Same ids are idempotent. Each row
+    /// receives a fresh bearer token. Returns the registry size.
+    pub async fn restore_snapshot(&self, rows: &[FleetCheckpoint]) -> usize {
+        let mut guard = self.runners.write().await;
+        let now = Instant::now();
+        let max_age = self.ttl.saturating_sub(Duration::from_millis(1));
+        for row in rows {
+            let mut age = Duration::from_millis(row.last_heartbeat_age_ms);
+            if age > max_age {
+                age = max_age;
+            }
+            let last_heartbeat = now.checked_sub(age).unwrap_or(now);
+            let token = crate::control_plane::auth::random_hex(32);
+            guard.insert(
+                row.registration.runner_id.clone(),
+                RunnerRecord {
+                    registration: row.registration.clone(),
+                    token,
+                    last_heartbeat,
+                    cpu_usage: row.cpu_usage,
+                    psi_pressure: row.psi_pressure,
+                    active_jobs: row.active_jobs,
+                },
+            );
+        }
+        guard.len()
     }
 
     /// Drop stale nodes; returns the evicted count.

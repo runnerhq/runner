@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use runner_sandbox::oci::cache;
+use serde::Deserialize;
 
 use super::auth::{grant_expired, Grant, OidcManager, Role, SessionStore};
 use super::fleet::{FleetRegistry, HeartbeatPayload, RunnerRegistration};
@@ -32,6 +33,8 @@ pub struct AppState {
     pub oci_memo: Arc<Mutex<Option<(Instant, cache::CacheSummary)>>>,
     /// When false, `GET /metrics` is not served.
     pub prometheus_enabled: bool,
+    /// Fenced HA lease. Disabled coordinators reject mutations.
+    pub ha: crate::ha::HaCoordinator,
 }
 
 impl AppState {
@@ -52,11 +55,17 @@ impl AppState {
             audit_log,
             oci_memo: Arc::new(Mutex::new(None)),
             prometheus_enabled: true,
+            ha: crate::ha::HaCoordinator::disabled(),
         }
     }
 
     pub fn with_prometheus(mut self, enabled: bool) -> Self {
         self.prometheus_enabled = enabled;
+        self
+    }
+
+    pub fn with_ha(mut self, ha: crate::ha::HaCoordinator) -> Self {
+        self.ha = ha;
         self
     }
 }
@@ -901,6 +910,228 @@ async fn prune_cache(
     (StatusCode::OK, Json(payload)).into_response()
 }
 
+fn ha_conflict(reject: crate::ha::HaReject) -> axum::response::Response {
+    let status = if reject.is_conflict() {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": reject.message() })),
+    )
+        .into_response()
+}
+
+async fn ha_status(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
+    (StatusCode::OK, Json(state.ha.status())).into_response()
+}
+
+async fn ha_replicate(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(snapshot): Json<crate::ha::CoordinatorSnapshot>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Operator).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    let who = actor_display(&grant);
+    let term = snapshot.term;
+    let holder = snapshot.holder_id.clone();
+    let ha = state.ha.clone();
+    let rows = snapshot.fleet_runners.clone();
+    let decided =
+        tokio::task::spawn_blocking(move || ha.replicate(snapshot, crate::ha::unix_ms())).await;
+    let lease = match decided {
+        Ok(Ok(lease)) => lease,
+        Ok(Err(reject)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!(
+                    "ha replicate term {term} holder '{holder}' by {who}: {}",
+                    reject.message()
+                ),
+            )
+            .await;
+            return ha_conflict(reject);
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("ha replicate task: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    state.fleet.restore_snapshot(&rows).await;
+    audit_mutation(
+        state.audit_log.as_ref(),
+        crate::audit::LogLevel::Info,
+        format!(
+            "ha replicate term {} holder '{holder}' by {who}",
+            lease.term
+        ),
+    )
+    .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "term": lease.term,
+            "holder_id": lease.holder_id,
+            "role": lease.role,
+            "runners": rows.len(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HaPromoteRequest {
+    candidate_id: String,
+    #[serde(default)]
+    expected_term: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HaStepDownRequest {
+    holder_id: String,
+    #[serde(default)]
+    expected_term: Option<u64>,
+}
+
+async fn ha_promote(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<HaPromoteRequest>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    let candidate = request.candidate_id.trim().to_string();
+    if candidate.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "candidate_id must not be empty" })),
+        )
+            .into_response();
+    }
+    let who = actor_display(&grant);
+    let ha = state.ha.clone();
+    let expected = request.expected_term;
+    let decided =
+        tokio::task::spawn_blocking(move || ha.promote(&candidate, expected, crate::ha::unix_ms()))
+            .await;
+    let lease = match decided {
+        Ok(Ok(lease)) => lease,
+        Ok(Err(reject)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("ha promote by {who}: {}", reject.message()),
+            )
+            .await;
+            return ha_conflict(reject);
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("ha promote task: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let rows = state.ha.snapshot().fleet_runners;
+    state.fleet.restore_snapshot(&rows).await;
+    audit_mutation(
+        state.audit_log.as_ref(),
+        crate::audit::LogLevel::Info,
+        format!(
+            "ha promote '{}' term {} by {who}",
+            lease.holder_id, lease.term
+        ),
+    )
+    .await;
+    (StatusCode::OK, Json(state.ha.status())).into_response()
+}
+
+async fn ha_step_down(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<HaStepDownRequest>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    let holder = request.holder_id.trim().to_string();
+    if holder.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "holder_id must not be empty" })),
+        )
+            .into_response();
+    }
+    if let Some(expected) = request.expected_term {
+        let have = state.ha.lease().term;
+        if expected != have {
+            let reject = crate::ha::HaReject::StaleTerm {
+                have,
+                got: expected,
+            };
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!(
+                    "ha step-down '{holder}' by {}: {}",
+                    actor_display(&grant),
+                    reject.message()
+                ),
+            )
+            .await;
+            return ha_conflict(reject);
+        }
+    }
+    let who = actor_display(&grant);
+    let ha = state.ha.clone();
+    let holder_for_task = holder.clone();
+    let decided = tokio::task::spawn_blocking(move || ha.step_down(&holder_for_task)).await;
+    let lease = match decided {
+        Ok(Ok(lease)) => lease,
+        Ok(Err(reject)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("ha step-down '{holder}' by {who}: {}", reject.message()),
+            )
+            .await;
+            return ha_conflict(reject);
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("ha step-down task: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    audit_mutation(
+        state.audit_log.as_ref(),
+        crate::audit::LogLevel::Info,
+        format!("ha step-down '{holder}' term {} by {who}", lease.term),
+    )
+    .await;
+    (StatusCode::OK, Json(state.ha.status())).into_response()
+}
+
 /// Build the router (pure constructor; integration-tested over TCP).
 pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -918,6 +1149,10 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/v1/runners/heartbeat", post(runner_heartbeat))
         .route("/auth/login", get(auth_login))
         .route("/auth/callback", get(auth_callback))
+        .route("/api/v1/ha/status", get(ha_status))
+        .route("/api/v1/ha/replicate", post(ha_replicate))
+        .route("/api/v1/ha/promote", post(ha_promote))
+        .route("/api/v1/ha/step-down", post(ha_step_down))
         .with_state(state)
 }
 

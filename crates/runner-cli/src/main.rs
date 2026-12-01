@@ -2336,7 +2336,11 @@ async fn main() -> Result<()> {
                 config.sandbox.container.cache_dir.clone(),
                 None,
             )
-            .with_prometheus(config.telemetry.prometheus_enabled);
+            .with_prometheus(config.telemetry.prometheus_enabled)
+            .with_ha(
+                runner_enterprise::ha::coordinator_from_config(&config)
+                    .map_err(anyhow::Error::msg)?,
+            );
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!("runner: control plane listening on {listen}");
             serve_on(listener, state).await?;
@@ -2367,7 +2371,11 @@ async fn main() -> Result<()> {
                 config.sandbox.container.cache_dir.clone(),
                 None,
             )
-            .with_prometheus(config.telemetry.prometheus_enabled);
+            .with_prometheus(config.telemetry.prometheus_enabled)
+            .with_ha(
+                runner_enterprise::ha::coordinator_from_config(&config)
+                    .map_err(anyhow::Error::msg)?,
+            );
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             // Advertise the bound address (not the requested one),
             // so `--port 0` opens the OS-assigned port.
