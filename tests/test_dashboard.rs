@@ -88,6 +88,45 @@ async fn read_first_event(response: &mut reqwest::Response) -> serde_json::Value
 }
 
 #[tokio::test]
+async fn metrics_requires_a_viewer_and_serves_prometheus_text() {
+    let (_audit_dir, ledger) = hermetic_ledger("metrics-requires-a-viewer");
+    let (base, sessions) = spawn_dashboard(
+        Some("local-secret".to_string()),
+        Duration::from_secs(60),
+        None,
+        ledger,
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let missing = http.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let res = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth("local-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("# HELP runner_jobs_completed"), "{body}");
+    assert!(body.contains("# TYPE runner_mesh_peers gauge"), "{body}");
+    let viewer = sessions.create(Some("v@x.y".to_string()), vec![]).await;
+    let res = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth(&viewer.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
 async fn stream_rejects_missing_and_unknown_bearers() {
     let (_audit_dir, ledger) = hermetic_ledger("stream-rejects-missing-and-unknown-bearers");
     let (base, _) = spawn_dashboard(None, Duration::from_secs(60), None, ledger).await;

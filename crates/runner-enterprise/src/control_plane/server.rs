@@ -30,6 +30,8 @@ pub struct AppState {
     pub audit_log: Option<PathBuf>,
     /// Memoized OCI summary + stamp (shared across viewer ticks).
     pub oci_memo: Arc<Mutex<Option<(Instant, cache::CacheSummary)>>>,
+    /// When false, `GET /metrics` is not served.
+    pub prometheus_enabled: bool,
 }
 
 impl AppState {
@@ -49,7 +51,13 @@ impl AppState {
             cache_dir,
             audit_log,
             oci_memo: Arc::new(Mutex::new(None)),
+            prometheus_enabled: true,
         }
+    }
+
+    pub fn with_prometheus(mut self, enabled: bool) -> Self {
+        self.prometheus_enabled = enabled;
+        self
     }
 }
 
@@ -369,6 +377,43 @@ async fn audit_mutation(
     if let Err(e) = wrote {
         eprintln!("runner: audit task failed: {e}");
     }
+}
+
+/// Prometheus text exposition (Viewer+). Disabled servers answer 404
+/// before any snapshot work.
+async fn prometheus_metrics(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if !state.prometheus_enabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "prometheus metrics disabled" })),
+        )
+            .into_response();
+    }
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
+    let mesh_peers = state.fleet.active_runners().await.len() as u64;
+    let governor_cpu_ratio = runner_core::governor::psi::read_snapshot()
+        .map(|psi| psi.cpu.some.avg10 / 100.0)
+        .unwrap_or(0.0);
+    let snapshot = runner_telemetry::MetricsSnapshot {
+        mesh_peers,
+        governor_cpu_ratio,
+        ..runner_telemetry::MetricsSnapshot::default()
+    };
+    let body = runner_telemetry::render_prometheus_metrics(&snapshot);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 /// Authenticated caller's role + identity (Viewer+): lets the
@@ -851,6 +896,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/health", get(health))
         .route("/api/v1/stream", get(metrics_stream))
         .route("/api/v1/whoami", get(whoami))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/jobs/:id/cancel", post(cancel_job))
         .route("/api/v1/cache/prune", post(prune_cache))
         .route("/api/v1/swarms/:id/kill", post(kill_swarm))

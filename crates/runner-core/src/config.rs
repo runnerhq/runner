@@ -704,6 +704,39 @@ pub struct RunnerConfig {
     pub storage: StorageConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// OTLP export and the dashboard Prometheus endpoint.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+fn default_service_name() -> String {
+    "runner".to_string()
+}
+
+/// Observability knobs. OTLP stays off until an endpoint is enabled.
+/// Prometheus is on so a running dashboard serves `/metrics` unless
+/// the operator turns it off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    #[serde(default = "default_true")]
+    pub prometheus_enabled: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: None,
+            service_name: default_service_name(),
+            prometheus_enabled: true,
+        }
+    }
 }
 
 /// Nominal internal transfer rate, USD per core-hour, applied when
@@ -1383,6 +1416,28 @@ mod tests {
         assert_eq!(config.cloud.aws.hourly_rate_usd, Some(0.02));
         assert_eq!(config.cloud.webhook.endpoint, "https://burst.example/hook");
         assert_eq!(config.cloud.webhook.timeout_secs, 5);
+    }
+
+    #[test]
+    fn telemetry_defaults_and_parses() {
+        let config = RunnerConfig::default();
+        assert!(!config.telemetry.enabled);
+        assert!(config.telemetry.otlp_endpoint.is_none());
+        assert_eq!(config.telemetry.service_name, "runner");
+        assert!(config.telemetry.prometheus_enabled);
+        let config: RunnerConfig = toml::from_str("[cloud]\n").unwrap();
+        assert!(!config.telemetry.enabled);
+        let config: RunnerConfig = toml::from_str(
+            "[telemetry]\nenabled = true\notlp_endpoint = \"https://otlp.example/v1/traces\"\nservice_name = \"ci\"\nprometheus_enabled = false\n",
+        )
+        .unwrap();
+        assert!(config.telemetry.enabled);
+        assert_eq!(
+            config.telemetry.otlp_endpoint.as_deref(),
+            Some("https://otlp.example/v1/traces")
+        );
+        assert_eq!(config.telemetry.service_name, "ci");
+        assert!(!config.telemetry.prometheus_enabled);
     }
 
     #[test]

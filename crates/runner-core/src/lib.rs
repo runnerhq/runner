@@ -12,6 +12,7 @@ pub mod mesh;
 pub mod pidfile;
 pub mod power;
 pub mod status;
+pub mod telemetry;
 pub mod test_support;
 #[cfg(windows)]
 pub(crate) mod winacl;

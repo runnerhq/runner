@@ -6,6 +6,14 @@ use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 
+pub mod metrics;
+pub mod otlp;
+pub mod trace;
+
+pub use metrics::{render_prometheus_metrics, MetricsSnapshot};
+pub use otlp::{export_trace_request, SpanRecord, SpanStatus};
+pub use trace::{span_id, trace_id, traceparent};
+
 /// Fixed-capacity byte ring: oldest bytes are evicted first, so a runaway
 /// job can never grow capture memory without bound.
 #[derive(Debug, Clone)]
