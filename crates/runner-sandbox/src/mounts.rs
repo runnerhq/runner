@@ -2096,12 +2096,25 @@ mod tests {
         assert_eq!(lexical_normalize(&out), Some(base.clone()));
         let missing = dir.path().join("missing").join("leaf").join("..");
         let missing_out = canonicalize_existing_with_cwd(&missing, Path::new("/"));
-        assert!(
-            missing_out.ends_with(Path::new("missing").join("leaf").join("..")),
-            "{}",
-            missing_out.display()
-        );
+        // Verbatim `\\?\` paths collapse `leaf\..` inside `PathBuf::push`.
+        // Unix keeps the unresolved tail.
+        if cfg!(unix) {
+            assert!(
+                missing_out.ends_with(Path::new("missing").join("leaf").join("..")),
+                "{}",
+                missing_out.display()
+            );
+        }
+        if cfg!(windows) {
+            assert_eq!(missing_out, base.join("missing"));
+        }
         assert_eq!(lexical_normalize(&missing_out), Some(base.join("missing")));
+        let kept = missing.join("kept");
+        let kept_out = canonicalize_existing_with_cwd(&kept, Path::new("/"));
+        assert_eq!(
+            lexical_normalize(&kept_out),
+            Some(base.join("missing").join("kept"))
+        );
     }
 
     #[test]
