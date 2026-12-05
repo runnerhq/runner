@@ -16,6 +16,18 @@ pub struct TenantPolicy {
     /// Whether cloud bursting is allowed for this tenant.
     #[serde(default = "default_true")]
     pub allow_cloud_burst: bool,
+    /// `0` means unlimited. Missing keys in old policy files stay unlimited.
+    #[serde(default)]
+    pub max_concurrent_jobs: u32,
+    /// `0.0` means unlimited monthly compute plus cloud spend.
+    #[serde(default)]
+    pub monthly_budget_usd: f64,
+    /// `0.0` means unlimited cloud spend. Checked only when the request bursts.
+    #[serde(default)]
+    pub max_cloud_spend_usd: f64,
+    /// Transfer price for this tenant. `None` leaves pricing to the caller.
+    #[serde(default)]
+    pub rate_usd_per_core_hour: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -29,6 +41,12 @@ pub struct FleetPolicy {
     pub default_max_cores: f64,
     #[serde(default)]
     pub default_max_ram_mb: u64,
+    /// `0` means unlimited concurrent jobs for tenants without their own row.
+    #[serde(default)]
+    pub default_max_concurrent_jobs: u32,
+    /// `0.0` means no monthly budget for tenants without their own row.
+    #[serde(default)]
+    pub default_monthly_budget_usd: f64,
     #[serde(default)]
     pub tenants: Vec<TenantPolicy>,
 }
@@ -87,14 +105,16 @@ pub fn load_or_permissive(path: &std::path::Path) -> (FleetPolicy, String) {
     }
 }
 
-/// Human-readable inspection of ceilings, provider allow-lists, and
-/// cloud-burst gates for the fleet and every tenant.
+/// Human-readable inspection of ceilings, provider allow-lists,
+/// concurrency caps, USD budgets, and cloud-burst gates.
 pub fn describe(policy: &FleetPolicy) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "fleet defaults: {} cores, {} MB RAM\n",
+        "fleet defaults: {} cores, {} MB RAM, {} concurrent jobs, {} USD/month\n",
         ceiling(policy.default_max_cores),
-        ceiling_mb(policy.default_max_ram_mb)
+        ceiling_mb(policy.default_max_ram_mb),
+        ceiling_jobs(policy.default_max_concurrent_jobs),
+        ceiling_usd(policy.default_monthly_budget_usd),
     ));
     if policy.tenants.is_empty() {
         out.push_str("tenants: none configured (fleet defaults apply to all)\n");
@@ -105,8 +125,12 @@ pub fn describe(policy: &FleetPolicy) -> String {
             } else {
                 tenant.providers.join(", ")
             };
+            let rate = match tenant.rate_usd_per_core_hour {
+                Some(rate) => format!("{rate} USD/core-hour"),
+                None => "unset".to_string(),
+            };
             out.push_str(&format!(
-                "tenant '{}': {} cores, {} MB RAM, providers [{}], cloud burst: {}\n",
+                "tenant '{}': {} cores, {} MB RAM, providers [{}], cloud burst: {}, {} concurrent jobs, {} USD/month, {} USD cloud, rate {}\n",
                 tenant.tenant,
                 ceiling(tenant.max_cores),
                 ceiling_mb(tenant.max_ram_mb),
@@ -116,6 +140,10 @@ pub fn describe(policy: &FleetPolicy) -> String {
                 } else {
                     "denied"
                 },
+                ceiling_jobs(tenant.max_concurrent_jobs),
+                ceiling_usd(tenant.monthly_budget_usd),
+                ceiling_usd(tenant.max_cloud_spend_usd),
+                rate,
             ));
         }
     }
@@ -135,6 +163,119 @@ fn ceiling_mb(ram_mb: u64) -> String {
         format!("{ram_mb}")
     } else {
         "unlimited".to_string()
+    }
+}
+
+fn ceiling_jobs(jobs: u32) -> String {
+    if jobs > 0 {
+        format!("{jobs}")
+    } else {
+        "unlimited".to_string()
+    }
+}
+
+fn ceiling_usd(amount: f64) -> String {
+    if amount > 0.0 && amount.is_finite() {
+        format!("{amount}")
+    } else {
+        "unlimited".to_string()
+    }
+}
+
+/// Live counters the quota gate reads. Dollars are month-to-date.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TenantUsage {
+    pub active_jobs: u32,
+    pub month_compute_usd: f64,
+    pub month_cloud_usd: f64,
+}
+
+struct EffectiveQuota {
+    max_concurrent_jobs: u32,
+    monthly_budget_usd: f64,
+    max_cloud_spend_usd: f64,
+}
+
+impl FleetPolicy {
+    fn quota_for(&self, tenant: &str) -> EffectiveQuota {
+        match self.tenant_policy(tenant) {
+            Some(row) => EffectiveQuota {
+                max_concurrent_jobs: row.max_concurrent_jobs,
+                monthly_budget_usd: row.monthly_budget_usd,
+                max_cloud_spend_usd: row.max_cloud_spend_usd,
+            },
+            None => EffectiveQuota {
+                max_concurrent_jobs: self.default_max_concurrent_jobs,
+                monthly_budget_usd: self.default_monthly_budget_usd,
+                max_cloud_spend_usd: 0.0,
+            },
+        }
+    }
+
+    /// Monthly budget used by chargeback: the tenant row, or the fleet
+    /// default when the tenant is unknown.
+    pub fn monthly_budget_for(&self, tenant: &str) -> f64 {
+        self.quota_for(tenant).monthly_budget_usd
+    }
+
+    /// Ceilings from [`Self::evaluate`], then concurrency and USD quotas.
+    /// `0` caps are unlimited. A positive budget denies non-finite money.
+    pub fn evaluate_with_usage(
+        &self,
+        req: &JobRequest,
+        usage: &TenantUsage,
+        est_compute_usd: f64,
+        est_cloud_usd: f64,
+    ) -> PolicyDecision {
+        let base = self.evaluate(req);
+        if !base.allowed() {
+            return base;
+        }
+        let quota = self.quota_for(&req.tenant);
+        if quota.max_concurrent_jobs > 0 && usage.active_jobs >= quota.max_concurrent_jobs {
+            return PolicyDecision::Deny(format!(
+                "tenant '{}' has {} active jobs, cap is {}",
+                req.tenant, usage.active_jobs, quota.max_concurrent_jobs
+            ));
+        }
+        if quota.monthly_budget_usd > 0.0 {
+            let amounts = [
+                usage.month_compute_usd,
+                usage.month_cloud_usd,
+                est_compute_usd,
+                est_cloud_usd,
+            ];
+            if amounts.iter().any(|amount| !amount.is_finite()) {
+                return PolicyDecision::Deny(format!(
+                    "tenant '{}' budget check refused a non-finite amount",
+                    req.tenant
+                ));
+            }
+            let projected =
+                usage.month_compute_usd + usage.month_cloud_usd + est_compute_usd + est_cloud_usd;
+            if !projected.is_finite() || projected > quota.monthly_budget_usd {
+                return PolicyDecision::Deny(format!(
+                    "tenant '{}' projected ${projected} exceeds monthly budget ${}",
+                    req.tenant, quota.monthly_budget_usd
+                ));
+            }
+        }
+        if req.cloud && quota.max_cloud_spend_usd > 0.0 {
+            if !usage.month_cloud_usd.is_finite() || !est_cloud_usd.is_finite() {
+                return PolicyDecision::Deny(format!(
+                    "tenant '{}' cloud budget check refused a non-finite amount",
+                    req.tenant
+                ));
+            }
+            let projected = usage.month_cloud_usd + est_cloud_usd;
+            if !projected.is_finite() || projected > quota.max_cloud_spend_usd {
+                return PolicyDecision::Deny(format!(
+                    "tenant '{}' projected cloud ${projected} exceeds cap ${}",
+                    req.tenant, quota.max_cloud_spend_usd
+                ));
+            }
+        }
+        PolicyDecision::Allow
     }
 }
 
@@ -220,12 +361,18 @@ mod tests {
         FleetPolicy {
             default_max_cores: 8.0,
             default_max_ram_mb: 16384,
+            default_max_concurrent_jobs: 0,
+            default_monthly_budget_usd: 0.0,
             tenants: vec![TenantPolicy {
                 tenant: "acme".to_string(),
                 max_cores: 2.0,
                 max_ram_mb: 4096,
                 providers: vec!["github".to_string()],
                 allow_cloud_burst: false,
+                max_concurrent_jobs: 0,
+                monthly_budget_usd: 0.0,
+                max_cloud_spend_usd: 0.0,
+                rate_usd_per_core_hour: None,
             }],
         }
     }
@@ -268,6 +415,101 @@ mod tests {
             .allowed());
         assert!(!policy
             .evaluate(&req("newco", 16.0, 1024, "github", false))
+            .allowed());
+    }
+
+    fn usage(active_jobs: u32, compute: f64, cloud: f64) -> TenantUsage {
+        TenantUsage {
+            active_jobs,
+            month_compute_usd: compute,
+            month_cloud_usd: cloud,
+        }
+    }
+
+    #[test]
+    fn concurrency_budget_and_unknown_tenant_quotas() {
+        let mut policy = policy();
+        policy.default_max_concurrent_jobs = 2;
+        policy.default_monthly_budget_usd = 10.0;
+        policy.tenants[0].max_concurrent_jobs = 1;
+        policy.tenants[0].monthly_budget_usd = 5.0;
+        policy.tenants[0].max_cloud_spend_usd = 1.0;
+        policy.tenants[0].allow_cloud_burst = true;
+
+        let acme = req("acme", 1.0, 512, "github", false);
+        assert!(policy
+            .evaluate_with_usage(&acme, &usage(0, 0.0, 0.0), 1.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&acme, &usage(1, 0.0, 0.0), 0.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&acme, &usage(0, 4.5, 0.0), 1.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&acme, &usage(0, f64::NAN, 0.0), 0.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&acme, &usage(0, f64::INFINITY, 0.0), 0.0, 0.0)
+            .allowed());
+
+        let burst = req("acme", 1.0, 512, "github", true);
+        assert!(policy
+            .evaluate_with_usage(&burst, &usage(0, 0.0, 0.4), 0.0, 0.5)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&burst, &usage(0, 0.0, 0.8), 0.0, 0.3)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&burst, &usage(0, 0.0, f64::NAN), 0.0, 0.1)
+            .allowed());
+        // A host-only job does not trip the cloud cap, even when
+        // month-to-date cloud spend is already over that cap.
+        assert!(policy
+            .evaluate_with_usage(&acme, &usage(0, 0.0, 1.5), 0.0, 0.0)
+            .allowed());
+
+        let unknown = req("newco", 1.0, 512, "github", true);
+        assert!(policy
+            .evaluate_with_usage(&unknown, &usage(1, 0.0, 0.0), 1.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&unknown, &usage(2, 0.0, 0.0), 0.0, 0.0)
+            .allowed());
+        assert!(!policy
+            .evaluate_with_usage(&unknown, &usage(0, 9.0, 0.0), 2.0, 0.0)
+            .allowed());
+        // Unknown tenants do not inherit a cloud cap. This stays under
+        // the fleet monthly budget, so only a cloud cap could deny it.
+        assert!(policy
+            .evaluate_with_usage(&unknown, &usage(0, 0.0, 4.0), 0.0, 4.0)
+            .allowed());
+
+        let rendered = describe(&policy);
+        assert!(rendered.contains("concurrent jobs"));
+        assert!(rendered.contains("USD/month"));
+        assert!(rendered.contains("USD cloud"));
+    }
+
+    #[test]
+    fn old_policy_toml_keeps_unlimited_quotas() {
+        let policy: FleetPolicy = toml::from_str(
+            "default_max_cores = 4\n[[tenants]]\ntenant = \"acme\"\nmax_cores = 1\nmax_ram_mb = 512\n",
+        )
+        .unwrap();
+        assert_eq!(policy.default_max_concurrent_jobs, 0);
+        assert_eq!(policy.default_monthly_budget_usd, 0.0);
+        assert_eq!(policy.tenants[0].max_concurrent_jobs, 0);
+        assert_eq!(policy.tenants[0].monthly_budget_usd, 0.0);
+        assert_eq!(policy.tenants[0].max_cloud_spend_usd, 0.0);
+        assert_eq!(policy.tenants[0].rate_usd_per_core_hour, None);
+        assert!(policy
+            .evaluate_with_usage(
+                &req("acme", 1.0, 256, "github", true),
+                &usage(100, f64::NAN, f64::NAN),
+                f64::NAN,
+                f64::NAN,
+            )
             .allowed());
     }
 }

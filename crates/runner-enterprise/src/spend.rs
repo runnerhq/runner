@@ -314,6 +314,313 @@ impl ReservationHooks for EnterpriseReservationHooks {
     }
 }
 
+/// One finished job's cost, attributed to a tenant and a UTC month.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChargebackEntry {
+    pub entry_id: String,
+    pub tenant: String,
+    pub job_id: String,
+    pub provider: String,
+    pub cores: f64,
+    pub duration_secs: u64,
+    pub compute_usd: f64,
+    pub cloud_usd: f64,
+    pub total_usd: f64,
+    pub recorded_at_secs: u64,
+}
+
+/// One tenant's rollup for a single UTC month.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TenantChargebackReport {
+    pub tenant: String,
+    pub month: String,
+    pub jobs_count: u64,
+    pub core_hours: f64,
+    pub compute_usd: f64,
+    pub cloud_usd: f64,
+    pub total_usd: f64,
+    pub monthly_budget_usd: f64,
+    /// `budget - total` when a budget is set. `0` when the budget is unlimited.
+    pub budget_remaining_usd: f64,
+    pub over_budget: bool,
+}
+
+/// Default ledger (`~/.runner/chargeback.json`).
+pub fn default_chargeback_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".runner").join("chargeback.json"))
+}
+
+/// Path-only chargeback ledger. Writes are temp file, sync, then rename.
+#[derive(Debug, Clone)]
+pub struct ChargebackLedger {
+    path: PathBuf,
+}
+
+impl ChargebackLedger {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> Result<Vec<ChargebackEntry>, String> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let text =
+            std::fs::read_to_string(&self.path).map_err(|err| format!("chargeback read: {err}"))?;
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&text).map_err(|err| format!("chargeback parse: {err}"))
+    }
+
+    fn store(&self, entries: &[ChargebackEntry]) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|err| format!("chargeback dir: {err}"))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(entries)
+            .map_err(|err| format!("chargeback encode: {err}"))?;
+        let file_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| "chargeback path has no file name".to_string())?;
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = self.path.with_file_name(tmp_name);
+        {
+            let mut file =
+                std::fs::File::create(&tmp).map_err(|err| format!("chargeback temp: {err}"))?;
+            use std::io::Write;
+            file.write_all(text.as_bytes())
+                .map_err(|err| format!("chargeback write: {err}"))?;
+            file.sync_all()
+                .map_err(|err| format!("chargeback sync: {err}"))?;
+        }
+        replace_file(&tmp, &self.path)
+    }
+
+    /// Append one entry. A repeated `entry_id` is a no-op and returns `false`.
+    pub fn record(&self, entry: ChargebackEntry) -> Result<bool, String> {
+        let mut entries = self.load()?;
+        if entries.iter().any(|row| row.entry_id == entry.entry_id) {
+            return Ok(false);
+        }
+        entries.push(entry);
+        self.store(&entries)?;
+        Ok(true)
+    }
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(dest).map_err(|err| format!("chargeback replace: {err}"))?;
+            std::fs::rename(tmp, dest).map_err(|err| format!("chargeback rename: {err}"))
+        }
+        Err(err) => Err(format!("chargeback rename: {err}")),
+    }
+}
+
+/// `YYYY-MM` for a UTC month. Rejects month `0` and month `13`.
+pub fn month_label(year: i32, month: u32) -> Result<String, String> {
+    if !(1..=12).contains(&month) {
+        return Err(format!("month {month} is outside 1..=12"));
+    }
+    Ok(format!("{year:04}-{month:02}"))
+}
+
+/// Parse `YYYY-MM`.
+pub fn parse_month_label(text: &str) -> Result<(i32, u32), String> {
+    let mut parts = text.trim().split('-');
+    let year_text = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| format!("month '{text}' must be YYYY-MM"))?;
+    let month_text = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| format!("month '{text}' must be YYYY-MM"))?;
+    if parts.next().is_some() {
+        return Err(format!("month '{text}' must be YYYY-MM"));
+    }
+    let year: i32 = year_text
+        .parse()
+        .map_err(|_| format!("month '{text}' must be YYYY-MM"))?;
+    let month: u32 = month_text
+        .parse()
+        .map_err(|_| format!("month '{text}' must be YYYY-MM"))?;
+    month_label(year, month)?;
+    Ok((year, month))
+}
+
+/// Roll one UTC month up by tenant. Rows are sorted by tenant name.
+/// A tenant filter with no rows still yields one zero report so the
+/// budget is visible.
+pub fn chargeback_rollup(
+    entries: &[ChargebackEntry],
+    policy: &super::policy::FleetPolicy,
+    year: i32,
+    month: u32,
+    tenant: Option<&str>,
+) -> Result<Vec<TenantChargebackReport>, String> {
+    let label = month_label(year, month)?;
+    let mut totals: std::collections::BTreeMap<String, TenantChargebackReport> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        if year_month(entry.recorded_at_secs) != (year, month) {
+            continue;
+        }
+        if let Some(only) = tenant {
+            if entry.tenant != only {
+                continue;
+            }
+        }
+        let row = totals
+            .entry(entry.tenant.clone())
+            .or_insert_with(|| empty_report(&entry.tenant, &label, policy));
+        row.jobs_count = row.jobs_count.saturating_add(1);
+        row.core_hours += entry.cores * (entry.duration_secs as f64) / 3600.0;
+        row.compute_usd += entry.compute_usd;
+        row.cloud_usd += entry.cloud_usd;
+        row.total_usd += entry.total_usd;
+    }
+    if let Some(only) = tenant {
+        totals
+            .entry(only.to_string())
+            .or_insert_with(|| empty_report(only, &label, policy));
+    }
+    let mut rows: Vec<TenantChargebackReport> = totals.into_values().collect();
+    for row in &mut rows {
+        apply_budget(row, policy);
+    }
+    Ok(rows)
+}
+
+fn empty_report(
+    tenant: &str,
+    month: &str,
+    policy: &super::policy::FleetPolicy,
+) -> TenantChargebackReport {
+    TenantChargebackReport {
+        tenant: tenant.to_string(),
+        month: month.to_string(),
+        jobs_count: 0,
+        core_hours: 0.0,
+        compute_usd: 0.0,
+        cloud_usd: 0.0,
+        total_usd: 0.0,
+        monthly_budget_usd: policy.monthly_budget_for(tenant),
+        budget_remaining_usd: 0.0,
+        over_budget: false,
+    }
+}
+
+fn apply_budget(row: &mut TenantChargebackReport, policy: &super::policy::FleetPolicy) {
+    let budget = policy.monthly_budget_for(&row.tenant);
+    row.monthly_budget_usd = budget;
+    if budget > 0.0 && budget.is_finite() {
+        row.budget_remaining_usd = budget - row.total_usd;
+        row.over_budget = row.total_usd > budget;
+    } else {
+        row.budget_remaining_usd = 0.0;
+        row.over_budget = false;
+    }
+}
+
+/// Stable JSON document. Tenants are already sorted by [`chargeback_rollup`].
+pub fn render_chargeback_json(rows: &[TenantChargebackReport]) -> Result<String, String> {
+    serde_json::to_string_pretty(rows).map_err(|err| format!("chargeback json: {err}"))
+}
+
+/// RFC 4180 CSV. Commas, quotes, and newlines are quoted. A cell that
+/// starts with `=`, `+`, `-`, or `@` is prefixed with `'` so a spreadsheet
+/// does not treat it as a formula.
+pub fn render_chargeback_csv(rows: &[TenantChargebackReport]) -> String {
+    let mut out = String::from(
+        "tenant,month,jobs_count,core_hours,compute_usd,cloud_usd,total_usd,monthly_budget_usd,budget_remaining_usd,over_budget\n",
+    );
+    for row in rows {
+        let cells = [
+            csv_cell(&row.tenant),
+            csv_cell(&row.month),
+            csv_cell(&row.jobs_count.to_string()),
+            csv_cell(&row.core_hours.to_string()),
+            csv_cell(&row.compute_usd.to_string()),
+            csv_cell(&row.cloud_usd.to_string()),
+            csv_cell(&row.total_usd.to_string()),
+            csv_cell(&row.monthly_budget_usd.to_string()),
+            csv_cell(&row.budget_remaining_usd.to_string()),
+            csv_cell(if row.over_budget { "true" } else { "false" }),
+        ];
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Plain text used by `runner policy chargeback --format text`.
+pub fn render_chargeback_text(rows: &[TenantChargebackReport]) -> String {
+    if rows.is_empty() {
+        return "no chargeback rows\n".to_string();
+    }
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(&format!(
+            "tenant '{}' {}: {} jobs, {} core-hours, compute ${}, cloud ${}, total ${}, budget ${}, remaining ${}, over_budget {}\n",
+            row.tenant,
+            row.month,
+            row.jobs_count,
+            row.core_hours,
+            row.compute_usd,
+            row.cloud_usd,
+            row.total_usd,
+            row.monthly_budget_usd,
+            row.budget_remaining_usd,
+            row.over_budget,
+        ));
+    }
+    out
+}
+
+fn csv_cell(value: &str) -> String {
+    let text = if value.starts_with(['=', '+', '-', '@']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
+    if text.contains(['"', ',', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+/// Load policy and ledger, then render `text`, `json`, or `csv`.
+pub fn chargeback_document(
+    policy: &super::policy::FleetPolicy,
+    entries: &[ChargebackEntry],
+    year: i32,
+    month: u32,
+    tenant: Option<&str>,
+    format: &str,
+) -> Result<String, String> {
+    let rows = chargeback_rollup(entries, policy, year, month, tenant)?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(render_chargeback_text(&rows)),
+        "json" => render_chargeback_json(&rows),
+        "csv" => Ok(render_chargeback_csv(&rows)),
+        other => Err(format!(
+            "chargeback format '{other}' must be text, json, or csv"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +841,156 @@ mod tests {
         assert!(trail.contains("granted res-7"), "{trail}");
         assert!(trail.contains("preempted [res-1]"), "{trail}");
         assert!(trail.contains("released res-7"), "{trail}");
+    }
+
+    fn charge(
+        id: &str,
+        tenant: &str,
+        cores: f64,
+        secs: u64,
+        compute: f64,
+        cloud: f64,
+        at: u64,
+    ) -> ChargebackEntry {
+        ChargebackEntry {
+            entry_id: id.to_string(),
+            tenant: tenant.to_string(),
+            job_id: format!("job-{id}"),
+            provider: "github".to_string(),
+            cores,
+            duration_secs: secs,
+            compute_usd: compute,
+            cloud_usd: cloud,
+            total_usd: compute + cloud,
+            recorded_at_secs: at,
+        }
+    }
+
+    #[test]
+    fn chargeback_dedup_month_rollup_and_csv_are_safe() {
+        use super::super::policy::FleetPolicy;
+        let dir = temp_dir("chargeback");
+        let path = dir.path().join("chargeback.json");
+        let ledger = ChargebackLedger::new(path.clone());
+        assert!(ledger
+            .record(charge("e1", "=cmd", 2.0, 3600, 4.0, 1.0, NOV_16))
+            .unwrap());
+        assert!(!ledger
+            .record(charge("e1", "=cmd", 9.0, 1, 99.0, 0.0, NOV_16))
+            .unwrap());
+        assert!(ledger
+            .record(charge("e2", "acme, \"x\"", 1.0, 1800, 1.0, 0.0, NOV_16))
+            .unwrap());
+        assert!(ledger
+            .record(charge("e3", "other", 1.0, 3600, 1.0, 0.0, DEC_16))
+            .unwrap());
+        std::fs::write(dir.path().join("chargeback.json.tmp"), b"not json").unwrap();
+        let loaded = ChargebackLedger::new(path).load().unwrap();
+        assert_eq!(loaded.len(), 3);
+
+        let mut policy = FleetPolicy::permissive();
+        policy.default_monthly_budget_usd = 20.0;
+        policy.tenants.push(super::super::policy::TenantPolicy {
+            tenant: "=cmd".to_string(),
+            max_cores: 0.0,
+            max_ram_mb: 0,
+            providers: Vec::new(),
+            allow_cloud_burst: true,
+            max_concurrent_jobs: 0,
+            monthly_budget_usd: 3.0,
+            max_cloud_spend_usd: 0.0,
+            rate_usd_per_core_hour: Some(0.5),
+        });
+        let (year, month) = year_month(NOV_16);
+        let rows = chargeback_rollup(&loaded, &policy, year, month, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tenant, "=cmd");
+        assert_eq!(rows[0].jobs_count, 1);
+        assert_eq!(rows[0].core_hours, 2.0);
+        assert_eq!(rows[0].total_usd, 5.0);
+        assert!(rows[0].over_budget);
+        assert_eq!(rows[0].budget_remaining_usd, 3.0 - 5.0);
+        assert_eq!(rows[1].tenant, "acme, \"x\"");
+        assert!(!rows[1].over_budget);
+
+        let csv = render_chargeback_csv(&rows);
+        assert!(csv.contains("'=cmd"), "{csv}");
+        assert!(csv.contains("\"acme, \"\"x\"\"\""), "{csv}");
+        assert!(csv.contains("'-2"), "{csv}");
+        let json = render_chargeback_json(&rows).unwrap();
+        assert!(json.contains("\"tenant\": \"=cmd\""));
+        let text =
+            chargeback_document(&policy, &loaded, year, month, Some("=cmd"), "text").unwrap();
+        assert!(text.contains("tenant '=cmd'"));
+        assert!(text.contains("over_budget true"));
+        assert!(chargeback_document(&policy, &loaded, year, month, None, "yaml").is_err());
+        assert!(parse_month_label("2026-11").is_ok());
+        assert!(parse_month_label("2026-13").is_err());
+        assert!(parse_month_label("nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn chargeback_http_requires_a_viewer() {
+        use crate::control_plane::auth::SessionStore;
+        use crate::control_plane::fleet::FleetRegistry;
+        use crate::control_plane::server::{serve_on, AppState};
+        use std::time::Duration;
+
+        let dir = temp_dir("chargeback-http");
+        let policy_path = dir.path().join("fleet-policy.toml");
+        std::fs::write(
+            &policy_path,
+            "default_monthly_budget_usd = 10\n[[tenants]]\ntenant = \"acme\"\nmax_cores = 2\nmax_ram_mb = 1024\nmonthly_budget_usd = 4\n",
+        )
+        .unwrap();
+        let ledger_path = dir.path().join("chargeback.json");
+        let ledger = ChargebackLedger::new(ledger_path.clone());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        ledger
+            .record(charge("h1", "acme", 1.0, 3600, 1.5, 0.5, now))
+            .unwrap();
+        let sessions = SessionStore::new(Duration::from_secs(60));
+        let viewer = sessions
+            .create(Some("view@example".to_string()), vec![])
+            .await;
+        let state = AppState::new(FleetRegistry::new(), sessions, None, None, None, None)
+            .with_chargeback(Some(policy_path), Some(ledger_path));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = serve_on(listener, state).await;
+        });
+        let http = reqwest::Client::new();
+        let missing = http
+            .get(format!("{base}/api/v1/chargeback"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let json = http
+            .get(format!("{base}/api/v1/chargeback?tenant=acme&format=json"))
+            .header("authorization", format!("Bearer {}", viewer.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json.status(), reqwest::StatusCode::OK);
+        let body = json.text().await.unwrap();
+        assert!(body.contains("\"tenant\": \"acme\""), "{body}");
+        assert!(body.contains("\"total_usd\": 2.0"), "{body}");
+
+        let csv = http
+            .get(format!("{base}/api/v1/chargeback?format=csv"))
+            .header("authorization", format!("Bearer {}", viewer.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csv.status(), reqwest::StatusCode::OK);
+        let csv_body = csv.text().await.unwrap();
+        assert!(csv_body.contains("tenant,month"), "{csv_body}");
+        assert!(csv_body.contains("acme"), "{csv_body}");
     }
 }

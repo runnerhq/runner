@@ -569,6 +569,24 @@ enum AuditCommands {
 enum PolicyCommands {
     /// Show tenant ceilings, provider gates, and burst restrictions
     Inspect,
+    /// Monthly per-tenant cost rollup
+    Chargeback {
+        /// Limit the rollup to one tenant
+        #[arg(long)]
+        tenant: Option<String>,
+        /// `text`, `json`, or `csv`
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// UTC month `YYYY-MM`. Defaults to the current month.
+        #[arg(long)]
+        month: Option<String>,
+        /// Fleet policy TOML. Defaults to the standard policy path.
+        #[arg(long)]
+        policy: Option<std::path::PathBuf>,
+        /// Chargeback ledger JSON. Defaults to `~/.runner/chargeback.json`.
+        #[arg(long)]
+        ledger: Option<std::path::PathBuf>,
+    },
 }
 
 /// Load the mesh signing authority, generating + persisting a secret once.
@@ -1384,6 +1402,45 @@ fn cmd_policy_inspect(config: &RunnerConfig) {
             "off"
         }
     );
+}
+
+/// `runner policy chargeback`: print one UTC month of tenant cost.
+fn cmd_policy_chargeback(
+    tenant: Option<String>,
+    format: &str,
+    month: Option<String>,
+    policy: Option<std::path::PathBuf>,
+    ledger: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use runner_enterprise::policy::{load_or_permissive, FleetPolicy};
+    use runner_enterprise::spend::{chargeback_document, parse_month_label, ChargebackLedger};
+
+    let (year, month) = match month {
+        Some(label) => parse_month_label(&label).map_err(anyhow::Error::msg)?,
+        None => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            runner_core::mesh::cloud::ledger::year_month(now)
+        }
+    };
+    let policy_path = policy.or_else(runner_enterprise::policy::default_policy_path);
+    let policy = match policy_path {
+        Some(path) => load_or_permissive(&path).0,
+        None => FleetPolicy::permissive(),
+    };
+    let ledger_path = ledger.or_else(runner_enterprise::spend::default_chargeback_path);
+    let entries = match ledger_path {
+        Some(path) => ChargebackLedger::new(path)
+            .load()
+            .map_err(anyhow::Error::msg)?,
+        None => Vec::new(),
+    };
+    let document = chargeback_document(&policy, &entries, year, month, tenant.as_deref(), format)
+        .map_err(anyhow::Error::msg)?;
+    print!("{document}");
+    Ok(())
 }
 
 /// `runner mcp install`: register the stdio server in an agent config,
@@ -2340,6 +2397,10 @@ async fn main() -> Result<()> {
             .with_ha(
                 runner_enterprise::ha::coordinator_from_config(&config)
                     .map_err(anyhow::Error::msg)?,
+            )
+            .with_chargeback(
+                runner_enterprise::policy::default_policy_path(),
+                runner_enterprise::spend::default_chargeback_path(),
             );
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!("runner: control plane listening on {listen}");
@@ -2375,6 +2436,10 @@ async fn main() -> Result<()> {
             .with_ha(
                 runner_enterprise::ha::coordinator_from_config(&config)
                     .map_err(anyhow::Error::msg)?,
+            )
+            .with_chargeback(
+                runner_enterprise::policy::default_policy_path(),
+                runner_enterprise::spend::default_chargeback_path(),
             );
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             // Advertise the bound address (not the requested one),
@@ -2484,6 +2549,13 @@ async fn main() -> Result<()> {
         },
         Commands::Policy { command } => match command {
             PolicyCommands::Inspect => cmd_policy_inspect(&config),
+            PolicyCommands::Chargeback {
+                tenant,
+                format,
+                month,
+                policy,
+                ledger,
+            } => cmd_policy_chargeback(tenant, &format, month, policy, ledger)?,
         },
         Commands::Top { interval_ms, once } => {
             runner_cli::top::run(&resolve_sock_path(), interval_ms, once).await?;

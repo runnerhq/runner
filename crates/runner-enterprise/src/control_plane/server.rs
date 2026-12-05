@@ -35,6 +35,10 @@ pub struct AppState {
     pub prometheus_enabled: bool,
     /// Fenced HA lease. Disabled coordinators reject mutations.
     pub ha: crate::ha::HaCoordinator,
+    /// Fleet policy file for chargeback budgets. `None` is permissive.
+    pub fleet_policy: Option<PathBuf>,
+    /// Chargeback ledger file. `None` is an empty ledger.
+    pub chargeback_ledger: Option<PathBuf>,
 }
 
 impl AppState {
@@ -56,6 +60,8 @@ impl AppState {
             oci_memo: Arc::new(Mutex::new(None)),
             prometheus_enabled: true,
             ha: crate::ha::HaCoordinator::disabled(),
+            fleet_policy: None,
+            chargeback_ledger: None,
         }
     }
 
@@ -66,6 +72,16 @@ impl AppState {
 
     pub fn with_ha(mut self, ha: crate::ha::HaCoordinator) -> Self {
         self.ha = ha;
+        self
+    }
+
+    pub fn with_chargeback(
+        mut self,
+        fleet_policy: Option<PathBuf>,
+        chargeback_ledger: Option<PathBuf>,
+    ) -> Self {
+        self.fleet_policy = fleet_policy;
+        self.chargeback_ledger = chargeback_ledger;
         self
     }
 }
@@ -1132,6 +1148,103 @@ async fn ha_step_down(
     (StatusCode::OK, Json(state.ha.status())).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct ChargebackQuery {
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn chargeback(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<ChargebackQuery>,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
+    let format = query
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if format != "json" && format != "csv" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "format must be json or csv"
+            })),
+        )
+            .into_response();
+    }
+    let tenant = query
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let policy_path = state.fleet_policy.clone();
+    let ledger_path = state.chargeback_ledger.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        chargeback_body(
+            policy_path.as_deref(),
+            ledger_path.as_deref(),
+            tenant.as_deref(),
+            &format,
+        )
+    })
+    .await;
+    match rendered {
+        Ok(Ok((body, content_type))) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            body,
+        )
+            .into_response(),
+        Ok(Err(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("chargeback task: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn chargeback_body(
+    policy_path: Option<&std::path::Path>,
+    ledger_path: Option<&std::path::Path>,
+    tenant: Option<&str>,
+    format: &str,
+) -> Result<(String, &'static str), String> {
+    let policy = match policy_path {
+        Some(path) => crate::policy::load_or_permissive(path).0,
+        None => crate::policy::FleetPolicy::permissive(),
+    };
+    let entries = match ledger_path {
+        Some(path) => crate::spend::ChargebackLedger::new(path.to_path_buf()).load()?,
+        None => Vec::new(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (year, month) = runner_core::mesh::cloud::ledger::year_month(now);
+    let body = crate::spend::chargeback_document(&policy, &entries, year, month, tenant, format)?;
+    let content_type = if format == "csv" {
+        "text/csv; charset=utf-8"
+    } else {
+        "application/json"
+    };
+    Ok((body, content_type))
+}
+
 /// Build the router (pure constructor; integration-tested over TCP).
 pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -1153,6 +1266,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/v1/ha/replicate", post(ha_replicate))
         .route("/api/v1/ha/promote", post(ha_promote))
         .route("/api/v1/ha/step-down", post(ha_step_down))
+        .route("/api/v1/chargeback", get(chargeback))
         .with_state(state)
 }
 
