@@ -18,8 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
-Milestone progression (Candidates L through Q are complete on `main`;
-the crate version is still 2.16.1):
+Milestone progression (Candidates L through Q shipped in v2.23.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -132,10 +131,11 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Completed on main (release string still v2.16.1)
+## Shipped (v2.23.0 and prior)
 
-These commits are on `main`. They are not a tagged release and they
-do not change `Cargo.toml`.
+Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
+v2.23.0 tag. Historical notes through v2.16.1 stay in the section
+above.
 
 ### Candidate L — Fortress Runner (v2.17.0 work)
 
@@ -233,11 +233,11 @@ do not change `Cargo.toml`.
 - macOS `Virtualization.framework` guests stay in the Parked
   nested-virt section below.
 
-## Flagship Horizon — complete on `main`
+## Flagship Horizon — shipped in v2.23.0
 
-Candidates L (`v2.17.0`) through Q (`v2.23.0`) are on local `main`.
-The crate version remains 2.16.1 until a release is cut. macOS
-`Virtualization.framework` guests stay parked under CI nested-virt.
+Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
+v2.23.0 tag. macOS `Virtualization.framework` guests stay parked
+under CI nested-virt.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 

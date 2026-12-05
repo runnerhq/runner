@@ -5,8 +5,8 @@ product: a job must not read the operator's home directory, reach
 RFC 1918 hosts, or freeze the desktop. This page is the reporting
 path and the record of Candidate L (Fortress Runner).
 
-The installable release string is still **2.16.1**. The remediations
-below are on `main` and are not a version bump.
+The installable release is **2.23.0**. The remediations below
+shipped in that release.
 
 ## Reporting a vulnerability
 

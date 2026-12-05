@@ -10,7 +10,7 @@
 
 ### High-Performance, Zero-Freeze, AI-Agent-Native Local & Federated GitHub Actions Runner Mesh
 
-> **Status**: Installable release v2.16.1 (`./install.sh`, `runner start`). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), and Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
+> **Status**: Installable release v2.23.0 (`./install.sh`, `runner start`). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), and Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
 > **Target Audience**: Autonomous AI Coding Agents (Codex CLI, Antigravity, Muse CLI, Claude Code), Solo Developers, and Teams with Workstations, Spare PCs, Connected Peers, and Cloud Credits.
 
 ---
@@ -235,7 +235,7 @@ Existing self-hosted runners fail at this because:
 
 Prerequisites: Linux kernel ≥ 5.8 with cgroups v2 (`/sys/fs/cgroup/cgroup.controllers`), Apple Silicon macOS (see [`docs/macos.md`](docs/macos.md)), or Windows via WSL2 (see [`docs/windows.md`](docs/windows.md)).
 
-Zero-dependency install (downloads the prebuilt v2.16.1 binary with SHA-256 verification — no Rust toolchain needed):
+Zero-dependency install (downloads the prebuilt v2.23.0 binary with SHA-256 verification — no Rust toolchain needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/runnerhq/runner/main/install.sh | sh
@@ -272,7 +272,7 @@ runner top
 ```
 
 ```text
-runner top v2.16.1  (q quit, live cadence)
+runner top v2.23.0  (q quit, live cadence)
 CPU  [##----------------------]   7.4% some avg10
 MEM  [#-----------------------]   2.4% some avg10
 IO   [#-----------------------]   6.2% full avg10
@@ -400,7 +400,7 @@ curl -s localhost:8080/health | python3 -m json.tool
 ```
 
 ```json
-{"status": "healthy", "version": "2.16.1", "governor": "normal",
+{"status": "healthy", "version": "2.23.0", "governor": "normal",
  "psi": {"cpu": 5.3, "memory": 0.6, "io": 6.9}, "cloud_nodes_active": 0}
 ```
 

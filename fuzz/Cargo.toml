@@ -14,10 +14,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-runner-core = { path = "../crates/runner-core", version = "2.16.1" }
-runner-sandbox = { path = "../crates/runner-sandbox", version = "2.16.1" }
-runner-cli = { path = "../crates/runner-cli", version = "2.16.1" }
-runner-guest-agent = { path = "../crates/runner-guest-agent", version = "2.16.1" }
+runner-core = { path = "../crates/runner-core", version = "2.23.0" }
+runner-sandbox = { path = "../crates/runner-sandbox", version = "2.23.0" }
+runner-cli = { path = "../crates/runner-cli", version = "2.23.0" }
+runner-guest-agent = { path = "../crates/runner-guest-agent", version = "2.23.0" }
 
 [[bin]]
 name = "oci_unpack_and_zip"

@@ -8,7 +8,9 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
-Work below is on `main`. The crate version remains 2.16.1.
+## [2.23.0] - 2026-12-05
+
+Candidates L through Q, plus the Windows CI fixes, shipped in this tag.
 
 - Candidate L Phase 1–3: sensitive-mount and whiteout containment,
   mapped-v6 egress parity, traced mount admission, and

@@ -3,7 +3,7 @@ resolver = "2"
 members = [".", "crates/*"]
 
 [workspace.package]
-version = "2.16.1"
+version = "2.23.0"
 edition = "2021"
 license-file = "LICENSE"
 publish = false
@@ -34,13 +34,13 @@ bytes = "1"
 jsonwebtoken = "9"
 libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-runner-core = { path = "crates/runner-core", version = "2.16.1" }
-runner-sandbox = { path = "crates/runner-sandbox", version = "2.16.1" }
-runner-providers = { path = "crates/runner-providers", version = "2.16.1" }
-runner-telemetry = { path = "crates/runner-telemetry", version = "2.16.1" }
-runner-enterprise = { path = "crates/runner-enterprise", version = "2.16.1" }
-runner-cli = { path = "crates/runner-cli", version = "2.16.1" }
-runner-guest-agent = { path = "crates/runner-guest-agent", version = "2.16.1" }
+runner-core = { path = "crates/runner-core", version = "2.23.0" }
+runner-sandbox = { path = "crates/runner-sandbox", version = "2.23.0" }
+runner-providers = { path = "crates/runner-providers", version = "2.23.0" }
+runner-telemetry = { path = "crates/runner-telemetry", version = "2.23.0" }
+runner-enterprise = { path = "crates/runner-enterprise", version = "2.23.0" }
+runner-cli = { path = "crates/runner-cli", version = "2.23.0" }
+runner-guest-agent = { path = "crates/runner-guest-agent", version = "2.23.0" }
 
 [package]
 name = "runner"
