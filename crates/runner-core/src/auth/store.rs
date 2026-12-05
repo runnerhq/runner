@@ -683,7 +683,10 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let store = TokenStore::new(sub.join("env"));
         store.set_token(ProviderSlot::Github, "ghp_first").unwrap();
-        // Read-only parent: temp creation fails closed.
+        // Unix: a read-only parent makes temp creation fail closed.
+        // Windows: FILE_ATTRIBUTE_READONLY on a directory does not
+        // block creates, so the token file itself is read-only and
+        // the atomic rename fails with PermissionDenied.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -691,9 +694,9 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let mut perms = std::fs::metadata(&sub).unwrap().permissions();
+            let mut perms = std::fs::metadata(store.path()).unwrap().permissions();
             perms.set_readonly(true);
-            std::fs::set_permissions(&sub, perms).unwrap();
+            std::fs::set_permissions(store.path(), perms).unwrap();
         }
         assert!(store.set_token(ProviderSlot::Gitlab, "glpat_x").is_err());
         let leftovers: Vec<_> = std::fs::read_dir(&sub)
@@ -706,6 +709,12 @@ mod tests {
         let text = std::fs::read_to_string(store.path()).unwrap();
         assert!(text.contains("ghp_first"), "{text}");
         assert!(!text.contains("glpat_x"), "{text}");
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(store.path()).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(store.path(), perms).unwrap();
+        }
         // Post-create failure (rename onto a directory) also
         // scrubs the staged temp instead of stranding it (fresh
         // writable sibling: the read-only dir above is never

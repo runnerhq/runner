@@ -4717,14 +4717,14 @@ mod tests {
         })
         .await
         .unwrap();
-        let worker_id = worker.lock().unwrap_or_else(|e| e.into_inner());
+        let worker_id = *worker.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             *dropped_on.lock().unwrap_or_else(|e| e.into_inner()),
-            *worker_id
+            worker_id
         );
-        assert_ne!(*worker_id, Some(runtime));
+        assert_ne!(worker_id, Some(runtime));
         assert_eq!(*permits.lock().unwrap_or_else(|e| e.into_inner()), Some(0));
-        assert_eq!(sem.available_permits(), 1);
+        await_permits(&sem, 1).await;
     }
 
     /// Aborting a pending egress acquisition is prompt and clean:
