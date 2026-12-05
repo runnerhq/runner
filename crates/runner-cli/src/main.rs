@@ -136,6 +136,21 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommands,
     },
+    /// Latency and throughput of local CI paths
+    Bench {
+        /// Samples per suite
+        #[arg(long, default_value_t = 25)]
+        iterations: u32,
+        /// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`
+        #[arg(long, default_value = "all")]
+        suite: String,
+        /// `text`, `json`, or `markdown`
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Also write the report to this path
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// Inspect fleet policy ceilings and gates
     Policy {
         #[command(subcommand)]
@@ -1376,6 +1391,82 @@ fn cmd_audit_export(
     }
 }
 
+/// `runner bench`: time cow clone, CAS, flake tracking, and HA hydration.
+async fn cmd_bench(
+    iterations: u32,
+    suite: &str,
+    format: &str,
+    out: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use runner_core::bench::{
+        bench_cas, bench_cow, bench_flake, parse_suites, render_report, report_from, BenchSuite,
+    };
+    if iterations == 0 {
+        anyhow::bail!("iterations must be at least 1");
+    }
+    let suites = parse_suites(suite).map_err(anyhow::Error::msg)?;
+    let mut results = Vec::with_capacity(suites.len());
+    for selected in suites {
+        let result = match selected {
+            BenchSuite::Cow => bench_cow(iterations).map_err(anyhow::Error::msg)?,
+            BenchSuite::Cas => bench_cas(iterations).map_err(anyhow::Error::msg)?,
+            BenchSuite::Flake => bench_flake(iterations).map_err(anyhow::Error::msg)?,
+            BenchSuite::Ha => bench_ha(iterations).await?,
+        };
+        results.push(result);
+    }
+    let report = report_from(results);
+    let text = render_report(&report, format).map_err(anyhow::Error::msg)?;
+    if let Some(path) = out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(&path, &text)?;
+    }
+    print!("{text}");
+    Ok(())
+}
+
+async fn bench_ha(iterations: u32) -> Result<runner_core::bench::BenchResult> {
+    use runner_enterprise::control_plane::fleet::{
+        FleetRegistry, HeartbeatPayload, RunnerRegistration,
+    };
+    use std::time::Instant;
+
+    let mut samples = Vec::with_capacity(iterations as usize);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        let fleet = FleetRegistry::new();
+        for index in 0..1024 {
+            let runner_id = format!("n-{index}");
+            fleet
+                .register(RunnerRegistration {
+                    runner_id: runner_id.clone(),
+                    hostname: format!("h-{index}"),
+                    capacity: 1,
+                    supported_providers: vec!["github".to_string()],
+                })
+                .await;
+            fleet
+                .heartbeat(&HeartbeatPayload {
+                    runner_id,
+                    cpu_usage: 0.1,
+                    psi_pressure: 1.0,
+                    active_jobs: 0,
+                })
+                .await
+                .map_err(anyhow::Error::msg)?;
+        }
+        let rows = fleet.export_snapshot().await;
+        let standby = FleetRegistry::new();
+        let _ = standby.restore_snapshot(&rows).await;
+        samples.push(started.elapsed());
+    }
+    Ok(runner_core::bench::summarize("ha", &samples, 0))
+}
+
 /// `runner policy inspect`: show ceilings, gates, and air-gap status.
 fn cmd_policy_inspect(config: &RunnerConfig) {
     use runner_core::config::{effective_mode, ProfileMode};
@@ -2547,6 +2638,12 @@ async fn main() -> Result<()> {
             }
             AuditCommands::VerifyStatement { file } => cmd_audit_verify_statement(&file)?,
         },
+        Commands::Bench {
+            iterations,
+            suite,
+            format,
+            out,
+        } => cmd_bench(iterations, &suite, &format, out).await?,
         Commands::Policy { command } => match command {
             PolicyCommands::Inspect => cmd_policy_inspect(&config),
             PolicyCommands::Chargeback {
