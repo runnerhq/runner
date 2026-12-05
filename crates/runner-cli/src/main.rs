@@ -151,6 +151,11 @@ enum Commands {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Offline license activate, status, and clear
+    License {
+        #[command(subcommand)]
+        command: LicenseCommands,
+    },
     /// Inspect fleet policy ceilings and gates
     Policy {
         #[command(subcommand)]
@@ -578,6 +583,24 @@ enum AuditCommands {
         #[arg(long)]
         file: std::path::PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum LicenseCommands {
+    /// Verify a key, then store it. A bad key does not replace the file.
+    Activate {
+        /// License token. Omit to read one token from stdin.
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Show tier and claims. The raw token is never printed.
+    Status {
+        /// `text` or `json`
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Remove the local license file. A symlink is left in place.
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1389,6 +1412,51 @@ fn cmd_audit_export(
             std::process::exit(1);
         }
     }
+}
+
+/// `runner license activate`: verify, then store. A bad token is not written.
+fn cmd_license_activate(key: Option<String>) -> Result<()> {
+    let token = match key {
+        Some(token) => token,
+        None => {
+            use std::io::Read;
+            let mut stdin = String::new();
+            std::io::stdin().read_to_string(&mut stdin)?;
+            stdin
+        }
+    };
+    let verifier =
+        runner_enterprise::license::LicenseVerifier::from_env().map_err(anyhow::Error::msg)?;
+    let status = runner_enterprise::license::activate(token.trim(), &verifier)
+        .map_err(anyhow::Error::msg)?;
+    println!(
+        "{}",
+        runner_enterprise::license::render_status_text(&status)
+    );
+    Ok(())
+}
+
+/// `runner license status`: tier and claims, never the raw token.
+fn cmd_license_status(format: &str) -> Result<()> {
+    let verifier =
+        runner_enterprise::license::LicenseVerifier::from_env().map_err(anyhow::Error::msg)?;
+    let status = runner_enterprise::license::current_status(&verifier);
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "text" => runner_enterprise::license::render_status_text(&status),
+        "json" => {
+            runner_enterprise::license::render_status_json(&status).map_err(anyhow::Error::msg)?
+        }
+        other => anyhow::bail!("license format '{other}' must be text or json"),
+    };
+    print!("{text}");
+    Ok(())
+}
+
+/// `runner license clear`: remove a regular license file.
+fn cmd_license_clear() -> Result<()> {
+    runner_enterprise::license::clear().map_err(anyhow::Error::msg)?;
+    println!("license cleared");
+    Ok(())
 }
 
 /// `runner bench`: time cow clone, CAS, flake tracking, and HA hydration.
@@ -2637,6 +2705,11 @@ async fn main() -> Result<()> {
                 cmd_audit_attest(provenance, &out, audit_log)?
             }
             AuditCommands::VerifyStatement { file } => cmd_audit_verify_statement(&file)?,
+        },
+        Commands::License { command } => match command {
+            LicenseCommands::Activate { key } => cmd_license_activate(key)?,
+            LicenseCommands::Status { format } => cmd_license_status(&format)?,
+            LicenseCommands::Clear => cmd_license_clear()?,
         },
         Commands::Bench {
             iterations,
