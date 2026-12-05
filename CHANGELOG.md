@@ -78,6 +78,14 @@ Work below is on `main`. The crate version remains 2.16.1.
 - Candidate P Phase 3: `runner bench` times cow clone, CAS
   throughput, flake tracking, and a 1,024-node HA hydrate. Reports
   are text, JSON, or Markdown.
+- Candidate Q Phase 1: offline EdDSA license verification.
+  `runner license activate`, `status`, and `clear` read
+  `RUNNER_LICENSE` or the local license file. No phone-home. The
+  private minting key is not in the repository.
+- Candidate Q Phase 2: `doctor --enterprise` reports a Community
+  pass when no license is configured and warns when an explicit
+  token is rejected. Boundary tests keep core crates independent
+  of `runner-enterprise`.
 
 ## [2.12.1] - 2026-11-24
 

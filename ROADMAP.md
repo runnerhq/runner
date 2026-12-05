@@ -18,8 +18,8 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
 
-Milestone progression (L, J, M, and N are on `main`; O is the active
-milestone; the crate version is still 2.16.1):
+Milestone progression (Candidates L through Q are complete on `main`;
+the crate version is still 2.16.1):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -218,18 +218,26 @@ do not change `Cargo.toml`.
 - macOS `Virtualization.framework` guests stay in the Parked
   nested-virt section below.
 
-## Active Milestone: v2.23.0 — Candidate Q (Offline Commercial Entitlement and Open-Core Enterprise Boundary)
+### Candidate Q — Offline Commercial Entitlement and Open-Core Enterprise Boundary (v2.23.0 work)
 
-- Asymmetric offline-verifiable license keys via `runner license
-  activate` / `runner license status` and `RUNNER_LICENSE`, with
-  zero phone-home DRM.
-- An optional closed Enterprise compliance/HA binary stays beside
-  the public open-core engine.
-- Partner trademarks stay inside their own boundary. The product
-  remains self-hosted, not SaaS.
-- macOS `Virtualization.framework` guests stay parked. Re-entry
-  is still governed by the Parked CI nested-virt section below,
-  not by this milestone.
+- **Phase 1** (`675f12c`): offline EdDSA verification and
+  `runner license activate`, `status`, and `clear`.
+  `RUNNER_LICENSE` overrides the license file. The private minting
+  key stays off-repo.
+- **Phase 2** (`0d0d4e6`): `doctor --enterprise` license check, and
+  tests that core crates do not depend on `runner-enterprise` and
+  that production sources embed no private key.
+- Core crates (`runner-core`, `runner-sandbox`, `runner-telemetry`,
+  `runner-providers`, `runner-guest-agent`) stay independent of
+  `runner-enterprise`.
+- macOS `Virtualization.framework` guests stay in the Parked
+  nested-virt section below.
+
+## Flagship Horizon — complete on `main`
+
+Candidates L (`v2.17.0`) through Q (`v2.23.0`) are on local `main`.
+The crate version remains 2.16.1 until a release is cut. macOS
+`Virtualization.framework` guests stay parked under CI nested-virt.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 

@@ -3,14 +3,14 @@
 [![CI](https://github.com/runnerhq/runner/actions/workflows/ci.yml/badge.svg)](https://github.com/runnerhq/runner/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/runnerhq/runner?color=blue&label=release)](https://github.com/runnerhq/runner/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/runnerhq/runner#platform-support)
-[![Tests](https://img.shields.io/badge/tests-1306%20passed-success.svg)](https://github.com/runnerhq/runner/actions)
+[![Tests](https://img.shields.io/badge/tests-1313%20passed-success.svg)](https://github.com/runnerhq/runner/actions)
 [![License: Runner Commercial Source-Available v1.0](https://img.shields.io/badge/License-Runner%20Commercial%20Source--Available%20v1.0-yellow.svg)](https://github.com/runnerhq/runner/blob/main/LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/runtime-single%20static%20binary-brightgreen.svg)](#)
 
 ### High-Performance, Zero-Freeze, AI-Agent-Native Local & Federated GitHub Actions Runner Mesh
 
-> **Status**: Installable release v2.16.1 (`./install.sh`, `runner start`). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), and Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
+> **Status**: Installable release v2.16.1 (`./install.sh`, `runner start`). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), and Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
 > **Target Audience**: Autonomous AI Coding Agents (Codex CLI, Antigravity, Muse CLI, Claude Code), Solo Developers, and Teams with Workstations, Spare PCs, Connected Peers, and Cloud Credits.
 
 ---
@@ -783,7 +783,19 @@ gating by binary. A Cargo workspace keeps every layer loosely coupled:
 
 The root `runner` crate is a thin facade re-exporting the stable
 `runner::*` API, so existing agents, tests, and scripts keep working
-unchanged. Core crates never depend on enterprise code.
+unchanged. Core crates never depend on enterprise code. A boundary
+test reads those `Cargo.toml` files and fails if `runner-enterprise`
+appears as a dependency.
+
+`runner license activate --key <token>` checks an EdDSA token with
+the embedded public key and, only after it verifies, writes
+`~/.config/runner/license` (`%APPDATA%\runner\license` on Windows)
+with owner-only permissions. `runner license status` prints the
+tier, customer, features, node cap, and expiry and does not print
+the token. `RUNNER_LICENSE` overrides the file. Verification makes
+no network call. The private minting key is stored off-repo.
+`runner doctor --enterprise` passes Community open-core when no
+license is configured.
 
 ### Community Edition — indie developers & AI agents
 
@@ -845,3 +857,9 @@ License Agreement.
   prohibited, while direct use by Section 2 or 2A grantees on
   cloud instances rented or credited to their own accounts is
   permitted (Section 4).
+
+Runtime entitlement is separate from this source license.
+`runner license activate` and `runner license status` verify an
+offline EdDSA token (`RUNNER_LICENSE` or the license file) with a
+public key. There is no phone-home, and the private minting key is
+not in this repository.
