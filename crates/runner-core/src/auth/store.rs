@@ -693,11 +693,13 @@ mod tests {
             std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         #[cfg(windows)]
-        {
-            let mut perms = std::fs::metadata(store.path()).unwrap().permissions();
-            perms.set_readonly(true);
-            std::fs::set_permissions(store.path(), perms).unwrap();
-        }
+        let orig_perms = {
+            let orig_perms = std::fs::metadata(store.path()).unwrap().permissions();
+            let mut ro = orig_perms.clone();
+            ro.set_readonly(true);
+            std::fs::set_permissions(store.path(), ro).unwrap();
+            orig_perms
+        };
         assert!(store.set_token(ProviderSlot::Gitlab, "glpat_x").is_err());
         let leftovers: Vec<_> = std::fs::read_dir(&sub)
             .unwrap()
@@ -711,9 +713,7 @@ mod tests {
         assert!(!text.contains("glpat_x"), "{text}");
         #[cfg(windows)]
         {
-            let mut perms = std::fs::metadata(store.path()).unwrap().permissions();
-            perms.set_readonly(false);
-            std::fs::set_permissions(store.path(), perms).unwrap();
+            std::fs::set_permissions(store.path(), orig_perms).unwrap();
         }
         // Post-create failure (rename onto a directory) also
         // scrubs the staged temp instead of stranding it (fresh

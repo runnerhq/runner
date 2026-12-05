@@ -4659,12 +4659,12 @@ mod tests {
         }
         impl Drop for DropProbe {
             fn drop(&mut self) {
-                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(std::thread::current().id());
                 *self
                     .permits_during_drop
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(self.sem.available_permits());
+                *self.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
             }
         }
         let runtime = std::thread::current().id();
@@ -4705,11 +4705,12 @@ mod tests {
         drop(fut);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if dropped_on
+                let dropped = dropped_on
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
+                    .is_some();
+                let counted = permits.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                if dropped && counted {
                     break;
                 }
                 tokio::task::yield_now().await;
