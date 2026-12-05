@@ -892,7 +892,7 @@ fn hardlink_through_redirected_parent_refused() {
     #[cfg(windows)]
     {
         std::os::windows::fs::symlink_dir(".", rootfs.join("hop")).unwrap();
-        std::os::windows::fs::symlink_file("hop/../real.txt", rootfs.join("deep").join("alias"))
+        std::os::windows::fs::symlink_file("hop\\..\\real.txt", rootfs.join("deep").join("alias"))
             .unwrap();
     }
     let anchor = rootfs.parent().unwrap().to_path_buf();

@@ -426,6 +426,16 @@ fn apply_opaque(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows symlink APIs do not treat `/` as a separator inside the
+/// link text. Convert a stored OCI target before the directory probe
+/// and before `symlink_dir` / `symlink_file`. Unix resolution stays
+/// on `/` in [`resolve_link_target`].
+#[cfg(any(not(unix), test))]
+fn windows_link_target(target: &Path) -> PathBuf {
+    let text = target.to_string_lossy().replace('/', "\\");
+    PathBuf::from(text)
+}
+
 /// Create one symlink (platform split: Windows distinguishes file
 /// and directory links; unix does not).
 fn create_symlink(target: &Path, dest: &Path) -> Result<(), String> {
@@ -443,12 +453,13 @@ fn create_symlink(target: &Path, dest: &Path) -> Result<(), String> {
         // directory gets `symlink_dir`, anything else `symlink_file`
         // — with no fallback, so a failed dir link surfaces instead
         // of degrading into a non-traversable file link.
-        let target_abs = dest.parent().unwrap_or_else(|| Path::new("")).join(target);
+        let target = windows_link_target(target);
+        let target_abs = dest.parent().unwrap_or_else(|| Path::new("")).join(&target);
         if target_abs.is_dir() {
-            std::os::windows::fs::symlink_dir(target, dest)
+            std::os::windows::fs::symlink_dir(&target, dest)
                 .map_err(|e| format!("cannot link {}: {e}", dest.display()))
         } else {
-            std::os::windows::fs::symlink_file(target, dest)
+            std::os::windows::fs::symlink_file(&target, dest)
                 .map_err(|e| format!("cannot link {}: {e}", dest.display()))
         }
     }
@@ -858,6 +869,18 @@ pub fn unpack_layers_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_link_target_converts_slashes() {
+        assert_eq!(
+            windows_link_target(Path::new("usr/bin")),
+            PathBuf::from("usr\\bin")
+        );
+        assert_eq!(
+            windows_link_target(Path::new("../../real.txt")),
+            PathBuf::from("..\\..\\real.txt")
+        );
+    }
 
     /// Build one layer blob in memory: files, dirs, symlinks, and raw
     /// entries, optionally gzipped.
