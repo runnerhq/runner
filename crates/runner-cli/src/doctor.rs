@@ -463,6 +463,54 @@ fn check_policy() -> Check {
     }
 }
 
+fn check_license() -> Check {
+    use runner_enterprise::license::{current_status, LicenseVerifier};
+
+    let verifier = match LicenseVerifier::from_env() {
+        Ok(verifier) => verifier,
+        Err(err) => return Check::warn("license", err),
+    };
+    license_verdict(&current_status(&verifier))
+}
+
+/// Enterprise license check. A missing license is a Community pass.
+/// An explicit token that does not verify warns. `--strict` does not
+/// escalate that warning, matching policy and audit warnings.
+pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Check {
+    use runner_enterprise::license::LicenseTier;
+
+    if status.verified {
+        let customer = status.customer.as_deref().unwrap_or("");
+        let tier = match status.tier {
+            LicenseTier::Community => "community",
+            LicenseTier::Team => "team",
+            LicenseTier::Enterprise => "enterprise",
+        };
+        return Check::pass(
+            "license",
+            format!(
+                "{tier} license for {customer} via {} (token omitted)",
+                status.source
+            ),
+        );
+    }
+    if status.source == "env" || status.source == "file" {
+        return Check::warn(
+            "license",
+            format!(
+                "explicit license rejected: {} (source {})",
+                status.note, status.source
+            ),
+        );
+    }
+    let note = if status.note.is_empty() {
+        "no license configured"
+    } else {
+        status.note.as_str()
+    };
+    Check::pass("license", format!("community open-core ({note})"))
+}
+
 fn check_audit() -> Check {
     use runner_enterprise::audit::{default_audit_path, verify_file, VerifyOutcome};
 
@@ -1181,6 +1229,7 @@ pub async fn run_all(
     if enterprise {
         checks.push(check_policy());
         checks.push(check_audit());
+        checks.push(check_license());
     }
     if egress {
         checks.extend(check_egress());
@@ -2008,5 +2057,84 @@ mod tests {
             .map(|entry| entry["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"storage-cow".to_string()), "{json}");
+    }
+
+    fn sample_status(
+        verified: bool,
+        tier: runner_enterprise::license::LicenseTier,
+        source: &str,
+        customer: Option<&str>,
+        note: &str,
+    ) -> runner_enterprise::license::LicenseStatus {
+        runner_enterprise::license::LicenseStatus {
+            verified,
+            tier,
+            source: source.to_string(),
+            customer: customer.map(str::to_string),
+            features: vec!["local".to_string()],
+            max_nodes: None,
+            expires_at: None,
+            note: note.to_string(),
+        }
+    }
+
+    #[test]
+    fn license_verdict_passes_community_and_enterprise_and_warns_on_reject() {
+        use runner_enterprise::license::LicenseTier;
+
+        let community = license_verdict(&sample_status(
+            false,
+            LicenseTier::Community,
+            "none",
+            None,
+            "no license; community open-core",
+        ));
+        assert_eq!(community.name, "license");
+        assert!(matches!(community.status, Status::Pass));
+        assert!(
+            community.detail.contains("community open-core"),
+            "{}",
+            community.detail
+        );
+        assert!(
+            community.detail.contains("no license"),
+            "{}",
+            community.detail
+        );
+
+        let enterprise = license_verdict(&sample_status(
+            true,
+            LicenseTier::Enterprise,
+            "file",
+            Some("acme"),
+            "",
+        ));
+        assert!(matches!(enterprise.status, Status::Pass));
+        assert!(
+            enterprise.detail.contains("enterprise"),
+            "{}",
+            enterprise.detail
+        );
+        assert!(enterprise.detail.contains("acme"), "{}", enterprise.detail);
+        assert!(enterprise.detail.contains("file"), "{}", enterprise.detail);
+        assert!(!enterprise.detail.contains("eyJ"), "{}", enterprise.detail);
+
+        let rejected = license_verdict(&sample_status(
+            false,
+            LicenseTier::Community,
+            "env",
+            None,
+            "license expired",
+        ));
+        assert!(matches!(rejected.status, Status::Warn));
+        assert!(
+            rejected.detail.contains("license expired"),
+            "{}",
+            rejected.detail
+        );
+        assert!(!rejected.detail.contains("eyJhbGci"), "{}", rejected.detail);
+        let mut checks = vec![rejected];
+        apply_strict(&mut checks);
+        assert!(matches!(checks[0].status, Status::Warn));
     }
 }
