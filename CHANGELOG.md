@@ -65,6 +65,19 @@ Work below is on `main`. The crate version remains 2.16.1.
 - Candidate O Phase 3: a bounded flake tracker (128 jobs, 32
   samples each) and the `get_flake_bisect` MCP bundle (score,
   bisect revisions, redacted logs, sandbox verdict, host pressure).
+- Windows OCI unpack stores symlink targets with backslashes
+  before `symlink_dir` / `symlink_file`, so a planted `hop/../`
+  body resolves on NTFS.
+- Candidate P Phase 1: fenced Active/Standby HA. A monotonic term
+  rejects a stale primary, and a standby hydrates the runner table
+  without bearer tokens. `[ha]` stays off until enabled.
+- Candidate P Phase 2: per-tenant job and USD quotas (`0` means
+  unlimited) and a chargeback ledger with JSON and CSV export.
+  `GET /api/v1/chargeback` is Viewer+. `runner policy chargeback`
+  prints text, JSON, or CSV.
+- Candidate P Phase 3: `runner bench` times cow clone, CAS
+  throughput, flake tracking, and a 1,024-node HA hydrate. Reports
+  are text, JSON, or Markdown.
 
 ## [2.12.1] - 2026-11-24
 

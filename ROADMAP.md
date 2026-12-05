@@ -206,30 +206,30 @@ do not change `Cargo.toml`.
 - macOS `Virtualization.framework` guests stay in the Parked
   nested-virt section below.
 
-## Active Milestone: v2.22.0 — Candidate P (Active/Standby HA Coordinator Failover & Public Benchmark Certification)
+### Candidate P — Active/Standby HA Coordinator Failover & Public Benchmark Certification (v2.22.0 work)
 
-- Active/Standby and replicated HA coordinator failover (optional
-  SQLite/PostgreSQL backing, 1,000+ fleet nodes).
-- Multi-tenant org quotas and cost chargeback.
-- A reproducible cross-platform CI benchmark suite for latency
-  and throughput on Linux, macOS, WSL2, and native Windows.
+- **Phase 1** (`8406fac`): fenced Active/Standby lease, atomic
+  file checkpoint, and 1,024-node fleet hydration. `[ha]` is off
+  unless enabled.
+- **Phase 2** (`7bb4f9e`): multi-tenant job and USD quotas, plus
+  chargeback JSON/CSV and `GET /api/v1/chargeback`.
+- **Phase 3** (`eabb6aa`): `runner bench` for cow clone, CAS
+  throughput, flake tracking, and HA hydrate latency.
+- macOS `Virtualization.framework` guests stay in the Parked
+  nested-virt section below.
+
+## Active Milestone: v2.23.0 — Candidate Q (Offline Commercial Entitlement and Open-Core Enterprise Boundary)
+
+- Asymmetric offline-verifiable license keys via `runner license
+  activate` / `runner license status` and `RUNNER_LICENSE`, with
+  zero phone-home DRM.
+- An optional closed Enterprise compliance/HA binary stays beside
+  the public open-core engine.
+- Partner trademarks stay inside their own boundary. The product
+  remains self-hosted, not SaaS.
 - macOS `Virtualization.framework` guests stay parked. Re-entry
   is still governed by the Parked CI nested-virt section below,
   not by this milestone.
-
-## Flagship Horizon (v2.23.0) — Future Planned
-
-Serving Individual, community open-source/non-profit, Team, and
-Enterprise users across Linux, macOS, WSL2, and native Windows —
-always as a zero-dependency single static binary.
-
-- **v2.23.0 — Candidate Q (Offline Commercial Entitlement and
-  Open-Core Enterprise Boundary):** asymmetric offline-verifiable
-  license keys via `runner license activate` / `runner license
-  status` and `RUNNER_LICENSE`, with zero phone-home DRM. An
-  optional closed Enterprise compliance/HA binary stays beside
-  the public open-core engine. Partner trademarks stay inside
-  their own boundary. The product remains self-hosted, not SaaS.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
