@@ -100,15 +100,41 @@ pub fn capability_setup(flags: WindowsCapabilityFlags) -> CapabilitySetup {
 }
 
 /// Process environment keys an AppContainer still needs in order to
-/// find `cmd.exe` and the Windows directory.
+/// find `cmd.exe`, the Windows directory, and the user profile.
+/// `BasepAppContainerEnvironmentExtension` returns
+/// `ERROR_ENVVAR_NOT_FOUND` when `LOCALAPPDATA`, `windir`, or
+/// `SystemDrive` are missing.
 pub const INHERITED_ENV_KEYS: &[&str] = &[
-    "SystemRoot",
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "COMPUTERNAME",
     "ComSpec",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
     "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PUBLIC",
+    "SESSIONNAME",
+    "SystemDrive",
+    "SystemRoot",
     "TEMP",
     "TMP",
-    "ProgramFiles",
+    "USERDOMAIN",
+    "USERNAME",
     "USERPROFILE",
+    "windir",
 ];
 
 /// Keep the inherited Windows keys, replace any key case-insensitively
@@ -144,10 +170,11 @@ pub fn merged_environment(
             merged.push((key.clone(), value.clone()));
         }
     }
+    // Win32 ordinal case-folding uppercases ASCII, so `_` sorts after `Z`.
     merged.sort_by(|left, right| {
         left.0
-            .to_ascii_lowercase()
-            .cmp(&right.0.to_ascii_lowercase())
+            .to_ascii_uppercase()
+            .cmp(&right.0.to_ascii_uppercase())
     });
     merged
 }
@@ -308,6 +335,27 @@ impl Drop for ConfinedProcess {
     }
 }
 
+/// Why an AppContainer launch did not produce a process.
+#[cfg(windows)]
+enum AppContainerFailure {
+    /// Profile or capability setup failed. A restricted token may still run.
+    Fallback(String),
+    /// The executable is missing. Do not hide that behind a token fallback.
+    Fatal(String),
+}
+
+#[cfg(windows)]
+fn classify_process_error(err: String) -> AppContainerFailure {
+    // `std::io::Error` renders Win32 codes as `(os error N)`.
+    const FILE_NOT_FOUND: &str = "(os error 2)";
+    const PATH_NOT_FOUND: &str = "(os error 3)";
+    if err.contains(FILE_NOT_FOUND) || err.contains(PATH_NOT_FOUND) {
+        AppContainerFailure::Fatal(err)
+    } else {
+        AppContainerFailure::Fallback(err)
+    }
+}
+
 #[cfg(windows)]
 pub fn spawn_confined(
     command: &[String],
@@ -319,8 +367,9 @@ pub fn spawn_confined(
 ) -> Result<ConfinedProcess, String> {
     match spawn_appcontainer(command, plan, env, app_path, network_egress_filtering) {
         Ok(child) => Ok(child),
-        Err(err) if strict => Err(err),
-        Err(err) => {
+        Err(AppContainerFailure::Fatal(err)) => Err(err),
+        Err(AppContainerFailure::Fallback(err)) if strict => Err(err),
+        Err(AppContainerFailure::Fallback(err)) => {
             eprintln!("runner: AppContainer unavailable ({err}); restricted token");
             spawn_restricted(command, plan, env, app_path, network_egress_filtering)
         }
@@ -334,13 +383,14 @@ fn spawn_appcontainer(
     env: &[(String, String)],
     app_path: Option<&str>,
     network_egress_filtering: bool,
-) -> Result<ConfinedProcess, String> {
+) -> Result<ConfinedProcess, AppContainerFailure> {
     use windows_sys::Win32::Security::{FreeSid, SID_AND_ATTRIBUTES};
-    let profile = appcontainer_profile_name_with_nonce(&plan.job_tag, &profile_nonce_hex())?;
+    let profile = appcontainer_profile_name_with_nonce(&plan.job_tag, &profile_nonce_hex())
+        .map_err(AppContainerFailure::Fallback)?;
     let name = wide(&profile);
     let mut capability = None;
     if capability_setup(plan.capabilities).count == 1 {
-        capability = Some(alloc_internet_client_sid()?);
+        capability = Some(alloc_internet_client_sid().map_err(AppContainerFailure::Fallback)?);
     }
     let cap_entry = capability.map(internet_capability_entry);
     let (cap_ptr, cap_count) = match cap_entry.as_ref() {
@@ -364,13 +414,15 @@ fn spawn_appcontainer(
         }
     }
     if hr != 0 || raw_sid.is_null() {
-        return Err(format!("CreateAppContainerProfile failed ({hr:#x})"));
+        return Err(AppContainerFailure::Fallback(format!(
+            "CreateAppContainerProfile failed ({hr:#x})"
+        )));
     }
     let package = match sid_to_package(raw_sid) {
         Ok(package) => package,
         Err(err) => {
             release_failed_profile(raw_sid, name.as_ptr());
-            return Err(err);
+            return Err(AppContainerFailure::Fallback(err));
         }
     };
     if let Err(err) = grant_sid(
@@ -379,7 +431,7 @@ fn spawn_appcontainer(
         windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS,
     ) {
         release_failed_profile(raw_sid, name.as_ptr());
-        return Err(err);
+        return Err(AppContainerFailure::Fallback(err));
     }
     let read_exec = windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ
         | windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
@@ -387,13 +439,13 @@ fn spawn_appcontainer(
     for extra in &plan.readonly_dirs {
         if let Err(err) = grant_sid(extra, raw_sid, read_exec) {
             release_failed_profile(raw_sid, name.as_ptr());
-            return Err(err);
+            return Err(AppContainerFailure::Fallback(err));
         }
     }
     for extra in &plan.writable_dirs {
         if let Err(err) = grant_sid(extra, raw_sid, read_write_exec) {
             release_failed_profile(raw_sid, name.as_ptr());
-            return Err(err);
+            return Err(AppContainerFailure::Fallback(err));
         }
     }
     let egress = match crate::egress::EgressGuard::acquire_for_package(
@@ -404,7 +456,7 @@ fn spawn_appcontainer(
         Ok(guard) => guard,
         Err(err) => {
             release_failed_profile(raw_sid, name.as_ptr());
-            return Err(err);
+            return Err(AppContainerFailure::Fallback(err));
         }
     };
     let launched = launch_with_capabilities(command, plan, env, raw_sid);
@@ -417,7 +469,7 @@ fn spawn_appcontainer(
             unsafe {
                 DeleteAppContainerProfile(name.as_ptr());
             }
-            return Err(err);
+            return Err(classify_process_error(err));
         }
     };
     Ok(ConfinedProcess {
@@ -440,15 +492,19 @@ fn spawn_restricted(
 ) -> Result<ConfinedProcess, String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_QUERY,
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let mut token = std::ptr::null_mut();
     let opened = unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+            TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
             &mut token,
         )
     };
@@ -542,7 +598,8 @@ fn launch_with_capabilities(
     unsafe {
         InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
     }
-    let mut attr = vec![0u8; size];
+    let slots = size.div_ceil(std::mem::size_of::<usize>());
+    let mut attr = vec![0usize; slots];
     let list =
         attr.as_mut_ptr() as windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
     if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
@@ -617,7 +674,7 @@ fn launch_with_token(
     token: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<(u32, windows_sys::Win32::Foundation::HANDLE), String> {
     use windows_sys::Win32::System::Threading::{
-        CreateProcessWithTokenW, LOGON_WITH_PROFILE, STARTUPINFOW,
+        CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, STARTUPINFOW,
     };
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -629,12 +686,14 @@ fn launch_with_token(
     let env_block = environment_block(env);
     let mut info = windows_sys::Win32::System::Threading::PROCESS_INFORMATION::default();
     let ok = unsafe {
-        CreateProcessWithTokenW(
+        CreateProcessAsUserW(
             token,
-            LOGON_WITH_PROFILE,
             std::ptr::null(),
             cmdline.as_mut_ptr(),
-            windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT,
             env_ptr(&env_block),
             cwd.as_ptr(),
             &startup,
@@ -643,7 +702,7 @@ fn launch_with_token(
     };
     if ok == 0 {
         return Err(format!(
-            "CreateProcessWithTokenW failed ({})",
+            "CreateProcessAsUserW failed ({})",
             std::io::Error::last_os_error()
         ));
     }
@@ -945,19 +1004,52 @@ mod tests {
             ("unused".to_string(), "no".to_string()),
             ("SystemRoot".to_string(), "C:\\Windows".to_string()),
             ("TEMP".to_string(), "C:\\Temp".to_string()),
+            (
+                "LOCALAPPDATA".to_string(),
+                "C:\\Users\\me\\AppData\\Local".to_string(),
+            ),
+            ("windir".to_string(), "C:\\Windows".to_string()),
+            ("SystemDrive".to_string(), "C:".to_string()),
         ];
         let overrides = [
             ("path".to_string(), "C:\\Tools".to_string()),
             ("RUNNER_TOOL_CACHE".to_string(), "D:\\cache".to_string()),
+            ("AZ".to_string(), "before".to_string()),
+            ("A_B".to_string(), "after".to_string()),
         ];
         let merged = merged_environment(inherited, &overrides);
+        assert!(merged.iter().all(|(key, _)| key != "unused"));
+        assert!(merged
+            .iter()
+            .any(|(key, value)| key == "LOCALAPPDATA" && value.contains("Local")));
+        assert!(merged
+            .iter()
+            .any(|(key, value)| key == "windir" && value.ends_with("Windows")));
+        assert!(merged
+            .iter()
+            .any(|(key, value)| key == "SystemDrive" && value == "C:"));
+        let upper: Vec<String> = merged
+            .iter()
+            .map(|(key, _)| key.to_ascii_uppercase())
+            .collect();
+        let az = upper.iter().position(|key| key == "AZ").unwrap();
+        let underscore = upper.iter().position(|key| key == "A_B").unwrap();
+        assert!(az < underscore, "{upper:?}");
         assert_eq!(
             merged,
             vec![
+                ("AZ".to_string(), "before".to_string()),
+                ("A_B".to_string(), "after".to_string()),
+                (
+                    "LOCALAPPDATA".to_string(),
+                    "C:\\Users\\me\\AppData\\Local".to_string()
+                ),
                 ("path".to_string(), "C:\\Tools".to_string()),
                 ("RUNNER_TOOL_CACHE".to_string(), "D:\\cache".to_string()),
+                ("SystemDrive".to_string(), "C:".to_string()),
                 ("SystemRoot".to_string(), "C:\\Windows".to_string()),
                 ("TEMP".to_string(), "C:\\Temp".to_string()),
+                ("windir".to_string(), "C:\\Windows".to_string()),
             ]
         );
         let block = encode_environment_block(&merged);

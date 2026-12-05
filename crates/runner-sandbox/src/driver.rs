@@ -467,14 +467,9 @@ async fn execute_process_confined(
         .map(crate::worker::tool_cache_pair)
         .into_iter()
         .collect::<Vec<_>>();
-    let confined = crate::winbox::spawn_confined(
-        command,
-        &plan,
-        &env,
-        None,
-        network_egress_filtering,
-        strict,
-    )?;
+    let confined =
+        crate::winbox::spawn_confined(command, &plan, &env, None, network_egress_filtering, strict)
+            .map_err(|err| format!("failed to spawn command: {err}"))?;
     let _cap = crate::worker::constrain_child_forks(confined.id());
     if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
         eprintln!("runner: windows job assign failed ({err})");
@@ -665,10 +660,11 @@ mod tests {
         let marker = cache.to_string_lossy().into_owned();
         let engine = SandboxEngine::new(SandboxDriver::Process).with_tool_cache(Some(cache));
         let command = if cfg!(windows) {
+            let expected = marker.replace(' ', "_");
             vec![
                 "cmd".to_string(),
                 "/c".to_string(),
-                format!("if \"%RUNNER_TOOL_CACHE%\"==\"{marker}\" (exit 0) else (exit 4)"),
+                format!("if [%RUNNER_TOOL_CACHE: =_%]==[{expected}] (exit 0) else (exit 4)"),
             ]
         } else {
             vec![

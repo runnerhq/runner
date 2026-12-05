@@ -2085,13 +2085,23 @@ mod tests {
         // itself), and the downstream lexical pass collapses it
         // against the truth.
         let out = canonicalize_existing_with_cwd(&file.join(".."), Path::new("/"));
-        assert!(
-            out.ends_with(Path::new("file.txt").join("..")),
-            "{}",
-            out.display()
-        );
+        if cfg!(unix) {
+            assert!(
+                out.ends_with(Path::new("file.txt").join("..")),
+                "{}",
+                out.display()
+            );
+        }
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        assert_eq!(lexical_normalize(&out), Some(base));
+        assert_eq!(lexical_normalize(&out), Some(base.clone()));
+        let missing = dir.path().join("missing").join("leaf").join("..");
+        let missing_out = canonicalize_existing_with_cwd(&missing, Path::new("/"));
+        assert!(
+            missing_out.ends_with(Path::new("missing").join("leaf").join("..")),
+            "{}",
+            missing_out.display()
+        );
+        assert_eq!(lexical_normalize(&missing_out), Some(base.join("missing")));
     }
 
     #[test]

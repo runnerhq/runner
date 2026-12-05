@@ -1149,6 +1149,27 @@ mod tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"golden-bytes");
     }
 
+    #[cfg(windows)]
+    fn set_dir_modified(
+        path: &std::path::Path,
+        time: std::time::SystemTime,
+    ) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .set_modified(time)
+    }
+
+    #[cfg(not(windows))]
+    fn set_dir_modified(
+        path: &std::path::Path,
+        time: std::time::SystemTime,
+    ) -> std::io::Result<()> {
+        std::fs::File::open(path)?.set_modified(time)
+    }
+
     #[test]
     fn begin_publish_reaps_stale_staging_and_keeps_a_fresh_one() {
         let dir = runner_core::test_support::TempDir::new("fc-stale").unwrap();
@@ -1161,10 +1182,7 @@ mod tests {
         let old = std::time::SystemTime::now()
             .checked_sub(STALE_SNAPSHOT_GRACE + std::time::Duration::from_secs(60))
             .unwrap();
-        std::fs::File::open(&stale)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        set_dir_modified(&stale, old).unwrap();
         let fresh = dir
             .path()
             .join(format!(".{key}.tmp.{}.fresh", std::process::id()));
