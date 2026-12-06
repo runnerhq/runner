@@ -14,7 +14,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 clap = { version = "4", features = ["derive", "env"] }
 nix = { version = "0.31", features = ["sched", "mount", "user", "signal", "process"] }
 boringtun = "0"
-hmac = "0.12"
+hmac = "0.13"
 sha2 = "0.10"
 base64 = "0.23"
 mdns-sd = "0"
