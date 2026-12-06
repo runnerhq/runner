@@ -16,14 +16,14 @@ work must not require new runtime services or heavyweight frameworks.
 | 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk governed without host starvation; Linux OCI CDI GPU isolation + read-only VRAM telemetry |
 | 3 | Zero-Trust Cross-Platform Isolation | Firecracker KVM, rootless OCI, Seatbelt, Windows AppContainer/Restricted Token process trees, eBPF + nftables + WFP egress |
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
-| 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route, Active/Standby HA failover |
+| 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. Automated lease renewal, standby replication, and serving-path fencing are Candidate R Wave 2 |
 
 Milestone progression (Candidates L through Q shipped in v2.23.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
-  -> v2.23.0 (Candidate Q)
+  -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -208,9 +208,12 @@ above.
 
 ### Candidate P — Active/Standby HA Coordinator Failover & Public Benchmark Certification (v2.22.0 work)
 
-- **Phase 1** (`8406fac`): fenced Active/Standby lease, atomic
-  file checkpoint, and 1,024-node fleet hydration. `[ha]` is off
-  unless enabled.
+- **Phase 1** (`8406fac`): fenced Active/Standby lease, the
+  `HaBackend` trait, atomic file checkpoints, manual
+  `/api/v1/ha/*` routes, and 1,024-node hydration. `[ha]` is off
+  unless enabled. Automated background lease renewal, standby
+  checkpoint replication, and serving-path fencing complete under
+  Candidate R Wave 2.
 - **Phase 2** (`7bb4f9e`): multi-tenant job and USD quotas, plus
   chargeback JSON/CSV and `GET /api/v1/chargeback`.
 - **Phase 3** (`eabb6aa`): `runner bench` for cow clone, CAS
@@ -238,6 +241,60 @@ above.
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. macOS `Virtualization.framework` guests stay parked
 under CI nested-virt.
+
+## Active Horizon (v2.24.0): Candidate R — Production, Security, Infrastructure & Performance Hardening
+
+### Wave 1 (P0 Bugs, Panics & Fail-Closed Guards)
+
+- Linux `--user --uninstall` in `install.sh`, a `$TMP_DL` cleanup
+  trap, and a `test_release_smoke.rs` check.
+- `redact.rs` UTF-8 char-boundary truncation.
+- GitLab and Bitbucket trace and log secret redaction.
+- Fail-closed existing `fleet-policy.toml` (`policy.rs`) and
+  `config.toml` (`config.rs`).
+- Foreign TOML table preservation in `runner init` (`init.rs`).
+- `can_sandbox()` Windows AppContainer probe for
+  `runner start --strict` (`main.rs`).
+- Stale OCI doc fix (`driver.rs`) and `--daemon` help that says
+  the process stays in the foreground under systemd, launchd, or
+  setsid.
+- Shared `StoreLock` and `atomic_private_write` for
+  `ReservationSpendLedger`, `ChargebackLedger`, and `SpendLedger`.
+
+### Wave 2 (Security Boundaries, Supply Chain, Licensing & HA Closure)
+
+- Worker archive SHA-256 verification and a version check
+  (`worker.rs`).
+- SHA-pinned GitHub Actions `uses:`, a toolchain pin, SLSA Build
+  L2 `attest-build-provenance` in `release.yml`, `install.ps1
+  -Version`, expanded release smoke, and
+  `.github/dependabot.yml`.
+- Automated HA Active/Standby background lease renewal, a
+  replication loop, `HaRole::Active` / `validate_fence` serving
+  gates, `doctor --strict` non-local and non-memory checks, and
+  multi-process failover tests.
+- `LicenseClaims.max_nodes` enforcement and a
+  `RUNNER_LICENSE_PUBKEY` override warning.
+- Persistent invite nonces and relay auth rate-limiting.
+- `[sandbox] untrusted_strict = true` by default for webhooks,
+  fork PRs, and WAN jobs, plus per-job (`tier`, `strict`,
+  `is_live`) attestation and pwn-request detection.
+
+### Wave 3 (Observability, Cache/CAS Integrity, MicroVM Entropy, Cgroup Hard Caps & Ops Docs)
+
+- The remaining six `/metrics` series and core latency histograms.
+- A shared `OnceLock<reqwest::Client>` OTLP client and job
+  dispatch trace export.
+- CAS read and startup digest checks, rejection of unhashed peer
+  cache imports, an `IndexFile.version` check, and opt-in
+  branch/PR read-only cache scoping.
+- Firecracker guest CRNG reseeding (`RNDRESEEDCRNG`) on snapshot
+  resume.
+- `[governor] memory_max_mb` and `cpu_max_percent` cgroups v2 caps
+  and per-slice PSI priority.
+- `docs/operations.md` runbooks, a stderr alert on audit write
+  failure, and published `runner bench` baselines
+  (`docs/BENCHMARKS.md`).
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
