@@ -4,8 +4,6 @@
 //! with `0600`: it may hold the mesh signing secret and cloud tokens).
 
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1369,43 +1367,91 @@ impl RunnerConfig {
         }
     }
 
-    /// Load from disk, falling back to defaults when missing, then
-    /// layer `runner.toml` on top when present (with warnings for
-    /// rejected values). A malformed profile never blocks startup.
+    /// Load from disk, falling back to defaults when missing or
+    /// unreadable. Critical CLI paths use [`Self::load_checked`] instead.
     pub fn load_or_default() -> Self {
-        let mut config: Self = Self::default_path()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default();
-        if let Some(path) = default_profile_path().filter(|p| p.exists()) {
-            match load_profile_from(&path) {
-                Ok(profile) => {
-                    for warning in profile.apply_to(&mut config) {
-                        eprintln!("runner: {warning}");
-                    }
-                }
-                Err(e) => eprintln!("runner: ignoring {} ({e})", path.display()),
+        match Self::load_checked() {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("runner: {err} — falling back to defaults");
+                let mut config = Self::default();
+                apply_runtime_overlays(&mut config);
+                config
             }
         }
-        // Secrets overlay: environment (populated from the 0600 env file
-        // by the daemon, or `runner auth`) fills blank token fields.
-        // File values win; `Default()` stays pure for hermetic tests.
-        if config.gitlab.runner_token.trim().is_empty() {
-            if let Some(token) = gitlab_token_from_env() {
-                config.gitlab.runner_token = token;
+    }
+
+    /// Load `config.toml` for process startup.
+    ///
+    /// A missing file (or a host with no home directory) is
+    /// [`RunnerConfig::default`] plus environment overlays. An existing
+    /// file that cannot be read or parsed is an error, so callers do
+    /// not overwrite it with defaults.
+    pub fn load_checked() -> Result<Self, String> {
+        Self::load_checked_at(Self::default_path().as_deref())
+    }
+
+    /// [`Self::load_checked`] against an explicit path. `None` and a
+    /// missing path are defaults. A path that exists must parse.
+    pub fn load_checked_at(path: Option<&Path>) -> Result<Self, String> {
+        let mut config = match path {
+            Some(path) if path.exists() => Self::load_from(path)?,
+            _ => Self::default(),
+        };
+        apply_runtime_overlays(&mut config);
+        Ok(config)
+    }
+
+    /// Patch `[org]` and `[coordinator]` repository fields on an existing
+    /// document. Unknown tables stay. The known schema is validated
+    /// before any write, and an unchanged document is left untouched.
+    pub fn merge_init_document(
+        path: &Path,
+        org: Option<&str>,
+        repo: Option<(&str, &str)>,
+    ) -> Result<Vec<String>, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut table: toml::Table =
+            toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        toml::from_str::<Self>(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+
+        let mut changes = Vec::new();
+        if let Some(org) = org {
+            if table.get("org").and_then(toml::Value::as_str) != Some(org) {
+                table.insert("org".to_string(), toml::Value::String(org.to_string()));
+                changes.push(format!("set org = {org}"));
             }
         }
-        if config.bitbucket.oauth_client_id.trim().is_empty() {
-            if let Some(id) = bitbucket_client_id_from_env() {
-                config.bitbucket.oauth_client_id = id;
+        if let Some((owner, name)) = repo {
+            let coord = table
+                .entry("coordinator")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let coord = coord.as_table_mut().ok_or_else(|| {
+                format!("parse {}: [coordinator] must be a table", path.display())
+            })?;
+            let same = coord.get("repo_owner").and_then(toml::Value::as_str) == Some(owner)
+                && coord.get("repo_name").and_then(toml::Value::as_str) == Some(name);
+            if !same {
+                coord.insert(
+                    "repo_owner".to_string(),
+                    toml::Value::String(owner.to_string()),
+                );
+                coord.insert(
+                    "repo_name".to_string(),
+                    toml::Value::String(name.to_string()),
+                );
+                changes.push(format!("set coordinator repository = {owner}/{name}"));
             }
         }
-        if config.bitbucket.oauth_client_secret.trim().is_empty() {
-            if let Some(secret) = bitbucket_client_secret_from_env() {
-                config.bitbucket.oauth_client_secret = secret;
-            }
+        if changes.is_empty() {
+            return Ok(changes);
         }
-        config
+        let rendered =
+            toml::to_string_pretty(&table).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        toml::from_str::<Self>(&rendered).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        crate::auth::store::atomic_private_write(path, rendered.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(changes)
     }
 
     /// Load from an explicit path (used by `init`; hermetic, no `$HOME`).
@@ -1415,19 +1461,16 @@ impl RunnerConfig {
     }
 
     /// Persist to an explicit path with `0600` permissions
-    /// (owner-only DACL on Windows).
+    /// (owner-only DACL on Windows) via [`crate::auth::store::atomic_private_write`].
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, text)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        #[cfg(windows)]
-        crate::winacl::restrict_to_owner(path)?;
-        Ok(())
+        crate::auth::store::atomic_private_write(path, text.as_bytes())
     }
 
     /// Persist to the default path with `0600` permissions.
@@ -1436,6 +1479,36 @@ impl RunnerConfig {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no HOME for config path")
         })?;
         self.save_to(&path)
+    }
+}
+
+/// Layer `runner.toml` (warnings only) and blank-token env overlays.
+/// A malformed profile never blocks startup. File values win.
+fn apply_runtime_overlays(config: &mut RunnerConfig) {
+    if let Some(path) = default_profile_path().filter(|p| p.exists()) {
+        match load_profile_from(&path) {
+            Ok(profile) => {
+                for warning in profile.apply_to(config) {
+                    eprintln!("runner: {warning}");
+                }
+            }
+            Err(e) => eprintln!("runner: ignoring {} ({e})", path.display()),
+        }
+    }
+    if config.gitlab.runner_token.trim().is_empty() {
+        if let Some(token) = gitlab_token_from_env() {
+            config.gitlab.runner_token = token;
+        }
+    }
+    if config.bitbucket.oauth_client_id.trim().is_empty() {
+        if let Some(id) = bitbucket_client_id_from_env() {
+            config.bitbucket.oauth_client_id = id;
+        }
+    }
+    if config.bitbucket.oauth_client_secret.trim().is_empty() {
+        if let Some(secret) = bitbucket_client_secret_from_env() {
+            config.bitbucket.oauth_client_secret = secret;
+        }
     }
 }
 
@@ -1542,6 +1615,7 @@ mod tests {
         assert_eq!(loaded.org.as_deref(), Some("acme"));
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
@@ -1557,6 +1631,40 @@ mod tests {
         let reloaded = RunnerConfig::load_from(&path).unwrap();
         assert_eq!(reloaded.coordinator.repo_name.as_deref(), Some("web"));
         assert_eq!(reloaded.org.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn load_checked_at_fails_closed_on_existing_garbage() {
+        let dir = crate::test_support::TempDir::new("config-checked").unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert!(RunnerConfig::load_checked_at(Some(&missing)).is_ok());
+        assert!(!missing.exists());
+
+        let bad = dir.path().join("config.toml");
+        let original = "[[[ not toml\n";
+        std::fs::write(&bad, original).unwrap();
+        let err = RunnerConfig::load_checked_at(Some(&bad)).unwrap_err();
+        assert!(err.contains("parse"), "{err}");
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_checked_at_fails_closed_when_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::TempDir::new("config-unreadable").unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "org = \"acme\"\n").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let result = RunnerConfig::load_checked_at(Some(&path));
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&path, perms).unwrap();
+        if let Err(err) = result {
+            assert!(err.contains("read"), "{err}");
+        }
     }
 
     #[test]

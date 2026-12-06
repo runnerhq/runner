@@ -283,16 +283,42 @@ pub fn atomic_private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Cross-process exclusive lock guarding store read-modify-write.
+/// Sibling lock path: `spend.json` becomes `spend.json.lock`.
+pub fn lock_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("store"));
+    let mut locked = std::ffi::OsString::from(name);
+    locked.push(".lock");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(locked),
+        _ => PathBuf::from(locked),
+    }
+}
+
+/// Create `path`'s parent when it has one, then take the sibling lock.
+/// Hold the guard across the whole read-modify-write and persist with
+/// [`atomic_private_write`].
+pub fn acquire_path_lock(path: &Path) -> std::io::Result<StoreLock> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    StoreLock::acquire(&lock_path_for(path))
+}
+
+/// Cross-process exclusive lock guarding read-modify-write.
 /// Unix holds a POSIX `flock`; Windows holds the lock file open
 /// with zero sharing. Both release on process death, so a crashed
-/// login can never wedge later ones.
-struct StoreLock {
+/// writer can never wedge later ones.
+pub struct StoreLock {
     _held: std::fs::File,
 }
 
 impl StoreLock {
-    fn acquire(lock_path: &Path) -> std::io::Result<Self> {
+    pub fn acquire(lock_path: &Path) -> std::io::Result<Self> {
         for _ in 0..LOCK_RETRIES {
             match Self::try_acquire(lock_path) {
                 Ok(file) => return Ok(Self { _held: file }),

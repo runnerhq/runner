@@ -209,21 +209,18 @@ impl SpendLedger {
         }
     }
 
-    /// Persist entries atomically (temp file + rename), creating parent
-    /// directories on first write.
+    /// Persist entries under the sibling lock (temp file + rename).
     pub fn store(&self, entries: &[LedgerEntry]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create ledger dir {}: {e}", parent.display()))?;
-        }
+        let _lock = crate::auth::store::acquire_path_lock(&self.path)
+            .map_err(|e| format!("cannot lock ledger {}: {e}", self.path.display()))?;
+        self.persist(entries)
+    }
+
+    fn persist(&self, entries: &[LedgerEntry]) -> Result<(), String> {
         let text = serde_json::to_string_pretty(entries)
             .map_err(|e| format!("cannot encode ledger: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)
-            .map_err(|e| format!("cannot write ledger {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("cannot commit ledger {}: {e}", self.path.display()))?;
-        Ok(())
+        crate::auth::store::atomic_private_write(&self.path, text.as_bytes())
+            .map_err(|e| format!("cannot write ledger {}: {e}", self.path.display()))
     }
 
     /// Record a launch (idempotent per node id).
@@ -244,6 +241,8 @@ impl SpendLedger {
         launched_at: u64,
         rate_usd: Option<f64>,
     ) -> Result<(), String> {
+        let _lock = crate::auth::store::acquire_path_lock(&self.path)
+            .map_err(|e| format!("cannot lock ledger {}: {e}", self.path.display()))?;
         let mut entries = self.load()?;
         if !entries.iter().any(|e| e.node_id == node_id) {
             entries.push(LedgerEntry {
@@ -253,17 +252,19 @@ impl SpendLedger {
                 terminated_at: None,
                 rate_usd,
             });
-            self.store(&entries)?;
+            self.persist(&entries)?;
         }
         Ok(())
     }
 
     /// Record a termination (no-op for unknown ids).
     pub fn record_termination(&self, node_id: &str, terminated_at: u64) -> Result<(), String> {
+        let _lock = crate::auth::store::acquire_path_lock(&self.path)
+            .map_err(|e| format!("cannot lock ledger {}: {e}", self.path.display()))?;
         let mut entries = self.load()?;
         if let Some(entry) = entries.iter_mut().find(|e| e.node_id == node_id) {
             entry.terminated_at = Some(terminated_at);
-            self.store(&entries)?;
+            self.persist(&entries)?;
         }
         Ok(())
     }
@@ -407,6 +408,28 @@ mod tests {
         std::fs::create_dir_all(dir.clone()).unwrap();
         std::fs::write(ledger.path(), "{nope").unwrap();
         assert!(ledger.load().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_launches_lose_no_writes() {
+        let (ledger, dir) = temp_ledger("race");
+        const THREADS: usize = 8;
+        const EACH: usize = 20;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let ledger = ledger.clone();
+                scope.spawn(move || {
+                    for index in 0..EACH {
+                        ledger
+                            .record_launch(&format!("n{thread}-{index}"), "render", NOV_16)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(ledger.load().unwrap().len(), THREADS * EACH);
+        assert!(crate::auth::store::lock_path_for(ledger.path()).is_file());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

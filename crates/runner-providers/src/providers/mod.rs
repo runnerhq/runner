@@ -161,12 +161,69 @@ pub fn checkout_prefix(
 
 /// Inject `{user}:{token}@` credentials into an https clone URL.
 /// Returns `None` for non-https URLs (never downgrade transports).
-fn authed_clone_url(repo_url: &str, user: &str, token: &str) -> Option<String> {
+pub(crate) fn authed_clone_url(repo_url: &str, user: &str, token: &str) -> Option<String> {
     let rest = repo_url.strip_prefix("https://")?;
     if user.trim().is_empty() || token.trim().is_empty() {
         return None;
     }
     Some(format!("https://{user}:{token}@{rest}"))
+}
+
+/// Userinfo pieces from a URL (`user:secret@host`), longest first.
+pub(crate) fn url_credential_secrets(url: &str) -> Vec<String> {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return Vec::new();
+    };
+    let Some((userinfo, _)) = rest.rsplit_once('@') else {
+        return Vec::new();
+    };
+    if userinfo.is_empty() {
+        return Vec::new();
+    }
+    let mut secrets = vec![userinfo.to_string()];
+    if let Some((user, pass)) = userinfo.split_once(':') {
+        if !user.is_empty() {
+            secrets.push(user.to_string());
+        }
+        if !pass.is_empty() {
+            secrets.push(pass.to_string());
+        }
+    }
+    secrets
+}
+
+/// Tokens plus URL credentials, longest first, so a `user:token` pair
+/// is replaced before either half.
+pub(crate) fn collect_upload_secrets(tokens: &[&str], repo_urls: &[&str]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for token in tokens {
+        let token = token.trim();
+        if token.len() >= 4 {
+            secrets.push(token.to_string());
+        }
+    }
+    for url in repo_urls {
+        secrets.extend(
+            url_credential_secrets(url)
+                .into_iter()
+                .filter(|part| part.len() >= 4),
+        );
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
+    secrets
+}
+
+/// Combine captured stdout and stderr, then scrub secrets. Invalid
+/// UTF-8 is replaced; the returned bytes are safe to upload.
+pub(crate) fn scrub_captured_output(stdout: &[u8], stderr: &[u8], secrets: &[&str]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(stdout.len().saturating_add(stderr.len()));
+    combined.extend_from_slice(stdout);
+    combined.extend_from_slice(stderr);
+    runner_core::mesh::cloud::redact::scrub_log_bytes(&combined, secrets)
 }
 
 impl ProviderRegistry {

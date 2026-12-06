@@ -13,7 +13,7 @@
 //! * [`SandboxDriver::Container`] — OCI container via a probed host
 //!   runtime (`crun`, `runc`, `youki`, `podman`, `docker`), executing
 //!   against a generated v1.0.2 bundle. Fails closed without a
-//!   runtime; execution itself lands after Phase 1.
+//!   runtime. `execute_container` is implemented and live.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

@@ -94,7 +94,7 @@ fn rerun_merges_and_preserves_foreign_sections() {
     fs::create_dir_all(opts.config_path.parent().unwrap()).unwrap();
     fs::write(
         &opts.config_path,
-        "[cloud]\nmax_monthly_spend = 42.0\n[coordinator]\nauto_dispatch = true\n",
+        "[cloud]\nmax_monthly_spend = 42.0\n[coordinator]\nauto_dispatch = true\n[custom_extension]\nfoo = \"bar\"\n",
     )
     .unwrap();
 
@@ -108,10 +108,27 @@ fn rerun_merges_and_preserves_foreign_sections() {
         "config text: {text}"
     );
     assert!(text.contains("auto_dispatch = true"), "config text: {text}");
+    assert!(
+        text.contains("custom_extension"),
+        "unknown section dropped: {text}"
+    );
+    assert!(
+        text.contains("foo = \"bar\""),
+        "unknown section dropped: {text}"
+    );
 
     // An identical re-run changes nothing but still reports next steps.
     let report2 = run_init(&opts).unwrap();
     assert!(report2.changes.is_empty());
+    let text2 = read_config(&report2);
+    assert!(
+        text2.contains("foo = \"bar\""),
+        "unknown section dropped on rerun: {text2}"
+    );
+    assert!(
+        text2.contains("[custom_extension]"),
+        "unknown section dropped on rerun: {text2}"
+    );
     let rendered = runner::init::render_report(&report2);
     assert!(rendered.contains("already up to date"), "{rendered}");
     assert!(rendered.contains("runner doctor"), "{rendered}");

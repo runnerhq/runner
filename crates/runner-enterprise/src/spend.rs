@@ -94,36 +94,40 @@ impl ReservationSpendLedger {
     }
 
     pub fn store(&self, entries: &[ReservationSpendEntry]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("spend ledger dir: {e}"))?;
-        }
+        let _lock = lock_ledger(&self.path, "spend ledger")?;
+        self.persist(entries)
+    }
+
+    fn persist(&self, entries: &[ReservationSpendEntry]) -> Result<(), String> {
         let text = serde_json::to_string_pretty(entries)
             .map_err(|e| format!("spend ledger encode: {e}"))?;
-        std::fs::write(&self.path, text).map_err(|e| format!("spend ledger write: {e}"))
+        write_ledger(&self.path, text.as_bytes(), "spend ledger")
     }
 
     /// Record a grant (no-op for duplicate ids).
     pub fn record_grant(&self, entry: ReservationSpendEntry) -> Result<(), String> {
+        let _lock = lock_ledger(&self.path, "spend ledger")?;
         let mut entries = self.load()?;
         if !entries
             .iter()
             .any(|e| e.reservation_id == entry.reservation_id)
         {
             entries.push(entry);
-            self.store(&entries)?;
+            self.persist(&entries)?;
         }
         Ok(())
     }
 
     /// Stamp a release (no-op for unknown ids).
     pub fn record_release(&self, reservation_id: &str, at: u64) -> Result<(), String> {
+        let _lock = lock_ledger(&self.path, "spend ledger")?;
         let mut entries = self.load()?;
         if let Some(entry) = entries
             .iter_mut()
             .find(|e| e.reservation_id == reservation_id)
         {
             entry.released_at = Some(at);
-            self.store(&entries)?;
+            self.persist(&entries)?;
         }
         Ok(())
     }
@@ -377,54 +381,32 @@ impl ChargebackLedger {
         serde_json::from_str(&text).map_err(|err| format!("chargeback parse: {err}"))
     }
 
-    fn store(&self, entries: &[ChargebackEntry]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| format!("chargeback dir: {err}"))?;
-            }
-        }
+    fn persist(&self, entries: &[ChargebackEntry]) -> Result<(), String> {
         let text = serde_json::to_string_pretty(entries)
             .map_err(|err| format!("chargeback encode: {err}"))?;
-        let file_name = self
-            .path
-            .file_name()
-            .ok_or_else(|| "chargeback path has no file name".to_string())?;
-        let mut tmp_name = file_name.to_os_string();
-        tmp_name.push(".tmp");
-        let tmp = self.path.with_file_name(tmp_name);
-        {
-            let mut file =
-                std::fs::File::create(&tmp).map_err(|err| format!("chargeback temp: {err}"))?;
-            use std::io::Write;
-            file.write_all(text.as_bytes())
-                .map_err(|err| format!("chargeback write: {err}"))?;
-            file.sync_all()
-                .map_err(|err| format!("chargeback sync: {err}"))?;
-        }
-        replace_file(&tmp, &self.path)
+        write_ledger(&self.path, text.as_bytes(), "chargeback")
     }
 
     /// Append one entry. A repeated `entry_id` is a no-op and returns `false`.
     pub fn record(&self, entry: ChargebackEntry) -> Result<bool, String> {
+        let _lock = lock_ledger(&self.path, "chargeback")?;
         let mut entries = self.load()?;
         if entries.iter().any(|row| row.entry_id == entry.entry_id) {
             return Ok(false);
         }
         entries.push(entry);
-        self.store(&entries)?;
+        self.persist(&entries)?;
         Ok(true)
     }
 }
 
-fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
-    match std::fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(dest).map_err(|err| format!("chargeback replace: {err}"))?;
-            std::fs::rename(tmp, dest).map_err(|err| format!("chargeback rename: {err}"))
-        }
-        Err(err) => Err(format!("chargeback rename: {err}")),
-    }
+fn lock_ledger(path: &Path, what: &str) -> Result<runner_core::auth::store::StoreLock, String> {
+    runner_core::auth::store::acquire_path_lock(path).map_err(|err| format!("{what} lock: {err}"))
+}
+
+fn write_ledger(path: &Path, bytes: &[u8], what: &str) -> Result<(), String> {
+    runner_core::auth::store::atomic_private_write(path, bytes)
+        .map_err(|err| format!("{what} write: {err}"))
 }
 
 /// `YYYY-MM` for a UTC month. Rejects month `0` and month `13`.
@@ -992,5 +974,60 @@ mod tests {
         let csv_body = csv.text().await.unwrap();
         assert!(csv_body.contains("tenant,month"), "{csv_body}");
         assert!(csv_body.contains("acme"), "{csv_body}");
+    }
+
+    #[test]
+    fn concurrent_reservation_grants_lose_no_writes() {
+        let dir = temp_dir("spend-race");
+        let ledger = ReservationSpendLedger::new(dir.path().join("spend.json"));
+        const THREADS: usize = 8;
+        const EACH: usize = 20;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let ledger = ledger.clone();
+                scope.spawn(move || {
+                    for index in 0..EACH {
+                        ledger
+                            .record_grant(entry(&format!("t{thread}-{index}"), 1.0, NOV_16, 60))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let loaded = ledger.load().unwrap();
+        assert_eq!(loaded.len(), THREADS * EACH);
+        assert!(runner_core::auth::store::lock_path_for(ledger.path()).is_file());
+    }
+
+    #[test]
+    fn concurrent_chargeback_records_lose_no_writes() {
+        let dir = temp_dir("chargeback-race");
+        let ledger = ChargebackLedger::new(dir.path().join("chargeback.json"));
+        const THREADS: usize = 8;
+        const EACH: usize = 20;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let ledger = ledger.clone();
+                scope.spawn(move || {
+                    for index in 0..EACH {
+                        let inserted = ledger
+                            .record(charge(
+                                &format!("e{thread}-{index}"),
+                                "acme",
+                                1.0,
+                                60,
+                                0.1,
+                                0.0,
+                                NOV_16,
+                            ))
+                            .unwrap();
+                        assert!(inserted);
+                    }
+                });
+            }
+        });
+        let loaded = ledger.load().unwrap();
+        assert_eq!(loaded.len(), THREADS * EACH);
+        assert!(runner_core::auth::store::lock_path_for(ledger.path()).is_file());
     }
 }

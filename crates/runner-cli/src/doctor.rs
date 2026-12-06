@@ -440,25 +440,25 @@ fn check_mcp() -> Check {
 }
 
 fn check_policy() -> Check {
-    use runner_enterprise::policy::{default_policy_path, load_or_permissive};
+    use runner_enterprise::policy::default_policy_path;
+    check_policy_at(default_policy_path().as_deref())
+}
 
-    match default_policy_path() {
-        Some(path) => {
-            let (policy, note) = load_or_permissive(&path);
-            if note.starts_with("loaded") {
-                Check::pass(
-                    "policy",
-                    format!("{} tenants active ({})", policy.tenants.len(), note),
-                )
-            } else if note.starts_with("rejecting") || note.starts_with("unreadable") {
-                Check::warn("policy", note)
-            } else {
-                Check::warn(
-                    "policy",
-                    format!("{note} (enterprise dormant until configured)"),
-                )
-            }
-        }
+fn check_policy_at(path: Option<&std::path::Path>) -> Check {
+    use runner_enterprise::policy::load_checked;
+
+    match path {
+        Some(path) => match load_checked(path) {
+            Ok((policy, note)) if note.starts_with("loaded") => Check::pass(
+                "policy",
+                format!("{} tenants active ({})", policy.tenants.len(), note),
+            ),
+            Ok((_, note)) => Check::warn(
+                "policy",
+                format!("{note} (enterprise dormant until configured)"),
+            ),
+            Err(err) => Check::fail("policy", err),
+        },
         None => Check::warn("policy", "no HOME; cannot locate fleet policy".to_string()),
     }
 }
@@ -1778,6 +1778,22 @@ mod tests {
         apply_strict(&mut checks);
         assert!(matches!(checks[0].status, Status::Fail));
         assert!(matches!(checks[1].status, Status::Warn));
+    }
+
+    #[test]
+    fn corrupt_existing_policy_fails_the_check() {
+        let dir = runner_core::test_support::TempDir::new("doctor-policy").unwrap();
+        let missing = dir.path().join("absent.toml");
+        let absent = check_policy_at(Some(&missing));
+        assert!(matches!(absent.status, Status::Warn), "{}", absent.detail);
+
+        let bad = dir.path().join("fleet-policy.toml");
+        std::fs::write(&bad, "[[tenants\n").unwrap();
+        let failed = check_policy_at(Some(&bad));
+        assert_eq!(failed.name, "policy");
+        assert!(matches!(failed.status, Status::Fail), "{}", failed.detail);
+        assert!(failed.detail.contains("rejecting"), "{}", failed.detail);
+        assert!(!failed.detail.contains("permissive"), "{}", failed.detail);
     }
 
     // Windows daemon check against an isolated pipe server: pass when

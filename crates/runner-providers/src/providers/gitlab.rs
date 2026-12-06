@@ -213,12 +213,29 @@ impl GitlabClient {
 /// Chunk size for trace uploads.
 pub const TRACE_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Job token, runner token, and clone-URL credentials for trace scrubbing.
+fn gitlab_upload_secrets(job: &GitlabJob, runner_token: &str) -> Vec<String> {
+    let authed = job
+        .repo_url
+        .as_deref()
+        .and_then(|url| super::authed_clone_url(url, "gitlab-ci-token", &job.token));
+    let mut urls = Vec::new();
+    if let Some(url) = job.repo_url.as_deref() {
+        urls.push(url);
+    }
+    if let Some(url) = authed.as_deref() {
+        urls.push(url);
+    }
+    super::collect_upload_secrets(&[job.token.as_str(), runner_token], &urls)
+}
+
 /// Execute a claimed job: check out the repo, run the assembled script
 /// in the zero-freeze sandbox, upload output in trace chunks, report
 /// completion. Returns true on script success.
 pub async fn execute_job(
     client: &GitlabClient,
     job: &GitlabJob,
+    runner_token: &str,
     no_sandbox: bool,
     timeout: std::time::Duration,
 ) -> Result<bool> {
@@ -241,8 +258,9 @@ pub async fn execute_job(
         timeout,
     )
     .await?;
-    let mut combined = output.stdout;
-    combined.extend_from_slice(&output.stderr);
+    let secrets = gitlab_upload_secrets(job, runner_token);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let combined = super::scrub_captured_output(&output.stdout, &output.stderr, &secret_refs);
     let mut offset = 0;
     for chunk in combined.chunks(TRACE_CHUNK_SIZE) {
         client
@@ -447,7 +465,15 @@ pub async fn poll_gitlab_once(
             guard.job_finished("gitlab", &job_id);
             return;
         };
-        match execute_job(client, &claimed, no_sandbox, timeout).await {
+        match execute_job(
+            client,
+            &claimed,
+            &provider.runner_token,
+            no_sandbox,
+            timeout,
+        )
+        .await
+        {
             Ok(true) => eprintln!("runner: gitlab job {job_id} succeeded"),
             Ok(false) => eprintln!("runner: gitlab job {job_id} failed"),
             Err(e) => eprintln!("runner: gitlab job {job_id} error: {e:#}"),
@@ -554,5 +580,51 @@ mod tests {
         assert!(!provider.is_enabled());
         assert!(provider.poll_pending_jobs().await.unwrap().is_empty());
         assert!(provider.claim_job("1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn trace_request_redacts_echoed_job_token() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let token = "glpat-canary-job-token-0123456789";
+        let runner = "glrt-canary-runner-token-abcdef";
+        let url_secret = "url-canary-secret-9999";
+        let job = GitlabJob {
+            id: 7,
+            token: token.to_string(),
+            script: vec!["echo secret".to_string()],
+            variables: vec![],
+            repo_url: Some(format!(
+                "https://oauthuser:{url_secret}@gitlab.example/group/proj.git"
+            )),
+            git_ref: Some("main".to_string()),
+        };
+        let mut stdout = format!("job echoed {token} and {runner}\n").into_bytes();
+        stdout.extend_from_slice(
+            format!("https://oauthuser:{url_secret}@gitlab.example/group/proj.git\n").as_bytes(),
+        );
+        stdout.extend_from_slice(&[0xff, 0xfe]);
+        let stderr = format!("gitlab-ci-token:{token}").into_bytes();
+        let secrets = gitlab_upload_secrets(&job, runner);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let body = super::super::scrub_captured_output(&stdout, &stderr, &refs);
+        let preview = String::from_utf8_lossy(&body);
+        assert!(!preview.contains(token), "{preview}");
+        assert!(!preview.contains(runner), "{preview}");
+        assert!(!preview.contains(url_secret), "{preview}");
+        assert!(preview.contains("[redacted]"), "{preview}");
+
+        let (base, captured, server) = crate::test_stub::serve_capture();
+        let client = GitlabClient::new(base);
+        client
+            .append_trace(job.id, &job.token, &body, 0)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        let raw = captured.lock().unwrap().clone();
+        let uploaded = String::from_utf8_lossy(crate::test_stub::request_body(&raw));
+        assert!(uploaded.contains("[redacted]"), "{uploaded}");
+        assert!(!uploaded.contains(token), "{uploaded}");
+        assert!(!uploaded.contains(runner), "{uploaded}");
+        assert!(!uploaded.contains(url_secret), "{uploaded}");
     }
 }

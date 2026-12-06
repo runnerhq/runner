@@ -68,39 +68,39 @@ pub fn default_policy_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// Load a TOML fleet policy, falling back to [`FleetPolicy::permissive`]
-/// when the file is absent. Returns the policy plus a note describing
-/// which source was used (or why a present file was rejected).
-pub fn load_or_permissive(path: &std::path::Path) -> (FleetPolicy, String) {
+/// Load a fleet policy.
+///
+/// A missing file is permissive. An existing file that cannot be read
+/// or parsed is an error (fail closed).
+pub fn load_checked(path: &std::path::Path) -> Result<(FleetPolicy, String), String> {
     if !path.exists() {
-        return (
+        return Ok((
             FleetPolicy::permissive(),
             format!(
                 "no policy file at {} — permissive fleet defaults",
                 path.display()
             ),
-        );
+        ));
     }
-    match std::fs::read_to_string(path) {
-        Ok(text) => match toml::from_str::<FleetPolicy>(&text) {
-            Ok(policy) => (
-                policy,
-                format!("loaded fleet policy from {}", path.display()),
-            ),
-            Err(e) => (
-                FleetPolicy::permissive(),
-                format!(
-                    "rejecting {} ({e}) — permissive fleet defaults",
-                    path.display()
-                ),
-            ),
-        },
-        Err(e) => (
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("unreadable {} ({err})", path.display()))?;
+    let policy = toml::from_str::<FleetPolicy>(&text)
+        .map_err(|err| format!("rejecting {} ({err})", path.display()))?;
+    Ok((
+        policy,
+        format!("loaded fleet policy from {}", path.display()),
+    ))
+}
+
+/// Compatibility loader: a present but unreadable or unparseable file
+/// still returns [`FleetPolicy::permissive`], with the failure in the note.
+/// Critical paths use [`load_checked`] and fail closed instead.
+pub fn load_or_permissive(path: &std::path::Path) -> (FleetPolicy, String) {
+    match load_checked(path) {
+        Ok(pair) => pair,
+        Err(err) => (
             FleetPolicy::permissive(),
-            format!(
-                "unreadable {} ({e}) — permissive fleet defaults",
-                path.display()
-            ),
+            format!("{err} — permissive fleet defaults"),
         ),
     }
 }
@@ -511,5 +511,21 @@ mod tests {
                 f64::NAN,
             )
             .allowed());
+    }
+
+    #[test]
+    fn existing_corrupt_policy_fails_closed() {
+        let dir = runner_core::test_support::TempDir::new("policy-closed").unwrap();
+        let path = dir.path().join("fleet-policy.toml");
+        assert!(load_checked(&path).unwrap().1.contains("no policy file"));
+
+        std::fs::write(&path, "[[tenants\n").unwrap();
+        let err = load_checked(&path).unwrap_err();
+        assert!(err.contains("rejecting"), "{err}");
+        assert!(!err.contains("permissive"), "{err}");
+
+        let (fallback, note) = load_or_permissive(&path);
+        assert_eq!(fallback, FleetPolicy::permissive());
+        assert!(note.contains("rejecting"), "{note}");
     }
 }

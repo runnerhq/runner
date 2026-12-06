@@ -224,3 +224,44 @@ fn manifest_versions_agree() {
     // Installer agrees with the manifests.
     assert_eq!(installer_version(&read("install.sh")), version);
 }
+
+/// Linux `--user --uninstall` must remove the user binary and the user
+/// unit. Dry-run with an isolated HOME never touches the real host.
+#[cfg(target_os = "linux")]
+#[test]
+fn user_uninstall_dry_run_removes_binary_and_user_unit() {
+    let home = std::env::temp_dir().join(format!(
+        "runner-uninstall-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .arg(repo_root().join("install.sh"))
+        .args(["--user", "--uninstall", "--dry-run"])
+        .env("HOME", &home)
+        .output()
+        .unwrap_or_else(|err| panic!("spawn install.sh: {err}"));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(
+        output.status.success(),
+        "exit {:?}\n{combined}",
+        output.status.code()
+    );
+    assert!(
+        combined.contains(".local/bin/runner"),
+        "binary path missing:\n{combined}"
+    );
+    assert!(
+        combined.contains(".config/systemd/user/runner.service"),
+        "user unit path missing:\n{combined}"
+    );
+}

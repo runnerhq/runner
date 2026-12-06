@@ -63,32 +63,31 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport, String> {
     let token = non_empty(&opts.token);
 
     let existed = opts.config_path.exists();
-    let mut config = if existed {
-        RunnerConfig::load_from(&opts.config_path)?
-    } else {
-        RunnerConfig::default()
-    };
-
     let mut changes = Vec::new();
-    if let Some(org) = org {
-        if config.org.as_deref() != Some(org.as_str()) {
+    if existed {
+        // Table merge keeps unknown sections (`[custom_extension]`, …).
+        // `RunnerConfig` validation happens before the write.
+        changes.extend(RunnerConfig::merge_init_document(
+            &opts.config_path,
+            org.as_deref(),
+            repo.as_ref()
+                .map(|(owner, name)| (owner.as_str(), name.as_str())),
+        )?);
+    } else {
+        let mut config = RunnerConfig::default();
+        if let Some(org) = org {
             changes.push(format!("set org = {org}"));
             config.org = Some(org);
         }
-    }
-    if let Some((owner, name)) = repo {
-        if config.coordinator.repo_owner.as_deref() != Some(owner.as_str())
-            || config.coordinator.repo_name.as_deref() != Some(name.as_str())
-        {
+        if let Some((owner, name)) = repo {
             changes.push(format!("set coordinator repository = {owner}/{name}"));
             config.coordinator.repo_owner = Some(owner);
             config.coordinator.repo_name = Some(name);
         }
+        config
+            .save_to(&opts.config_path)
+            .map_err(|e| format!("write {}: {e}", opts.config_path.display()))?;
     }
-
-    config
-        .save_to(&opts.config_path)
-        .map_err(|e| format!("write {}: {e}", opts.config_path.display()))?;
 
     if let Some(secret) = token {
         TokenStore::new(opts.env_path.clone())

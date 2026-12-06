@@ -89,7 +89,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
         RELOAD="systemctl daemon-reload"
     else
         HOME_DIR="${HOME:-$HOME}"
-        BIN_DST="$HOME_DIR/.config/systemd/user/runner.service"
+        BIN_DST="$HOME_DIR/.local/bin/runner"
+        UNIT_FILE="$HOME_DIR/.config/systemd/user/runner.service"
         STOP="systemctl --user stop runner"
         DISABLE="systemctl --user disable runner"
         RELOAD="systemctl --user daemon-reload"
@@ -233,6 +234,7 @@ else
     fi
     BASE_URL="https://github.com/runnerhq/runner/releases/download/v$VERSION"
     TMP_DL="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DL"' EXIT
     log "fetching prebuilt $TARBALL"
     if [ "$DRY_RUN" -eq 1 ]; then
         log "[dry-run] $downloader $TMP_DL/$TARBALL $BASE_URL/$TARBALL"

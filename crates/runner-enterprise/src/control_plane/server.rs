@@ -1224,7 +1224,7 @@ fn chargeback_body(
     format: &str,
 ) -> Result<(String, &'static str), String> {
     let policy = match policy_path {
-        Some(path) => crate::policy::load_or_permissive(path).0,
+        Some(path) => crate::policy::load_checked(path)?.0,
         None => crate::policy::FleetPolicy::permissive(),
     };
     let entries = match ledger_path {
@@ -1274,4 +1274,19 @@ pub fn router(state: AppState) -> axum::Router {
 pub async fn serve_on(listener: tokio::net::TcpListener, state: AppState) -> anyhow::Result<()> {
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chargeback_body;
+
+    #[test]
+    fn chargeback_rejects_corrupt_policy() {
+        let dir = runner_core::test_support::TempDir::new("cb-policy").unwrap();
+        let path = dir.path().join("fleet-policy.toml");
+        std::fs::write(&path, "[[tenants\n").unwrap();
+        let err = chargeback_body(Some(&path), None, None, "text").unwrap_err();
+        assert!(err.contains("rejecting"), "{err}");
+        assert!(!err.contains("permissive"), "{err}");
+    }
 }

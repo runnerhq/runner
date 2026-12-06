@@ -48,8 +48,8 @@ enum Commands {
     },
     /// Start the coordinator daemon (governor loop + IPC socket)
     Start {
-        /// Run detached in the background (accepted; launch under
-        /// systemd/setsid to detach).
+        /// Stay in the foreground. systemd, launchd, or setsid perform
+        /// the detach.
         #[arg(long)]
         daemon: bool,
         /// Refuse to start when Tier-2 sandboxing is unavailable
@@ -640,7 +640,7 @@ fn invite_authority(config: &mut RunnerConfig) -> Result<InviteAuthority, String
 }
 
 fn cmd_mesh_invite(role: &str, max_cores: u32, max_ram: &str, ttl: &str, name: &str) -> Result<()> {
-    let mut config = RunnerConfig::load_or_default();
+    let mut config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
     let authority = invite_authority(&mut config).map_err(|e| anyhow::anyhow!(e))?;
     let token = InviteToken {
         role: role.parse::<InviteRole>().map_err(|e| anyhow::anyhow!(e))?,
@@ -724,7 +724,7 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
         capabilities: caps.capabilities,
         status: "joining".to_string(),
     };
-    let mut config = RunnerConfig::load_or_default();
+    let mut config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
     config.donor = Some(DonorConfig {
         max_cores: payload.max_cores,
         max_ram_mb: payload.max_ram_mb,
@@ -1536,16 +1536,16 @@ async fn bench_ha(iterations: u32) -> Result<runner_core::bench::BenchResult> {
 }
 
 /// `runner policy inspect`: show ceilings, gates, and air-gap status.
-fn cmd_policy_inspect(config: &RunnerConfig) {
+fn cmd_policy_inspect(config: &RunnerConfig) -> Result<()> {
     use runner_core::config::{effective_mode, ProfileMode};
-    use runner_enterprise::policy::{describe, load_or_permissive, FleetPolicy};
+    use runner_enterprise::policy::{describe, load_checked, FleetPolicy};
 
     match effective_mode() {
         ProfileMode::Local => println!("mode: community (local) — enterprise extensions dormant"),
         ProfileMode::Enterprise => println!("mode: enterprise"),
     }
     let (policy, note) = match runner_enterprise::policy::default_policy_path() {
-        Some(path) => load_or_permissive(&path),
+        Some(path) => load_checked(&path).map_err(anyhow::Error::msg)?,
         None => (
             FleetPolicy::permissive(),
             "no HOME — permissive fleet defaults".to_string(),
@@ -1561,6 +1561,7 @@ fn cmd_policy_inspect(config: &RunnerConfig) {
             "off"
         }
     );
+    Ok(())
 }
 
 /// `runner policy chargeback`: print one UTC month of tenant cost.
@@ -1571,7 +1572,7 @@ fn cmd_policy_chargeback(
     policy: Option<std::path::PathBuf>,
     ledger: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    use runner_enterprise::policy::{load_or_permissive, FleetPolicy};
+    use runner_enterprise::policy::{load_checked, FleetPolicy};
     use runner_enterprise::spend::{chargeback_document, parse_month_label, ChargebackLedger};
 
     let (year, month) = match month {
@@ -1586,7 +1587,7 @@ fn cmd_policy_chargeback(
     };
     let policy_path = policy.or_else(runner_enterprise::policy::default_policy_path);
     let policy = match policy_path {
-        Some(path) => load_or_permissive(&path).0,
+        Some(path) => load_checked(&path).map_err(anyhow::Error::msg)?.0,
         None => FleetPolicy::permissive(),
     };
     let ledger_path = ledger.or_else(runner_enterprise::spend::default_chargeback_path);
@@ -2245,7 +2246,7 @@ async fn main() -> Result<()> {
     // secrets without the user sourcing the file in shell.
     let _ = load_env_file();
     let cli = Cli::parse();
-    let config = RunnerConfig::load_or_default();
+    let config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
     match cli.command {
         Commands::Init { org, repo, token } => {
             cmd_init(&config, org, repo, token)?;
@@ -2270,12 +2271,7 @@ async fn main() -> Result<()> {
             let strict = runner_core::config::is_strict(strict, &config);
             // Fail-closed boot: a strict daemon refuses to supervise
             // workers it cannot sandbox.
-            #[cfg(target_os = "macos")]
-            let tier2 = runner_sandbox::seatbelt::probe_seatbelt();
-            #[cfg(target_os = "linux")]
-            let tier2 = runner_sandbox::mounts::probe_userns();
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let tier2 = false;
+            let tier2 = runner_sandbox::mounts::can_sandbox();
             if strict && !tier2 {
                 eprintln!(
                     "runner start failed: sandbox unavailable: \
@@ -2291,7 +2287,10 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
             if daemon {
-                eprintln!("runner: --daemon accepted; launch under systemd/setsid to detach");
+                eprintln!(
+                    "runner: --daemon keeps this process in the foreground; \
+                     systemd, launchd, or setsid perform the detach"
+                );
             }
             let state = new_shared_state();
             state.write().await.seed_from_config(&config);
@@ -2718,7 +2717,7 @@ async fn main() -> Result<()> {
             out,
         } => cmd_bench(iterations, &suite, &format, out).await?,
         Commands::Policy { command } => match command {
-            PolicyCommands::Inspect => cmd_policy_inspect(&config),
+            PolicyCommands::Inspect => cmd_policy_inspect(&config)?,
             PolicyCommands::Chargeback {
                 tenant,
                 format,

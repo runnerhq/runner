@@ -341,12 +341,22 @@ pub async fn execute_step(
     // Steps carry no repo/ref: clone the default branch from the
     // workspace coordinates with the OAuth bearer token.
     let mut script = String::new();
+    let mut tokens = vec![
+        client.oauth_client_id.clone(),
+        client.oauth_client_secret.clone(),
+    ];
+    let mut urls = Vec::new();
     if !workspace.trim().is_empty() && !repo_slug.trim().is_empty() {
         let repo_url = format!("https://bitbucket.org/{workspace}/{repo_slug}.git");
         let token = client.bearer_token().await?;
+        if let Some(authed) = super::authed_clone_url(&repo_url, "x-token-auth", &token) {
+            urls.push(authed);
+        }
         if let Some(prefix) = super::checkout_prefix(&repo_url, None, "x-token-auth", &token) {
             script.push_str(&prefix);
         }
+        urls.push(repo_url);
+        tokens.push(token);
     }
     script.push_str(&step.script.join("\n"));
     let output = super::local::execute_captured(
@@ -356,8 +366,11 @@ pub async fn execute_step(
         timeout,
     )
     .await?;
-    let mut combined = output.stdout;
-    combined.extend_from_slice(&output.stderr);
+    let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let secrets = super::collect_upload_secrets(&token_refs, &url_refs);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let combined = super::scrub_captured_output(&output.stdout, &output.stderr, &secret_refs);
     for chunk in combined.chunks(LOG_CHUNK_SIZE) {
         client
             .append_log(workspace, repo_slug, &step.step_uuid, chunk)
@@ -657,6 +670,50 @@ mod tests {
             expires_at,
             received + Duration::from_secs(3600 - TOKEN_REFRESH_SKEW_SECS + 1)
         ));
+    }
+
+    #[tokio::test]
+    async fn log_request_redacts_echoed_bearer_token() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let bearer = "bb-canary-bearer-token-zzzz";
+        let secret = "oauth-client-secret-canary";
+        let client_id = "oauth-client-id-canary";
+        let (token_base, token_server) = crate::test_stub::serve_once(
+            200,
+            "OK",
+            &[],
+            r#"{"access_token":"bb-canary-bearer-token-zzzz","expires_in":3600,"token_type":"Bearer"}"#,
+        );
+        let (api_base, captured, api_server) = crate::test_stub::serve_capture();
+        let client = BitbucketClient::new(client_id, secret)
+            .with_token_url(token_base)
+            .with_api_base(api_base);
+        let repo_url = "https://bitbucket.org/acme/web.git";
+        let authed = super::super::authed_clone_url(repo_url, "x-token-auth", bearer).unwrap();
+        let secrets = super::super::collect_upload_secrets(
+            &[client_id, secret, bearer],
+            &[authed.as_str(), repo_url],
+        );
+        let mut stdout = format!("bearer {bearer} secret {secret}\n{authed}\n").into_bytes();
+        stdout.extend_from_slice(&[0xff, 0xfe]);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let body = super::super::scrub_captured_output(&stdout, b"stderr", &refs);
+        let preview = String::from_utf8_lossy(&body);
+        assert!(!preview.contains(bearer), "{preview}");
+        assert!(!preview.contains(secret), "{preview}");
+        assert!(preview.contains("[redacted]"), "{preview}");
+
+        client
+            .append_log("acme", "web", "step-1", &body)
+            .await
+            .unwrap();
+        token_server.join().unwrap();
+        api_server.join().unwrap();
+        let raw = captured.lock().unwrap().clone();
+        let uploaded = String::from_utf8_lossy(crate::test_stub::request_body(&raw));
+        assert!(uploaded.contains("[redacted]"), "{uploaded}");
+        assert!(!uploaded.contains(bearer), "{uploaded}");
+        assert!(!uploaded.contains(secret), "{uploaded}");
     }
 
     #[test]
