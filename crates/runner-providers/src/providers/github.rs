@@ -142,6 +142,9 @@ mod tests {
             run_id: 7,
             name: "backend".to_string(),
             labels: vec!["self-hosted".to_string(), "runner".to_string()],
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         let converted = to_provider_job(&job);
         assert_eq!(converted.id, "42");

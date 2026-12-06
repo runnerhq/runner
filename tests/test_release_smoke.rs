@@ -225,6 +225,23 @@ fn manifest_versions_agree() {
     assert_eq!(installer_version(&read("install.sh")), version);
 }
 
+#[test]
+fn windows_installer_accepts_a_semver_override() {
+    let script = read("install.ps1");
+    assert!(
+        script.contains("param([string]$Version = \"\")"),
+        "install.ps1 must accept -Version"
+    );
+    assert!(
+        script.contains("^v?[0-9]+\\.[0-9]+\\.[0-9]+$"),
+        "install.ps1 must validate semver"
+    );
+    assert!(
+        script.contains("releases/latest"),
+        "empty -Version uses releases/latest"
+    );
+}
+
 /// Linux `--user --uninstall` must remove the user binary and the user
 /// unit. Dry-run with an isolated HOME never touches the real host.
 #[cfg(target_os = "linux")]

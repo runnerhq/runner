@@ -486,13 +486,22 @@ pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Ch
             LicenseTier::Team => "team",
             LicenseTier::Enterprise => "enterprise",
         };
-        return Check::pass(
-            "license",
-            format!(
-                "{tier} license for {customer} via {} (token omitted)",
-                status.source
-            ),
+        let perpetual = if status.expires_at.is_none() {
+            " perpetual (no exp)"
+        } else {
+            ""
+        };
+        let detail = format!(
+            "{tier} license for {customer} via {} (token omitted){perpetual}",
+            status.source
         );
+        if status.pubkey_override {
+            return Check::warn(
+                "license",
+                format!("{detail}; RUNNER_LICENSE_PUBKEY override"),
+            );
+        }
+        return Check::pass("license", detail);
     }
     if status.source == "env" || status.source == "file" {
         return Check::warn(
@@ -1225,6 +1234,7 @@ pub async fn run_all(
         check_nat(config).await,
         check_wsl(),
         check_relay(config),
+        check_ha(config),
     ];
     if enterprise {
         checks.push(check_policy());
@@ -1258,7 +1268,35 @@ pub fn apply_strict(checks: &mut [Check]) {
         {
             check.status = Status::Fail;
         }
+        if check.name == "ha" && check.status == Status::Warn {
+            check.status = Status::Fail;
+        }
     }
+}
+
+fn check_ha(config: &runner_core::config::RunnerConfig) -> Check {
+    if !config.ha.enabled {
+        return Check::pass("ha", "disabled (single node)".to_string());
+    }
+    let explicit_id = !config.ha.node_id.trim().is_empty();
+    let checkpoint = config.ha.checkpoint_path.is_some();
+    if explicit_id && checkpoint {
+        return Check::pass(
+            "ha",
+            format!(
+                "enabled node '{}' with a file checkpoint",
+                config.ha.node_id.trim()
+            ),
+        );
+    }
+    let mut why = Vec::new();
+    if !explicit_id {
+        why.push("node_id defaults to \"local\"");
+    }
+    if !checkpoint {
+        why.push("checkpoint_path is unset (memory backend)");
+    }
+    Check::warn("ha", format!("enabled but {}", why.join("; ")))
 }
 
 /// Human-readable checklist.
@@ -2091,6 +2129,7 @@ mod tests {
             max_nodes: None,
             expires_at: None,
             note: note.to_string(),
+            pubkey_override: false,
         }
     }
 

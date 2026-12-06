@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
 use rand::RngCore;
@@ -413,11 +414,22 @@ struct SessionSlot {
     opening: bool,
 }
 
+struct AuthWindow {
+    hits: Vec<Instant>,
+    blocked_until: Option<Instant>,
+}
+
 struct RelayState {
     authority: InviteAuthority,
     transport: PeerTransport,
     sessions: Mutex<HashMap<[u8; 32], SessionSlot>>,
+    /// Per-IP auth failures. At most 4096 rows.
+    auth: Mutex<HashMap<IpAddr, AuthWindow>>,
 }
+
+const AUTH_LIMIT: usize = 10;
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_TABLE_CAP: usize = 4096;
 
 fn lock_sessions(
     sessions: &Mutex<HashMap<[u8; 32], SessionSlot>>,
@@ -484,6 +496,7 @@ impl RelayServer {
             authority,
             transport,
             sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
         });
         let app = router(Arc::clone(&state));
         let reaper_state = Arc::clone(&state);
@@ -494,6 +507,7 @@ impl RelayServer {
             }
         });
         let serve = tokio::spawn(async move {
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("runner: mesh relay stopped: {e}");
             }
@@ -545,14 +559,25 @@ impl RelayState {
 
 async fn handle_relay(
     State(state): State<Arc<RelayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> (StatusCode, Vec<u8>) {
+) -> axum::response::Response {
+    let ip = peer.ip();
+    if state.auth_blocked(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Vec::<u8>::new(),
+        )
+            .into_response();
+    }
     if body.len() > MAX_DATAGRAM {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Vec::new());
+        return (StatusCode::PAYLOAD_TOO_LARGE, Vec::new()).into_response();
     }
     let Some(token) = bearer(&headers) else {
-        return (StatusCode::UNAUTHORIZED, Vec::new());
+        let _ = state.note_auth_failure(ip);
+        return (StatusCode::UNAUTHORIZED, Vec::new()).into_response();
     };
     let Ok(session_id) = headers
         .get(HEADER_SESSION)
@@ -560,18 +585,22 @@ async fn handle_relay(
         .ok_or(())
         .and_then(|text| parse_session_id(text).map_err(|_| ()))
     else {
-        return (StatusCode::BAD_REQUEST, Vec::new());
+        return (StatusCode::BAD_REQUEST, Vec::new()).into_response();
     };
     let Some(seq) = headers
         .get(HEADER_SEQ)
         .and_then(|value| value.to_str().ok())
         .and_then(|text| text.parse::<u64>().ok())
     else {
-        return (StatusCode::BAD_REQUEST, Vec::new());
+        return (StatusCode::BAD_REQUEST, Vec::new()).into_response();
     };
     let payload = match state.authority.check_token(token) {
-        InviteCheck::Valid(payload) => payload,
+        InviteCheck::Valid(payload) => {
+            state.note_auth_ok(ip);
+            payload
+        }
         InviteCheck::Expired(_) => {
+            let _ = state.note_auth_failure(ip);
             let removed = {
                 let mut sessions = lock_sessions(&state.sessions);
                 sessions.remove(&session_id).is_some()
@@ -579,16 +608,19 @@ async fn handle_relay(
             if removed {
                 state.transport.unregister_relay(session_id).await;
             }
-            return (StatusCode::UNAUTHORIZED, Vec::new());
+            return (StatusCode::UNAUTHORIZED, Vec::new()).into_response();
         }
-        InviteCheck::Rejected => return (StatusCode::UNAUTHORIZED, Vec::new()),
+        InviteCheck::Rejected => {
+            let _ = state.note_auth_failure(ip);
+            return (StatusCode::UNAUTHORIZED, Vec::new()).into_response();
+        }
     };
     let admitted = admit_session(&state, session_id, &payload.nonce, seq).await;
     let (rx, pending) = match admitted {
         Admit::Ready(rx, pending) => (rx, pending),
-        Admit::Conflict => return (StatusCode::CONFLICT, Vec::new()),
-        Admit::TooMany => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()),
-        Admit::Failed => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
+        Admit::Conflict => return (StatusCode::CONFLICT, Vec::new()).into_response(),
+        Admit::TooMany => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()).into_response(),
+        Admit::Failed => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response(),
     };
     let mut held = RestoreRxOnDrop {
         state: Arc::clone(&state),
@@ -603,16 +635,62 @@ async fn handle_relay(
             .await
             .is_err()
     {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response();
     }
     let Some(rx) = held.rx.as_mut() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response();
     };
     let (frames, overflow) = drain_for(rx, LONG_POLL, pending).await;
     held.overflow = overflow;
     match encode_frames(&frames) {
-        Ok(bytes) => (StatusCode::OK, bytes),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
+        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response(),
+    }
+}
+
+impl RelayState {
+    fn auth_blocked(&self, ip: IpAddr) -> bool {
+        let table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(window) = table.get(&ip) else {
+            return false;
+        };
+        window
+            .blocked_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Record one auth failure. Returns true when the IP is now blocked.
+    fn note_auth_failure(&self, ip: IpAddr) -> bool {
+        let mut table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        if table.len() >= AUTH_TABLE_CAP && !table.contains_key(&ip) {
+            let oldest = table
+                .iter()
+                .min_by_key(|(_, window)| window.hits.first().copied().unwrap_or(now))
+                .map(|(ip, _)| *ip);
+            if let Some(old) = oldest {
+                table.remove(&old);
+            }
+        }
+        let window = table.entry(ip).or_insert_with(|| AuthWindow {
+            hits: Vec::new(),
+            blocked_until: None,
+        });
+        window
+            .hits
+            .retain(|hit| now.saturating_duration_since(*hit) < AUTH_WINDOW);
+        window.hits.push(now);
+        if window.hits.len() >= AUTH_LIMIT {
+            window.blocked_until = Some(now + AUTH_WINDOW);
+            window.hits.clear();
+            return true;
+        }
+        false
+    }
+
+    fn note_auth_ok(&self, ip: IpAddr) {
+        let mut table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
+        table.remove(&ip);
     }
 }
 
@@ -939,13 +1017,20 @@ mod tests {
             authority,
             transport: quiet_transport().await,
             sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
         });
         let session_id = [9u8; 32];
         let session = encode_session_id(&session_id);
         let state_for_handler = Arc::clone(&state);
         let headers = relay_headers(&token, &session, 1);
         let inflight = tokio::spawn(async move {
-            handle_relay(State(state_for_handler), headers, axum::body::Bytes::new()).await
+            handle_relay(
+                State(state_for_handler),
+                ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))),
+                headers,
+                axum::body::Bytes::new(),
+            )
+            .await
         });
         let mut took_rx = false;
         for _ in 0..50 {
@@ -969,6 +1054,7 @@ mod tests {
         let started = Instant::now();
         let admitted = tokio::spawn(handle_relay(
             State(Arc::clone(&state)),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))),
             relay_headers(&token, &session, 2),
             axum::body::Bytes::new(),
         ));

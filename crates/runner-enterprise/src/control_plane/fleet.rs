@@ -62,6 +62,7 @@ struct RunnerRecord {
 #[derive(Debug)]
 pub struct FleetRegistry {
     ttl: Duration,
+    max_nodes: Option<usize>,
     runners: tokio::sync::RwLock<HashMap<String, RunnerRecord>>,
 }
 
@@ -73,14 +74,46 @@ impl FleetRegistry {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             ttl,
+            max_nodes: None,
             runners: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
+    pub fn with_max_nodes(mut self, limit: Option<usize>) -> Self {
+        self.max_nodes = limit;
+        self
+    }
+
     /// Register (or re-register) a node; returns its bearer token.
+    /// Unlimited registries never fail. A capped registry uses [`Self::try_register`].
     pub async fn register(&self, registration: RunnerRegistration) -> String {
+        match self.try_register(registration).await {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("runner: fleet register failed: {err}");
+                String::new()
+            }
+        }
+    }
+
+    /// Register under the optional `max_nodes` cap.
+    ///
+    /// Expired rows are dropped first. Re-registering a live id is allowed.
+    /// A new id at the cap returns an error (the HTTP layer maps it to 403).
+    pub async fn try_register(&self, registration: RunnerRegistration) -> Result<String, String> {
+        let mut guard = self.runners.write().await;
+        let now = Instant::now();
+        guard.retain(|_, record| now.duration_since(record.last_heartbeat) < self.ttl);
+        let known = guard.contains_key(&registration.runner_id);
+        if !known {
+            if let Some(limit) = self.max_nodes {
+                if guard.len() >= limit {
+                    return Err(format!("fleet max_nodes {limit} reached"));
+                }
+            }
+        }
         let token = crate::control_plane::auth::random_hex(32);
-        self.runners.write().await.insert(
+        guard.insert(
             registration.runner_id.clone(),
             RunnerRecord {
                 registration,
@@ -91,7 +124,7 @@ impl FleetRegistry {
                 active_jobs: 0,
             },
         );
-        token
+        Ok(token)
     }
 
     /// True when the bearer token matches the registered node.
@@ -244,5 +277,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(90)).await;
         assert_eq!(fleet.evict_stale().await, 1);
         assert!(fleet.active_runners().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn max_nodes_rejects_the_next_id_and_allows_reregister() {
+        let fleet = FleetRegistry::with_ttl(Duration::from_secs(60)).with_max_nodes(Some(1));
+        assert!(fleet.try_register(registration("r1")).await.is_ok());
+        let err = fleet.try_register(registration("r2")).await.unwrap_err();
+        assert!(err.contains("max_nodes"), "{err}");
+        assert!(fleet.try_register(registration("r1")).await.is_ok());
     }
 }

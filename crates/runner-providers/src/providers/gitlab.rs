@@ -237,6 +237,7 @@ pub async fn execute_job(
     job: &GitlabJob,
     runner_token: &str,
     no_sandbox: bool,
+    strict: bool,
     timeout: std::time::Duration,
 ) -> Result<bool> {
     // Clone first when the claim carries repo coordinates; the prefix
@@ -251,10 +252,11 @@ pub async fn execute_job(
         }
     }
     script.push_str(&job.script.join("\n"));
-    let output = super::local::execute_captured(
+    let output = super::local::execute_captured_with_strict(
         &["sh".to_string(), "-c".to_string(), script],
         &job.variables,
         no_sandbox,
+        strict,
         timeout,
     )
     .await?;
@@ -403,6 +405,7 @@ pub async fn poll_gitlab_once(
     provider: &Arc<GitlabProvider>,
     state: &runner_core::governor::supervisor::SharedState,
     no_sandbox: bool,
+    strict: bool,
     timeout: std::time::Duration,
 ) -> usize {
     if !state.write().await.try_reserve_slot() {
@@ -470,6 +473,7 @@ pub async fn poll_gitlab_once(
             &claimed,
             &provider.runner_token,
             no_sandbox,
+            strict,
             timeout,
         )
         .await
@@ -492,6 +496,7 @@ pub async fn run_gitlab_loop(
     state: runner_core::governor::supervisor::SharedState,
     interval: std::time::Duration,
     no_sandbox: bool,
+    strict: bool,
     timeout: std::time::Duration,
 ) {
     let wakeup = state.read().await.wakeup();
@@ -503,7 +508,7 @@ pub async fn run_gitlab_loop(
                 eprintln!("runner: webhook wakeup: polling gitlab immediately");
             }
         }
-        poll_gitlab_once(&provider, &state, no_sandbox, timeout).await;
+        poll_gitlab_once(&provider, &state, no_sandbox, strict, timeout).await;
     }
 }
 

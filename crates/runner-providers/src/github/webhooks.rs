@@ -20,6 +20,12 @@ pub struct QueuedJob {
     pub run_id: u64,
     pub name: String,
     pub labels: Vec<String>,
+    /// Workflow event name (`pull_request`, `pull_request_target`, ...).
+    pub event: Option<String>,
+    /// `head_repository.full_name` when the poll payload has it.
+    pub head_repo: Option<String>,
+    /// Base `repository.full_name`.
+    pub base_repo: Option<String>,
 }
 
 /// `queued` action = request for capacity; anything else releases/ignores.
@@ -41,6 +47,18 @@ struct RunsEnvelope {
 #[derive(Debug, Deserialize)]
 struct RunRef {
     id: u64,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    head_repository: Option<RepoRef>,
+    #[serde(default)]
+    repository: Option<RepoRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoRef {
+    #[serde(default)]
+    full_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +90,9 @@ pub fn parse_queued_jobs(body: &serde_json::Value) -> Result<Vec<QueuedJob>, Str
             run_id: job.run_id,
             name: job.name,
             labels: job.labels,
+            event: None,
+            head_repo: None,
+            base_repo: None,
         })
         .collect())
 }
@@ -144,7 +165,19 @@ impl QueuePoller {
             }
             let body: serde_json::Value =
                 res.json().await.map_err(|e| format!("jobs body: {e}"))?;
-            jobs.extend(parse_queued_jobs(&body)?);
+            let mut parsed = parse_queued_jobs(&body)?;
+            for job in &mut parsed {
+                job.event = run.event.clone();
+                job.head_repo = run
+                    .head_repository
+                    .as_ref()
+                    .and_then(|repo| repo.full_name.clone());
+                job.base_repo = run
+                    .repository
+                    .as_ref()
+                    .and_then(|repo| repo.full_name.clone());
+            }
+            jobs.extend(parsed);
         }
         Ok(jobs)
     }
@@ -358,6 +391,8 @@ pub struct DispatchContext {
     pub scope: JitScope,
     pub runner_group_id: u64,
     pub worker_version: String,
+    pub worker_sha256: Option<String>,
+    pub allow_unverified_worker: bool,
     pub sandboxed: bool,
     pub strict: bool,
     pub network_egress_filtering: bool,
@@ -377,6 +412,20 @@ pub struct DispatchContext {
     pub workspaces: runner_core::config::SandboxWorkspacesConfig,
     /// Resolved `RUNNER_TOOL_CACHE` directory, when one is usable.
     pub tool_cache: Option<std::path::PathBuf>,
+    /// Called with a pwn-request notice. The CLI points this at the audit log.
+    pub risk_hook: fn(&str),
+}
+
+/// Default risk hook: the notice is already printed by the dispatcher.
+pub fn ignore_risk_notice(_notice: &str) {}
+
+fn job_forces_strict(job: &QueuedJob) -> bool {
+    runner_core::config::classify_pr_risk(
+        job.event.as_deref(),
+        job.head_repo.as_deref(),
+        job.base_repo.as_deref(),
+    )
+    .forces_strict()
 }
 
 /// Worker run inputs shared by local dispatch (mints first) and peer
@@ -384,6 +433,8 @@ pub struct DispatchContext {
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerRunConfig {
     pub worker_version: String,
+    pub worker_sha256: Option<String>,
+    pub allow_unverified_worker: bool,
     pub jit_blob: String,
     pub job_tag: String,
     pub job_name: String,
@@ -575,7 +626,7 @@ pub(crate) async fn run_worker_with_jit(
     cfg: &WorkerRunConfig,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
-    use runner_sandbox::worker::{ensure_cached, run_supervised, WorkerLaunch};
+    use runner_sandbox::worker::{ensure_cached_checked, host_arch, run_supervised, WorkerLaunch};
 
     // Fail closed before any download or spawn: strict dispatches
     // never run unsandboxed (mirrors execute_local_sandboxed).
@@ -585,7 +636,14 @@ pub(crate) async fn run_worker_with_jit(
         );
     }
     super::jit::decode_jit_config(&cfg.jit_blob)?;
-    let work_dir = ensure_cached(&cfg.worker_version).await?;
+    let work_dir = ensure_cached_checked(
+        &runner_sandbox::worker::resolve_cache_root(),
+        &cfg.worker_version,
+        host_arch(),
+        cfg.worker_sha256.as_deref(),
+        cfg.allow_unverified_worker,
+    )
+    .await?;
     let (workspace, populated) = open_dispatch_workspace(cfg).await?;
     let mut launch = WorkerLaunch::new(work_dir, cfg.jit_blob.clone());
     launch.strict = cfg.strict;
@@ -718,6 +776,16 @@ pub async fn dispatch_local(
         mint_jit(&ctx.github, &ctx.scope, &req),
     );
     let jit = jit?;
+    if let Some(notice) = runner_core::config::classify_pr_risk(
+        job.event.as_deref(),
+        job.head_repo.as_deref(),
+        job.base_repo.as_deref(),
+    )
+    .notice()
+    {
+        eprintln!("runner: {notice}");
+        (ctx.risk_hook)(notice);
+    }
     let cache = match (ctx.cache_url.clone(), ctx.cache_token.clone()) {
         (Some(url), Some(token)) => {
             // Namespaced endpoint when the repo is known; the bare base
@@ -737,7 +805,9 @@ pub async fn dispatch_local(
             job_tag: job.id.to_string(),
             job_name: job.name.clone(),
             sandboxed: ctx.sandboxed,
-            strict: ctx.strict,
+            strict: ctx.strict || job_forces_strict(job),
+            worker_sha256: ctx.worker_sha256.clone(),
+            allow_unverified_worker: ctx.allow_unverified_worker,
             network_egress_filtering: ctx.network_egress_filtering,
             cache,
             timeout: ctx.timeout,
@@ -1936,6 +2006,9 @@ mod tests {
             run_id: 1,
             name: String::new(),
             labels: Vec::new(),
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         let ids = |jobs: &[QueuedJob]| jobs.iter().map(|j| j.id).collect::<Vec<_>>();
         // No cursor starts at the head; an exact cursor rotates
@@ -2131,6 +2204,9 @@ mod tests {
                 run_id: 1,
                 name: "timeout-test".to_string(),
                 labels: Vec::new(),
+                event: None,
+                head_repo: None,
+                base_repo: None,
             },
             job_id: "9".to_string(),
             target: "gpu1".to_string(),
@@ -2181,6 +2257,9 @@ mod tests {
                 run_id: 1,
                 name: "expired-test".to_string(),
                 labels: Vec::new(),
+                event: None,
+                head_repo: None,
+                base_repo: None,
             },
             job_id: "11".to_string(),
             target: "gpu1".to_string(),
@@ -2225,6 +2304,9 @@ mod tests {
                 run_id: 1,
                 name: "shared-test".to_string(),
                 labels: Vec::new(),
+                event: None,
+                head_repo: None,
+                base_repo: None,
             },
             job_id: "14".to_string(),
             target: "gpu1".to_string(),
@@ -2403,6 +2485,9 @@ mod tests {
                 run_id: 1,
                 name: "slow-accept".to_string(),
                 labels: Vec::new(),
+                event: None,
+                head_repo: None,
+                base_repo: None,
             },
             job_id: "12".to_string(),
             target: "bob".to_string(),
@@ -2413,6 +2498,9 @@ mod tests {
                 },
                 runner_group_id: 1,
                 worker_version: "2.338.2".to_string(),
+                worker_sha256: None,
+                allow_unverified_worker: true,
+                risk_hook: ignore_risk_notice,
                 sandboxed: false,
                 strict: false,
                 network_egress_filtering: false,
@@ -2493,6 +2581,8 @@ mod tests {
     async fn strict_worker_dispatch_refuses_unsandboxed() {
         let cfg = WorkerRunConfig {
             worker_version: "0.0.0-test".to_string(),
+            worker_sha256: None,
+            allow_unverified_worker: true,
             jit_blob: "invalid-blob".to_string(),
             job_tag: "strict-test".to_string(),
             job_name: "strict test".to_string(),
@@ -3777,6 +3867,9 @@ mod tests {
             run_id: 100,
             name: "doomed".to_string(),
             labels: vec!["cpu-2".to_string()],
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         let cloud = Some(CloudPool::from_clients(None, None));
         let state = std::sync::Arc::new(tokio::sync::RwLock::new(state));
@@ -3815,6 +3908,9 @@ mod tests {
             run_id: 100,
             name: "cpu-job".to_string(),
             labels: vec!["cpu-2".to_string()],
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         // No pool: disabled path clears the pending entry and
         // tried peers, then refuses.
@@ -3864,6 +3960,9 @@ mod tests {
             run_id: 100,
             name: "cpu-job".to_string(),
             labels: vec!["cpu-2".to_string()],
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         let cloud = Some(CloudPool::from_clients(None, None));
         // Cooling refusal clears pending without starting.
@@ -3903,6 +4002,9 @@ mod tests {
             run_id: 100,
             name: "cpu-job".to_string(),
             labels: vec!["cpu-2".to_string()],
+            event: None,
+            head_repo: None,
+            base_repo: None,
         };
         let state = std::sync::Arc::new(tokio::sync::RwLock::new(inner));
         let cloud = Some(CloudPool::from_clients(None, None));

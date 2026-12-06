@@ -209,6 +209,58 @@ impl EgressGuard {
     }
 }
 
+/// How the job process was actually confined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinement {
+    UserNs,
+    AppContainer,
+    Seatbelt,
+    Unconfined,
+    RestrictedToken,
+}
+
+impl Confinement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserNs => "user-ns",
+            Self::AppContainer => "app-container",
+            Self::Seatbelt => "seatbelt",
+            Self::Unconfined => "unconfined",
+            Self::RestrictedToken => "restricted-token",
+        }
+    }
+
+    /// Kernel-enforced isolation. A restricted token and an unconfined
+    /// process are not.
+    pub fn kernel_enforced(self) -> bool {
+        matches!(self, Self::UserNs | Self::AppContainer | Self::Seatbelt)
+    }
+}
+
+/// Per-job isolation report. `egress_live` is true only when the guard
+/// attached a real filter, and never for a restricted token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationAttestation {
+    pub tier: &'static str,
+    pub confined: Confinement,
+    pub strict: bool,
+    pub egress_live: bool,
+}
+
+impl IsolationAttestation {
+    pub fn render(self) -> String {
+        let live = self.egress_live && self.confined.kernel_enforced();
+        format!(
+            "isolation tier={} confined={} strict={} egress_live={} kernel_enforced={}",
+            self.tier,
+            self.confined.as_str(),
+            self.strict,
+            live,
+            self.confined.kernel_enforced() && live
+        )
+    }
+}
+
 /// Prove the program enforces before any job runs: each canary must
 /// produce its contract verdict, or acquisition fails closed.
 #[cfg(not(windows))]

@@ -6,7 +6,7 @@
 //! donor caps, full slots, and oversized messages all refuse loudly.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -58,6 +58,12 @@ pub struct CoordinatorRole {
     authority: InviteAuthority,
     state: SharedState,
     persist_path: Option<PathBuf>,
+    /// Sibling `invite-nonces.json`. `None` keeps nonces in memory (tests).
+    nonce_path: Option<PathBuf>,
+    /// Set when the nonce file exists but cannot be parsed.
+    nonce_error: Option<String>,
+    /// Optional cap on unknown WAN peers.
+    max_nodes: Option<usize>,
     /// Consumed invitation nonces → token expiry (pruned, so the set
     /// stays bounded by the live TTL window, not history).
     used_nonces: Mutex<HashMap<String, u64>>,
@@ -72,13 +78,38 @@ impl CoordinatorRole {
         state: SharedState,
         persist_path: Option<PathBuf>,
     ) -> Self {
+        let (nonce_path, used, nonce_error) = load_nonce_state(persist_path.as_deref());
         Self {
             authority,
             state,
             persist_path,
-            used_nonces: Mutex::new(HashMap::new()),
+            nonce_path,
+            nonce_error,
+            max_nodes: None,
+            used_nonces: Mutex::new(used),
             reflexive: Mutex::new(None),
         }
+    }
+
+    pub fn with_max_nodes(mut self, limit: Option<usize>) -> Self {
+        self.max_nodes = limit;
+        self
+    }
+
+    /// Point nonce persistence at an explicit file (tests).
+    pub fn with_nonce_path(mut self, path: PathBuf) -> Self {
+        match load_invite_nonces(&path) {
+            Ok(map) => {
+                self.used_nonces = Mutex::new(map);
+                self.nonce_error = None;
+            }
+            Err(err) => {
+                self.used_nonces = Mutex::new(HashMap::new());
+                self.nonce_error = Some(err);
+            }
+        }
+        self.nonce_path = Some(path);
+        self
     }
 
     /// Record this coordinator's reflexive address for JoinAccept replies.
@@ -112,12 +143,28 @@ impl CoordinatorRole {
             .iter()
             .any(|p| p.node_id == announce.node_id && p.public_key == announce.pubkey_b64);
         if !known {
+            if let Some(err) = &self.nonce_error {
+                return Err(err.clone());
+            }
+            if let Some(limit) = self.max_nodes {
+                let peers = self.state.read().await.peers().len();
+                if peers >= limit {
+                    return Err(format!("max_nodes {limit} reached"));
+                }
+            }
             let mut nonces = self.used_nonces.lock().await;
-            nonces.retain(|_, expires_at| *expires_at > payload.issued_at);
+            let now = unix_secs();
+            nonces.retain(|_, expires_at| *expires_at > now);
             if nonces.contains_key(&payload.nonce) {
                 return Err("invitation token already used".to_string());
             }
             nonces.insert(payload.nonce.clone(), payload.expires_at);
+            if let Some(path) = &self.nonce_path {
+                if let Err(err) = persist_invite_nonces(path, &nonces) {
+                    nonces.remove(&payload.nonce);
+                    return Err(err);
+                }
+            }
         }
         Ok(payload)
     }
@@ -149,6 +196,61 @@ impl CoordinatorRole {
             eprintln!("runner: persist peer {} failed: {e}", record.node_id);
         }
     }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn nonce_path_for(persist: &Path) -> PathBuf {
+    persist.with_file_name("invite-nonces.json")
+}
+
+fn load_nonce_state(
+    persist: Option<&Path>,
+) -> (Option<PathBuf>, HashMap<String, u64>, Option<String>) {
+    let Some(persist) = persist else {
+        return (None, HashMap::new(), None);
+    };
+    let path = nonce_path_for(persist);
+    match load_invite_nonces(&path) {
+        Ok(map) => (Some(path), map, None),
+        Err(err) => (Some(path), HashMap::new(), Some(err)),
+    }
+}
+
+fn load_invite_nonces(path: &Path) -> Result<HashMap<String, u64>, String> {
+    if !path.is_file() {
+        return Ok(HashMap::new());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("invite nonce store unreadable: {err}"))?;
+    if text.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    let map: HashMap<String, u64> =
+        serde_json::from_str(&text).map_err(|err| format!("invite nonce store corrupt: {err}"))?;
+    let now = unix_secs();
+    Ok(map
+        .into_iter()
+        .filter(|(_, expires_at)| *expires_at > now)
+        .collect())
+}
+
+fn persist_invite_nonces(path: &Path, nonces: &HashMap<String, u64>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("invite nonce dir: {err}"))?;
+        }
+    }
+    let bytes = serde_json::to_vec(nonces).map_err(|err| format!("invite nonce encode: {err}"))?;
+    let _lock = crate::auth::store::StoreLock::acquire(&crate::auth::store::lock_path_for(path))
+        .map_err(|err| format!("invite nonce lock: {err}"))?;
+    crate::auth::store::atomic_private_write(path, &bytes)
+        .map_err(|err| format!("invite nonce write: {err}"))
 }
 
 impl PeerHandler for CoordinatorRole {

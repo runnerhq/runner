@@ -98,6 +98,9 @@ pub async fn execute_local_sandboxed(
     let workspace =
         Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
     let sandboxed = !no_sandbox && can_sandbox();
+    if !sandboxed && !strict {
+        eprintln!("runner: UNSANDBOXED: local exec is not confined");
+    }
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
@@ -161,6 +164,18 @@ pub async fn execute_captured(
     no_sandbox: bool,
     timeout: Duration,
 ) -> Result<ExecOutput> {
+    execute_captured_with_strict(command, env, no_sandbox, false, timeout).await
+}
+
+/// [`execute_captured`] that refuses to spawn when `strict` is set and
+/// the host cannot confine the process.
+pub async fn execute_captured_with_strict(
+    command: &[String],
+    env: &[(String, String)],
+    no_sandbox: bool,
+    strict: bool,
+    timeout: Duration,
+) -> Result<ExecOutput> {
     if command.is_empty() {
         anyhow::bail!("no command to execute");
     }
@@ -169,6 +184,11 @@ pub async fn execute_captured(
     let workspace =
         Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
     let sandboxed = !no_sandbox && can_sandbox();
+    if strict && !sandboxed {
+        anyhow::bail!(
+            "UNSANDBOXED: strict remote execution refused (sandbox unavailable or disabled)"
+        );
+    }
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])

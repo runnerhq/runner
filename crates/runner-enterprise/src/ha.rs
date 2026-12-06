@@ -380,6 +380,37 @@ impl HaCoordinator {
         self.lock().node_id.clone()
     }
 
+    pub fn configured_role(&self) -> String {
+        self.lock().configured_role.clone()
+    }
+
+    pub fn ttl_ms(&self) -> u64 {
+        self.lock().ttl_ms.max(1)
+    }
+
+    /// Solo mode (`!enabled`) always passes. An enabled node must be
+    /// the live Active holder of its own lease.
+    pub fn require_active(&self, now_ms: u64) -> Result<(), HaReject> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let node_id = self.node_id();
+        let term = self.lease().term;
+        self.validate_fence(&node_id, term, now_ms).map(|_| ())
+    }
+
+    /// Record the fleet checkpoint while we still hold the lease.
+    pub fn publish_snapshot(&self, mut snapshot: CoordinatorSnapshot) -> Result<(), HaReject> {
+        let mut guard = self.lock();
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        snapshot.term = guard.lease.term;
+        snapshot.holder_id = guard.lease.holder_id.clone();
+        guard.snapshot = snapshot;
+        guard.persist()
+    }
+
     pub fn lease(&self) -> HaLease {
         self.lock().lease.clone()
     }
@@ -643,12 +674,34 @@ pub fn coordinator_from_config(
     Ok(coordinator)
 }
 
+fn ha_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Push a checkpoint to a standby. Air-gapped mode returns before any
-/// socket is created.
+/// socket is created. No bearer is attached; callers that have a
+/// replication token use [`push_standby_authed`].
 pub async fn push_standby(
     url: &str,
     air_gapped: bool,
     body: &CoordinatorSnapshot,
+) -> Result<(), String> {
+    push_standby_authed(url, air_gapped, body, None).await
+}
+
+/// [`push_standby`] plus `Authorization: Bearer` when `token` is set.
+/// The standby's `POST /api/v1/ha/replicate` requires an Operator.
+pub async fn push_standby_authed(
+    url: &str,
+    air_gapped: bool,
+    body: &CoordinatorSnapshot,
+    token: Option<&str>,
 ) -> Result<(), String> {
     if air_gapped {
         return Err("air-gapped: refusing HA replication".to_string());
@@ -658,12 +711,11 @@ pub async fn push_standby(
         return Err("ha standby url is empty".to_string());
     }
     let endpoint = format!("{}/api/v1/ha/replicate", url.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|err| format!("ha replicate client: {err}"))?
-        .post(endpoint)
-        .json(body)
+    let mut request = ha_http().post(endpoint).json(body);
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request.bearer_auth(token);
+    }
+    let response = request
         .send()
         .await
         .map_err(|err| format!("ha replicate: {err}"))?;
@@ -673,6 +725,88 @@ pub async fn push_standby(
         return Err(format!("ha replicate: HTTP {status} {text}"));
     }
     Ok(())
+}
+
+/// `--strict` refuses an enabled HA node that would fall back to the
+/// `"local"` id or the in-memory backend.
+pub fn validate_ha_strict(config: &runner_core::config::HaConfig) -> Result<(), String> {
+    if config.enabled && (config.node_id.trim().is_empty() || config.checkpoint_path.is_none()) {
+        return Err(
+            "ha --strict requires an explicit ha.node_id and ha.checkpoint_path".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// One HA cadence: active holders renew, publish the fleet, and push.
+/// Lease loss is logged and the local holder steps down when it still can.
+pub async fn run_ha_tick(
+    ha: &HaCoordinator,
+    fleet: &crate::control_plane::fleet::FleetRegistry,
+    standby_url: Option<&str>,
+    token: Option<&str>,
+    air_gapped: bool,
+) {
+    if !ha.enabled() {
+        return;
+    }
+    let node_id = ha.node_id();
+    let now_ms = unix_ms();
+    let holding = {
+        let lease = ha.lease();
+        lease.role == HaRole::Active && lease.holder_id == node_id && now_ms < lease.leased_until_ms
+    };
+    if ha.configured_role() != "active" && !holding {
+        return;
+    }
+    match ha.acquire_or_renew(&node_id, now_ms, ha.ttl_ms()) {
+        Ok(lease) => {
+            let mut snapshot = ha.snapshot();
+            snapshot.term = lease.term;
+            snapshot.holder_id = lease.holder_id.clone();
+            snapshot.fleet_runners = fleet.export_snapshot().await;
+            if let Err(err) = ha.publish_snapshot(snapshot.clone()) {
+                eprintln!("runner: ha checkpoint failed: {}", err.message());
+                return;
+            }
+            let Some(url) = standby_url.map(str::trim).filter(|url| !url.is_empty()) else {
+                return;
+            };
+            if let Err(err) = push_standby_authed(url, air_gapped, &snapshot, token).await {
+                eprintln!("runner: ha replicate failed: {err}");
+            }
+        }
+        Err(reject) => {
+            eprintln!("runner: ha lease lost: {}", reject.message());
+            if let Err(err) = ha.step_down(&node_id) {
+                eprintln!("runner: ha step-down: {}", err.message());
+            }
+        }
+    }
+}
+
+/// Background lease renewal. Cadence is `ttl/3`, clamped to 250ms..5s.
+pub fn spawn_ha_loop(
+    ha: HaCoordinator,
+    fleet: std::sync::Arc<crate::control_plane::fleet::FleetRegistry>,
+    standby_url: Option<String>,
+    token: Option<String>,
+    air_gapped: bool,
+) -> tokio::task::JoinHandle<()> {
+    let interval = std::time::Duration::from_millis((ha.ttl_ms() / 3).clamp(250, 5_000));
+    tokio::spawn(async move {
+        loop {
+            run_ha_tick(
+                &ha,
+                &fleet,
+                standby_url.as_deref(),
+                token.as_deref(),
+                air_gapped,
+            )
+            .await;
+            tokio::time::sleep(interval).await;
+        }
+    })
 }
 
 /// Milliseconds since the Unix epoch. Zero when the clock is before the epoch.

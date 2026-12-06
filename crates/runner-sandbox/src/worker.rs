@@ -149,11 +149,17 @@ pub fn cache_dir_in(root: &Path, version: &str) -> PathBuf {
 }
 
 /// Release tarball name, e.g. `actions-runner-linux-x64-2.338.2.tar.gz`
-/// (`actions-runner-win-x64-*.zip` on Windows, verified against the
-/// `actions/runner` release assets).
-#[cfg(unix)]
+/// (`actions-runner-osx-*` on macOS, `actions-runner-win-*-.zip` on
+/// Windows). Names match the `actions/runner` release assets.
+#[cfg(target_os = "linux")]
 pub fn tarball_name(version: &str, arch: &str) -> String {
     format!("actions-runner-linux-{arch}-{version}.tar.gz")
+}
+
+/// macOS release asset (`osx`, not `linux`).
+#[cfg(target_os = "macos")]
+pub fn tarball_name(version: &str, arch: &str) -> String {
+    format!("actions-runner-osx-{arch}-{version}.tar.gz")
 }
 
 /// Release archive name, e.g. `actions-runner-win-x64-2.338.2.zip`.
@@ -804,7 +810,85 @@ pub async fn ensure_cached(version: &str) -> Result<PathBuf, String> {
 /// Ensure-cached under an explicit root (tests pass a temp dir; download
 /// still hits the network only on cache miss).
 pub async fn ensure_cached_in(root: &Path, version: &str, arch: &str) -> Result<PathBuf, String> {
-    ensure_cached_from_url_in(root, version, &release_url(version, arch)).await
+    ensure_cached_checked(root, version, arch, None, false).await
+}
+
+/// `version` must be `MAJOR.MINOR.PATCH`. Rejects traversal and query text.
+pub fn valid_worker_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let numeric = |part: Option<&str>| {
+        part.is_some_and(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    numeric(parts.next())
+        && numeric(parts.next())
+        && numeric(parts.next())
+        && parts.next().is_none()
+}
+
+/// Published SHA-256 for `actions/runner` `v2.338.2` assets.
+pub fn pinned_worker_sha256(asset: &str) -> Option<&'static str> {
+    match asset {
+        "actions-runner-linux-x64-2.338.2.tar.gz" => {
+            Some("baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40")
+        }
+        "actions-runner-linux-arm64-2.338.2.tar.gz" => {
+            Some("670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945")
+        }
+        "actions-runner-linux-arm-2.338.2.tar.gz" => {
+            Some("9677d6171f2c60040efc9111c4e7dd34fdd714cd7b24b171a7925eba7d09c5fa")
+        }
+        "actions-runner-win-x64-2.338.2.zip" => {
+            Some("a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc")
+        }
+        "actions-runner-win-arm64-2.338.2.zip" => {
+            Some("0790e3f586c2c5388ed8e293e7cef01bd0e8a2c5c68dd0a628f848b61da4b3a7")
+        }
+        "actions-runner-osx-arm64-2.338.2.tar.gz" => {
+            Some("25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388")
+        }
+        "actions-runner-osx-x64-2.338.2.tar.gz" => {
+            Some("109fff505a34014a7e8d1acb850c33d404811102f572b8fb9788e2fff013cc49")
+        }
+        _ => None,
+    }
+}
+
+/// Download `version` for this arch. A known `2.338.2` asset is checked
+/// against the published digest. Any other version needs `expected_sha256`
+/// or `allow_unverified` (which logs a warning).
+pub async fn ensure_cached_checked(
+    root: &Path,
+    version: &str,
+    arch: &str,
+    expected_sha256: Option<&str>,
+    allow_unverified: bool,
+) -> Result<PathBuf, String> {
+    if !valid_worker_version(version) {
+        return Err(format!(
+            "worker version {version:?} must be MAJOR.MINOR.PATCH"
+        ));
+    }
+    let asset = tarball_name(version, arch);
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|digest| !digest.is_empty())
+        .map(str::to_string)
+        .or_else(|| pinned_worker_sha256(&asset).map(str::to_string));
+    if expected.is_none() && !allow_unverified {
+        return Err(format!(
+            "worker {asset} has no pinned SHA-256; set worker_sha256 or allow_unverified_worker"
+        ));
+    }
+    if expected.is_none() {
+        eprintln!("runner: warning: downloading unverified worker {asset}");
+    }
+    fetch_worker(
+        root,
+        version,
+        &release_url(version, arch),
+        expected.as_deref(),
+    )
+    .await
 }
 
 /// Ensure-cached from an explicit URL (tests inject a loopback mock;
@@ -851,7 +935,7 @@ pub async fn ensure_cached_from_url_in(
     std::fs::create_dir_all(&staging).map_err(|e| format!("worker cache: {e}"))?;
     let result = (async {
         let stage = staging.join(stage_file_name());
-        stream_download_capped(url, &stage, MAX_WORKER_ARCHIVE_BYTES).await?;
+        let _digest = stream_download_capped(url, &stage, MAX_WORKER_ARCHIVE_BYTES).await?;
         let tree = staging.join("tree");
         std::fs::create_dir_all(&tree).map_err(|e| format!("worker cache: {e}"))?;
         extract_archive(&stage, &tree)?;
@@ -875,8 +959,10 @@ pub async fn ensure_cached_from_url_in(
 /// GET `url` into `stage` with a chunk idle watchdog and a byte
 /// cap: upfront `Content-Length` refusal plus a mid-stream abort,
 /// so hostile mirrors cannot fill disk or RAM.
-async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<(), String> {
+async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
+    let mut hasher = Sha256::new();
     let mut response = reqwest::get(url)
         .await
         .map_err(|e| format!("worker download failed: {e}"))?
@@ -915,6 +1001,7 @@ async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<(),
                 "worker archive overrun: staging {ahead} bytes would exceed cap {cap}"
             ));
         }
+        hasher.update(&chunk);
         writer
             .write_all(&chunk)
             .await
@@ -925,7 +1012,60 @@ async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<(),
         .flush()
         .await
         .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
-    Ok(())
+    Ok(runner_core::mesh::cloud::redact::hex_encode(
+        &hasher.finalize(),
+    ))
+}
+
+/// Download, check the digest when one is required, then extract.
+async fn fetch_worker(
+    root: &Path,
+    version: &str,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    let dir = cache_dir_in(root, version);
+    if dir.join(launcher_file_name()).exists() {
+        return Ok(dir);
+    }
+    let staging = root.join(format!(
+        "staging-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&staging).map_err(|e| format!("worker cache: {e}"))?;
+    let result = (async {
+        let stage = staging.join(stage_file_name());
+        let digest = stream_download_capped(url, &stage, MAX_WORKER_ARCHIVE_BYTES).await?;
+        if let Some(expected) = expected_sha256 {
+            if !digest.eq_ignore_ascii_case(expected.trim()) {
+                let _ = std::fs::remove_file(&stage);
+                return Err(format!(
+                    "worker archive SHA-256 mismatch: got {digest}, expected {}",
+                    expected.trim()
+                ));
+            }
+        }
+        let tree = staging.join("tree");
+        std::fs::create_dir_all(&tree).map_err(|e| format!("worker cache: {e}"))?;
+        extract_archive(&stage, &tree)?;
+        let launcher = launcher_file_name();
+        if !tree.join(launcher).exists() {
+            return Err(format!("worker package missing {launcher} after extract"));
+        }
+        match std::fs::rename(&tree, &dir) {
+            Ok(()) => Ok(dir.clone()),
+            Err(_) if dir.join(launcher).exists() => Ok(dir.clone()),
+            Err(e) => Err(format!("worker promote {}: {e}", dir.display())),
+        }
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// Ephemeral single-job worker launch specification.
@@ -1248,11 +1388,38 @@ pub async fn run_supervised(
     // job; any failure aborts instead of running unfiltered. The
     // worker image scopes Windows filters when resolvable.
     let app_path = worker_app_path(&launch.work_dir);
-    let _egress_guard = crate::egress::EgressGuard::acquire_scoped(
+    let egress_guard = crate::egress::EgressGuard::acquire_scoped(
         launch.network_egress_filtering,
         app_path.as_deref(),
     )
     .map_err(io::Error::other)?;
+    let confined = if launch.sandbox.is_some() {
+        #[cfg(windows)]
+        {
+            crate::egress::Confinement::AppContainer
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::egress::Confinement::Seatbelt
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            crate::egress::Confinement::UserNs
+        }
+    } else {
+        crate::egress::Confinement::Unconfined
+    };
+    eprintln!(
+        "runner: {}",
+        crate::egress::IsolationAttestation {
+            tier: "process",
+            confined,
+            strict: launch.strict,
+            egress_live: egress_guard.as_ref().is_some_and(|guard| guard.is_live()),
+        }
+        .render()
+    );
+    let _egress_guard = egress_guard;
     let mut child = spawn_with_busy_retry(&mut cmd).await?;
     if let (Some(pid), Some(sinks)) = (child.id(), launch.spawn_pids.as_ref()) {
         sinks.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
@@ -1443,16 +1610,21 @@ mod tests {
 
     #[test]
     fn release_asset_names_match_github() {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         assert_eq!(
             tarball_name("2.338.2", "x64"),
             "actions-runner-linux-x64-2.338.2.tar.gz"
         );
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         assert_eq!(
             release_url("2.338.2", "x64"),
             "https://github.com/actions/runner/releases/download/\
              v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            tarball_name("2.338.2", "arm64"),
+            "actions-runner-osx-arm64-2.338.2.tar.gz"
         );
         // Windows assets ship as zips (verified against the live
         // `actions/runner` release listing).
@@ -1550,6 +1722,47 @@ mod tests {
             enc.finish().unwrap();
         }
         gz
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_sha256_accepts_a_match_and_rejects_a_tamper() {
+        use sha2::{Digest, Sha256};
+        let body = tiny_worker_tarball();
+        let digest = runner_core::mesh::cloud::redact::hex_encode(&Sha256::digest(&body));
+        let dir = runner_core::test_support::TempDir::new("worker-sha").unwrap();
+        let base = serve_bytes(body.clone(), false).await;
+        let cached = super::fetch_worker(
+            dir.path(),
+            "9.9.9",
+            &format!("http://{base}/pkg"),
+            Some(&digest),
+        )
+        .await
+        .unwrap();
+        assert!(cached.join(launcher_file_name()).exists());
+
+        let mut tampered = body;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let base = serve_bytes(tampered, false).await;
+        let err = super::fetch_worker(
+            &dir.path().join("tamper"),
+            "9.9.7",
+            &format!("http://{base}/pkg"),
+            Some(&digest),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+
+        let err = ensure_cached_checked(dir.path(), "9.9.8", "x64", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no pinned"), "{err}");
+        assert!(!valid_worker_version("../2.338.2"));
+        assert!(!valid_worker_version("2.338.2?x=1"));
+        assert!(valid_worker_version("2.338.2"));
     }
 
     /// Build one worker-style tar.gz: files, dirs, symlinks.

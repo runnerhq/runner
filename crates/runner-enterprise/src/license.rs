@@ -97,6 +97,9 @@ pub struct LicenseStatus {
     pub max_nodes: Option<u32>,
     pub expires_at: Option<u64>,
     pub note: String,
+    /// True when `RUNNER_LICENSE_PUBKEY` replaced the built-in key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pubkey_override: bool,
 }
 
 impl LicenseStatus {
@@ -113,6 +116,7 @@ impl LicenseStatus {
             max_nodes: None,
             expires_at: None,
             note: note.into(),
+            pubkey_override: false,
         }
     }
 }
@@ -133,6 +137,7 @@ pub fn has_feature(status: &LicenseStatus, feature: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct LicenseVerifier {
     pem: String,
+    override_key: bool,
 }
 
 impl LicenseVerifier {
@@ -145,14 +150,29 @@ impl LicenseVerifier {
             .map_err(|err| format!("license public key rejected: {err}"))?;
         Ok(Self {
             pem: pem.to_string(),
+            override_key: false,
         })
     }
 
+    pub fn custom_pubkey_override(&self) -> bool {
+        self.override_key
+    }
+
     /// `RUNNER_LICENSE_PUBKEY` when set and non-empty, otherwise the built-in key.
+    /// A custom key warns once on stderr and is recorded on the verifier.
     pub fn from_env() -> Result<Self, String> {
         if let Ok(pem) = std::env::var("RUNNER_LICENSE_PUBKEY") {
             if !pem.trim().is_empty() {
-                return Self::from_pem(&pem);
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "runner: warning: RUNNER_LICENSE_PUBKEY overrides the built-in license key"
+                    );
+                }
+                let mut verifier = Self::from_pem(&pem)?;
+                verifier.override_key = true;
+                return Ok(verifier);
             }
         }
         Self::from_pem(DEFAULT_LICENSE_PUBKEY_PEM)
@@ -188,10 +208,28 @@ impl LicenseVerifier {
             validation.set_required_spec_claims(&[] as &[&str]);
         }
         match jsonwebtoken::decode::<LicenseClaims>(token, &key, &validation) {
-            Ok(data) => verified_status(data.claims, source),
-            Err(err) => LicenseStatus::community(source, note_for(&err)),
+            Ok(data) => {
+                let mut status = verified_status(data.claims, source);
+                status.pubkey_override = self.override_key;
+                status
+            }
+            Err(err) => {
+                let mut status = LicenseStatus::community(source, note_for(&err));
+                status.pubkey_override = self.override_key;
+                status
+            }
         }
     }
+}
+
+/// Active license node cap, when a verified token sets `max_nodes`.
+pub fn license_max_nodes() -> Option<usize> {
+    let verifier = LicenseVerifier::from_env().ok()?;
+    let status = current_status(&verifier);
+    if !status.verified {
+        return None;
+    }
+    status.max_nodes.map(|limit| limit as usize)
 }
 
 fn verified_status(claims: LicenseClaims, source: LicenseSource) -> LicenseStatus {
@@ -223,6 +261,7 @@ fn verified_status(claims: LicenseClaims, source: LicenseSource) -> LicenseStatu
         max_nodes: claims.max_nodes,
         expires_at: claims.exp,
         note: String::new(),
+        pubkey_override: false,
     }
 }
 
@@ -401,10 +440,14 @@ pub fn render_status_text(status: &LicenseStatus) -> String {
             .max_nodes
             .map(|n| n.to_string())
             .unwrap_or_default(),
-        status
-            .expires_at
-            .map(|n| n.to_string())
-            .unwrap_or_default(),
+        if status.verified && status.expires_at.is_none() {
+            "perpetual (no exp)".to_string()
+        } else {
+            status
+                .expires_at
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        },
         status.note,
     )
 }

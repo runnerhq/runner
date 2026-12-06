@@ -114,7 +114,8 @@ async fn gitlab_poll_dispatches_executes_and_reports() {
     );
     let provider = Arc::new(GitlabProvider::new(base, "RT", vec![]));
     let state = new_shared_state();
-    let dispatched = poll_gitlab_once(&provider, &state, false, Duration::from_secs(60)).await;
+    let dispatched =
+        poll_gitlab_once(&provider, &state, false, false, Duration::from_secs(60)).await;
     assert_eq!(dispatched, 1);
     assert_eq!(state.read().await.in_flight_jobs().len(), 1);
 
@@ -173,7 +174,8 @@ async fn bitbucket_poll_dispatches_executes_and_reports() {
     let provider =
         Arc::new(BitbucketProvider::new("id", "secret", "w", "", "u", vec![]).with_base_url(&base));
     let state = new_shared_state();
-    let dispatched = poll_bitbucket_once(&provider, &state, false, Duration::from_secs(60)).await;
+    let dispatched =
+        poll_bitbucket_once(&provider, &state, false, false, Duration::from_secs(60)).await;
     assert_eq!(dispatched, 1);
 
     wait_for_idle(&state).await;

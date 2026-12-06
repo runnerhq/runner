@@ -152,28 +152,61 @@ async fn fleet_inventory(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({ "runners": state.fleet.active_runners().await }))
 }
 
+fn require_ha_active(state: &AppState) -> Result<(), Box<axum::response::Response>> {
+    match state.ha.require_active(crate::ha::unix_ms()) {
+        Ok(()) => Ok(()),
+        Err(reject) => Err(Box::new(ha_conflict(reject))),
+    }
+}
+
 async fn register_runner(
     State(state): State<AppState>,
     Json(registration): Json<RunnerRegistration>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     if registration.runner_id.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "runner_id must not be empty" })),
-        );
+        )
+            .into_response();
     }
-    let token = state.fleet.register(registration.clone()).await;
+    let token = match state.fleet.try_register(registration.clone()).await {
+        Ok(token) => token,
+        Err(err) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!(
+                    "register runner '{}' refused: {err}",
+                    registration.runner_id
+                ),
+            )
+            .await;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({ "runner_id": registration.runner_id, "token": token })),
     )
+        .into_response()
 }
 
 async fn runner_heartbeat(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<HeartbeatPayload>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -183,14 +216,16 @@ async fn runner_heartbeat(
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "bad or missing bearer token" })),
-        );
+        )
+            .into_response();
     }
     match state.fleet.heartbeat(&payload).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -655,6 +690,9 @@ async fn cancel_job(
     headers: axum::http::HeaderMap,
     axum::extract::Path(job_id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     let grant = match authorize(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,
@@ -741,6 +779,9 @@ async fn kill_swarm(
     headers: axum::http::HeaderMap,
     axum::extract::Path(swarm_id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     let grant = match authorize(&headers, &state, Role::Admin).await {
         Ok(grant) => grant,
         Err(response) => return *response,
@@ -870,6 +911,9 @@ async fn prune_cache(
     headers: axum::http::HeaderMap,
     Json(body): Json<PruneRequest>,
 ) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     let grant = match authorize(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,

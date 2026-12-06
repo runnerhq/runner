@@ -2269,6 +2269,12 @@ async fn main() -> Result<()> {
                 BootPidAction::Proceed => {}
             }
             let strict = runner_core::config::is_strict(strict, &config);
+            if strict {
+                if let Err(err) = runner_enterprise::ha::validate_ha_strict(&config.ha) {
+                    eprintln!("runner start failed: {err}");
+                    std::process::exit(1);
+                }
+            }
             // Fail-closed boot: a strict daemon refuses to supervise
             // workers it cannot sandbox.
             let tier2 = runner_sandbox::mounts::can_sandbox();
@@ -2436,7 +2442,47 @@ async fn main() -> Result<()> {
             }
             runner_cli::coordinator::spawn_peer_transport(&mesh_config, state.clone(), strict)
                 .await;
-            spawn_coordinator(&config, state.clone(), strict).await;
+            let ha = match runner_enterprise::ha::coordinator_from_config(&config) {
+                Ok(ha) => ha,
+                Err(err) => {
+                    eprintln!("runner start failed: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if ha.enabled() && ha.configured_role() == "active" {
+                let _ = ha.acquire_or_renew(
+                    &ha.node_id(),
+                    runner_enterprise::ha::unix_ms(),
+                    ha.ttl_ms(),
+                );
+            }
+            let dispatch = if ha.enabled() {
+                match ha.require_active(runner_enterprise::ha::unix_ms()) {
+                    Ok(()) => true,
+                    Err(reject) => {
+                        eprintln!("runner: ha fence refuses CI dispatch: {}", reject.message());
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if ha.enabled() {
+                runner_enterprise::ha::spawn_ha_loop(
+                    ha,
+                    std::sync::Arc::new(
+                        runner_enterprise::control_plane::fleet::FleetRegistry::new(),
+                    ),
+                    config.ha.standby_url.clone(),
+                    runner_core::config::ha_replication_token(&config.ha),
+                    config.security.air_gapped,
+                );
+            }
+            if dispatch {
+                spawn_coordinator(&config, state.clone(), strict).await;
+            } else {
+                eprintln!("runner: passive ha node; governor-only (no CI queue dispatch)");
+            }
             spawn_embedded_listener(&config, state.clone()).await;
             let power_watcher = runner_core::power::start();
             spawn_power_audit_task(power_watcher.as_ref().map(|w| w.subscribe()));
@@ -2543,8 +2589,13 @@ async fn main() -> Result<()> {
                 }
                 _ => anyhow::bail!("OIDC needs all of --oidc-issuer, --client-id, --client-secret"),
             };
+            if runner_core::config::is_strict(false, &config) {
+                runner_enterprise::ha::validate_ha_strict(&config.ha)
+                    .map_err(anyhow::Error::msg)?;
+            }
             let state = AppState::new(
-                FleetRegistry::new(),
+                FleetRegistry::new()
+                    .with_max_nodes(runner_enterprise::license::license_max_nodes()),
                 SessionStore::new(std::time::Duration::from_secs(3600)),
                 oidc,
                 None,
@@ -2560,6 +2611,15 @@ async fn main() -> Result<()> {
                 runner_enterprise::policy::default_policy_path(),
                 runner_enterprise::spend::default_chargeback_path(),
             );
+            if state.ha.enabled() {
+                runner_enterprise::ha::spawn_ha_loop(
+                    state.ha.clone(),
+                    state.fleet.clone(),
+                    config.ha.standby_url.clone(),
+                    runner_core::config::ha_replication_token(&config.ha),
+                    config.security.air_gapped,
+                );
+            }
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!("runner: control plane listening on {listen}");
             serve_on(listener, state).await?;
@@ -2582,8 +2642,13 @@ async fn main() -> Result<()> {
                 std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
                 random_hex(16),
             );
+            if runner_core::config::is_strict(false, &config) {
+                runner_enterprise::ha::validate_ha_strict(&config.ha)
+                    .map_err(anyhow::Error::msg)?;
+            }
             let state = AppState::new(
-                FleetRegistry::new(),
+                FleetRegistry::new()
+                    .with_max_nodes(runner_enterprise::license::license_max_nodes()),
                 SessionStore::new(std::time::Duration::from_secs(3600)),
                 None,
                 Some(token.clone()),
@@ -2599,6 +2664,15 @@ async fn main() -> Result<()> {
                 runner_enterprise::policy::default_policy_path(),
                 runner_enterprise::spend::default_chargeback_path(),
             );
+            if state.ha.enabled() {
+                runner_enterprise::ha::spawn_ha_loop(
+                    state.ha.clone(),
+                    state.fleet.clone(),
+                    config.ha.standby_url.clone(),
+                    runner_core::config::ha_replication_token(&config.ha),
+                    config.security.air_gapped,
+                );
+            }
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             // Advertise the bound address (not the requested one),
             // so `--port 0` opens the OS-assigned port.

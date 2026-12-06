@@ -2,12 +2,24 @@
 <#
 .SYNOPSIS
   Installs the runner Windows Tier-3 binary (no admin required).
+.PARAMETER Version
+  Release tag (`vX.Y.Z` or `X.Y.Z`). Empty uses releases/latest.
 .EXAMPLE
   irm https://raw.githubusercontent.com/runnerhq/runner/main/install.ps1 | iex
 #>
+param([string]$Version = "")
 $ErrorActionPreference = 'Stop'
 $repo = 'runnerhq/runner'
-$tag = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $tag = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
+} else {
+  $normalized = $Version.Trim()
+  if ($normalized -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw "Version must look like vX.Y.Z (got $Version)"
+  }
+  if (-not $normalized.StartsWith('v')) { $normalized = "v$normalized" }
+  $tag = $normalized
+}
 $dir = Join-Path $env:LOCALAPPDATA 'runner'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $exe = Join-Path $dir 'runner.exe'

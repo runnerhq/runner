@@ -156,6 +156,13 @@ pub struct CoordinatorConfig {
     /// Worker package version to cache.
     #[serde(default = "default_worker_version")]
     pub worker_version: String,
+    /// Expected SHA-256 of the worker archive. Also read from
+    /// `RUNNER_WORKER_SHA256` when this is empty.
+    #[serde(default)]
+    pub worker_sha256: Option<String>,
+    /// Download a worker version that has no pinned digest. Logs a warning.
+    #[serde(default)]
+    pub allow_unverified_worker: bool,
     /// Maximum execution duration for a single job before supervisor kill.
     #[serde(default = "default_job_timeout_mins")]
     pub job_timeout_mins: u64,
@@ -186,6 +193,8 @@ impl Default for CoordinatorConfig {
             auto_dispatch: false,
             runner_group_id: default_runner_group(),
             worker_version: default_worker_version(),
+            worker_sha256: None,
+            allow_unverified_worker: false,
             job_timeout_mins: default_job_timeout_mins(),
         }
     }
@@ -735,6 +744,26 @@ pub struct HaConfig {
     pub standby_url: Option<String>,
     #[serde(default)]
     pub checkpoint_path: Option<PathBuf>,
+    /// Bearer sent to `POST /api/v1/ha/replicate`. Empty falls back to
+    /// `RUNNER_HA_TOKEN`. Never log the value.
+    #[serde(default)]
+    pub replication_token: Option<String>,
+}
+
+/// Replication bearer: config first, then `RUNNER_HA_TOKEN`.
+pub fn ha_replication_token(config: &HaConfig) -> Option<String> {
+    let configured = config
+        .replication_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if let Some(token) = configured {
+        return Some(token.to_string());
+    }
+    std::env::var("RUNNER_HA_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 impl Default for HaConfig {
@@ -746,6 +775,7 @@ impl Default for HaConfig {
             lease_ttl_ms: default_lease_ttl_ms(),
             standby_url: None,
             checkpoint_path: None,
+            replication_token: None,
         }
     }
 }
@@ -1141,9 +1171,14 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub firecracker_bin: Option<PathBuf>,
     /// Fail closed instead of running unsandboxed when Tier-2 is
-    /// unavailable (see [`is_strict`]).
+    /// unavailable (see [`is_strict`]). Local `runner exec` stays off
+    /// unless the operator sets this.
     #[serde(default)]
     pub strict: bool,
+    /// Remote and untrusted jobs (webhooks, fork PRs, WAN) refuse to
+    /// run without a live sandbox. Default on.
+    #[serde(default = "default_true")]
+    pub untrusted_strict: bool,
     /// Actions tool cache directory (`RUNNER_TOOL_CACHE`).
     #[serde(default)]
     pub tool_cache_dir: Option<PathBuf>,
@@ -1297,6 +1332,7 @@ impl Default for SandboxConfig {
             rootfs_path: None,
             firecracker_bin: None,
             strict: false,
+            untrusted_strict: true,
             tool_cache_dir: None,
             container: SandboxContainerConfig::default(),
             microvm: SandboxMicrovmConfig::default(),
@@ -1314,6 +1350,78 @@ pub fn is_strict(explicit_flag: bool, config: &RunnerConfig) -> bool {
         || std::env::var("RUNNER_STRICT")
             .map(|v| v == "1" || v == "true")
             .unwrap_or(false)
+}
+
+/// Remote and untrusted work is strict when the operator asked, or
+/// when `[sandbox] untrusted_strict` is on (the default).
+pub fn is_untrusted_strict(explicit_flag: bool, config: &RunnerConfig) -> bool {
+    is_strict(explicit_flag, config) || config.sandbox.untrusted_strict
+}
+
+/// How a queued GitHub run relates to a fork or `pull_request_target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrRisk {
+    Normal,
+    ForkPr,
+    PullRequestTarget,
+    PullRequestTargetFork,
+}
+
+impl PrRisk {
+    pub fn forces_strict(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    /// Operator-facing notice. `None` for ordinary same-repo events.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::ForkPr => {
+                Some("pwn-request: fork PR checkout; forcing strict sandbox")
+            }
+            Self::PullRequestTarget => {
+                Some("pwn-request: pull_request_target runs in a privileged context; forcing strict sandbox")
+            }
+            Self::PullRequestTargetFork => {
+                Some("pwn-request: pull_request_target from a fork; forcing strict sandbox")
+            }
+        }
+    }
+}
+
+/// Classify a workflow run. A fork is `head` and `base` both present and different.
+pub fn classify_pr_risk(
+    event: Option<&str>,
+    head_repo: Option<&str>,
+    base_repo: Option<&str>,
+) -> PrRisk {
+    let fork = match (head_repo.map(str::trim), base_repo.map(str::trim)) {
+        (Some(head), Some(base)) => !head.is_empty() && !base.is_empty() && head != base,
+        _ => false,
+    };
+    let target = event.map(str::trim) == Some("pull_request_target");
+    match (target, fork) {
+        (true, true) => PrRisk::PullRequestTargetFork,
+        (true, false) => PrRisk::PullRequestTarget,
+        (false, true) => PrRisk::ForkPr,
+        (false, false) => PrRisk::Normal,
+    }
+}
+
+/// Hex digest configured for the worker archive, if any.
+pub fn worker_sha256(config: &CoordinatorConfig) -> Option<String> {
+    let configured = config
+        .worker_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|digest| !digest.is_empty());
+    if let Some(digest) = configured {
+        return Some(digest.to_string());
+    }
+    std::env::var("RUNNER_WORKER_SHA256")
+        .ok()
+        .map(|digest| digest.trim().to_string())
+        .filter(|digest| !digest.is_empty())
 }
 
 /// Zero-trust security posture.
@@ -1665,6 +1773,20 @@ mod tests {
         if let Err(err) = result {
             assert!(err.contains("read"), "{err}");
         }
+    }
+
+    #[test]
+    fn untrusted_strict_defaults_on_and_classifies_forks() {
+        let config = RunnerConfig::default();
+        assert!(config.sandbox.untrusted_strict);
+        assert!(!config.sandbox.strict);
+        assert!(is_untrusted_strict(false, &config));
+        assert_eq!(
+            classify_pr_risk(Some("pull_request"), Some("fork/repo"), Some("acme/repo")),
+            PrRisk::ForkPr
+        );
+        assert!(PrRisk::PullRequestTargetFork.forces_strict());
+        assert!(PrRisk::Normal.notice().is_none());
     }
 
     #[test]

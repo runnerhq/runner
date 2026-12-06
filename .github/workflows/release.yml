@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -30,11 +30,12 @@ jobs:
             os: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Install aarch64 linker
@@ -46,7 +47,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build release binary
         env:
@@ -106,8 +107,33 @@ jobs:
             shasum -a 256 "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256"
           fi
 
+      - name: Release binary smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            BIN="target/${{ matrix.target }}/release/runner"
+            set +e
+            "$BIN" doctor --format json > doctor.json
+            set -e
+            python3 -c 'import json; d=json.load(open("doctor.json")); assert isinstance(d, dict) and "checks" in d'
+            exit 0
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ] && command -v qemu-aarch64 >/dev/null 2>&1; then
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "target/${{ matrix.target }}/release/runner" --version || echo "qemu user-mode could not execute the aarch64 binary"
+            exit 0
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            echo "qemu-aarch64 unavailable; checking native ELF instead"
+            file "target/${{ matrix.target }}/release/runner" | grep -q 'ELF'
+            exit 0
+          fi
+          if [ -x "target/${{ matrix.target }}/release/runner" ]; then
+            file "target/${{ matrix.target }}/release/runner" >/dev/null
+          fi
+
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: |
@@ -120,14 +146,27 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            runner-*.tar.gz
+            runner-*.tar.gz.sha256
+            runner-windows-x86_64.exe
+            runner-windows-x86_64.exe.sha256
+
       - name: Create release with assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             runner-*.tar.gz

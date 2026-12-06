@@ -207,7 +207,8 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
         ),
     );
     let roles = Arc::new(MeshRoles::new(
-        CoordinatorRole::new(authority, state.clone(), RunnerConfig::default_path()),
+        CoordinatorRole::new(authority, state.clone(), RunnerConfig::default_path())
+            .with_max_nodes(runner_enterprise::license::license_max_nodes()),
         PeerRole::new(executor, state.clone()),
     ));
     let discover_roles = roles.clone();
@@ -560,6 +561,12 @@ async fn announce_loop(
     }
 }
 
+fn audit_pr_risk(notice: &str) {
+    if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
+        log.append(runner_enterprise::audit::LogLevel::Warn, "github", notice);
+    }
+}
+
 /// Spawn one coordinator task per enabled forge. Without any forge the
 /// daemon runs governor-only.
 ///
@@ -591,8 +598,12 @@ pub async fn spawn_coordinator(
         return;
     }
     let sandboxed = runner_sandbox::mounts::can_sandbox();
+    let remote_strict = runner_core::config::is_untrusted_strict(strict, config);
     if !sandboxed {
         eprintln!("runner: Tier-2 sandbox unavailable; dispatches run unsandboxed");
+    }
+    if remote_strict && !sandboxed {
+        eprintln!("runner: untrusted/remote jobs will be refused until a sandbox is available");
     }
     if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
         log.append(
@@ -631,6 +642,7 @@ pub async fn spawn_coordinator(
                 state.clone(),
                 interval,
                 !sandboxed,
+                remote_strict,
                 timeout,
             ));
         } else {
@@ -655,6 +667,7 @@ pub async fn spawn_coordinator(
                 state.clone(),
                 interval,
                 !sandboxed,
+                remote_strict,
                 timeout,
             ));
         } else {
@@ -723,8 +736,11 @@ async fn spawn_github(
         scope,
         runner_group_id: coord.runner_group_id,
         worker_version: coord.worker_version.clone(),
+        worker_sha256: runner_core::config::worker_sha256(coord),
+        allow_unverified_worker: coord.allow_unverified_worker,
         sandboxed,
-        strict,
+        strict: runner_core::config::is_untrusted_strict(strict, config),
+        risk_hook: audit_pr_risk,
         network_egress_filtering: config.security.network_egress_filtering,
         timeout: std::time::Duration::from_secs(coord.job_timeout_mins * 60),
         cache_url,

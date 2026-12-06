@@ -336,6 +336,7 @@ pub async fn execute_step(
     repo_slug: &str,
     step: &BitbucketStep,
     no_sandbox: bool,
+    strict: bool,
     timeout: Duration,
 ) -> Result<bool> {
     // Steps carry no repo/ref: clone the default branch from the
@@ -359,10 +360,11 @@ pub async fn execute_step(
         tokens.push(token);
     }
     script.push_str(&step.script.join("\n"));
-    let output = super::local::execute_captured(
+    let output = super::local::execute_captured_with_strict(
         &["sh".to_string(), "-c".to_string(), script],
         &step.env,
         no_sandbox,
+        strict,
         timeout,
     )
     .await?;
@@ -523,6 +525,7 @@ pub async fn poll_bitbucket_once(
     provider: &Arc<BitbucketProvider>,
     state: &runner_core::governor::supervisor::SharedState,
     no_sandbox: bool,
+    strict: bool,
     timeout: std::time::Duration,
 ) -> usize {
     if !state.write().await.try_reserve_slot() {
@@ -591,7 +594,7 @@ pub async fn poll_bitbucket_once(
             return;
         };
         match execute_step(
-            client, &workspace, &repo_slug, &claimed, no_sandbox, timeout,
+            client, &workspace, &repo_slug, &claimed, no_sandbox, strict, timeout,
         )
         .await
         {
@@ -613,6 +616,7 @@ pub async fn run_bitbucket_loop(
     state: runner_core::governor::supervisor::SharedState,
     interval: std::time::Duration,
     no_sandbox: bool,
+    strict: bool,
     timeout: std::time::Duration,
 ) {
     let wakeup = state.read().await.wakeup();
@@ -624,7 +628,7 @@ pub async fn run_bitbucket_loop(
                 eprintln!("runner: webhook wakeup: polling bitbucket immediately");
             }
         }
-        poll_bitbucket_once(&provider, &state, no_sandbox, timeout).await;
+        poll_bitbucket_once(&provider, &state, no_sandbox, strict, timeout).await;
     }
 }
 

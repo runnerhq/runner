@@ -149,6 +149,8 @@ impl WorkerExecutor {
             workspaces: self.workspaces.clone(),
             mirrors: self.mirrors.clone(),
             tool_cache: self.tool_cache.clone(),
+            worker_sha256: None,
+            allow_unverified_worker: false,
         }
     }
 
