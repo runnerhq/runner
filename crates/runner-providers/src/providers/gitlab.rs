@@ -499,8 +499,22 @@ pub async fn run_gitlab_loop(
     strict: bool,
     timeout: std::time::Duration,
 ) {
+    run_gitlab_loop_with_gate(provider, state, interval, no_sandbox, strict, timeout, None).await
+}
+
+/// [`run_gitlab_loop`] that skips polls while `ha_gate` is clear.
+pub async fn run_gitlab_loop_with_gate(
+    provider: Arc<GitlabProvider>,
+    state: runner_core::governor::supervisor::SharedState,
+    interval: std::time::Duration,
+    no_sandbox: bool,
+    strict: bool,
+    timeout: std::time::Duration,
+    ha_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) {
     let wakeup = state.read().await.wakeup();
     eprintln!("runner: gitlab coordinator polling every {interval:?} (webhook wakeups armed)");
+    let mut fence_logged = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {},
@@ -508,6 +522,17 @@ pub async fn run_gitlab_loop(
                 eprintln!("runner: webhook wakeup: polling gitlab immediately");
             }
         }
+        if ha_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            if !fence_logged {
+                eprintln!("runner: ha fence refuses CI dispatch");
+                fence_logged = true;
+            }
+            continue;
+        }
+        fence_logged = false;
         poll_gitlab_once(&provider, &state, no_sandbox, strict, timeout).await;
     }
 }

@@ -1160,4 +1160,151 @@ mod tests {
         assert_eq!(guard.committed_vram_mb(), 0);
         assert!(guard.in_flight_jobs().is_empty());
     }
+
+    #[tokio::test]
+    async fn persisted_nonces_reject_replay_and_max_nodes_keeps_known_peers() {
+        use crate::config::PeerRecord;
+        use crate::governor::supervisor::new_shared_state;
+        use crate::mesh::invite::{InviteAuthority, InviteCaps, InviteRole, InviteToken};
+        use crate::mesh::peer::generate_keypair;
+        use crate::mesh::proto::{JoinAnnounce, PROTO_TAG};
+
+        let dir = std::env::temp_dir().join(format!(
+            "runner-nonces-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let authority = InviteAuthority::new(vec![11u8; 32]).unwrap();
+        let mint = |name: &str| {
+            authority
+                .mint(&InviteToken {
+                    role: InviteRole::Donor,
+                    caps: InviteCaps {
+                        max_cores: 2,
+                        max_ram_mb: 256,
+                    },
+                    ttl_secs: 3600,
+                    name: name.to_string(),
+                })
+                .unwrap()
+        };
+        let announce = |node: &str, token: &str, pubkey: &str| JoinAnnounce {
+            proto: PROTO_TAG.to_string(),
+            node_id: node.to_string(),
+            pubkey_b64: pubkey.to_string(),
+            token: token.to_string(),
+            listen_port: 9,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            reflexive: None,
+            lan: None,
+        };
+        let persist = dir.join("config.toml");
+        let keys_a = generate_keypair();
+        let token_a = mint("a");
+        let first = announce("peer-a", &token_a, &keys_a.public_b64);
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            Some(persist.clone()),
+        );
+        role.verify_announce(&first).await.unwrap();
+        drop(role);
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            Some(persist),
+        );
+        let err = role.verify_announce(&first).await.unwrap_err();
+        assert!(err.contains("invitation token already used"), "{err}");
+        assert!(dir.join("invite-nonces.json").is_file());
+
+        let explicit = dir.join("explicit-nonces.json");
+        let keys_b = generate_keypair();
+        let token_b = mint("b");
+        let second = announce("peer-b", &token_b, &keys_b.public_b64);
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            None,
+        )
+        .with_nonce_path(explicit.clone());
+        role.verify_announce(&second).await.unwrap();
+        drop(role);
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            None,
+        )
+        .with_nonce_path(explicit);
+        let err = role.verify_announce(&second).await.unwrap_err();
+        assert!(err.contains("invitation token already used"), "{err}");
+
+        let pruned = dir.join("pruned-nonces.json");
+        std::fs::write(&pruned, r#"{"gone":1,"kept":4000000000}"#).unwrap();
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            None,
+        )
+        .with_nonce_path(pruned);
+        {
+            let map = role.used_nonces.lock().await;
+            assert!(!map.contains_key("gone"));
+            assert_eq!(map.get("kept").copied(), Some(4_000_000_000));
+        }
+
+        let corrupt = dir.join("corrupt-nonces.json");
+        std::fs::write(&corrupt, b"{not-json").unwrap();
+        let keys_c = generate_keypair();
+        let token_c = mint("c");
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            new_shared_state(),
+            None,
+        )
+        .with_nonce_path(corrupt);
+        let err = role
+            .verify_announce(&announce("peer-c", &token_c, &keys_c.public_b64))
+            .await
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+
+        let state = new_shared_state();
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![11u8; 32]).unwrap(),
+            state.clone(),
+            None,
+        )
+        .with_max_nodes(Some(1));
+        let keys_d = generate_keypair();
+        let token_d = mint("d");
+        let known = announce("peer-d", &token_d, &keys_d.public_b64);
+        role.verify_announce(&known).await.unwrap();
+        state.write().await.add_peer(PeerRecord {
+            node_id: "peer-d".to_string(),
+            public_key: keys_d.public_b64.clone(),
+            endpoint: None,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            status: "active".to_string(),
+        });
+        role.verify_announce(&known).await.unwrap();
+        let keys_e = generate_keypair();
+        let token_e = mint("e");
+        let err = role
+            .verify_announce(&announce("peer-e", &token_e, &keys_e.public_b64))
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_nodes"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

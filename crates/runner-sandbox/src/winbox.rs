@@ -299,6 +299,11 @@ impl ConfinedProcess {
         self.pid
     }
 
+    /// True when this process holds a live egress guard.
+    pub fn egress_live(&self) -> bool {
+        self._egress.as_ref().is_some_and(|guard| guard.is_live())
+    }
+
     pub fn try_wait(&self) -> std::io::Result<Option<i32>> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};

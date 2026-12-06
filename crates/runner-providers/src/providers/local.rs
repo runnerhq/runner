@@ -90,17 +90,29 @@ pub async fn execute_local_sandboxed(
         anyhow::bail!("no command to execute");
     }
     reject_blocked_ip_literals(command)?;
-    if strict && (!can_sandbox() || no_sandbox) {
+    let sandboxed = !no_sandbox && can_sandbox();
+    if strict && !sandboxed {
+        runner_sandbox::egress::log_isolation_attestation(
+            "process",
+            runner_sandbox::egress::Confinement::Unconfined,
+            true,
+            false,
+        );
         anyhow::bail!("sandbox unavailable or disabled: --strict refuses unsandboxed execution");
+    }
+    runner_sandbox::egress::log_isolation_attestation(
+        "process",
+        runner_sandbox::egress::host_confinement(sandboxed),
+        strict,
+        false,
+    );
+    if !sandboxed && !strict {
+        eprintln!("runner: UNSANDBOXED: local exec is not confined");
     }
 
     // Workspace lifetime spans the run so Drop scrubs it after exit.
     let workspace =
         Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
-    let sandboxed = !no_sandbox && can_sandbox();
-    if !sandboxed && !strict {
-        eprintln!("runner: UNSANDBOXED: local exec is not confined");
-    }
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
@@ -180,15 +192,27 @@ pub async fn execute_captured_with_strict(
         anyhow::bail!("no command to execute");
     }
     reject_blocked_ip_literals(command)?;
-
-    let workspace =
-        Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
     let sandboxed = !no_sandbox && can_sandbox();
     if strict && !sandboxed {
+        runner_sandbox::egress::log_isolation_attestation(
+            "process",
+            runner_sandbox::egress::Confinement::Unconfined,
+            true,
+            false,
+        );
         anyhow::bail!(
             "UNSANDBOXED: strict remote execution refused (sandbox unavailable or disabled)"
         );
     }
+    runner_sandbox::egress::log_isolation_attestation(
+        "process",
+        runner_sandbox::egress::host_confinement(sandboxed),
+        strict,
+        false,
+    );
+
+    let workspace =
+        Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
@@ -337,6 +361,21 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("blocked egress"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn strict_capture_refuses_unsandboxed_execution_before_spawn() {
+        let err = execute_captured_with_strict(
+            &["true".to_string()],
+            &[],
+            true,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("UNSANDBOXED"), "{text}");
     }
 
     #[test]

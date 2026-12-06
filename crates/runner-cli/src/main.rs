@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use runner_cli::coordinator::spawn_coordinator;
+use runner_cli::coordinator::spawn_coordinator_with_gate;
 use runner_core::config::{load_env_file, DonorConfig, PeerRecord, RunnerConfig};
 use runner_core::governor::supervisor::{new_shared_state, run_supervisor};
 use runner_core::ipc::{ipc_call, ipc_call_with, resolve_sock_path, IpcServer};
@@ -2467,6 +2467,7 @@ async fn main() -> Result<()> {
             } else {
                 true
             };
+            let ha_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(dispatch));
             if ha.enabled() {
                 runner_enterprise::ha::spawn_ha_loop(
                     ha,
@@ -2476,13 +2477,13 @@ async fn main() -> Result<()> {
                     config.ha.standby_url.clone(),
                     runner_core::config::ha_replication_token(&config.ha),
                     config.security.air_gapped,
+                    Some(std::sync::Arc::clone(&ha_gate)),
                 );
             }
-            if dispatch {
-                spawn_coordinator(&config, state.clone(), strict).await;
-            } else {
-                eprintln!("runner: passive ha node; governor-only (no CI queue dispatch)");
+            if !dispatch {
+                eprintln!("runner: passive ha node; CI dispatch stays fenced until this node holds the lease");
             }
+            spawn_coordinator_with_gate(&config, state.clone(), strict, Some(ha_gate)).await;
             spawn_embedded_listener(&config, state.clone()).await;
             let power_watcher = runner_core::power::start();
             spawn_power_audit_task(power_watcher.as_ref().map(|w| w.subscribe()));
@@ -2618,6 +2619,7 @@ async fn main() -> Result<()> {
                     config.ha.standby_url.clone(),
                     runner_core::config::ha_replication_token(&config.ha),
                     config.security.air_gapped,
+                    None,
                 );
             }
             let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -2671,6 +2673,7 @@ async fn main() -> Result<()> {
                     config.ha.standby_url.clone(),
                     runner_core::config::ha_replication_token(&config.ha),
                     config.security.air_gapped,
+                    None,
                 );
             }
             let listener = tokio::net::TcpListener::bind(&addr).await?;

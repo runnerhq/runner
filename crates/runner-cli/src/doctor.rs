@@ -2192,4 +2192,50 @@ mod tests {
         apply_strict(&mut checks);
         assert!(matches!(checks[0].status, Status::Warn));
     }
+
+    #[test]
+    fn ha_warn_escalates_under_strict_and_override_licenses_stay_warnings() {
+        let mut config = runner_core::config::RunnerConfig::default();
+        let off = check_ha(&config);
+        assert_eq!(off.name, "ha");
+        assert!(matches!(off.status, Status::Pass), "{}", off.detail);
+
+        config.ha.enabled = true;
+        let warn = check_ha(&config);
+        assert!(matches!(warn.status, Status::Warn), "{}", warn.detail);
+        assert!(warn.detail.contains("node_id"), "{}", warn.detail);
+        let mut checks = vec![warn];
+        apply_strict(&mut checks);
+        assert_eq!(checks[0].name, "ha");
+        assert!(matches!(checks[0].status, Status::Fail));
+
+        config.ha.node_id = "node-a".to_string();
+        config.ha.checkpoint_path = Some(std::path::PathBuf::from("/var/lib/runner/ha"));
+        let ready = check_ha(&config);
+        assert!(matches!(ready.status, Status::Pass), "{}", ready.detail);
+
+        let mut status = sample_status(
+            true,
+            runner_enterprise::license::LicenseTier::Enterprise,
+            "file",
+            Some("acme"),
+            "",
+        );
+        status.pubkey_override = true;
+        status.expires_at = None;
+        let verdict = license_verdict(&status);
+        assert!(matches!(verdict.status, Status::Warn), "{}", verdict.detail);
+        assert!(
+            verdict.detail.contains("perpetual (no exp)"),
+            "{}",
+            verdict.detail
+        );
+        assert!(
+            verdict.detail.contains("RUNNER_LICENSE_PUBKEY"),
+            "{}",
+            verdict.detail
+        );
+        let text = runner_enterprise::license::render_status_text(&status);
+        assert!(text.contains("perpetual (no exp)"), "{text}");
+    }
 }

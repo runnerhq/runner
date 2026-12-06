@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: |
           wsl -d Ubuntu -u root bash -c "apt-get update -qq && apt-get install -y -qq curl ca-certificates build-essential cmake"
-          wsl -d Ubuntu -u root bash -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal"
+          wsl -d Ubuntu -u root bash -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal"
 
       - name: Install inside the distro
         shell: pwsh

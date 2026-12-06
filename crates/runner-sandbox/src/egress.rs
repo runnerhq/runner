@@ -261,6 +261,47 @@ impl IsolationAttestation {
     }
 }
 
+/// Print one isolation line. `egress_live` must be true only when a
+/// live guard backs the job. Restricted tokens and unconfined processes
+/// never render `kernel_enforced=true`.
+pub fn log_isolation_attestation(
+    tier: &'static str,
+    confined: Confinement,
+    strict: bool,
+    egress_live: bool,
+) {
+    eprintln!(
+        "runner: {}",
+        IsolationAttestation {
+            tier,
+            confined,
+            strict,
+            egress_live,
+        }
+        .render()
+    );
+}
+
+/// Confinement a process-tier launch intends. The Windows worker path
+/// replaces this with the mode `spawn_confined` actually used.
+pub fn host_confinement(sandboxed: bool) -> Confinement {
+    if !sandboxed {
+        return Confinement::Unconfined;
+    }
+    #[cfg(windows)]
+    {
+        Confinement::AppContainer
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Confinement::Seatbelt
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Confinement::UserNs
+    }
+}
+
 /// Prove the program enforces before any job runs: each canary must
 /// produce its contract verdict, or acquisition fails closed.
 #[cfg(not(windows))]
@@ -411,5 +452,38 @@ mod tests {
             .expect("guard");
         assert!(guard.is_live());
         assert!(guard.is_scoped());
+    }
+
+    #[test]
+    fn render_hides_kernel_enforcement_without_a_live_kernel_guard() {
+        for confined in [Confinement::RestrictedToken, Confinement::Unconfined] {
+            let line = IsolationAttestation {
+                tier: "process",
+                confined,
+                strict: true,
+                egress_live: true,
+            }
+            .render();
+            assert!(!line.contains("kernel_enforced=true"), "{line}");
+            assert!(!line.contains("egress_live=true"), "{line}");
+        }
+        let quiet = IsolationAttestation {
+            tier: "process",
+            confined: Confinement::UserNs,
+            strict: true,
+            egress_live: false,
+        }
+        .render();
+        assert!(!quiet.contains("kernel_enforced=true"), "{quiet}");
+        assert!(!quiet.contains("egress_live=true"), "{quiet}");
+        let live = IsolationAttestation {
+            tier: "process",
+            confined: Confinement::AppContainer,
+            strict: false,
+            egress_live: true,
+        }
+        .render();
+        assert!(live.contains("egress_live=true"), "{live}");
+        assert!(live.contains("kernel_enforced=true"), "{live}");
     }
 }

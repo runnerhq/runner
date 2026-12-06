@@ -165,6 +165,14 @@ impl SandboxEngine {
     pub async fn execute(&self, command: &[String], timeout: Duration) -> Result<i32, String> {
         match self.driver {
             SandboxDriver::Process => {
+                // The process path records the guard it actually holds.
+                // This line never claims live egress on its own.
+                crate::egress::log_isolation_attestation(
+                    "process",
+                    process_engine_confinement(),
+                    self.strict,
+                    false,
+                );
                 execute_process(
                     command,
                     timeout,
@@ -176,7 +184,16 @@ impl SandboxEngine {
                 )
                 .await
             }
-            SandboxDriver::MicroVm => self.execute_microvm(command, timeout).await,
+            SandboxDriver::MicroVm => {
+                // Guest traffic does not traverse the host egress guard.
+                crate::egress::log_isolation_attestation(
+                    "microvm",
+                    crate::egress::Confinement::Unconfined,
+                    self.strict,
+                    false,
+                );
+                self.execute_microvm(command, timeout).await
+            }
             SandboxDriver::Container => {
                 // The launch template is authoritative (egress flag
                 // included); only command/timeout fill in per call.
@@ -191,6 +208,12 @@ impl SandboxEngine {
                         None => launch.env = Some(vec![entry]),
                     }
                 }
+                crate::egress::log_isolation_attestation(
+                    "container",
+                    crate::egress::Confinement::Unconfined,
+                    self.strict,
+                    false,
+                );
                 crate::oci::execute_container(launch).await
             }
         }
@@ -281,6 +304,29 @@ async fn dispatch_command(
     .await
 }
 
+fn process_engine_confinement() -> crate::egress::Confinement {
+    #[cfg(windows)]
+    {
+        if crate::winbox::probe_ready() {
+            crate::egress::Confinement::AppContainer
+        } else {
+            crate::egress::Confinement::Unconfined
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::egress::Confinement::Seatbelt
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if probe_userns() {
+            crate::egress::Confinement::UserNs
+        } else {
+            crate::egress::Confinement::Unconfined
+        }
+    }
+}
+
 fn next_engine_job_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -348,7 +394,9 @@ async fn execute_process(
     }
     // Egress boundary: acquire before any setup and hold across the
     // job; any failure aborts instead of running unfiltered.
-    let _egress_guard = crate::egress::EgressGuard::acquire(network_egress_filtering)?;
+    let egress_guard = crate::egress::EgressGuard::acquire(network_egress_filtering)?;
+    let egress_live = egress_guard.as_ref().is_some_and(|guard| guard.is_live());
+    let _egress_guard = egress_guard;
     #[cfg(windows)]
     if strict {
         return Err(
@@ -368,6 +416,12 @@ async fn execute_process(
     if strict && !sandboxed {
         return Err("sandbox unavailable: --strict refuses unsandboxed execution".to_string());
     }
+    crate::egress::log_isolation_attestation(
+        "process",
+        crate::egress::host_confinement(sandboxed),
+        strict,
+        egress_live,
+    );
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
@@ -470,6 +524,20 @@ async fn execute_process_confined(
     let confined =
         crate::winbox::spawn_confined(command, &plan, &env, None, network_egress_filtering, strict)
             .map_err(|err| format!("failed to spawn command: {err}"))?;
+    let confinement = match confined.mode {
+        crate::winbox::WindowsIsolationMode::AppContainer => {
+            crate::egress::Confinement::AppContainer
+        }
+        crate::winbox::WindowsIsolationMode::RestrictedToken => {
+            crate::egress::Confinement::RestrictedToken
+        }
+    };
+    crate::egress::log_isolation_attestation(
+        "process",
+        confinement,
+        strict,
+        confined.egress_live(),
+    );
     let _cap = crate::worker::constrain_child_forks(confined.id());
     if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
         eprintln!("runner: windows job assign failed ({err})");

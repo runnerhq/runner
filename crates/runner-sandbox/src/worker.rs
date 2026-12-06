@@ -1307,6 +1307,20 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         launch.strict,
     )
     .map_err(io::Error::other)?;
+    let confinement = match confined.mode {
+        crate::winbox::WindowsIsolationMode::AppContainer => {
+            crate::egress::Confinement::AppContainer
+        }
+        crate::winbox::WindowsIsolationMode::RestrictedToken => {
+            crate::egress::Confinement::RestrictedToken
+        }
+    };
+    crate::egress::log_isolation_attestation(
+        "process",
+        confinement,
+        launch.strict,
+        confined.egress_live(),
+    );
     if let Some(sinks) = launch.spawn_pids.as_ref() {
         sinks
             .pid
@@ -1409,15 +1423,11 @@ pub async fn run_supervised(
     } else {
         crate::egress::Confinement::Unconfined
     };
-    eprintln!(
-        "runner: {}",
-        crate::egress::IsolationAttestation {
-            tier: "process",
-            confined,
-            strict: launch.strict,
-            egress_live: egress_guard.as_ref().is_some_and(|guard| guard.is_live()),
-        }
-        .render()
+    crate::egress::log_isolation_attestation(
+        "process",
+        confined,
+        launch.strict,
+        egress_guard.as_ref().is_some_and(|guard| guard.is_live()),
     );
     let _egress_guard = egress_guard;
     let mut child = spawn_with_busy_retry(&mut cmd).await?;

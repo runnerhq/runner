@@ -80,6 +80,8 @@ pub struct WorkerExecutor {
     workspaces: runner_core::config::SandboxWorkspacesConfig,
     mirrors: runner_core::config::SandboxMirrorsConfig,
     tool_cache: Option<std::path::PathBuf>,
+    worker_sha256: Option<String>,
+    allow_unverified_worker: bool,
 }
 
 impl WorkerExecutor {
@@ -103,7 +105,22 @@ impl WorkerExecutor {
             workspaces: runner_core::config::SandboxWorkspacesConfig::default(),
             mirrors: runner_core::config::SandboxMirrorsConfig::default(),
             tool_cache: None,
+            worker_sha256: None,
+            allow_unverified_worker: false,
         }
+    }
+
+    /// Pin the worker tarball. An empty digest is stored as `None`.
+    pub fn with_worker_verification(
+        mut self,
+        sha256: Option<String>,
+        allow_unverified: bool,
+    ) -> Self {
+        self.worker_sha256 = sha256
+            .map(|digest| digest.trim().to_string())
+            .filter(|digest| !digest.is_empty());
+        self.allow_unverified_worker = allow_unverified;
+        self
     }
 
     /// Pass the host tool cache into peer worker launches.
@@ -149,8 +166,8 @@ impl WorkerExecutor {
             workspaces: self.workspaces.clone(),
             mirrors: self.mirrors.clone(),
             tool_cache: self.tool_cache.clone(),
-            worker_sha256: None,
-            allow_unverified_worker: false,
+            worker_sha256: self.worker_sha256.clone(),
+            allow_unverified_worker: self.allow_unverified_worker,
         }
     }
 
@@ -273,6 +290,48 @@ mod tests {
         // Empty env stays empty (CPU path unchanged).
         let plain = exec.run_config(&offer, None, Duration::from_secs(60), None, Vec::new());
         assert!(plain.gpu_env.is_empty());
+    }
+
+    #[test]
+    fn worker_verification_reaches_run_config() {
+        let offer = JobOffer {
+            proto: PROTO_TAG.to_string(),
+            provider: "wan".to_string(),
+            job_id: 3,
+            run_id: 9,
+            name: "pin".to_string(),
+            labels: Vec::new(),
+            jit_blob: "BLOB".to_string(),
+            worker_version: "2.338.2".to_string(),
+            timeout_secs: 30,
+            repo: None,
+        };
+        let exec = WorkerExecutor::new(
+            "2.338.2".to_string(),
+            false,
+            true,
+            false,
+            Duration::from_secs(60),
+            CgroupSlice::system_default(),
+            runner_core::governor::supervisor::new_shared_state(),
+        )
+        .with_worker_verification(Some("abc123".to_string()), true);
+        let cfg = exec.run_config(&offer, None, Duration::from_secs(30), None, Vec::new());
+        assert_eq!(cfg.worker_sha256.as_deref(), Some("abc123"));
+        assert!(cfg.allow_unverified_worker);
+        let cleared = WorkerExecutor::new(
+            "2.338.2".to_string(),
+            false,
+            true,
+            false,
+            Duration::from_secs(60),
+            CgroupSlice::system_default(),
+            runner_core::governor::supervisor::new_shared_state(),
+        )
+        .with_worker_verification(Some("  ".to_string()), false);
+        let cfg = cleared.run_config(&offer, None, Duration::from_secs(30), None, Vec::new());
+        assert!(cfg.worker_sha256.is_none());
+        assert!(!cfg.allow_unverified_worker);
     }
 
     #[test]

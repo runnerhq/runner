@@ -158,6 +158,12 @@ impl LicenseVerifier {
         self.override_key
     }
 
+    /// Record that this key replaced the built-in license public key.
+    pub fn with_pubkey_override(mut self) -> Self {
+        self.override_key = true;
+        self
+    }
+
     /// `RUNNER_LICENSE_PUBKEY` when set and non-empty, otherwise the built-in key.
     /// A custom key warns once on stderr and is recorded on the verifier.
     pub fn from_env() -> Result<Self, String> {
@@ -170,9 +176,7 @@ impl LicenseVerifier {
                         "runner: warning: RUNNER_LICENSE_PUBKEY overrides the built-in license key"
                     );
                 }
-                let mut verifier = Self::from_pem(&pem)?;
-                verifier.override_key = true;
-                return Ok(verifier);
+                return Ok(Self::from_pem(&pem)?.with_pubkey_override());
             }
         }
         Self::from_pem(DEFAULT_LICENSE_PUBKEY_PEM)
@@ -998,5 +1002,29 @@ mod tests {
             exp[0] -= 2;
             exp
         }
+    }
+
+    #[test]
+    fn pubkey_override_marks_verified_perpetual_tokens() {
+        let keys = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&keys.public_pem)
+            .unwrap()
+            .with_pubkey_override();
+        assert!(verifier.custom_pubkey_override());
+        let token = keys.token(LicenseClaims {
+            sub: "perpetual".to_string(),
+            tier: LicenseTier::Enterprise,
+            features: Vec::new(),
+            max_nodes: None,
+            iat: 20,
+            exp: None,
+        });
+        let status = verifier.verify(&token, LicenseSource::File);
+        assert!(status.verified, "{}", status.note);
+        assert!(status.pubkey_override);
+        assert!(status.expires_at.is_none());
+        let text = render_status_text(&status);
+        assert!(text.contains("perpetual (no exp)"), "{text}");
+        assert!(!text.contains(&token), "{text}");
     }
 }

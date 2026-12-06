@@ -1108,4 +1108,64 @@ mod tests {
         let err = client.exchange(b"hi").await.unwrap_err();
         assert!(err.is_terminal(), "{err}");
     }
+
+    #[tokio::test]
+    async fn unauthorized_posts_trip_429_and_note_auth_ok_resets() {
+        let (authority, _token) = minted("rate");
+        let server = RelayServer::spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            authority,
+            quiet_transport().await,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://{}{}", server.local_addr(), RELAY_PATH);
+        for n in 0..AUTH_LIMIT {
+            let response = client.post(&url).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {n} should still be unauthorized"
+            );
+        }
+        let blocked = client.post(&url).send().await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            blocked
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("60")
+        );
+        server.state.note_auth_ok(IpAddr::from([127, 0, 0, 1]));
+        let reset = client.post(&url).send().await.unwrap();
+        assert_eq!(reset.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn note_auth_ok_clears_one_ip_and_the_table_stays_capped() {
+        let state = RelayState {
+            authority: InviteAuthority::new(vec![7u8; 32]).unwrap(),
+            transport: quiet_transport().await,
+            sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
+        };
+        let ip = IpAddr::from([10, 1, 2, 3]);
+        for _ in 0..AUTH_LIMIT {
+            state.note_auth_failure(ip);
+        }
+        assert!(state.auth_blocked(ip));
+        state.note_auth_ok(ip);
+        assert!(!state.auth_blocked(ip));
+        for n in 0..(AUTH_TABLE_CAP + 8) {
+            let addr = IpAddr::from(std::net::Ipv4Addr::from((n as u32).saturating_add(1)));
+            state.note_auth_failure(addr);
+        }
+        let table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(table.len(), AUTH_TABLE_CAP);
+    }
 }

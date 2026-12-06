@@ -4,6 +4,7 @@
 //! coordinator startup inside a tokio runtime.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,10 +17,11 @@ use runner_core::governor::supervisor::SharedState;
 use runner_core::mesh::cloud::CloudPool;
 use runner_providers::github::client::GithubClient;
 use runner_providers::github::webhooks::{
-    run_coordinator, run_watchdog_cycle, DispatchContext, JitScope, QueuePoller, WatchdogMap,
+    run_coordinator_with_gate, run_watchdog_cycle, DispatchContext, JitScope, QueuePoller,
+    WatchdogMap,
 };
-use runner_providers::providers::bitbucket::{run_bitbucket_loop, BitbucketProvider};
-use runner_providers::providers::gitlab::{run_gitlab_loop, GitlabProvider};
+use runner_providers::providers::bitbucket::{run_bitbucket_loop_with_gate, BitbucketProvider};
+use runner_providers::providers::gitlab::{run_gitlab_loop_with_gate, GitlabProvider};
 
 /// Scale-to-zero cadence for the standalone watchdog (idle threshold
 /// is 300s, so 30s granularity loses nothing and halves API traffic).
@@ -204,6 +206,10 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
                     None
                 }
             },
+        )
+        .with_worker_verification(
+            runner_core::config::worker_sha256(&config.coordinator),
+            config.coordinator.allow_unverified_worker,
         ),
     );
     let roles = Arc::new(MeshRoles::new(
@@ -579,6 +585,18 @@ pub async fn spawn_coordinator(
     state: runner_core::governor::supervisor::SharedState,
     strict: bool,
 ) {
+    spawn_coordinator_with_gate(config, state, strict, None).await
+}
+
+/// [`spawn_coordinator`] that checks `ha_gate` before each forge poll.
+/// `None` dispatches exactly as before. A cleared gate skips new polls
+/// and new dispatches until a later tick sets it again.
+pub async fn spawn_coordinator_with_gate(
+    config: &RunnerConfig,
+    state: runner_core::governor::supervisor::SharedState,
+    strict: bool,
+    ha_gate: Option<Arc<AtomicBool>>,
+) {
     let tokens = resolve_tokens(config);
     let forges = enabled_forges(config, &tokens);
     let cloud = (config.cloud.max_monthly_spend > 0.0).then(|| CloudPool::from_config(config));
@@ -623,6 +641,7 @@ pub async fn spawn_coordinator(
             state.clone(),
             sandboxed,
             strict,
+            ha_gate.clone(),
         )
         .await;
     }
@@ -637,13 +656,14 @@ pub async fn spawn_coordinator(
                 config.gitlab.tags.clone(),
             ));
             let interval = Duration::from_secs(config.gitlab.poll_secs.max(5));
-            tokio::spawn(run_gitlab_loop(
+            tokio::spawn(run_gitlab_loop_with_gate(
                 provider,
                 state.clone(),
                 interval,
                 !sandboxed,
                 remote_strict,
                 timeout,
+                ha_gate.clone(),
             ));
         } else {
             eprintln!("runner: gitlab enabled without a token; skipping forge");
@@ -662,13 +682,14 @@ pub async fn spawn_coordinator(
                 config.bitbucket.labels.clone(),
             ));
             let interval = Duration::from_secs(config.bitbucket.poll_secs.max(5));
-            tokio::spawn(run_bitbucket_loop(
+            tokio::spawn(run_bitbucket_loop_with_gate(
                 provider,
                 state.clone(),
                 interval,
                 !sandboxed,
                 remote_strict,
                 timeout,
+                ha_gate.clone(),
             ));
         } else {
             eprintln!("runner: bitbucket enabled without credentials; skipping forge");
@@ -684,6 +705,7 @@ async fn spawn_github(
     state: runner_core::governor::supervisor::SharedState,
     sandboxed: bool,
     strict: bool,
+    ha_gate: Option<Arc<AtomicBool>>,
 ) {
     let coord = &config.coordinator;
     let Some(token) = tokens.github.clone() else {
@@ -750,12 +772,13 @@ async fn spawn_github(
         workspaces: config.sandbox.workspaces.clone(),
         tool_cache: tool_cache.clone(),
     });
-    tokio::spawn(run_coordinator(
+    tokio::spawn(run_coordinator_with_gate(
         poller,
         dispatch,
         cloud,
         state,
         CgroupSlice::system_default(),
+        ha_gate,
     ));
 }
 

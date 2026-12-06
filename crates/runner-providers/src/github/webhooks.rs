@@ -1079,6 +1079,19 @@ pub async fn run_coordinator(
     state: runner_core::governor::supervisor::SharedState,
     slice: runner_core::governor::cgroup::CgroupSlice,
 ) {
+    run_coordinator_with_gate(poller, dispatch, cloud, state, slice, None).await
+}
+
+/// [`run_coordinator`] that skips polls and new dispatches while `ha_gate`
+/// is clear. `None` keeps the unfenced loop.
+pub async fn run_coordinator_with_gate(
+    poller: QueuePoller,
+    dispatch: Option<DispatchContext>,
+    cloud: Option<runner_core::mesh::cloud::CloudPool>,
+    state: runner_core::governor::supervisor::SharedState,
+    slice: runner_core::governor::cgroup::CgroupSlice,
+    ha_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) {
     let auto = dispatch.is_some();
     let wakeup = state.read().await.wakeup();
     eprintln!(
@@ -1095,6 +1108,7 @@ pub async fn run_coordinator(
     // skipped suffix stays pinned at the front until permits
     // actually open up. `None` starts at the queue head.
     let mut fairness_cursor: Option<u64> = None;
+    let mut fence_logged = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(poller.interval()) => {},
@@ -1102,6 +1116,17 @@ pub async fn run_coordinator(
                 eprintln!("runner: webhook wakeup: polling immediately");
             }
         }
+        if ha_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            if !fence_logged {
+                eprintln!("runner: ha fence refuses CI dispatch");
+                fence_logged = true;
+            }
+            continue;
+        }
+        fence_logged = false;
         if last_sweep.elapsed() >= WORKSPACE_SWEEP_INTERVAL {
             last_sweep = Instant::now();
             sweep_stale_workspaces(dispatch.as_ref()).await;
@@ -1148,6 +1173,13 @@ pub async fn run_coordinator(
         // of pairing fresh liabilities with a stale probe.
         let mut host_cache: Option<(runner_core::governor::vram::HostCapabilities, u64)> = None;
         for job in jobs {
+            if ha_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                eprintln!("runner: ha fence refuses CI dispatch");
+                break;
+            }
             let (
                 mut free,
                 peers,
@@ -4065,5 +4097,157 @@ mod tests {
             "github",
             "44"
         ));
+    }
+
+    fn capture_risk_notice(notice: &str) {
+        RISK_NOTICES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(notice.to_string());
+    }
+
+    static RISK_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn serve_queue_and_jit() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let mut served = 0;
+            while served < 4 && std::time::Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                || err.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let body = if head.contains("generate-jitconfig") {
+                    r#"{"runner":{"id":1,"name":"r"},"encoded_jit_config":"YmxvYg=="}"#
+                } else if head.contains("/jobs") {
+                    r#"{"jobs":[{"id":7,"run_id":42,"name":"build","labels":["self-hosted","runner"],"status":"queued"}]}"#
+                } else {
+                    r#"{"workflow_runs":[{"id":42,"event":"pull_request_target","head_repository":{"full_name":"forker/repo"},"repository":{"full_name":"acme/repo"}}]}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                served += 1;
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn poll_hydrates_risk_and_forced_strict_refuses_unsandboxed() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        RISK_NOTICES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
+        let (base, server) = serve_queue_and_jit();
+        let github = super::super::client::GithubClient::new("tok")
+            .unwrap()
+            .with_base_url(base);
+        let poller = QueuePoller::new(github.clone(), "acme", "repo");
+        let jobs = poller.poll_once().await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].event.as_deref(), Some("pull_request_target"));
+        assert_eq!(jobs[0].head_repo.as_deref(), Some("forker/repo"));
+        assert_eq!(jobs[0].base_repo.as_deref(), Some("acme/repo"));
+
+        let ctx = DispatchContext {
+            github: github.clone(),
+            scope: JitScope::Repo {
+                owner: "acme".to_string(),
+                repo: "repo".to_string(),
+            },
+            runner_group_id: 1,
+            worker_version: "2.338.2".to_string(),
+            worker_sha256: None,
+            allow_unverified_worker: true,
+            sandboxed: false,
+            strict: false,
+            network_egress_filtering: false,
+            timeout: std::time::Duration::from_secs(5),
+            cache_url: None,
+            cache_token: None,
+            repo_slug: None,
+            mirrors: runner_core::config::SandboxMirrorsConfig {
+                enabled: false,
+                ..runner_core::config::SandboxMirrorsConfig::default()
+            },
+            workspaces: runner_core::config::SandboxWorkspacesConfig {
+                enabled: false,
+                ..runner_core::config::SandboxWorkspacesConfig::default()
+            },
+            tool_cache: None,
+            risk_hook: capture_risk_notice,
+        };
+        let target_err = dispatch_local(&jobs[0], &ctx, None, None, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            target_err.contains("unsandboxed") || target_err.contains("strict"),
+            "{target_err}"
+        );
+
+        let fork = QueuedJob {
+            id: 8,
+            run_id: 43,
+            name: "fork".to_string(),
+            labels: vec!["self-hosted".to_string(), "runner".to_string()],
+            event: Some("pull_request".to_string()),
+            head_repo: Some("forker/repo".to_string()),
+            base_repo: Some("acme/repo".to_string()),
+        };
+        let fork_err = dispatch_local(&fork, &ctx, None, None, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            fork_err.contains("unsandboxed") || fork_err.contains("strict"),
+            "{fork_err}"
+        );
+        let notices = RISK_NOTICES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices.iter().all(|notice| notice.contains("pwn-request")),
+            "{notices:?}"
+        );
+        server.join().unwrap();
     }
 }
