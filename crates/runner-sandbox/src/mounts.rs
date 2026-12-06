@@ -21,11 +21,18 @@ pub const WORKSPACE_MOUNT: &str = "/workspace";
 /// Env override for the job root (tests).
 pub const JOB_ROOT_ENV: &str = "RUNNER_JOB_ROOT";
 
+/// Resolve the job workspace root from an explicit override.
+/// `None` is the compiled-in [`JOB_ROOT`].
+pub fn job_root_from(override_root: Option<&str>) -> PathBuf {
+    match override_root {
+        Some(root) => PathBuf::from(root),
+        None => PathBuf::from(JOB_ROOT),
+    }
+}
+
 /// Resolve the job workspace root.
 pub fn job_root() -> PathBuf {
-    std::env::var(JOB_ROOT_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(JOB_ROOT))
+    job_root_from(std::env::var(JOB_ROOT_ENV).ok().as_deref())
 }
 
 /// Workspace directory for one job id.
@@ -1088,6 +1095,11 @@ pub struct Workspace {
 impl Workspace {
     /// Create a fresh workspace directory for one job id.
     pub fn create(job_id: &str) -> io::Result<Self> {
+        Self::create_in(&job_root(), job_id)
+    }
+
+    /// Create a workspace under `root` without reading [`JOB_ROOT_ENV`].
+    pub fn create_in(root: &Path, job_id: &str) -> io::Result<Self> {
         // `sanitize_job_id` maps `/`, `\\`, and `.` to `_`, so only
         // the empty leaf can still target the job root itself.
         let leaf = sanitize_job_id(job_id);
@@ -1097,7 +1109,7 @@ impl Workspace {
                 "refusing to create workspace: job id sanitizes to an empty path segment",
             ));
         }
-        let path = job_workspace(&leaf);
+        let path = root.join(&leaf);
         // Consistency with `scrub_workspace` (which refuses `..`
         // roots): a `..` job root must fail here, before creation,
         // or teardown could never clean what setup built.
@@ -1127,6 +1139,11 @@ impl Workspace {
     /// on `AlreadyExists`; symlink/policy refusals propagate
     /// immediately, and existing directories are never adopted.
     pub fn create_unique(prefix: &str) -> io::Result<Self> {
+        Self::create_unique_in(&job_root(), prefix)
+    }
+
+    /// Unique workspace under `root` without reading [`JOB_ROOT_ENV`].
+    pub fn create_unique_in(root: &Path, prefix: &str) -> io::Result<Self> {
         use rand::RngCore;
         let base = sanitize_job_id(prefix);
         if base.is_empty() {
@@ -1141,7 +1158,7 @@ impl Workspace {
             // `Relaxed` suffices: process-local uniqueness only,
             // never cross-thread synchronization.
             let seq = WORKSPACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match Self::create(&format!("{base}-{nonce:016x}-{seq}")) {
+            match Self::create_in(root, &format!("{base}-{nonce:016x}-{seq}")) {
                 Ok(workspace) => return Ok(workspace),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
                 Err(e) => return Err(e),
@@ -1528,12 +1545,6 @@ pub fn sanitize_job_id(job_id: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Serializes `JOB_ROOT_ENV`-mutating tests: the var is
-    /// process-global and `cargo test` runs tests in parallel.
-    /// (Integration binaries are separate processes with their own
-    /// environments, so only in-module mutators share this.)
-    static JOB_ROOT_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn prewarmed_spec_skips_the_empty_tmpfs() {
         let dir = runner_core::test_support::TempDir::new("mnt-prewarm").unwrap();
@@ -1576,40 +1587,37 @@ mod tests {
     #[test]
     fn job_ids_cannot_escape_root() {
         assert_eq!(sanitize_job_id("../../etc"), "______etc");
-        // Single snapshot: a sibling test mutates RUNNER_JOB_ROOT, so the
-        // root must be read once for both join and containment check.
-        let root = job_root();
+        assert_eq!(job_root_from(None), PathBuf::from(JOB_ROOT));
+        assert_eq!(
+            job_root_from(Some("/custom/jobs")),
+            PathBuf::from("/custom/jobs")
+        );
+        let root = job_root_from(None);
         let path = root.join(sanitize_job_id("../../etc"));
         assert!(path.starts_with(&root));
     }
 
     #[test]
     fn workspace_lifecycle_scrubs_on_drop() {
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = runner_core::test_support::TempDir::new("ws").unwrap();
-        std::env::set_var(JOB_ROOT_ENV, dir.path());
         let secret = {
-            let ws = Workspace::create("job-1").unwrap();
+            let ws = Workspace::create_in(dir.path(), "job-1").unwrap();
             let secret = ws.path().join("secret.txt");
             std::fs::write(&secret, "s3cret").unwrap();
             assert!(secret.exists());
             secret
         };
         assert!(!secret.exists());
-        std::env::remove_var(JOB_ROOT_ENV);
     }
 
     #[test]
     fn workspace_create_rejects_empty_id() {
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = runner_core::test_support::TempDir::new("ws-empty").unwrap();
-        std::env::set_var(JOB_ROOT_ENV, dir.path());
-        let err = Workspace::create("").err().unwrap();
+        let err = Workspace::create_in(dir.path(), "").err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("empty path segment"));
         let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(leftovers.is_empty(), "orphaned workspaces: {leftovers:?}");
-        std::env::remove_var(JOB_ROOT_ENV);
     }
 
     /// Redispatch after surviving directories: a pre-existing
@@ -1620,27 +1628,25 @@ mod tests {
     /// `create` on the survivor still fails `AlreadyExists`.
     #[test]
     fn workspace_create_unique_isolates_surviving_directories() {
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = runner_core::test_support::TempDir::new("ws-unique").unwrap();
-        std::env::set_var(JOB_ROOT_ENV, dir.path());
         // Survivor 1: the old deterministic leaf, left behind by a
         // crash between `create` and `drop`.
         let legacy = dir.path().join("job-42");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("sentinel.txt"), b"legacy").unwrap();
         // Strict (non-unique) create on the survivor fails closed.
-        let err = Workspace::create("job-42").err().unwrap();
+        let err = Workspace::create_in(dir.path(), "job-42").err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         // Survivor 2: a previous unique workspace leaked without
         // drop/scrub (crash simulation via `mem::forget`).
-        let leaked = Workspace::create_unique("job-42").unwrap();
+        let leaked = Workspace::create_unique_in(dir.path(), "job-42").unwrap();
         let leaked_path = leaked.path().to_path_buf();
         assert_ne!(leaked_path, legacy);
         std::fs::write(leaked_path.join("sentinel.txt"), b"leaked").unwrap();
         std::mem::forget(leaked);
         // The retry lands in a third, distinct directory.
         let retry_path = {
-            let retry = Workspace::create_unique("job-42").unwrap();
+            let retry = Workspace::create_unique_in(dir.path(), "job-42").unwrap();
             assert_ne!(retry.path(), legacy);
             assert_ne!(retry.path(), leaked_path);
             assert!(retry.path().starts_with(dir.path()));
@@ -1658,7 +1664,6 @@ mod tests {
             std::fs::read(leaked_path.join("sentinel.txt")).unwrap(),
             b"leaked"
         );
-        std::env::remove_var(JOB_ROOT_ENV);
     }
 
     /// A pid that is deterministically dead (spawned and waited).
@@ -1695,10 +1700,8 @@ mod tests {
     /// with zero age gates (liveness beats age).
     #[test]
     fn reaper_preserves_live_owner() {
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = runner_core::test_support::TempDir::new("reap-live").unwrap();
-        std::env::set_var(JOB_ROOT_ENV, dir.path());
-        let ws = Workspace::create("job-live").unwrap();
+        let ws = Workspace::create_in(dir.path(), "job-live").unwrap();
         assert!(dir.path().join("job-live.owner").exists());
         let config = ReapConfig {
             min_owned_age: std::time::Duration::ZERO,
@@ -1713,7 +1716,6 @@ mod tests {
         let sidecar = dir.path().join("job-live.owner");
         drop(ws);
         assert!(!sidecar.exists());
-        std::env::remove_var(JOB_ROOT_ENV);
     }
 
     /// Dead owners reap (dir + payload + sidecar gone) while an
@@ -1957,19 +1959,7 @@ mod tests {
         let dir = runner_core::test_support::TempDir::new("ws-dotdot").unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         let root = dir.path().join("sub").join("..").join("jobs");
-        struct RestoreEnv(Option<String>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(JOB_ROOT_ENV, v),
-                    None => std::env::remove_var(JOB_ROOT_ENV),
-                }
-            }
-        }
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = RestoreEnv(std::env::var(JOB_ROOT_ENV).ok());
-        std::env::set_var(JOB_ROOT_ENV, &root);
-        let err = Workspace::create("job-1").err().unwrap();
+        let err = Workspace::create_in(&root, "job-1").err().unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("(..)"), "{err}");
         assert!(!dir.path().join("jobs").exists());
@@ -1984,15 +1974,6 @@ mod tests {
         // untouched. Pre-existing real entries fail closed too,
         // while legitimate ancestor links (the macOS `/var` case)
         // keep working.
-        struct RestoreEnv(Option<String>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(JOB_ROOT_ENV, v),
-                    None => std::env::remove_var(JOB_ROOT_ENV),
-                }
-            }
-        }
         fn mklink(target: &Path, link: &Path) -> bool {
             #[cfg(unix)]
             let made = std::os::unix::fs::symlink(target, link).is_ok();
@@ -2000,8 +1981,6 @@ mod tests {
             let made = std::os::windows::fs::symlink_dir(target, link).is_ok();
             made
         }
-        let _env_lock = JOB_ROOT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = RestoreEnv(std::env::var(JOB_ROOT_ENV).ok());
         let dir = runner_core::test_support::TempDir::new("ws-linkroot").unwrap();
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
@@ -2011,8 +1990,7 @@ mod tests {
             eprintln!("no symlink privilege; skipping ws-linkroot test");
             return;
         }
-        std::env::set_var(JOB_ROOT_ENV, dir.path());
-        let err = Workspace::create("job-1").err().unwrap();
+        let err = Workspace::create_in(dir.path(), "job-1").err().unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(std::fs::symlink_metadata(dir.path().join("job-1"))
@@ -2034,15 +2012,13 @@ mod tests {
         // Pre-existing real entries fail closed as well.
         let taken = dir.path().join("taken");
         std::fs::create_dir_all(taken.join("job-1")).unwrap();
-        std::env::set_var(JOB_ROOT_ENV, &taken);
-        assert!(Workspace::create("job-1").is_err());
+        assert!(Workspace::create_in(&taken, "job-1").is_err());
         // Legitimate ancestor links (macOS `/var`) keep working.
         let real = dir.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
         let alias = dir.path().join("alias");
         assert!(mklink(&real, &alias));
-        std::env::set_var(JOB_ROOT_ENV, &alias);
-        let ws = Workspace::create("job-1").unwrap();
+        let ws = Workspace::create_in(&alias, "job-1").unwrap();
         assert!(ws.path().exists());
         assert_eq!(
             std::fs::canonicalize(ws.path()).unwrap(),
