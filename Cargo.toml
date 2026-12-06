@@ -12,7 +12,7 @@ repository = "https://github.com/runnerhq/runner"
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "io-std", "fs", "process", "signal", "sync"] }
 clap = { version = "4", features = ["derive", "env"] }
-nix = { version = "0.31", features = ["sched", "mount", "user", "signal", "process"] }
+nix = { version = "0.32", features = ["sched", "mount", "user", "signal", "process"] }
 boringtun = "0"
 hmac = "0.12"
 sha2 = "0.10"
