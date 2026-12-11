@@ -4228,65 +4228,18 @@ mod tests {
 
     static RISK_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-    fn serve_queue_and_jit() -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let base = format!("http://127.0.0.1:{port}");
-        let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-            let mut served = 0;
-            while served < 4 && std::time::Instant::now() < deadline {
-                let mut stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                    .ok();
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(err)
-                            if err.kind() == std::io::ErrorKind::WouldBlock
-                                || err.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let head = String::from_utf8_lossy(&buf);
-                let body = if head.contains("generate-jitconfig") {
-                    r#"{"runner":{"id":1,"name":"r"},"encoded_jit_config":"YmxvYg=="}"#
-                } else if head.contains("/jobs") {
-                    r#"{"jobs":[{"id":7,"run_id":42,"name":"build","labels":["self-hosted","runner"],"status":"queued"}]}"#
-                } else {
-                    r#"{"workflow_runs":[{"id":42,"event":"pull_request_target","head_repository":{"full_name":"forker/repo"},"repository":{"full_name":"acme/repo"}}]}"#
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-                served += 1;
-            }
-        });
-        (base, handle)
+    fn serve_queue_and_jit() -> (String, crate::test_stub::StubHandle) {
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
+        crate::test_stub::serve_many(4, |head| {
+            let body = if head.contains("generate-jitconfig") {
+                r#"{"runner":{"id":1,"name":"r"},"encoded_jit_config":"YmxvYg=="}"#
+            } else if head.contains("/jobs") {
+                r#"{"jobs":[{"id":7,"run_id":42,"name":"build","labels":["self-hosted","runner"],"status":"queued"}]}"#
+            } else {
+                r#"{"workflow_runs":[{"id":42,"event":"pull_request_target","head_repository":{"full_name":"forker/repo"},"repository":{"full_name":"acme/repo"}}]}"#
+            };
+            (200, "OK", JSON, body)
+        })
     }
 
     #[tokio::test]
@@ -4371,6 +4324,6 @@ mod tests {
             notices.iter().all(|notice| notice.contains("pwn-request")),
             "{notices:?}"
         );
-        server.join().unwrap();
+        server.join();
     }
 }
