@@ -465,8 +465,6 @@ pub async fn poll_gitlab_once(
             eprintln!("runner: gitlab provider disabled mid-flight; dropping job {job_id}");
             let mut guard = state.write().await;
             guard.in_flight_dec();
-            guard.observe_queue_wait(0.0);
-            guard.observe_sandbox_start(0.0);
             guard.job_finished_with_outcome("gitlab", &job_id, false);
             return;
         };
@@ -495,8 +493,6 @@ pub async fn poll_gitlab_once(
         };
         let mut guard = state.write().await;
         guard.in_flight_dec();
-        guard.observe_queue_wait(0.0);
-        guard.observe_sandbox_start(0.0);
         guard.job_finished_with_outcome("gitlab", &job_id, succeeded);
     });
     1

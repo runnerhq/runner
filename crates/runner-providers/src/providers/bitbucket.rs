@@ -590,8 +590,6 @@ pub async fn poll_bitbucket_once(
             eprintln!("runner: bitbucket provider disabled mid-flight; dropping step {job_id}");
             let mut guard = state.write().await;
             guard.in_flight_dec();
-            guard.observe_queue_wait(0.0);
-            guard.observe_sandbox_start(0.0);
             guard.job_finished_with_outcome("bitbucket", &job_id, false);
             return;
         };
@@ -615,8 +613,6 @@ pub async fn poll_bitbucket_once(
         };
         let mut guard = state.write().await;
         guard.in_flight_dec();
-        guard.observe_queue_wait(0.0);
-        guard.observe_sandbox_start(0.0);
         guard.job_finished_with_outcome("bitbucket", &job_id, succeeded);
     });
     1

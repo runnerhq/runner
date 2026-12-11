@@ -628,6 +628,55 @@ fn launch_env_for(
     env
 }
 
+/// Bit pattern stored before a phase has been timed. Not a finite `f64`.
+const UNSET_PHASE_BITS: u64 = u64::MAX;
+
+/// Setup and spawn measurements for one dispatch. A slot stays unset
+/// until the matching phase actually runs.
+pub struct PhaseTimings {
+    pub queue_origin: std::time::Instant,
+    queue_wait: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sandbox_start: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PhaseTimings {
+    pub(crate) fn new(queue_origin: std::time::Instant) -> Self {
+        Self {
+            queue_origin,
+            queue_wait: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(UNSET_PHASE_BITS)),
+            sandbox_start: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(UNSET_PHASE_BITS)),
+        }
+    }
+
+    pub(crate) fn queue_wait_secs(&self) -> Option<f64> {
+        measured_secs(&self.queue_wait)
+    }
+
+    pub(crate) fn sandbox_start_secs(&self) -> Option<f64> {
+        measured_secs(&self.sandbox_start)
+    }
+
+    fn sandbox_slot(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.sandbox_start)
+    }
+}
+
+fn measured_secs(slot: &std::sync::atomic::AtomicU64) -> Option<f64> {
+    let raw = slot.load(std::sync::atomic::Ordering::Relaxed);
+    if raw == UNSET_PHASE_BITS {
+        return None;
+    }
+    let secs = f64::from_bits(raw);
+    secs.is_finite().then_some(secs)
+}
+
+fn system_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 /// `cache_scope` is the only scope input for `ACTIONS_CACHE_URL`.
 fn cache_endpoint(cfg: &WorkerRunConfig) -> Option<(String, String)> {
     let (url, token) = cfg.cache.clone()?;
@@ -643,6 +692,7 @@ fn cache_endpoint(cfg: &WorkerRunConfig) -> Option<(String, String)> {
 pub(crate) async fn run_worker_with_jit(
     cfg: &WorkerRunConfig,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
+    timings: Option<&PhaseTimings>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
     use runner_sandbox::worker::{ensure_cached_checked, host_arch, run_supervised, WorkerLaunch};
 
@@ -696,6 +746,13 @@ pub(crate) async fn run_worker_with_jit(
         "runner: dispatching job {} ({}) sandboxed={}",
         cfg.job_tag, cfg.job_name, cfg.sandboxed
     );
+    if let Some(timings) = timings {
+        timings.queue_wait.store(
+            timings.queue_origin.elapsed().as_secs_f64().to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        launch.sandbox_start_secs = Some(timings.sandbox_slot());
+    }
     let outcome = run_supervised(
         &launch,
         slice,
@@ -759,7 +816,9 @@ pub async fn dispatch_local(
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
     pid_sinks: Option<runner_core::governor::vram::SpawnPidSinks>,
     gpu_env: Vec<(String, String)>,
+    timings: Option<&PhaseTimings>,
 ) -> Result<runner_sandbox::worker::WorkerOutcome, String> {
+    let start_ns = system_now_ns();
     let warm = tokio::spawn({
         let ctx = ctx.clone();
         async move {
@@ -840,17 +899,14 @@ pub async fn dispatch_local(
             cache_scope,
         },
         slice,
+        timings,
     )
     .await;
     if ctx.telemetry.enabled && ctx.telemetry.otlp_endpoint.is_some() && !ctx.air_gapped {
         let ok = outcome
             .as_ref()
             .is_ok_and(|result| result.exit_code == Some(0) && !result.killed);
-        let end_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos() as u64)
-            .unwrap_or(0);
-        let start_ns = end_ns.saturating_sub(ctx.timeout.as_nanos() as u64);
+        let end_ns = system_now_ns();
         runner_core::telemetry::emit_job_span(
             &ctx.telemetry,
             ctx.air_gapped,
@@ -1480,10 +1536,18 @@ pub async fn run_coordinator_with_gate(
                             .write()
                             .await
                             .job_started("github", &job_id, &job.name);
-                        let queued_at = std::time::Instant::now();
+                        let poll_picked = std::time::Instant::now();
                         tokio::spawn(async move {
-                            let result =
-                                dispatch_local(&job, &ctx, Some(&slice), sinks, gpu_env).await;
+                            let timings = PhaseTimings::new(poll_picked);
+                            let result = dispatch_local(
+                                &job,
+                                &ctx,
+                                Some(&slice),
+                                sinks,
+                                gpu_env,
+                                Some(&timings),
+                            )
+                            .await;
                             let succeeded = result.as_ref().is_ok_and(|outcome| {
                                 outcome.exit_code == Some(0) && !outcome.killed
                             });
@@ -1491,8 +1555,12 @@ pub async fn run_coordinator_with_gate(
                                 eprintln!("runner: local dispatch failed: {e}");
                             }
                             let mut guard = state.write().await;
-                            guard.observe_queue_wait(queued_at.elapsed().as_secs_f64());
-                            guard.observe_sandbox_start(0.0);
+                            if let Some(secs) = timings.queue_wait_secs() {
+                                guard.observe_queue_wait(secs);
+                            }
+                            if let Some(secs) = timings.sandbox_start_secs() {
+                                guard.observe_sandbox_start(secs);
+                            }
                             match held {
                                 Some(hold) => guard.release_gpu_hold(hold),
                                 None => guard.release_slot_reservation(),
@@ -2688,7 +2756,7 @@ mod tests {
             tool_cache: None,
             cache_scope: None,
         };
-        let err = run_worker_with_jit(&cfg, None)
+        let err = run_worker_with_jit(&cfg, None, None)
             .await
             .expect_err("strict + unsandboxed dispatch must fail closed");
         assert!(
@@ -4270,7 +4338,7 @@ mod tests {
             telemetry: runner_core::config::TelemetryConfig::default(),
             air_gapped: true,
         };
-        let target_err = dispatch_local(&jobs[0], &ctx, None, None, Vec::new())
+        let target_err = dispatch_local(&jobs[0], &ctx, None, None, Vec::new(), None)
             .await
             .unwrap_err();
         assert!(
@@ -4287,7 +4355,7 @@ mod tests {
             head_repo: Some("forker/repo".to_string()),
             base_repo: Some("acme/repo".to_string()),
         };
-        let fork_err = dispatch_local(&fork, &ctx, None, None, Vec::new())
+        let fork_err = dispatch_local(&fork, &ctx, None, None, Vec::new(), None)
             .await
             .unwrap_err();
         assert!(

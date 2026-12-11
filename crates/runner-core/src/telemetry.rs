@@ -70,6 +70,38 @@ pub fn shared_otlp_client() -> &'static reqwest::Client {
     otlp_client()
 }
 
+/// OTLP `resourceSpans` document. Job names are JSON strings, so quotes
+/// and backslashes stay inside one valid document.
+pub fn job_span_document(
+    name: &str,
+    trace_id: &str,
+    span_id: &str,
+    start_ns: u64,
+    end_ns: u64,
+    ok: bool,
+) -> String {
+    let status = if ok {
+        "STATUS_CODE_OK"
+    } else {
+        "STATUS_CODE_ERROR"
+    };
+    serde_json::json!({
+        "resourceSpans": [{
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": trace_id,
+                    "spanId": span_id,
+                    "name": name,
+                    "startTimeUnixNano": start_ns.to_string(),
+                    "endTimeUnixNano": end_ns.to_string(),
+                    "status": { "code": status }
+                }]
+            }]
+        }]
+    })
+    .to_string()
+}
+
 /// Export one job span in the background. A disabled, air-gapped, or
 /// endpoint-less config returns immediately and never stalls the job.
 #[allow(clippy::too_many_arguments)]
@@ -95,14 +127,7 @@ pub fn emit_job_span(
     else {
         return;
     };
-    let status = if ok {
-        "STATUS_CODE_OK"
-    } else {
-        "STATUS_CODE_ERROR"
-    };
-    let body = format!(
-        "{{\"resourceSpans\":[{{\"scopeSpans\":[{{\"spans\":[{{\"traceId\":\"{trace_id}\",\"spanId\":\"{span_id}\",\"name\":\"{name}\",\"startTimeUnixNano\":\"{start_ns}\",\"endTimeUnixNano\":\"{end_ns}\",\"status\":{{\"code\":\"{status}\"}}}}]}}]}}]}}"
-    );
+    let body = job_span_document(name, trace_id, span_id, start_ns, end_ns, ok);
     tokio::spawn(async move {
         if let Err(err) = export_otlp_json(true, false, Some(&endpoint), &body).await {
             eprintln!("runner: otlp span export failed: {err}");
@@ -158,6 +183,18 @@ mod tests {
             .to_ascii_lowercase()
             .contains("content-type: application/json"));
         assert!(request.contains("{\"resourceSpans\":[]}"));
+    }
+
+    #[test]
+    fn job_span_document_escapes_quotes_and_backslashes() {
+        let name = "job \"quoted\" \\ name";
+        let body = job_span_document(name, "aa", "bb", 1, 2, false);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
+            name
+        );
+        assert!(body.contains("STATUS_CODE_ERROR"), "{body}");
     }
 
     #[test]

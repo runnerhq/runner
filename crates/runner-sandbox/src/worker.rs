@@ -1091,6 +1091,9 @@ pub struct WorkerLaunch {
     /// disables): filled right after spawn with the worker root
     /// PID (and the per-job object handle on Windows).
     pub spawn_pids: Option<runner_core::governor::vram::SpawnPidSinks>,
+    /// Sandbox or process spawn latency in `f64` bits (`as_secs_f64().to_bits()`).
+    /// `None` leaves the measurement unrecorded. `WorkerOutcome` stays unchanged.
+    pub sandbox_start_secs: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl WorkerLaunch {
@@ -1103,6 +1106,7 @@ impl WorkerLaunch {
             network_egress_filtering: false,
             env: Vec::new(),
             spawn_pids: None,
+            sandbox_start_secs: None,
         }
     }
 
@@ -1257,8 +1261,18 @@ impl Drop for ClearJobSinkOnExit {
     }
 }
 
+fn record_sandbox_start(launch: &WorkerLaunch, spawn_started: std::time::Instant) {
+    if let Some(slot) = &launch.sandbox_start_secs {
+        slot.store(
+            spawn_started.elapsed().as_secs_f64().to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 #[cfg(windows)]
 async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Result<WorkerOutcome> {
+    let spawn_started = std::time::Instant::now();
     let spec = launch
         .sandbox
         .as_ref()
@@ -1307,6 +1321,7 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         launch.strict,
     )
     .map_err(io::Error::other)?;
+    record_sandbox_start(launch, spawn_started);
     let confinement = match confined.mode {
         crate::winbox::WindowsIsolationMode::AppContainer => {
             crate::egress::Confinement::AppContainer
@@ -1368,6 +1383,7 @@ pub async fn run_supervised(
     timeout: Duration,
     qos: Arc<dyn QosBackend>,
 ) -> io::Result<WorkerOutcome> {
+    let spawn_started = std::time::Instant::now();
     #[cfg(windows)]
     if launch.sandbox.is_some() {
         return supervise_confined(launch, timeout).await;
@@ -1431,6 +1447,7 @@ pub async fn run_supervised(
     );
     let _egress_guard = egress_guard;
     let mut child = spawn_with_busy_retry(&mut cmd).await?;
+    record_sandbox_start(launch, spawn_started);
     if let (Some(pid), Some(sinks)) = (child.id(), launch.spawn_pids.as_ref()) {
         sinks.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
     }

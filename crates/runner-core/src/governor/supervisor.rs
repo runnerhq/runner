@@ -1021,7 +1021,7 @@ impl SupervisorState {
         self.clear_tried_exclusions(provider, id);
     }
 
-    /// [`job_finished`] plus a success or failure counter.
+    /// [`Self::job_finished`] plus a success or failure counter.
     pub fn job_finished_with_outcome(&mut self, provider: &str, id: &str, succeeded: bool) {
         self.job_finished(provider, id);
         if succeeded {

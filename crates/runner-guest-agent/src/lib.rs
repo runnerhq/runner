@@ -88,15 +88,25 @@ fn credit_linux_entropy(seed: &[u8]) -> Result<(), String> {
         .map_err(|err| format!("urandom: {err}"))?;
     file.write_all(seed)
         .map_err(|err| format!("urandom write: {err}"))?;
-    let mut payload = Vec::with_capacity(8 + seed.len());
     let bits = i32::try_from(seed.len().saturating_mul(8)).unwrap_or(i32::MAX);
     let len = i32::try_from(seed.len()).unwrap_or(i32::MAX);
-    payload.extend_from_slice(&bits.to_ne_bytes());
-    payload.extend_from_slice(&len.to_ne_bytes());
-    payload.extend_from_slice(seed);
+    let mut words = Vec::<u32>::with_capacity(2 + seed.len().div_ceil(4));
+    words.push(u32::from_ne_bytes(bits.to_ne_bytes()));
+    words.push(u32::from_ne_bytes(len.to_ne_bytes()));
+    let mut chunk = [0u8; 4];
+    for (index, byte) in seed.iter().enumerate() {
+        chunk[index % 4] = *byte;
+        if index % 4 == 3 {
+            words.push(u32::from_ne_bytes(chunk));
+            chunk = [0u8; 4];
+        }
+    }
+    if !seed.len().is_multiple_of(4) {
+        words.push(u32::from_ne_bytes(chunk));
+    }
     const RNDADDENTROPY: libc::Ioctl = 0x4008_5203;
     const RNDRESEEDCRNG: libc::Ioctl = 0x5207;
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RNDADDENTROPY, payload.as_ptr()) };
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RNDADDENTROPY, words.as_ptr()) };
     if rc == 0 {
         return Ok(());
     }

@@ -192,19 +192,38 @@ impl WorkerExecutor {
                 }
             };
             let cfg = self.run_config(offer, cache, timeout, pid_sinks, gpu_env);
-            match run_worker_with_jit(&cfg, Some(&self.slice)).await {
-                Ok(outcome) => JobResult {
-                    proto: PROTO_TAG.to_string(),
-                    provider: offer.provider.clone(),
-                    job_id: offer.job_id,
-                    exit_code: outcome.exit_code,
-                    killed: outcome.killed,
-                },
+            let timings = crate::github::webhooks::PhaseTimings::new(std::time::Instant::now());
+            match run_worker_with_jit(&cfg, Some(&self.slice), Some(&timings)).await {
+                Ok(outcome) => {
+                    let mut guard = self.state.write().await;
+                    if let Some(secs) = timings.queue_wait_secs() {
+                        guard.observe_queue_wait(secs);
+                    }
+                    if let Some(secs) = timings.sandbox_start_secs() {
+                        guard.observe_sandbox_start(secs);
+                    }
+                    drop(guard);
+                    JobResult {
+                        proto: PROTO_TAG.to_string(),
+                        provider: offer.provider.clone(),
+                        job_id: offer.job_id,
+                        exit_code: outcome.exit_code,
+                        killed: outcome.killed,
+                    }
+                }
                 // Spawn/setup failure completes abnormally: the record
                 // finishes (natural retry next tick mints a fresh JIT
                 // elsewhere) instead of wedging until lease expiry.
                 Err(e) => {
                     eprintln!("runner: peer execution failed: {e}");
+                    let mut guard = self.state.write().await;
+                    if let Some(secs) = timings.queue_wait_secs() {
+                        guard.observe_queue_wait(secs);
+                    }
+                    if let Some(secs) = timings.sandbox_start_secs() {
+                        guard.observe_sandbox_start(secs);
+                    }
+                    drop(guard);
                     JobResult {
                         proto: PROTO_TAG.to_string(),
                         provider: offer.provider.clone(),

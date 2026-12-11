@@ -22,7 +22,7 @@ pub struct MetricsSnapshot {
 }
 
 /// Cumulative second-scale histogram. `buckets[i]` counts observations
-/// `<=` [`LATENCY_BOUNDS_SECS`][i]. `count` is the `+Inf` bucket.
+/// `<=` [`LATENCY_BOUNDS_SECS`]`[i]`. `count` is the `+Inf` bucket.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LatencyHistogram {
     pub buckets: [u64; 7],

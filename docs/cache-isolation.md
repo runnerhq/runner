@@ -57,5 +57,8 @@ Federated imports without a content digest are refused unless
 - With `trust_scoped` on, isolation is per repository plus one
   untrusted sibling for fork and `pull_request_target` jobs. It is
   not per branch or per user. Archive signing remains future work.
+  `trust_scoped` applies to local coordinator dispatches. The
+  `JobOffer` wire format stays v2.23.0-compatible, so WAN peer offers
+  keep the repo slug.
 - Stats (`cache stats`, IPC, MCP) aggregate store-wide; there are no
   per-scope counters yet.

@@ -363,6 +363,7 @@ runner throttle --level=high --duration=5   # weight 1 for 5 min (never freezes)
 runner service install          # user systemd unit: enable + start
 runner audit verify             # SHA-256 chain integrity of the audit trail
 runner policy inspect           # tenant ceilings and burst restrictions
+runner bench --suite all --iterations 200 --warmup 3 --soak-secs 0 --format markdown
 ```
 
 `service` also offers `status`, `stop`, `start`, and `uninstall`;

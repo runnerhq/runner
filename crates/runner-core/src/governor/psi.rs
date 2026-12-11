@@ -232,15 +232,19 @@ pub fn read_snapshot_preferring_slice(slice_dir: &Path) -> io::Result<PsiSnapsho
 }
 
 fn read_snapshot_preferring(slice_dir: &Path, fallback: &Path) -> io::Result<PsiSnapshot> {
-    if slice_dir.join("cpu.pressure").is_file() {
-        Ok(PsiSnapshot {
-            cpu: read_psi_file(slice_dir, "cpu.pressure")?,
-            memory: read_psi_file(slice_dir, "memory.pressure")?,
-            io: read_psi_file(slice_dir, "io.pressure")?,
-        })
-    } else {
-        read_snapshot_from(fallback)
+    let complete = ["cpu.pressure", "memory.pressure", "io.pressure"]
+        .iter()
+        .all(|name| slice_dir.join(name).is_file());
+    if complete {
+        if let (Ok(cpu), Ok(memory), Ok(io)) = (
+            read_psi_file(slice_dir, "cpu.pressure"),
+            read_psi_file(slice_dir, "memory.pressure"),
+            read_psi_file(slice_dir, "io.pressure"),
+        ) {
+            return Ok(PsiSnapshot { cpu, memory, io });
+        }
     }
+    read_snapshot_from(fallback)
 }
 
 /// Windows has no PSI; callers already degrade on `Err`
@@ -400,6 +404,12 @@ mod tests {
         let fell_back = read_snapshot_preferring(&empty, &fallback).unwrap();
         assert_eq!(fell_back.cpu.some.avg10, 1.0);
         assert_eq!(fell_back.cpu.some.total, 99);
+        let partial = dir.path().join("partial");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("cpu.pressure"), pressure_line("9.00", 1)).unwrap();
+        let from_partial = read_snapshot_preferring(&partial, &fallback).unwrap();
+        assert_eq!(from_partial.cpu.some.avg10, 1.0);
+        assert_eq!(from_partial.cpu.some.total, 99);
     }
 
     #[test]
