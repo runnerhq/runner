@@ -284,6 +284,7 @@ async fn dispatch_command(
     timeout: Duration,
     inherit_env: bool,
 ) -> Result<i32, String> {
+    let (entropy_seed_b64, instance_hostname) = fresh_vm_identity();
     let request = runner_guest_agent::ExecRequest {
         argv: command.to_vec(),
         cwd: "/".to_string(),
@@ -293,6 +294,8 @@ async fn dispatch_command(
             Vec::new()
         },
         timeout_secs: timeout.as_secs().max(1),
+        entropy_seed_b64,
+        instance_hostname,
     };
     crate::vsock::dispatch(
         vsock,
@@ -302,6 +305,19 @@ async fn dispatch_command(
         &mut tokio::io::stderr(),
     )
     .await
+}
+
+fn fresh_vm_identity() -> (Option<String>, Option<String>) {
+    use rand::RngCore;
+    let mut seed = [0u8; 64];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, seed);
+    let hex: String = seed
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (Some(encoded), Some(format!("runner-vm-{hex}")))
 }
 
 fn process_engine_confinement() -> crate::egress::Confinement {

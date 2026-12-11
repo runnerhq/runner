@@ -167,6 +167,8 @@ mod tests {
             cwd: "/".to_string(),
             env: Vec::new(),
             timeout_secs: 60,
+            entropy_seed_b64: None,
+            instance_hostname: None,
         }
     }
 

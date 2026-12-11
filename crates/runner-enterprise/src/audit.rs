@@ -84,14 +84,35 @@ impl AuditLog {
             event,
             hash,
         };
-        if let Ok(json) = serde_json::to_string(&entry) {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
-                let _ = writeln!(file, "{json}");
+        match serde_json::to_string(&entry) {
+            Ok(json) => {
+                use std::io::Write;
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
+                    Ok(mut file) => {
+                        if let Err(err) = writeln!(file, "{json}") {
+                            eprintln!(
+                                "runner: audit trail write failed ({}): {err}",
+                                self.path.display()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "runner: audit trail write failed ({}): {err}",
+                            self.path.display()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "runner: audit trail write failed ({}): {err}",
+                    self.path.display()
+                );
             }
         }
         self.entries.push(entry.clone());
@@ -125,7 +146,17 @@ impl AuditLog {
     /// resolves or the file cannot be opened (audit never blocks
     /// boot; `doctor` surfaces a missing trail instead).
     pub fn open_default() -> Option<Self> {
-        Self::open(&default_audit_path()?).ok()
+        let path = default_audit_path()?;
+        match Self::open(&path) {
+            Ok(log) => Some(log),
+            Err(err) => {
+                eprintln!(
+                    "runner: audit trail write failed ({}): {err}",
+                    path.display()
+                );
+                None
+            }
+        }
     }
 }
 
@@ -315,6 +346,21 @@ mod tests {
             Some(value) => std::env::set_var("RUNNER_AUDIT_LOG", value),
             None => std::env::remove_var("RUNNER_AUDIT_LOG"),
         }
+    }
+
+    #[test]
+    fn append_keeps_the_chain_when_the_trail_cannot_be_opened() {
+        let dir = runner_core::test_support::TempDir::new("audit-unwritable").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "audit", "creates the file");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let entry = log.append(LogLevel::Error, "audit", "still recorded in memory");
+        assert_eq!(entry.seq, 1);
+        assert_eq!(log.len(), 2);
+        assert!(log.verify());
+        assert!(path.is_dir());
     }
 
     #[test]

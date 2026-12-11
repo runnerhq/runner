@@ -465,10 +465,12 @@ pub async fn poll_gitlab_once(
             eprintln!("runner: gitlab provider disabled mid-flight; dropping job {job_id}");
             let mut guard = state.write().await;
             guard.in_flight_dec();
-            guard.job_finished("gitlab", &job_id);
+            guard.observe_queue_wait(0.0);
+            guard.observe_sandbox_start(0.0);
+            guard.job_finished_with_outcome("gitlab", &job_id, false);
             return;
         };
-        match execute_job(
+        let succeeded = match execute_job(
             client,
             &claimed,
             &provider.runner_token,
@@ -478,13 +480,24 @@ pub async fn poll_gitlab_once(
         )
         .await
         {
-            Ok(true) => eprintln!("runner: gitlab job {job_id} succeeded"),
-            Ok(false) => eprintln!("runner: gitlab job {job_id} failed"),
-            Err(e) => eprintln!("runner: gitlab job {job_id} error: {e:#}"),
-        }
+            Ok(true) => {
+                eprintln!("runner: gitlab job {job_id} succeeded");
+                true
+            }
+            Ok(false) => {
+                eprintln!("runner: gitlab job {job_id} failed");
+                false
+            }
+            Err(e) => {
+                eprintln!("runner: gitlab job {job_id} error: {e:#}");
+                false
+            }
+        };
         let mut guard = state.write().await;
         guard.in_flight_dec();
-        guard.job_finished("gitlab", &job_id);
+        guard.observe_queue_wait(0.0);
+        guard.observe_sandbox_start(0.0);
+        guard.job_finished_with_outcome("gitlab", &job_id, succeeded);
     });
     1
 }

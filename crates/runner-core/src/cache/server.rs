@@ -507,6 +507,10 @@ async fn stream_probe_hit(
     version: &str,
     hit: ProbeHit,
 ) -> Option<String> {
+    if hit.digest.is_none() && !state.federation.allow_unhashed_legacy_imports {
+        eprintln!("runner: rejecting unhashed cache import (allow_unhashed_legacy_imports=false)");
+        return None;
+    }
     let key = hit.key;
     let download = state.http.get(&hit.location).send().await.ok()?;
     if !download.status().is_success() {
@@ -1417,6 +1421,14 @@ async fn cas_read_for(
         )
             .into_response();
     };
+    if let Err(err) = crate::cache::store::CacheStore::verify_file_digest(&path, sha256) {
+        state.store.evict_cas(scope, sha256);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response();
+    }
     match std::fs::read(&path) {
         Ok(bytes) => (
             StatusCode::OK,
@@ -1600,6 +1612,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_scope.status(), reqwest::StatusCode::BAD_REQUEST);
+        let untrusted = format!("{base}/repos/acme/app--untrusted/cas/{digest}");
+        let untrusted_get = http
+            .get(&untrusted)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(untrusted_get.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cas_get_refuses_and_evicts_a_tampered_object() {
+        use sha2::Digest;
+        let dir = crate::test_support::TempDir::new("cas-tamper").unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let http = reqwest::Client::new();
+        let bytes = b"intact-object";
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        let url = format!("{base}/cas/{digest}");
+        let created = http
+            .put(&url)
+            .bearer_auth(&token)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+        let head = http.head(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        let object = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name != "index.json" && name != "index.json.corrupt")
+            })
+            .unwrap();
+        std::fs::write(&object, b"tampered").unwrap();
+        let head_after = http.head(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(head_after.status(), reqwest::StatusCode::OK);
+        let got = http.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(got.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        let body = got.text().await.unwrap();
+        assert!(body.contains("cas object digest mismatch"), "{body}");
+        let missing = http.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(!object.exists());
     }
 
     #[test]
@@ -1924,7 +1994,7 @@ mod tests {
             lookup_status: 200,
             lookup_body: serde_json::Value::Null,
             download_bytes: bytes.to_vec(),
-            digest_override: None,
+            digest_override: Some(hex_digest(bytes)),
             stall_declared_len: None,
         }
     }
@@ -2451,7 +2521,7 @@ mod tests {
                 lookup_status: 200,
                 lookup_body: serde_json::Value::Null,
                 download_bytes: b"01234567".to_vec(),
-                digest_override: None,
+                digest_override: Some(hex_digest(b"01234567")),
                 stall_declared_len: Some(1024),
             },
         )
@@ -2532,11 +2602,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn federate_legacy_peer_without_digest_is_rejected_by_default() {
+        let mut config = hit_config(Duration::ZERO, b"LEGACY");
+        config.digest_override = None;
+        let legacy = spawn_script_peer("legacy-blob", config).await;
+        let (state, _dir) = requesting_state(vec![peer_for(&legacy, "legacy")], 1 << 20);
+        assert!(!state.federation.allow_unhashed_legacy_imports);
+        let keys = vec!["legacy-blob".to_string()];
+        let won = federate_lookup(&state, GLOBAL_SCOPE, "v1", &keys).await;
+        assert_eq!(won, None);
+        assert!(state.store.lookup(GLOBAL_SCOPE, "v1", &keys).is_none());
+    }
+
+    #[tokio::test]
     async fn federate_legacy_peer_without_digest_streams() {
         // No digest field at all: length checks still apply, digest
         // verification skips (pins the backward-compat contract).
-        let legacy = spawn_script_peer("legacy-blob", hit_config(Duration::ZERO, b"LEGACY")).await;
-        let (state, _dir) = requesting_state(vec![peer_for(&legacy, "legacy")], 1 << 20);
+        let mut config = hit_config(Duration::ZERO, b"LEGACY");
+        config.digest_override = None;
+        let legacy = spawn_script_peer("legacy-blob", config).await;
+        let (mut state, _dir) = requesting_state(vec![peer_for(&legacy, "legacy")], 1 << 20);
+        state.federation.allow_unhashed_legacy_imports = true;
         let keys = vec!["legacy-blob".to_string()];
         let won = federate_lookup(&state, GLOBAL_SCOPE, "v1", &keys).await;
         assert_eq!(won.as_deref(), Some("legacy-blob"));
@@ -2551,6 +2637,7 @@ mod tests {
         crate::config::CacheFederationConfig {
             max_concurrent_peer_streams: max_streams,
             enable_peer_serving: serving,
+            allow_unhashed_legacy_imports: true,
         }
     }
 

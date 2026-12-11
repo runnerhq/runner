@@ -587,6 +587,9 @@ async fn loopback_coordinator_loop_dispatches_to_peer() {
             ..runner_core::config::SandboxWorkspacesConfig::default()
         },
         tool_cache: None,
+        trust_scoped: true,
+        telemetry: runner_core::config::TelemetryConfig::default(),
+        air_gapped: false,
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -865,6 +868,9 @@ async fn silent_peer_never_stalls_later_dispatches() {
             ..runner_core::config::SandboxWorkspacesConfig::default()
         },
         tool_cache: None,
+        trust_scoped: true,
+        telemetry: runner_core::config::TelemetryConfig::default(),
+        air_gapped: false,
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -1027,6 +1033,9 @@ async fn silent_fleet(nodes: &[&'static str]) -> SilentFleet {
             ..runner_core::config::SandboxWorkspacesConfig::default()
         },
         tool_cache: None,
+        trust_scoped: true,
+        telemetry: runner_core::config::TelemetryConfig::default(),
+        air_gapped: false,
     };
     let coding = tokio::spawn(run_coordinator(
         poller,
@@ -1165,6 +1174,9 @@ async fn retry_timeout_prefix_skipped_on_next_wave() {
             ..runner_core::config::SandboxWorkspacesConfig::default()
         },
         tool_cache: None,
+        trust_scoped: true,
+        telemetry: runner_core::config::TelemetryConfig::default(),
+        air_gapped: false,
     };
     let coding = tokio::spawn(run_coordinator(
         poller,

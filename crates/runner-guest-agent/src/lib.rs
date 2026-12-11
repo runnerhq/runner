@@ -41,6 +41,104 @@ pub enum AgentSession {
     Executed,
 }
 
+/// Decode a seed and apply a hostname before a real guest command.
+/// Snapshot warmup leaves both fields unset and does not call this.
+pub fn prepare_guest_isolation(
+    seed_b64: Option<&str>,
+    hostname: Option<&str>,
+) -> Result<(), String> {
+    if let Some(seed_b64) = seed_b64.map(str::trim).filter(|value| !value.is_empty()) {
+        let seed = base64::engine::general_purpose::STANDARD
+            .decode(seed_b64)
+            .map_err(|err| format!("entropy seed: {err}"))?;
+        if seed.len() < 32 {
+            return Err("entropy seed shorter than 32 bytes".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        credit_linux_entropy(&seed)?;
+    }
+    if let Some(hostname) = hostname {
+        validate_hostname(hostname)?;
+        #[cfg(unix)]
+        apply_hostname(hostname)?;
+    }
+    Ok(())
+}
+
+fn validate_hostname(hostname: &str) -> Result<(), String> {
+    if hostname.is_empty() || hostname.len() > 64 {
+        return Err("instance hostname must be 1..=64 characters".to_string());
+    }
+    if !hostname.is_ascii()
+        || hostname
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch == ' ')
+    {
+        return Err("instance hostname must be non-empty ASCII".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn credit_linux_entropy(seed: &[u8]) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/urandom")
+        .map_err(|err| format!("urandom: {err}"))?;
+    file.write_all(seed)
+        .map_err(|err| format!("urandom write: {err}"))?;
+    let mut payload = Vec::with_capacity(8 + seed.len());
+    let bits = i32::try_from(seed.len().saturating_mul(8)).unwrap_or(i32::MAX);
+    let len = i32::try_from(seed.len()).unwrap_or(i32::MAX);
+    payload.extend_from_slice(&bits.to_ne_bytes());
+    payload.extend_from_slice(&len.to_ne_bytes());
+    payload.extend_from_slice(seed);
+    const RNDADDENTROPY: libc::Ioctl = 0x4008_5203;
+    const RNDRESEEDCRNG: libc::Ioctl = 0x5207;
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RNDADDENTROPY, payload.as_ptr()) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EPERM) {
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), RNDRESEEDCRNG) };
+        if rc != 0 {
+            let fallback = std::io::Error::last_os_error();
+            if fallback.raw_os_error() != Some(libc::EPERM) {
+                eprintln!("runner: RNDRESEEDCRNG failed ({fallback}); urandom write stands");
+            }
+        }
+        return Ok(());
+    }
+    eprintln!("runner: RNDADDENTROPY failed ({err}); urandom write stands");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_hostname(hostname: &str) -> Result<(), String> {
+    let name = hostname.as_ptr() as *const libc::c_char;
+    // Linux takes a `size_t` length. Other Unix (macOS) takes `c_int`.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::sethostname(name, hostname.len()) };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let rc = unsafe {
+        libc::sethostname(
+            name,
+            libc::c_int::try_from(hostname.len()).unwrap_or(libc::c_int::MAX),
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EPERM) {
+        eprintln!("runner: sethostname refused ({err}); continuing unprivileged");
+        return Ok(());
+    }
+    Err(format!("sethostname: {err}"))
+}
+
 /// `true` when `argv` is exactly the snapshot warmup sentinel.
 pub fn is_snapshot_warmup(argv: &[String]) -> bool {
     argv.len() == 1 && argv[0] == SNAPSHOT_WARMUP_SENTINEL
@@ -60,6 +158,12 @@ pub struct ExecRequest {
     pub cwd: String,
     pub env: Vec<(String, String)>,
     pub timeout_secs: u64,
+    /// Fresh entropy for the guest CRNG. `None` on snapshot warmup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entropy_seed_b64: Option<String>,
+    /// Guest hostname applied before the command. `None` keeps the image name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_hostname: Option<String>,
 }
 
 /// One stdio fragment (guest -> host, base64 so lines never break).
@@ -234,6 +338,10 @@ pub fn run_agent<S: Read + Write + ShutdownWrite + Send + 'static>(
             .map_err(|e| format!("shutdown warmup stream: {e}"))?;
         return Ok(AgentSession::Warmup);
     }
+    prepare_guest_isolation(
+        request.entropy_seed_b64.as_deref(),
+        request.instance_hostname.as_deref(),
+    )?;
     let mut child = Command::new(&request.argv[0])
         .args(&request.argv[1..])
         .current_dir(&request.cwd)
@@ -336,7 +444,43 @@ mod tests {
             cwd: "/".to_string(),
             env: vec![("A".to_string(), "b=c".to_string())],
             timeout_secs: 60,
+            entropy_seed_b64: None,
+            instance_hostname: None,
         }
+    }
+
+    #[test]
+    fn exec_request_round_trips_entropy_and_rejects_unknown_fields() {
+        use base64::Engine;
+        let seed = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let request = ExecRequest {
+            entropy_seed_b64: Some(seed),
+            instance_hostname: Some("runner-vm-abcd".to_string()),
+            ..sample_request()
+        };
+        let line = encode_line(&request).unwrap();
+        assert_eq!(decode_line::<ExecRequest>(&line).unwrap(), request);
+        let unknown = "{\"argv\":[],\"cwd\":\"/\",\"env\":[],\"timeout_secs\":1,\"extra\":true}\n";
+        assert!(decode_line::<ExecRequest>(unknown).is_err());
+        let warmup = "{\"argv\":[\"__runner_snapshot_warmup__\"],\"cwd\":\"/\",\"env\":[],\"timeout_secs\":1}\n";
+        let decoded = decode_line::<ExecRequest>(warmup).unwrap();
+        assert!(decoded.entropy_seed_b64.is_none());
+        assert!(decoded.instance_hostname.is_none());
+    }
+
+    #[test]
+    fn entropy_seed_rejects_bad_base64_and_short_seeds() {
+        use base64::Engine;
+        let bad = prepare_guest_isolation(Some("@@@"), None).unwrap_err();
+        assert!(bad.contains("entropy seed"), "{bad}");
+        let short = base64::engine::general_purpose::STANDARD.encode([1u8; 16]);
+        let short_err = prepare_guest_isolation(Some(&short), None).unwrap_err();
+        assert!(short_err.contains("shorter than 32"), "{short_err}");
+        assert!(prepare_guest_isolation(None, Some("")).is_err());
+        assert!(prepare_guest_isolation(None, Some("has space")).is_err());
+        assert!(prepare_guest_isolation(None, Some(&"a".repeat(65))).is_err());
+        let seed = base64::engine::general_purpose::STANDARD.encode([9u8; 64]);
+        prepare_guest_isolation(Some(&seed), Some("runner-vm-test")).unwrap();
     }
 
     #[test]
@@ -389,6 +533,8 @@ mod tests {
             cwd: "/".to_string(),
             env: Vec::new(),
             timeout_secs: 10,
+            entropy_seed_b64: None,
+            instance_hostname: None,
         };
         let mut host_write = host.try_clone().unwrap();
         std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
@@ -441,6 +587,8 @@ mod tests {
             cwd: "/".to_string(),
             env: Vec::new(),
             timeout_secs: 5,
+            entropy_seed_b64: None,
+            instance_hostname: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&warmup).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();
@@ -454,6 +602,8 @@ mod tests {
             cwd: "/".to_string(),
             env: Vec::new(),
             timeout_secs: 10,
+            entropy_seed_b64: None,
+            instance_hostname: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&request).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();

@@ -9,6 +9,7 @@ pub mod flake;
 pub mod fs;
 pub mod governor;
 pub mod ipc;
+pub mod latency;
 pub mod mcp;
 pub mod mesh;
 pub mod pidfile;

@@ -439,6 +439,74 @@ async fn audit_mutation(
     }
 }
 
+/// Fill a Prometheus snapshot from a daemon IPC `snapshot` result and
+/// a cache-stats object. A missing daemon yields zeros, including
+/// `mesh_peers` (that gauge is `wan_peers.len()` only when IPC answers).
+fn metrics_snapshot_from(
+    ipc: Option<&serde_json::Value>,
+    cache: Option<&serde_json::Value>,
+    governor_cpu_ratio: f64,
+) -> runner_telemetry::MetricsSnapshot {
+    let metric = |name: &str| {
+        ipc.and_then(|value| value.get("metrics"))
+            .and_then(|value| value.get(name))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+    };
+    let cache_u64 = |name: &str| {
+        cache
+            .and_then(|value| value.get(name))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+    };
+    let hist = |name: &str| {
+        let Some(value) = ipc
+            .and_then(|snap| snap.get("metrics"))
+            .and_then(|metrics| metrics.get(name))
+        else {
+            return runner_telemetry::LatencyHistogram::default();
+        };
+        let mut buckets = [0u64; 7];
+        if let Some(raw) = value.get("buckets").and_then(|item| item.as_array()) {
+            for (index, bucket) in raw.iter().take(7).enumerate() {
+                buckets[index] = bucket.as_u64().unwrap_or(0);
+            }
+        }
+        runner_telemetry::LatencyHistogram {
+            buckets,
+            count: value
+                .get("count")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(0),
+            sum_secs: value
+                .get("sum_secs")
+                .and_then(|item| item.as_f64())
+                .unwrap_or(0.0),
+        }
+    };
+    let mesh_peers = ipc
+        .and_then(|value| value.get("wan_peers"))
+        .and_then(|value| value.as_array())
+        .map(|peers| peers.len() as u64)
+        .unwrap_or(0);
+    runner_telemetry::MetricsSnapshot {
+        jobs_completed: metric("jobs_completed"),
+        jobs_failed: metric("jobs_failed"),
+        cache_hits: cache_u64("hits"),
+        cache_misses: cache_u64("misses"),
+        cache_bytes: cache_u64("size_bytes"),
+        cas_puts: cache_u64("cas_puts"),
+        cas_gets: cache_u64("cas_gets"),
+        governor_cpu_ratio,
+        governor_vram_bytes: metric("governor_vram_bytes"),
+        mesh_peers,
+        queue_wait: hist("queue_wait"),
+        sandbox_start: hist("sandbox_start"),
+        cas_op: hist("cas_op"),
+        ..runner_telemetry::MetricsSnapshot::default()
+    }
+}
+
 /// Prometheus text exposition (Viewer+). Disabled servers answer 404
 /// before any snapshot work.
 async fn prometheus_metrics(
@@ -455,28 +523,11 @@ async fn prometheus_metrics(
     if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
         return *response;
     }
-    let mesh_peers = state.fleet.active_runners().await.len() as u64;
+    let (ipc, cache) = tokio::join!(ipc_result("snapshot"), cache_stats());
     let governor_cpu_ratio = runner_core::governor::psi::read_snapshot()
         .map(|psi| psi.cpu.some.avg10 / 100.0)
         .unwrap_or(0.0);
-    let cache = cache_stats().await;
-    let cas_puts = cache
-        .as_ref()
-        .and_then(|value| value.get("cas_puts"))
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let cas_gets = cache
-        .as_ref()
-        .and_then(|value| value.get("cas_gets"))
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let snapshot = runner_telemetry::MetricsSnapshot {
-        mesh_peers,
-        governor_cpu_ratio,
-        cas_puts,
-        cas_gets,
-        ..runner_telemetry::MetricsSnapshot::default()
-    };
+    let snapshot = metrics_snapshot_from(ipc.as_ref(), cache.as_ref(), governor_cpu_ratio);
     let body = runner_telemetry::render_prometheus_metrics(&snapshot);
     (
         StatusCode::OK,
@@ -1323,6 +1374,74 @@ pub async fn serve_on(listener: tokio::net::TcpListener, state: AppState) -> any
 #[cfg(test)]
 mod tests {
     use super::chargeback_body;
+
+    #[test]
+    fn metrics_fill_counters_gauges_and_histograms() {
+        let ipc = serde_json::json!({
+            "wan_peers": [{ "id": "a" }, { "id": "b" }],
+            "metrics": {
+                "jobs_completed": 4,
+                "jobs_failed": 1,
+                "governor_vram_bytes": 2048,
+                "queue_wait": {"buckets": [1, 2, 2, 2, 2, 3, 3], "count": 3, "sum_secs": 1.5},
+                "sandbox_start": {"buckets": [0, 0, 1, 1, 1, 1, 1], "count": 1, "sum_secs": 0.5},
+                "cas_op": {"buckets": [5, 5, 5, 5, 5, 5, 5], "count": 5, "sum_secs": 2.0}
+            }
+        });
+        let cache = serde_json::json!({
+            "hits": 9,
+            "misses": 2,
+            "size_bytes": 100,
+            "cas_puts": 7,
+            "cas_gets": 8
+        });
+        let snapshot = super::metrics_snapshot_from(Some(&ipc), Some(&cache), 0.5);
+        let text = runner_telemetry::render_prometheus_metrics(&snapshot);
+        for name in [
+            "runner_jobs_completed",
+            "runner_jobs_failed",
+            "runner_cache_hits",
+            "runner_cache_misses",
+            "runner_cache_bytes",
+            "runner_cas_puts",
+            "runner_cas_gets",
+            "runner_governor_cpu_ratio",
+            "runner_governor_vram_bytes",
+            "runner_mesh_peers",
+            "runner_queue_wait_seconds",
+            "runner_sandbox_start_seconds",
+            "runner_cas_op_seconds",
+        ] {
+            assert!(text.contains(&format!("# HELP {name}")), "{name}\n{text}");
+            assert!(text.contains(&format!("# TYPE {name}")), "{name}");
+        }
+        assert!(text.contains("runner_jobs_completed{service=\"runner\"} 4\n"));
+        assert!(text.contains("runner_jobs_failed{service=\"runner\"} 1\n"));
+        assert!(text.contains("runner_cache_hits{service=\"runner\"} 9\n"));
+        assert!(text.contains("runner_cache_misses{service=\"runner\"} 2\n"));
+        assert!(text.contains("runner_cache_bytes{service=\"runner\"} 100\n"));
+        assert!(text.contains("runner_cas_puts{service=\"runner\"} 7\n"));
+        assert!(text.contains("runner_cas_gets{service=\"runner\"} 8\n"));
+        assert!(text.contains("runner_governor_cpu_ratio{service=\"runner\"} 0.5\n"));
+        assert!(text.contains("runner_governor_vram_bytes{service=\"runner\"} 2048\n"));
+        assert!(text.contains("runner_mesh_peers{service=\"runner\"} 2\n"));
+        assert!(
+            text.contains("runner_queue_wait_seconds_bucket{service=\"runner\",le=\"0.005\"} 1\n")
+        );
+        assert!(
+            text.contains("runner_queue_wait_seconds_bucket{service=\"runner\",le=\"+Inf\"} 3\n")
+        );
+        assert!(text.contains("runner_queue_wait_seconds_sum{service=\"runner\"} 1.5\n"));
+        assert!(text.contains("runner_queue_wait_seconds_count{service=\"runner\"} 3\n"));
+        assert!(text.contains("runner_sandbox_start_seconds_sum{service=\"runner\"} 0.5\n"));
+        assert!(text.contains("runner_cas_op_seconds_count{service=\"runner\"} 5\n"));
+        assert!(text.contains("runner_cas_op_seconds_bucket{service=\"runner\",le=\"60\"} 5\n"));
+        let empty = super::metrics_snapshot_from(None, None, 0.0);
+        assert_eq!(empty.jobs_completed, 0);
+        assert_eq!(empty.mesh_peers, 0);
+        assert_eq!(empty.cache_hits, 0);
+        assert_eq!(empty.queue_wait.count, 0);
+    }
 
     #[test]
     fn chargeback_rejects_corrupt_policy() {

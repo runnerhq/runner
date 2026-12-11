@@ -611,6 +611,8 @@ Full agent setup, tool catalog, and stdio examples: [`docs/mcp.md`](docs/mcp.md)
 Frozen machine-readable contracts: [`docs/mcp.md`](docs/mcp.md) (tool
 inputs/outputs) and [`docs/cli-json.md`](docs/cli-json.md) (`status`,
 `doctor`, `cache stats`, `cloud list` JSON shapes).
+Operations runbook: [`docs/operations.md`](docs/operations.md).
+Local bench baseline: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 Lifecycle: `initialize` → `notifications/initialized` → `tools/list` →
 `tools/call`. MCP-compatible clients (Claude Code, Cursor, Antigravity,

@@ -10,7 +10,7 @@ pub mod metrics;
 pub mod otlp;
 pub mod trace;
 
-pub use metrics::{render_prometheus_metrics, MetricsSnapshot};
+pub use metrics::{render_prometheus_metrics, LatencyHistogram, MetricsSnapshot};
 pub use otlp::{export_trace_request, SpanRecord, SpanStatus};
 pub use trace::{span_id, trace_id, traceparent};
 

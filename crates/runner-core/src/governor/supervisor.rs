@@ -268,6 +268,14 @@ pub struct SupervisorState {
     /// Wall clock at the last tick; resume compares against it to
     /// measure sleep gaps the monotonic clock cannot see.
     pub last_tick_wall: std::time::SystemTime,
+    /// Jobs that finished successfully.
+    jobs_completed: u64,
+    /// Jobs that finished with a failure.
+    jobs_failed: u64,
+    /// Time from pickup to dispatch.
+    queue_wait: crate::latency::LatencyHistogram,
+    /// Time to open the sandbox before the worker runs.
+    sandbox_start: crate::latency::LatencyHistogram,
 }
 
 impl SupervisorState {
@@ -338,6 +346,10 @@ impl SupervisorState {
             sleep_halted: false,
             prevent_sleep_on_ac: false,
             last_tick_wall: std::time::SystemTime::now(),
+            jobs_completed: 0,
+            jobs_failed: 0,
+            queue_wait: crate::latency::LatencyHistogram::default(),
+            sandbox_start: crate::latency::LatencyHistogram::default(),
         }
     }
 
@@ -1007,6 +1019,47 @@ impl SupervisorState {
     pub fn job_finished(&mut self, provider: &str, id: &str) {
         self.jobs.retain(|j| j.provider != provider || j.id != id);
         self.clear_tried_exclusions(provider, id);
+    }
+
+    /// [`job_finished`] plus a success or failure counter.
+    pub fn job_finished_with_outcome(&mut self, provider: &str, id: &str, succeeded: bool) {
+        self.job_finished(provider, id);
+        if succeeded {
+            self.jobs_completed = self.jobs_completed.saturating_add(1);
+        } else {
+            self.jobs_failed = self.jobs_failed.saturating_add(1);
+        }
+    }
+
+    pub fn jobs_completed(&self) -> u64 {
+        self.jobs_completed
+    }
+
+    pub fn jobs_failed(&self) -> u64 {
+        self.jobs_failed
+    }
+
+    pub fn observe_queue_wait(&mut self, secs: f64) {
+        self.queue_wait.observe(secs);
+    }
+
+    pub fn observe_sandbox_start(&mut self, secs: f64) {
+        self.sandbox_start.observe(secs);
+    }
+
+    pub fn queue_wait(&self) -> crate::latency::LatencyHistogram {
+        self.queue_wait
+    }
+
+    pub fn sandbox_start(&self) -> crate::latency::LatencyHistogram {
+        self.sandbox_start
+    }
+
+    /// Live accelerator liability, in bytes.
+    pub fn governor_vram_bytes(&self) -> u64 {
+        self.device_liabilities().values().fold(0u64, |total, mb| {
+            total.saturating_add(mb.saturating_mul(1024 * 1024))
+        })
     }
 
     /// Administratively cancel every tracked job with `id`, across

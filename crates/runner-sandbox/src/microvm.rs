@@ -978,6 +978,8 @@ async fn capture_into(
         cwd: "/".to_string(),
         env: Vec::new(),
         timeout_secs: 30,
+        entropy_seed_b64: None,
+        instance_hostname: None,
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

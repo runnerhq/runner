@@ -25,6 +25,9 @@ pub struct SnapshotMeta {
     pub created_secs: u64,
     /// Worktree the snapshot was captured from.
     pub source: PathBuf,
+    /// SHA-256 of sorted paths, lengths, and contents. Absent on older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
 }
 
 /// Outcome of one restore: content reverted plus untracked extras
@@ -71,6 +74,96 @@ pub type SnapshotResult<T> = Result<T, SnapshotError>;
 /// Disambiguates temp paths created within the same nanosecond
 /// by concurrent same-process captures.
 static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One snapshot tree entry hashed into `manifest_sha256`.
+enum ManifestKind {
+    Dir,
+    File { len: u64, bytes: Vec<u8> },
+    Link(String),
+}
+
+fn collect_manifest(
+    root: &Path,
+    rel: &Path,
+    out: &mut Vec<(String, ManifestKind)>,
+) -> SnapshotResult<()> {
+    let dir = root.join(rel);
+    let read = std::fs::read_dir(&dir).map_err(|err| {
+        SnapshotError::Io(format!(
+            "cannot read snapshot tree {}: {err}",
+            dir.display()
+        ))
+    })?;
+    for entry in read {
+        let entry = entry.map_err(|err| SnapshotError::Io(format!("snapshot entry: {err}")))?;
+        let name = entry.file_name();
+        let child = rel.join(name);
+        let meta = std::fs::symlink_metadata(root.join(&child)).map_err(|err| {
+            SnapshotError::Io(format!("snapshot stat {}: {err}", child.display()))
+        })?;
+        let key = child.to_string_lossy().replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(root.join(&child)).map_err(|err| {
+                SnapshotError::Io(format!("snapshot link {}: {err}", child.display()))
+            })?;
+            out.push((
+                key,
+                ManifestKind::Link(target.to_string_lossy().into_owned()),
+            ));
+        } else if meta.is_dir() {
+            out.push((key, ManifestKind::Dir));
+            collect_manifest(root, &child, out)?;
+        } else {
+            let bytes = std::fs::read(root.join(&child)).map_err(|err| {
+                SnapshotError::Io(format!("snapshot read {}: {err}", child.display()))
+            })?;
+            let len = bytes.len() as u64;
+            out.push((key, ManifestKind::File { len, bytes }));
+        }
+    }
+    Ok(())
+}
+
+fn manifest_digest(tree: &Path) -> SnapshotResult<String> {
+    use sha2::{Digest, Sha256};
+    let mut entries = Vec::new();
+    collect_manifest(tree, Path::new(""), &mut entries)?;
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    for (path, kind) in entries {
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        match kind {
+            ManifestKind::Dir => hasher.update(b"d"),
+            ManifestKind::Link(target) => {
+                hasher.update(b"l");
+                hasher.update(target.as_bytes());
+            }
+            ManifestKind::File { len, bytes } => {
+                hasher.update(b"f");
+                hasher.update(len.to_le_bytes());
+                hasher.update(&bytes);
+            }
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_manifest(dir: &Path) -> SnapshotResult<()> {
+    let text = std::fs::read_to_string(dir.join("meta.json"))
+        .map_err(|err| SnapshotError::Io(format!("cannot read snapshot metadata: {err}")))?;
+    let meta: SnapshotMeta = serde_json::from_str(&text)
+        .map_err(|err| SnapshotError::Io(format!("cannot decode snapshot metadata: {err}")))?;
+    if let Some(expected) = meta.manifest_sha256.as_deref() {
+        let actual = manifest_digest(&dir.join("tree"))?;
+        if actual != expected {
+            return Err(SnapshotError::Io(format!(
+                "snapshot integrity mismatch {actual} != {expected}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Unique per-call tag for staging directories, tombstones, and
 /// restore temp files (process + time + counter: no two collide).
@@ -215,6 +308,13 @@ impl WorkspaceSnapshots {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(SnapshotError::Io(format!("snapshot capture failed: {e}")));
         }
+        let manifest_sha256 = match manifest_digest(&tree) {
+            Ok(digest) => Some(digest),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+        };
         let meta = SnapshotMeta {
             name: name.to_string(),
             created_secs: std::time::SystemTime::now()
@@ -222,6 +322,7 @@ impl WorkspaceSnapshots {
                 .map(|elapsed| elapsed.as_secs())
                 .unwrap_or(0),
             source: worktree.to_path_buf(),
+            manifest_sha256,
         };
         let body = serde_json::to_string_pretty(&meta)
             .map_err(|e| SnapshotError::Io(format!("cannot encode snapshot metadata: {e}")))?;
@@ -269,6 +370,7 @@ impl WorkspaceSnapshots {
     ) -> SnapshotResult<RestoreStats> {
         let dir = self.snapshot_dir(name)?;
         require_complete_snapshot(&dir, name)?;
+        verify_manifest(&dir)?;
         let tree = dir.join("tree");
         let mut stats = RestoreStats::default();
         // Phase A: scan every extra before modifying anything.
@@ -654,6 +756,59 @@ mod tests {
     }
 
     #[test]
+    fn tampered_snapshot_restore_fails_before_touching_the_worktree() {
+        let dir = crate::test_support::TempDir::new("snap-tamper").unwrap();
+        let repo = fake_repo(dir.path());
+        let snaps = store_for(&repo);
+        let meta = snaps.create(&repo, "v1").unwrap();
+        assert!(meta.manifest_sha256.is_some());
+        let captured = repo
+            .join(".runner")
+            .join("snapshots")
+            .join("v1")
+            .join("tree")
+            .join("main.rs");
+        std::fs::write(&captured, b"tampered").unwrap();
+        let err = snaps.restore(&repo, "v1", true).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("snapshot integrity mismatch"), "{message}");
+        assert_eq!(
+            std::fs::read(repo.join("main.rs")).unwrap(),
+            b"fn main() {}"
+        );
+    }
+
+    #[test]
+    fn snapshot_without_a_manifest_still_restores() {
+        let dir = crate::test_support::TempDir::new("snap-legacy").unwrap();
+        let repo = fake_repo(dir.path());
+        let snaps = store_for(&repo);
+        snaps.create(&repo, "v1").unwrap();
+        let meta_path = repo
+            .join(".runner")
+            .join("snapshots")
+            .join("v1")
+            .join("meta.json");
+        let mut meta: SnapshotMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.manifest_sha256 = None;
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+        let captured = repo
+            .join(".runner")
+            .join("snapshots")
+            .join("v1")
+            .join("tree")
+            .join("main.rs");
+        std::fs::write(&captured, b"legacy-bytes").unwrap();
+        std::fs::write(repo.join("main.rs"), b"dirty").unwrap();
+        snaps.restore(&repo, "v1", false).unwrap();
+        assert_eq!(
+            std::fs::read(repo.join("main.rs")).unwrap(),
+            b"legacy-bytes"
+        );
+    }
+
+    #[test]
     fn discovery_walks_up_to_git_marker() {
         let dir = crate::test_support::TempDir::new("snap-discover").unwrap();
         let repo = fake_repo(dir.path());
@@ -1025,6 +1180,14 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = store_for(&repo);
         store.create(&repo, "v1").unwrap();
+        // Integrity verification reads every baseline byte. Drop the
+        // digest so this test still fails inside the fill (unreadable
+        // baseline) and the mode finalizer after it still runs.
+        let meta_path = store.dir().join("v1").join("meta.json");
+        let mut meta: SnapshotMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.manifest_sha256 = None;
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
         // Break one baseline file so the fill fails midway.
         let victim = store.dir().join("v1").join("tree").join("main.rs");
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o000)).unwrap();

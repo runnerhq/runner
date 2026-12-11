@@ -182,6 +182,100 @@ impl CgroupSlice {
         ))
     }
 
+    /// Write `memory.max` in bytes from a mebibyte cap.
+    #[cfg(unix)]
+    pub fn set_memory_max_mb(&self, mb: u64) -> io::Result<()> {
+        if mb < 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "memory.max must be at least 1 MiB",
+            ));
+        }
+        let bytes = mb.saturating_mul(1024 * 1024);
+        fs::write(self.path.join("memory.max"), bytes.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_max_mb(&self, _mb: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Read `memory.max` (`"max"` is `u64::MAX`).
+    #[cfg(unix)]
+    pub fn memory_max(&self) -> io::Result<u64> {
+        let raw = fs::read_to_string(self.path.join("memory.max"))?;
+        let trimmed = raw.trim();
+        if trimmed == "max" {
+            return Ok(u64::MAX);
+        }
+        trimmed
+            .parse::<u64>()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    #[cfg(windows)]
+    pub fn memory_max(&self) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `cpu.max` as `{pct * 1000} 100000`.
+    #[cfg(unix)]
+    pub fn set_cpu_max_percent(&self, pct: u32) -> io::Result<()> {
+        if !(1..=1000).contains(&pct) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpu.max percent {pct} must be 1..=1000"),
+            ));
+        }
+        let quota = u64::from(pct).saturating_mul(1000);
+        fs::write(self.path.join("cpu.max"), format!("{quota} 100000"))
+    }
+
+    #[cfg(windows)]
+    pub fn set_cpu_max_percent(&self, _pct: u32) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Read the `cpu.max` quota and period text.
+    #[cfg(unix)]
+    pub fn cpu_max(&self) -> io::Result<String> {
+        let raw = fs::read_to_string(self.path.join("cpu.max"))?;
+        Ok(raw.trim().to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn cpu_max(&self) -> io::Result<String> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Create the slice, set the baseline weight, and apply optional caps.
+    pub fn ensure_baseline_with_caps(
+        &self,
+        governor: &crate::config::GovernorConfig,
+    ) -> io::Result<()> {
+        self.ensure()?;
+        self.set_weight(WEIGHT_NORMAL)?;
+        if let Some(mb) = governor.memory_max_mb {
+            self.set_memory_max_mb(mb)?;
+        }
+        if let Some(pct) = governor.cpu_max_percent {
+            self.set_cpu_max_percent(pct)?;
+        }
+        Ok(())
+    }
+
     /// Ensure the slice exists and reset it to the baseline weight.
     #[cfg(unix)]
     pub fn ensure_baseline(&self) -> io::Result<()> {
@@ -271,6 +365,55 @@ mod tests {
             slice.ensure().unwrap();
             assert!(slice.set_weight(0).is_err());
             assert!(slice.set_weight(10_001).is_err());
+        }
+    }
+
+    #[test]
+    fn memory_and_cpu_caps_roundtrip_in_tempdir() {
+        let dir = crate::test_support::TempDir::new("cgroup-caps").unwrap();
+        let slice = CgroupSlice::new(dir.path().join(SLICE_NAME));
+        if cfg!(windows) {
+            assert_eq!(
+                slice.set_memory_max_mb(64).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                slice.set_cpu_max_percent(100).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                slice.memory_max().unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                slice.cpu_max().unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        } else {
+            slice.ensure().unwrap();
+            assert_eq!(
+                slice.set_memory_max_mb(0).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            slice.set_memory_max_mb(64).unwrap();
+            assert_eq!(slice.memory_max().unwrap(), 64 * 1024 * 1024);
+            fs::write(slice.path().join("memory.max"), "max\n").unwrap();
+            assert_eq!(slice.memory_max().unwrap(), u64::MAX);
+            assert!(slice.set_cpu_max_percent(0).is_err());
+            assert!(slice.set_cpu_max_percent(1001).is_err());
+            slice.set_cpu_max_percent(100).unwrap();
+            assert_eq!(slice.cpu_max().unwrap(), "100000 100000");
+            slice.set_cpu_max_percent(1000).unwrap();
+            assert_eq!(slice.cpu_max().unwrap(), "1000000 100000");
+            let governor = crate::config::GovernorConfig {
+                memory_max_mb: Some(32),
+                cpu_max_percent: Some(50),
+                ..crate::config::GovernorConfig::default()
+            };
+            slice.ensure_baseline_with_caps(&governor).unwrap();
+            assert_eq!(slice.memory_max().unwrap(), 32 * 1024 * 1024);
+            assert_eq!(slice.cpu_max().unwrap(), "50000 100000");
+            assert_eq!(slice.weight().unwrap(), WEIGHT_NORMAL);
         }
     }
 

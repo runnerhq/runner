@@ -25,6 +25,8 @@ fn request() -> ExecRequest {
         cwd: "/".to_string(),
         env: Vec::new(),
         timeout_secs: 30,
+        entropy_seed_b64: None,
+        instance_hostname: None,
     }
 }
 
@@ -201,6 +203,8 @@ fn run_agent_against(argv: Vec<String>, timeout_secs: u64) -> (Vec<u8>, Vec<u8>,
         cwd: "/tmp".to_string(),
         env: vec![("RUNNER_TIER".to_string(), "microvm".to_string())],
         timeout_secs,
+        entropy_seed_b64: None,
+        instance_hostname: None,
     };
     writer
         .write_all(encode_line(&req).unwrap().as_bytes())

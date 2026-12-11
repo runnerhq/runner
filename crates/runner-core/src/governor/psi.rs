@@ -216,10 +216,31 @@ pub fn read_psi_file(dir: &Path, resource: &str) -> io::Result<PsiFile> {
     parse_psi_file(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Read a live snapshot from `/proc/pressure`.
+/// Read a live snapshot from the runner slice when it publishes
+/// pressure files, otherwise from `/proc/pressure`.
 #[cfg(unix)]
 pub fn read_snapshot() -> io::Result<PsiSnapshot> {
-    read_snapshot_from(Path::new("/proc/pressure"))
+    let root = std::env::var(super::cgroup::CGROUP_ROOT_ENV)
+        .unwrap_or_else(|_| super::cgroup::CGROUP_ROOT_DEFAULT.to_string());
+    let slice = Path::new(&root).join(super::cgroup::SLICE_NAME);
+    read_snapshot_preferring_slice(&slice)
+}
+
+/// Prefer `<slice_dir>/{cpu,memory,io}.pressure` and fall back to `/proc/pressure`.
+pub fn read_snapshot_preferring_slice(slice_dir: &Path) -> io::Result<PsiSnapshot> {
+    read_snapshot_preferring(slice_dir, Path::new("/proc/pressure"))
+}
+
+fn read_snapshot_preferring(slice_dir: &Path, fallback: &Path) -> io::Result<PsiSnapshot> {
+    if slice_dir.join("cpu.pressure").is_file() {
+        Ok(PsiSnapshot {
+            cpu: read_psi_file(slice_dir, "cpu.pressure")?,
+            memory: read_psi_file(slice_dir, "memory.pressure")?,
+            io: read_psi_file(slice_dir, "io.pressure")?,
+        })
+    } else {
+        read_snapshot_from(fallback)
+    }
 }
 
 /// Windows has no PSI; callers already degrade on `Err`
@@ -349,6 +370,36 @@ mod tests {
         assert_eq!(busy_percent_from_ticks((7, 9, 3), (7, 9, 3)), 0.0);
         // Fully busy: 100%.
         assert_eq!(busy_percent_from_ticks((0, 0, 0), (0, 500, 500)), 100.0);
+    }
+
+    fn pressure_line(avg10: &str, total: u64) -> String {
+        format!(
+            "some avg10={avg10} avg60=0.00 avg300=0.00 total={total}\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+        )
+    }
+
+    #[test]
+    fn slice_pressure_is_preferred_over_the_fallback_directory() {
+        let dir = crate::test_support::TempDir::new("psi-slice").unwrap();
+        let slice = dir.path().join("runner.slice");
+        let fallback = dir.path().join("proc");
+        std::fs::create_dir_all(&slice).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        for name in ["cpu.pressure", "memory.pressure", "io.pressure"] {
+            std::fs::write(slice.join(name), pressure_line("9.00", 1)).unwrap();
+        }
+        for name in ["cpu", "memory", "io"] {
+            std::fs::write(fallback.join(name), pressure_line("1.00", 99)).unwrap();
+        }
+        let preferred = read_snapshot_preferring(&slice, &fallback).unwrap();
+        assert_eq!(preferred.cpu.some.avg10, 9.0);
+        assert_eq!(preferred.cpu.some.total, 1);
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let fell_back = read_snapshot_preferring(&empty, &fallback).unwrap();
+        assert_eq!(fell_back.cpu.some.avg10, 1.0);
+        assert_eq!(fell_back.cpu.some.total, 99);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct BenchResult {
     pub min_us: u64,
     pub p50_us: u64,
     pub p95_us: u64,
+    pub p99_us: u64,
     pub max_us: u64,
     pub ops_per_sec: f64,
     pub mb_per_sec: f64,
@@ -129,6 +130,52 @@ pub fn parse_suites(text: &str) -> Result<Vec<BenchSuite>, String> {
     Ok(suites)
 }
 
+/// Samples to take, plus discarded warmup iterations and an optional soak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchOptions {
+    pub iterations: u32,
+    pub warmup: u32,
+    pub soak_secs: u64,
+}
+
+impl Default for BenchOptions {
+    fn default() -> Self {
+        Self {
+            iterations: 25,
+            warmup: 3,
+            soak_secs: 0,
+        }
+    }
+}
+
+/// Run `op` `warmup` times untimed, then collect `iterations` samples.
+/// A positive `soak_secs` keeps sampling until that much time has passed.
+pub fn collect_samples<F>(options: BenchOptions, mut op: F) -> Result<Vec<Duration>, String>
+where
+    F: FnMut() -> Result<(), String>,
+{
+    for _ in 0..options.warmup {
+        op()?;
+    }
+    let mut samples = Vec::new();
+    let started = std::time::Instant::now();
+    let soak = Duration::from_secs(options.soak_secs);
+    loop {
+        let enough = samples.len() as u32 >= options.iterations.max(1);
+        let soaked = options.soak_secs == 0 || started.elapsed() >= soak;
+        if enough && soaked {
+            break;
+        }
+        if samples.len() >= 100_000 {
+            break;
+        }
+        let tick = std::time::Instant::now();
+        op()?;
+        samples.push(tick.elapsed());
+    }
+    Ok(samples)
+}
+
 /// Nearest-rank percentile. `pct` is `50.0` or `95.0`. Empty input is 0.
 pub fn nearest_rank(sorted: &[u64], pct: f64) -> u64 {
     if sorted.is_empty() {
@@ -164,6 +211,7 @@ pub fn summarize(name: &str, samples: &[Duration], bytes_per_op: u64) -> BenchRe
         min_us: micros.first().copied().unwrap_or(0),
         p50_us: nearest_rank(&micros, 50.0),
         p95_us: nearest_rank(&micros, 95.0),
+        p99_us: nearest_rank(&micros, 99.0),
         max_us: micros.last().copied().unwrap_or(0),
         ops_per_sec,
         mb_per_sec,
@@ -181,17 +229,18 @@ pub fn format_markdown(report: &BenchReport) -> String {
         report.host.os, report.host.arch, report.host.logical_cores, report.host.is_wsl2
     ));
     out.push_str(
-        "| suite | iterations | min_us | p50_us | p95_us | max_us | ops_per_sec | mb_per_sec |\n",
+        "| suite | iterations | min_us | p50_us | p95_us | p99_us | max_us | ops_per_sec | mb_per_sec |\n",
     );
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for result in &report.results {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             result.name,
             result.iterations,
             result.min_us,
             result.p50_us,
             result.p95_us,
+            result.p99_us,
             result.max_us,
             result.ops_per_sec,
             result.mb_per_sec,
@@ -207,12 +256,13 @@ pub fn format_text(report: &BenchReport) -> String {
     );
     for result in &report.results {
         out.push_str(&format!(
-            "{} iterations {} min_us {} p50_us {} p95_us {} max_us {} ops_per_sec {} mb_per_sec {}\n",
+            "{} iterations {} min_us {} p50_us {} p95_us {} p99_us {} max_us {} ops_per_sec {} mb_per_sec {}\n",
             result.name,
             result.iterations,
             result.min_us,
             result.p50_us,
             result.p95_us,
+            result.p99_us,
             result.max_us,
             result.ops_per_sec,
             result.mb_per_sec,
@@ -233,7 +283,7 @@ pub fn render_report(report: &BenchReport, format: &str) -> Result<String, Strin
 }
 
 /// `cow_clone_tree` latency over a fixed four-file tree.
-pub fn bench_cow(iterations: u32) -> Result<BenchResult, String> {
+pub fn bench_cow(options: BenchOptions) -> Result<BenchResult, String> {
     let root = crate::test_support::TempDir::new("bench-cow").map_err(|err| err.to_string())?;
     let src = root.path().join("src");
     for name in ["a.txt", "b.txt", "sub/c.txt", "sub/d.txt"] {
@@ -244,59 +294,61 @@ pub fn bench_cow(iterations: u32) -> Result<BenchResult, String> {
         std::fs::write(&path, b"bench-bytes-0123456789")
             .map_err(|err| format!("bench cow file: {err}"))?;
     }
-    let mut samples = Vec::with_capacity(iterations as usize);
-    for index in 0..iterations {
-        let dst = root.path().join(format!("dst-{index}"));
-        let started = std::time::Instant::now();
+    let index = std::cell::Cell::new(0u32);
+    let samples = collect_samples(options, || {
+        let next = index.get();
+        index.set(next.saturating_add(1));
+        let dst = root.path().join(format!("dst-{next}"));
         cow_clone_tree(&src, &dst).map_err(|err| format!("bench cow: {err}"))?;
-        samples.push(started.elapsed());
         let _ = std::fs::remove_dir_all(&dst);
-    }
+        Ok(())
+    })?;
     Ok(summarize("cow", &samples, 0))
 }
 
 /// `CacheStore` CAS write plus SHA-256 read throughput.
-pub fn bench_cas(iterations: u32) -> Result<BenchResult, String> {
+pub fn bench_cas(options: BenchOptions) -> Result<BenchResult, String> {
     let root = crate::test_support::TempDir::new("bench-cas").map_err(|err| err.to_string())?;
     let store = CacheStore::open(root.path(), 64 * 1024 * 1024)?;
     let payload = vec![0x5au8; 64 * 1024];
     let digest = sha256_hex(&payload);
-    let mut samples = Vec::with_capacity(iterations as usize);
-    for index in 0..iterations {
-        let scope = format!("bench-{index}");
-        let started = std::time::Instant::now();
+    let index = std::cell::Cell::new(0u32);
+    let samples = collect_samples(options, || {
+        let next = index.get();
+        index.set(next.saturating_add(1));
+        let scope = format!("bench-{next}");
         store
             .put_cas(&scope, &digest, &payload)
             .map_err(|err| format!("bench cas put: {err}"))?;
-        let got = store.get_cas(&scope, &digest);
-        if got.is_none() {
+        if store.get_cas(&scope, &digest).is_none() {
             return Err("bench cas get missed".to_string());
         }
-        samples.push(started.elapsed());
-    }
+        Ok(())
+    })?;
     Ok(summarize("cas", &samples, payload.len() as u64 * 2))
 }
 
 /// `FlakeTracker::record` plus `snapshot` latency.
-pub fn bench_flake(iterations: u32) -> Result<BenchResult, String> {
+pub fn bench_flake(options: BenchOptions) -> Result<BenchResult, String> {
     let mut tracker = FlakeTracker::new();
-    let mut samples = Vec::with_capacity(iterations as usize);
-    for index in 0..iterations {
-        let started = std::time::Instant::now();
+    let index = std::cell::Cell::new(0u64);
+    let samples = collect_samples(options, || {
+        let next = index.get();
+        index.set(next.saturating_add(1));
         tracker.record(FlakeInput::from_worker(
             "bench",
             "acme/app",
-            index % 2 == 0,
+            next.is_multiple_of(2),
             WorkerOutcomeFields {
                 exit_code: Some(0),
                 killed: false,
             },
-            Some(format!("rev-{index}")),
-            u64::from(index),
+            Some(format!("rev-{next}")),
+            next,
         ));
         let _ = tracker.snapshot(Some("bench"), Some("acme/app"));
-        samples.push(started.elapsed());
-    }
+        Ok(())
+    })?;
     Ok(summarize("flake", &samples, 0))
 }
 
@@ -360,6 +412,7 @@ mod tests {
         };
         let json = format_json(&report).unwrap();
         assert!(json.contains("\"p50_us\""));
+        assert!(json.contains("\"p99_us\""));
         assert!(json.contains("\"ops_per_sec\""));
         assert!(json.contains("\"mb_per_sec\""));
         assert!(json.contains("\"is_wsl2\": false"));
@@ -367,23 +420,70 @@ mod tests {
         assert!(markdown.starts_with("# runner bench"));
         assert!(markdown.contains("| cow |"));
         assert!(markdown.contains("p50_us"));
+        assert!(markdown.contains("p99_us"));
         let text = format_text(&report);
+        assert!(text.contains("p99_us"));
         assert!(text.contains("cow iterations 2"));
         assert!(parse_suites("all").unwrap().len() == 4);
         assert!(parse_suites("cow, flake").unwrap().len() == 2);
         assert!(parse_suites("nope").is_err());
     }
 
+    fn few() -> BenchOptions {
+        BenchOptions {
+            iterations: 2,
+            warmup: 0,
+            soak_secs: 0,
+        }
+    }
+
     #[test]
     fn suites_run_a_few_iterations() {
-        let cow = bench_cow(2).unwrap();
+        let cow = bench_cow(few()).unwrap();
         assert_eq!(cow.iterations, 2);
+        assert!(cow.p99_us >= cow.p50_us);
         assert!(cow.ops_per_sec.is_finite());
-        let cas = bench_cas(2).unwrap();
+        let cas = bench_cas(few()).unwrap();
         assert_eq!(cas.name, "cas");
         assert!(cas.mb_per_sec.is_finite());
-        let flake = bench_flake(2).unwrap();
+        let flake = bench_flake(few()).unwrap();
         assert_eq!(flake.name, "flake");
         assert!(flake.min_us <= flake.max_us);
+    }
+
+    #[test]
+    fn collect_samples_discards_warmup_and_soaks() {
+        let calls = std::cell::Cell::new(0u32);
+        let samples = collect_samples(
+            BenchOptions {
+                iterations: 2,
+                warmup: 3,
+                soak_secs: 0,
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(calls.get(), 5);
+        let calls = std::cell::Cell::new(0u32);
+        let soaked = collect_samples(
+            BenchOptions {
+                iterations: 1,
+                warmup: 0,
+                soak_secs: 1,
+            },
+            || {
+                calls.set(calls.get() + 1);
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(soaked.len() >= 2, "{}", soaked.len());
+        assert!(soaked.len() < 20, "{}", soaked.len());
+        assert_eq!(calls.get() as usize, soaked.len());
     }
 }

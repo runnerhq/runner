@@ -414,6 +414,10 @@ pub struct DispatchContext {
     pub tool_cache: Option<std::path::PathBuf>,
     /// Called with a pwn-request notice. The CLI points this at the audit log.
     pub risk_hook: fn(&str),
+    /// Separate cache namespace for fork and `pull_request_target` jobs.
+    pub trust_scoped: bool,
+    pub telemetry: runner_core::config::TelemetryConfig,
+    pub air_gapped: bool,
 }
 
 /// Default risk hook: the notice is already printed by the dispatcher.
@@ -457,6 +461,8 @@ pub(crate) struct WorkerRunConfig {
     pub mirrors: runner_core::config::SandboxMirrorsConfig,
     /// Resolved `RUNNER_TOOL_CACHE` directory, when one is usable.
     pub tool_cache: Option<std::path::PathBuf>,
+    /// Cache URL scope. `None` keeps the unscoped base. This is not the git slug.
+    pub cache_scope: Option<String>,
 }
 
 /// Mint one JIT config for a job (shared by local + peer dispatch).
@@ -622,6 +628,18 @@ fn launch_env_for(
     env
 }
 
+/// `cache_scope` is the only scope input for `ACTIONS_CACHE_URL`.
+fn cache_endpoint(cfg: &WorkerRunConfig) -> Option<(String, String)> {
+    let (url, token) = cfg.cache.clone()?;
+    Some(match cfg.cache_scope.as_deref() {
+        Some(scope) => (
+            runner_core::cache::server::scoped_base_url(&url, scope),
+            token,
+        ),
+        None => (url, token),
+    })
+}
+
 pub(crate) async fn run_worker_with_jit(
     cfg: &WorkerRunConfig,
     slice: Option<&runner_core::governor::cgroup::CgroupSlice>,
@@ -670,7 +688,8 @@ pub(crate) async fn run_worker_with_jit(
     // Extra child env: LAN cache endpoint (no cache_url means the
     // proxy failed to bind at boot) plus GPU placement pins. WAN
     // peers never receive the coordinator's LAN cache endpoint.
-    for (key, value) in launch_env_for(&cfg.cache, &cfg.gpu_env) {
+    let cache = cache_endpoint(cfg);
+    for (key, value) in launch_env_for(&cache, &cfg.gpu_env) {
         launch = launch.env(key, value);
     }
     eprintln!(
@@ -786,19 +805,20 @@ pub async fn dispatch_local(
         eprintln!("runner: {notice}");
         (ctx.risk_hook)(notice);
     }
+    let risk = runner_core::config::classify_pr_risk(
+        job.event.as_deref(),
+        job.head_repo.as_deref(),
+        job.base_repo.as_deref(),
+    );
+    let cache_scope = ctx
+        .repo_slug
+        .as_ref()
+        .map(|slug| runner_core::config::effective_cache_scope(slug, risk, ctx.trust_scoped));
     let cache = match (ctx.cache_url.clone(), ctx.cache_token.clone()) {
-        (Some(url), Some(token)) => {
-            // Namespaced endpoint when the repo is known; the bare base
-            // otherwise (legacy `global` namespace).
-            let url = match ctx.repo_slug.clone() {
-                Some(slug) => runner_core::cache::server::scoped_base_url(&url, &slug),
-                None => url,
-            };
-            Some((url, token))
-        }
+        (Some(url), Some(token)) => Some((url, token)),
         _ => None,
     };
-    run_worker_with_jit(
+    let outcome = run_worker_with_jit(
         &WorkerRunConfig {
             worker_version: ctx.worker_version.clone(),
             jit_blob: jit.encoded_jit_config,
@@ -817,10 +837,32 @@ pub async fn dispatch_local(
             workspaces: ctx.workspaces.clone(),
             mirrors: ctx.mirrors.clone(),
             tool_cache: ctx.tool_cache.clone(),
+            cache_scope,
         },
         slice,
     )
-    .await
+    .await;
+    if ctx.telemetry.enabled && ctx.telemetry.otlp_endpoint.is_some() && !ctx.air_gapped {
+        let ok = outcome
+            .as_ref()
+            .is_ok_and(|result| result.exit_code == Some(0) && !result.killed);
+        let end_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        let start_ns = end_ns.saturating_sub(ctx.timeout.as_nanos() as u64);
+        runner_core::telemetry::emit_job_span(
+            &ctx.telemetry,
+            ctx.air_gapped,
+            &job.name,
+            &format!("{:032x}", job.run_id),
+            &format!("{:016x}", job.id),
+            start_ns,
+            end_ns,
+            ok,
+        );
+    }
+    outcome
 }
 
 /// Coordinator poll loop: poll queued jobs, route each one, and execute
@@ -1438,18 +1480,24 @@ pub async fn run_coordinator_with_gate(
                             .write()
                             .await
                             .job_started("github", &job_id, &job.name);
+                        let queued_at = std::time::Instant::now();
                         tokio::spawn(async move {
                             let result =
                                 dispatch_local(&job, &ctx, Some(&slice), sinks, gpu_env).await;
-                            if let Err(e) = result {
+                            let succeeded = result.as_ref().is_ok_and(|outcome| {
+                                outcome.exit_code == Some(0) && !outcome.killed
+                            });
+                            if let Err(e) = &result {
                                 eprintln!("runner: local dispatch failed: {e}");
                             }
                             let mut guard = state.write().await;
+                            guard.observe_queue_wait(queued_at.elapsed().as_secs_f64());
+                            guard.observe_sandbox_start(0.0);
                             match held {
                                 Some(hold) => guard.release_gpu_hold(hold),
                                 None => guard.release_slot_reservation(),
                             }
-                            guard.job_finished("github", &job_id);
+                            guard.job_finished_with_outcome("github", &job_id, succeeded);
                         });
                     }
                     break;
@@ -2549,6 +2597,9 @@ mod tests {
                     ..runner_core::config::SandboxWorkspacesConfig::default()
                 },
                 tool_cache: None,
+                trust_scoped: false,
+                telemetry: runner_core::config::TelemetryConfig::default(),
+                air_gapped: false,
             }),
             state: coord_state.clone(),
             req: runner_core::mesh::peer::JobRequirements::default(),
@@ -2635,6 +2686,7 @@ mod tests {
                 ..runner_core::config::SandboxMirrorsConfig::default()
             },
             tool_cache: None,
+            cache_scope: None,
         };
         let err = run_worker_with_jit(&cfg, None)
             .await
@@ -4214,6 +4266,9 @@ mod tests {
             },
             tool_cache: None,
             risk_hook: capture_risk_notice,
+            trust_scoped: true,
+            telemetry: runner_core::config::TelemetryConfig::default(),
+            air_gapped: true,
         };
         let target_err = dispatch_local(&jobs[0], &ctx, None, None, Vec::new())
             .await

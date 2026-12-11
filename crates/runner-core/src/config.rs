@@ -1029,6 +1029,9 @@ pub struct CacheConfig {
     /// LAN federation donor policy (`[cache.federation]`).
     #[serde(default)]
     pub federation: CacheFederationConfig,
+    /// Fork and `pull_request_target` jobs use a separate cache scope.
+    #[serde(default = "default_true")]
+    pub trust_scoped: bool,
 }
 
 /// Donor governance for serving archives to LAN peers.
@@ -1043,6 +1046,10 @@ pub struct CacheFederationConfig {
     /// every non-loopback download while loopback keeps working).
     #[serde(default = "default_enable_peer_serving")]
     pub enable_peer_serving: bool,
+    /// Accept a federated hit that has no content digest.
+    /// Default refuses those imports.
+    #[serde(default)]
+    pub allow_unhashed_legacy_imports: bool,
 }
 
 fn default_max_concurrent_peer_streams() -> usize {
@@ -1058,6 +1065,7 @@ impl Default for CacheFederationConfig {
         Self {
             max_concurrent_peer_streams: default_max_concurrent_peer_streams(),
             enable_peer_serving: default_enable_peer_serving(),
+            allow_unhashed_legacy_imports: false,
         }
     }
 }
@@ -1087,6 +1095,7 @@ impl Default for CacheConfig {
             ttl_secs: default_cache_ttl_secs(),
             sweep_secs: default_cache_sweep_secs(),
             federation: CacheFederationConfig::default(),
+            trust_scoped: true,
         }
     }
 }
@@ -1125,6 +1134,12 @@ pub struct GovernorConfig {
     /// Desktop idle seconds before AFK boost engages (default 300).
     #[serde(default = "default_afk_idle_seconds")]
     pub afk_idle_seconds: u64,
+    /// Hard `memory.max` for `runner.slice`, in MiB.
+    #[serde(default)]
+    pub memory_max_mb: Option<u64>,
+    /// Hard `cpu.max` as a percent of one CPU (`1..=1000`).
+    #[serde(default)]
+    pub cpu_max_percent: Option<u32>,
 }
 
 fn default_warn_cpu_psi() -> f64 {
@@ -1150,7 +1165,28 @@ impl Default for GovernorConfig {
             crit_cpu_psi: default_crit_cpu_psi(),
             afk_mode: default_afk_mode(),
             afk_idle_seconds: default_afk_idle_seconds(),
+            memory_max_mb: None,
+            cpu_max_percent: None,
         }
+    }
+}
+
+impl GovernorConfig {
+    /// Refuse a zero memory cap or a CPU percent outside `1..=1000`.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mb) = self.memory_max_mb {
+            if mb < 1 {
+                return Err("governor.memory_max_mb must be >= 1".to_string());
+            }
+        }
+        if let Some(pct) = self.cpu_max_percent {
+            if !(1..=1000).contains(&pct) {
+                return Err(format!(
+                    "governor.cpu_max_percent {pct} must be between 1 and 1000"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1389,6 +1425,16 @@ impl PrRisk {
     }
 }
 
+/// Cache namespace for one job. Strict fork and `pull_request_target`
+/// runs get a sibling scope when `trust_scoped` is set.
+pub fn effective_cache_scope(repo_slug: &str, pr_risk: PrRisk, trust_scoped: bool) -> String {
+    if trust_scoped && pr_risk.forces_strict() {
+        format!("{repo_slug}--untrusted")
+    } else {
+        repo_slug.to_string()
+    }
+}
+
 /// Classify a workflow run. A fork is `head` and `base` both present and different.
 pub fn classify_pr_risk(
     event: Option<&str>,
@@ -1623,6 +1669,54 @@ fn apply_runtime_overlays(config: &mut RunnerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_scoped_splits_fork_and_pull_request_target() {
+        let slug = "acme/app";
+        assert!(RunnerConfig::default().cache.trust_scoped);
+        assert!(!CacheFederationConfig::default().allow_unhashed_legacy_imports);
+        assert_eq!(
+            effective_cache_scope(slug, PrRisk::Normal, true),
+            "acme/app"
+        );
+        assert_eq!(
+            effective_cache_scope(slug, PrRisk::ForkPr, true),
+            "acme/app--untrusted"
+        );
+        assert_eq!(
+            effective_cache_scope(slug, PrRisk::PullRequestTarget, true),
+            "acme/app--untrusted"
+        );
+        assert_eq!(
+            effective_cache_scope(slug, PrRisk::PullRequestTargetFork, true),
+            "acme/app--untrusted"
+        );
+        assert_eq!(
+            effective_cache_scope(slug, PrRisk::ForkPr, false),
+            "acme/app"
+        );
+        let repo = "app--untrusted";
+        assert!(repo
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-'));
+    }
+
+    #[test]
+    fn governor_caps_reject_zero_memory_and_out_of_range_cpu() {
+        let mut governor = GovernorConfig::default();
+        assert!(governor.memory_max_mb.is_none());
+        assert!(governor.cpu_max_percent.is_none());
+        assert!(governor.validate().is_ok());
+        governor.memory_max_mb = Some(0);
+        assert!(governor.validate().unwrap_err().contains("memory_max_mb"));
+        governor.memory_max_mb = Some(64);
+        governor.cpu_max_percent = Some(0);
+        assert!(governor.validate().is_err());
+        governor.cpu_max_percent = Some(1001);
+        assert!(governor.validate().is_err());
+        governor.cpu_max_percent = Some(1000);
+        assert!(governor.validate().is_ok());
+    }
 
     #[test]
     fn cloud_sections_default_and_parse() {

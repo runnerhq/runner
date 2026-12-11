@@ -364,7 +364,10 @@ impl PeerHandler for CoordinatorRole {
             let id = result.job_id.to_string();
             let mut guard = self.state.write().await;
             guard.release_peer_lease(&result.provider, &id);
-            guard.job_finished(&result.provider, &id);
+            let succeeded = result.exit_code == Some(0) && !result.killed;
+            guard.observe_queue_wait(0.0);
+            guard.observe_sandbox_start(0.0);
+            guard.job_finished_with_outcome(&result.provider, &id, succeeded);
             eprintln!(
                 "runner: peer job {id} finished: exit={:?} killed={}",
                 result.exit_code, result.killed
@@ -690,7 +693,14 @@ impl PeerHandler for PeerRole {
                             Some(hold) => guard.release_gpu_hold(hold),
                             None => guard.release_slot_reservation(),
                         }
-                        guard.job_finished(&result.provider, &result.job_id.to_string());
+                        let succeeded = result.exit_code == Some(0) && !result.killed;
+                        guard.observe_queue_wait(0.0);
+                        guard.observe_sandbox_start(0.0);
+                        guard.job_finished_with_outcome(
+                            &result.provider,
+                            &result.job_id.to_string(),
+                            succeeded,
+                        );
                         drop(guard);
                         if let Err(e) = tx
                             .send(&node_id, PeerMessage::JobResult(result.clone()))

@@ -140,6 +140,17 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
         }
         "snapshot" => {
             let guard = state.read().await;
+            let cas_op = guard
+                .cache_store()
+                .map(|store| store.cas_histogram())
+                .unwrap_or_default();
+            let hist = |sample: crate::latency::LatencyHistogram| {
+                serde_json::json!({
+                    "buckets": sample.buckets,
+                    "count": sample.count,
+                    "sum_secs": sample.sum_secs,
+                })
+            };
             serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "weight": guard.last_weight,
                 "slots": guard.last_slots,
@@ -153,6 +164,14 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                 "afk_mode": guard.afk_mode.name(),
                 "psi_warn": guard.psi_warn,
                 "psi_crit": guard.psi_crit,
+                "metrics": {
+                    "jobs_completed": guard.jobs_completed(),
+                    "jobs_failed": guard.jobs_failed(),
+                    "governor_vram_bytes": guard.governor_vram_bytes(),
+                    "queue_wait": hist(guard.queue_wait()),
+                    "sandbox_start": hist(guard.sandbox_start()),
+                    "cas_op": hist(cas_op),
+                },
             } })
         }
         "poll_now" => {

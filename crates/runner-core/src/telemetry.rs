@@ -2,7 +2,10 @@
 //! (`runner-telemetry`); this module only posts it. A disabled or
 //! air-gapped host never opens a socket.
 
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use crate::config::TelemetryConfig;
 
 /// Export budget. A slow collector must not stall a job.
 pub const OTLP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,11 +41,7 @@ pub async fn export_otlp_json(
         return Ok(());
     };
     validate_otlp_endpoint(endpoint)?;
-    let client = reqwest::Client::builder()
-        .timeout(OTLP_TIMEOUT)
-        .build()
-        .map_err(|err| format!("otlp client: {err}"))?;
-    let response = client
+    let response = otlp_client()
         .post(endpoint)
         .header("content-type", "application/json")
         .body(body.to_string())
@@ -54,6 +53,61 @@ pub async fn export_otlp_json(
     } else {
         Err(format!("otlp export: HTTP {}", response.status()))
     }
+}
+
+fn otlp_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(OTLP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared HTTP client used by OTLP export. Tests compare the pointer.
+pub fn shared_otlp_client() -> &'static reqwest::Client {
+    otlp_client()
+}
+
+/// Export one job span in the background. A disabled, air-gapped, or
+/// endpoint-less config returns immediately and never stalls the job.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_job_span(
+    config: &TelemetryConfig,
+    air_gapped: bool,
+    name: &str,
+    trace_id: &str,
+    span_id: &str,
+    start_ns: u64,
+    end_ns: u64,
+    ok: bool,
+) {
+    if !config.enabled || air_gapped || config.otlp_endpoint.is_none() {
+        return;
+    }
+    let Some(endpoint) = config
+        .otlp_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let status = if ok {
+        "STATUS_CODE_OK"
+    } else {
+        "STATUS_CODE_ERROR"
+    };
+    let body = format!(
+        "{{\"resourceSpans\":[{{\"scopeSpans\":[{{\"spans\":[{{\"traceId\":\"{trace_id}\",\"spanId\":\"{span_id}\",\"name\":\"{name}\",\"startTimeUnixNano\":\"{start_ns}\",\"endTimeUnixNano\":\"{end_ns}\",\"status\":{{\"code\":\"{status}\"}}}}]}}]}}]}}"
+    );
+    tokio::spawn(async move {
+        if let Err(err) = export_otlp_json(true, false, Some(&endpoint), &body).await {
+            eprintln!("runner: otlp span export failed: {err}");
+        }
+    });
 }
 
 #[cfg(test)]
@@ -104,6 +158,66 @@ mod tests {
             .to_ascii_lowercase()
             .contains("content-type: application/json"));
         assert!(request.contains("{\"resourceSpans\":[]}"));
+    }
+
+    #[test]
+    fn otlp_client_is_reused() {
+        let first = shared_otlp_client() as *const reqwest::Client;
+        let second = shared_otlp_client() as *const reqwest::Client;
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn emit_job_span_posts_to_loopback_and_skips_when_disabled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let raw = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, raw.as_bytes()).await;
+            text
+        });
+        let config = TelemetryConfig {
+            enabled: true,
+            otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
+            ..TelemetryConfig::default()
+        };
+        emit_job_span(
+            &TelemetryConfig::default(),
+            false,
+            "skipped",
+            "0",
+            "0",
+            1,
+            2,
+            true,
+        );
+        emit_job_span(&config, true, "air", "0", "0", 1, 2, false);
+        emit_job_span(
+            &config,
+            false,
+            "github.job",
+            &format!("{:032x}", 7u128),
+            &format!("{:016x}", 9u64),
+            10,
+            20,
+            true,
+        );
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.contains("resourceSpans"), "{request}");
+        assert!(request.contains("github.job"), "{request}");
+        assert!(request.contains(&format!("{:032x}", 7u128)), "{request}");
+        assert!(request.contains("STATUS_CODE_OK"), "{request}");
+        assert!(!request.contains("\"name\":\"skipped\""), "{request}");
+        assert!(!request.contains("\"name\":\"air\""), "{request}");
     }
 
     #[test]

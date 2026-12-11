@@ -61,6 +61,7 @@ mod tests {
             name: name.to_string(),
             created_secs: created,
             source: std::path::PathBuf::from("/repo"),
+            manifest_sha256: None,
         }
     }
 

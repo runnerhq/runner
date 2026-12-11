@@ -23,6 +23,8 @@ pub const DEFAULT_MAX_SIZE_GB: u64 = 10;
 pub const GLOBAL_SCOPE: &str = "global";
 /// Index version used by content-addressed objects.
 pub const CAS_VERSION: &str = "cas";
+/// On-disk `index.json` schema. A different version is quarantined.
+pub const INDEX_SCHEMA_VERSION: u32 = 1;
 
 fn default_scope() -> String {
     GLOBAL_SCOPE.to_string()
@@ -106,6 +108,7 @@ struct StoreInner {
     pending: HashMap<u64, (String, String, String)>,
     next_id: u64,
     stats: CacheStatsData,
+    cas_op: crate::latency::LatencyHistogram,
 }
 
 /// Upload-stage failures (mapped to HTTP statuses by the server).
@@ -210,6 +213,21 @@ impl CacheStore {
                 ));
             }
             Ok(text) => match serde_json::from_str::<IndexFile>(&text) {
+                Ok(index) if index.version != INDEX_SCHEMA_VERSION => {
+                    eprintln!(
+                        "runner: cache index version {} != {INDEX_SCHEMA_VERSION}; quarantining {}",
+                        index.version,
+                        index_path.display()
+                    );
+                    let backup = dir.join("index.json.corrupt");
+                    let _ = std::fs::rename(&index_path, &backup);
+                    IndexFile {
+                        version: INDEX_SCHEMA_VERSION,
+                        next_id: 1,
+                        entries: Vec::new(),
+                        stats: CacheStatsData::default(),
+                    }
+                }
                 Ok(index) => index,
                 Err(e) => {
                     eprintln!("runner: corrupt cache index ({e}); starting fresh");
@@ -255,6 +273,7 @@ impl CacheStore {
                 pending: HashMap::new(),
                 next_id: index.next_id.max(1),
                 stats: index.stats,
+                cas_op: crate::latency::LatencyHistogram::default(),
             })),
         };
         store.persist()?;
@@ -267,7 +286,7 @@ impl CacheStore {
             .lock()
             .map_err(|_| "cache index lock poisoned".to_string())?;
         let index = IndexFile {
-            version: 1,
+            version: INDEX_SCHEMA_VERSION,
             next_id: inner.next_id,
             entries: inner.entries.values().cloned().collect(),
             stats: inner.stats.clone(),
@@ -288,6 +307,7 @@ impl CacheStore {
     /// order with the most-recently-used winner. Records hit/miss +
     /// access time. Scopes never see each other's entries.
     pub fn lookup(&self, scope: &str, version: &str, keys: &[String]) -> Option<CacheEntryMeta> {
+        let _sample = self.sample_cas();
         let mut inner = self.inner.lock().ok()?;
         let mut key_iter = keys.iter();
         let primary = key_iter.next()?;
@@ -438,6 +458,7 @@ impl CacheStore {
     /// Commit a staged upload: verify total size, atomically move into the
     /// store, evict LRU over budget. Returns the committed entry.
     pub fn commit(&self, id: u64, size: u64) -> Result<CacheEntryMeta, StoreError> {
+        let _sample = self.sample_cas();
         let (scope, key, version) = {
             let mut inner = self
                 .inner
@@ -607,9 +628,57 @@ impl CacheStore {
         }
     }
 
+    /// Copy of the in-memory CAS and cache latency histogram.
+    pub fn cas_histogram(&self) -> crate::latency::LatencyHistogram {
+        self.inner
+            .lock()
+            .map(|inner| inner.cas_op)
+            .unwrap_or_default()
+    }
+
+    fn sample_cas(&self) -> CasSample<'_> {
+        CasSample {
+            store: self,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// SHA-256 of `path` must equal `expected_sha256`.
+    pub fn verify_file_digest(path: &Path, expected_sha256: &str) -> Result<(), String> {
+        let actual = hash_file_hex(path).map_err(|err| format!("cas read: {err}"))?;
+        if actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+            Ok(())
+        } else {
+            Err("cas object digest mismatch".to_string())
+        }
+    }
+
+    /// Remove one CAS object and its index row.
+    pub fn evict_cas(&self, scope: &str, digest: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let ids: Vec<u64> = inner
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == digest
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for id in ids {
+            if let Some(entry) = inner.entries.remove(&id) {
+                let _ = std::fs::remove_file(self.dir.join(&entry.file));
+            }
+        }
+        drop(inner);
+        let _ = self.persist();
+    }
+
     /// Store bytes whose SHA-256 must equal `expected`. `Ok(true)` is a
     /// new object. `Ok(false)` means that digest was already present.
     pub fn put_cas(&self, scope: &str, expected: &str, bytes: &[u8]) -> Result<bool, String> {
+        let _sample = self.sample_cas();
         let size = bytes.len() as u64;
         if size > self.max_bytes {
             return Err(format!(
@@ -705,6 +774,7 @@ impl CacheStore {
 
     /// Read a stored object. A hit increments `cas_gets`.
     pub fn get_cas(&self, scope: &str, digest: &str) -> Option<(PathBuf, u64)> {
+        let _sample = self.sample_cas();
         let mut inner = self.inner.lock().ok()?;
         let id = inner
             .entries
@@ -841,6 +911,20 @@ impl CacheStore {
                 }
             }
         }))
+    }
+}
+
+struct CasSample<'a> {
+    store: &'a CacheStore,
+    started: std::time::Instant,
+}
+
+impl Drop for CasSample<'_> {
+    fn drop(&mut self) {
+        let secs = self.started.elapsed().as_secs_f64();
+        if let Ok(mut inner) = self.store.inner.lock() {
+            inner.cas_op.observe(secs);
+        }
     }
 }
 
@@ -1122,6 +1206,52 @@ mod tests {
             store.reserve(GLOBAL_SCOPE, "k", "v").unwrap(),
             ReserveOutcome::Created(_)
         ));
+    }
+
+    #[test]
+    fn wrong_index_schema_version_is_quarantined() {
+        let dir = TempDir::new("cache-version").unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cache_dir.join("index.json"),
+            r#"{"version":99,"next_id":4,"entries":[],"stats":{"hits":1,"misses":1,"bytes_served":0,"bytes_uploaded":0}}"#,
+        )
+        .unwrap();
+        let store = CacheStore::open(&cache_dir, 1 << 30).unwrap();
+        assert_eq!(store.stats().entries, 0);
+        assert_eq!(store.stats().hits, 0);
+        assert!(cache_dir.join("index.json.corrupt").is_file());
+        let fresh = std::fs::read_to_string(cache_dir.join("index.json")).unwrap();
+        assert!(fresh.contains("\"version\":1"), "{fresh}");
+        assert!(!fresh.contains("\"version\":99"), "{fresh}");
+    }
+
+    #[test]
+    fn trust_scopes_do_not_share_cache_entries() {
+        let (_dir, store) = store(1 << 30);
+        commit_bytes(&store, "acme/app", "k", "v", b"trusted-bytes");
+        commit_bytes(&store, "acme/app--untrusted", "k", "v", b"fork");
+        let trusted = store.lookup("acme/app", "v", &["k".to_string()]).unwrap();
+        let untrusted = store
+            .lookup("acme/app--untrusted", "v", &["k".to_string()])
+            .unwrap();
+        assert_eq!(trusted.size, b"trusted-bytes".len() as u64);
+        assert_eq!(untrusted.size, 4);
+        assert_ne!(trusted.file, untrusted.file);
+    }
+
+    #[test]
+    fn cas_operations_record_a_latency_sample() {
+        use sha2::Digest;
+        let (_dir, store) = store(1 << 20);
+        let bytes = b"cas-sample";
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        let digest = format!("{:x}", hasher.finalize());
+        assert!(store.put_cas(GLOBAL_SCOPE, &digest, bytes).unwrap());
+        assert!(store.get_cas(GLOBAL_SCOPE, &digest).is_some());
+        assert!(store.cas_histogram().count >= 2);
     }
 
     #[test]

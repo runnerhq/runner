@@ -39,10 +39,23 @@ version, different repo: a miss, always.
   ≤128 chars); anything else is a 400. Scopes are index keys and
   hash inputs only, never filesystem paths.
 
+## Trust scopes
+
+`[cache] trust_scoped` defaults to `true`. Fork pull requests and
+`pull_request_target` runs use `{owner}/{repo}--untrusted` instead of
+`{owner}/{repo}`. Same-repo events keep `{owner}/{repo}`. Set
+`trust_scoped = false` to share one namespace again. The
+`--untrusted` suffix is a normal scope segment (`[A-Za-z0-9._-]`,
+hyphen allowed). Git mirrors and workspace pools still key off the
+real `owner/repo` slug; only `ACTIONS_CACHE_URL` is rewritten.
+
+Federated imports without a content digest are refused unless
+`[cache.federation] allow_unhashed_legacy_imports = true`.
+
 ## Limits
 
-- Isolation is per repository, not per branch or identity: any job
-  for `owner/repo` reads and writes that repo's namespace. Per-trust
-  write auth and archive signing remain future work.
+- With `trust_scoped` on, isolation is per repository plus one
+  untrusted sibling for fork and `pull_request_target` jobs. It is
+  not per branch or per user. Archive signing remains future work.
 - Stats (`cache stats`, IPC, MCP) aggregate store-wide; there are no
   per-scope counters yet.

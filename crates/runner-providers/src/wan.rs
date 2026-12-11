@@ -168,6 +168,7 @@ impl WorkerExecutor {
             tool_cache: self.tool_cache.clone(),
             worker_sha256: self.worker_sha256.clone(),
             allow_unverified_worker: self.allow_unverified_worker,
+            cache_scope: offer.repo.clone(),
         }
     }
 
@@ -181,17 +182,12 @@ impl WorkerExecutor {
             let timeout = Duration::from_secs(offer.timeout_secs.max(1)).min(self.timeout_cap);
             // The peer's OWN loopback proxy (never the coordinator's LAN
             // endpoint: unreachable over WAN, and its bearer must not
-            // cross the mesh), namespaced to the offered repo.
+            // cross the mesh). `cache_scope` namespaces it in
+            // `run_worker_with_jit`.
             let cache = {
                 let guard = self.state.read().await;
                 match (guard.cache_base_url(), guard.cache_token()) {
-                    (Some(url), Some(token)) => {
-                        let url = match offer.repo.clone() {
-                            Some(slug) => runner_core::cache::server::scoped_base_url(&url, &slug),
-                            None => url,
-                        };
-                        Some((url, token))
-                    }
+                    (Some(url), Some(token)) => Some((url, token)),
                     _ => None,
                 }
             };

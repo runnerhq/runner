@@ -141,6 +141,12 @@ enum Commands {
         /// Samples per suite
         #[arg(long, default_value_t = 25)]
         iterations: u32,
+        /// Untimed iterations discarded before the timed samples
+        #[arg(long, default_value_t = 3)]
+        warmup: u32,
+        /// Keep sampling until this many seconds have elapsed (0 disables)
+        #[arg(long, default_value_t = 0)]
+        soak_secs: u64,
         /// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`
         #[arg(long, default_value = "all")]
         suite: String,
@@ -1462,24 +1468,32 @@ fn cmd_license_clear() -> Result<()> {
 /// `runner bench`: time cow clone, CAS, flake tracking, and HA hydration.
 async fn cmd_bench(
     iterations: u32,
+    warmup: u32,
+    soak_secs: u64,
     suite: &str,
     format: &str,
     out: Option<std::path::PathBuf>,
 ) -> Result<()> {
     use runner_core::bench::{
-        bench_cas, bench_cow, bench_flake, parse_suites, render_report, report_from, BenchSuite,
+        bench_cas, bench_cow, bench_flake, parse_suites, render_report, report_from, BenchOptions,
+        BenchSuite,
     };
     if iterations == 0 {
         anyhow::bail!("iterations must be at least 1");
     }
+    let options = BenchOptions {
+        iterations,
+        warmup,
+        soak_secs,
+    };
     let suites = parse_suites(suite).map_err(anyhow::Error::msg)?;
     let mut results = Vec::with_capacity(suites.len());
     for selected in suites {
         let result = match selected {
-            BenchSuite::Cow => bench_cow(iterations).map_err(anyhow::Error::msg)?,
-            BenchSuite::Cas => bench_cas(iterations).map_err(anyhow::Error::msg)?,
-            BenchSuite::Flake => bench_flake(iterations).map_err(anyhow::Error::msg)?,
-            BenchSuite::Ha => bench_ha(iterations).await?,
+            BenchSuite::Cow => bench_cow(options).map_err(anyhow::Error::msg)?,
+            BenchSuite::Cas => bench_cas(options).map_err(anyhow::Error::msg)?,
+            BenchSuite::Flake => bench_flake(options).map_err(anyhow::Error::msg)?,
+            BenchSuite::Ha => bench_ha(options).await?,
         };
         results.push(result);
     }
@@ -1497,42 +1511,59 @@ async fn cmd_bench(
     Ok(())
 }
 
-async fn bench_ha(iterations: u32) -> Result<runner_core::bench::BenchResult> {
-    use runner_enterprise::control_plane::fleet::{
-        FleetRegistry, HeartbeatPayload, RunnerRegistration,
-    };
+async fn bench_ha(
+    options: runner_core::bench::BenchOptions,
+) -> Result<runner_core::bench::BenchResult> {
     use std::time::Instant;
 
-    let mut samples = Vec::with_capacity(iterations as usize);
-    for _ in 0..iterations {
-        let started = Instant::now();
-        let fleet = FleetRegistry::new();
-        for index in 0..1024 {
-            let runner_id = format!("n-{index}");
-            fleet
-                .register(RunnerRegistration {
-                    runner_id: runner_id.clone(),
-                    hostname: format!("h-{index}"),
-                    capacity: 1,
-                    supported_providers: vec!["github".to_string()],
-                })
-                .await;
-            fleet
-                .heartbeat(&HeartbeatPayload {
-                    runner_id,
-                    cpu_usage: 0.1,
-                    psi_pressure: 1.0,
-                    active_jobs: 0,
-                })
-                .await
-                .map_err(anyhow::Error::msg)?;
+    for _ in 0..options.warmup {
+        hydrate_ha_fleet().await?;
+    }
+    let mut samples = Vec::new();
+    let soak_started = Instant::now();
+    loop {
+        let enough = samples.len() as u32 >= options.iterations.max(1);
+        let soaked = options.soak_secs == 0
+            || soak_started.elapsed() >= std::time::Duration::from_secs(options.soak_secs);
+        if enough && soaked {
+            break;
         }
-        let rows = fleet.export_snapshot().await;
-        let standby = FleetRegistry::new();
-        let _ = standby.restore_snapshot(&rows).await;
+        let started = Instant::now();
+        hydrate_ha_fleet().await?;
         samples.push(started.elapsed());
     }
     Ok(runner_core::bench::summarize("ha", &samples, 0))
+}
+
+async fn hydrate_ha_fleet() -> Result<()> {
+    use runner_enterprise::control_plane::fleet::{
+        FleetRegistry, HeartbeatPayload, RunnerRegistration,
+    };
+    let fleet = FleetRegistry::new();
+    for index in 0..1024 {
+        let runner_id = format!("n-{index}");
+        fleet
+            .register(RunnerRegistration {
+                runner_id: runner_id.clone(),
+                hostname: format!("h-{index}"),
+                capacity: 1,
+                supported_providers: vec!["github".to_string()],
+            })
+            .await;
+        fleet
+            .heartbeat(&HeartbeatPayload {
+                runner_id,
+                cpu_usage: 0.1,
+                psi_pressure: 1.0,
+                active_jobs: 0,
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+    let rows = fleet.export_snapshot().await;
+    let standby = FleetRegistry::new();
+    let _ = standby.restore_snapshot(&rows).await;
+    Ok(())
 }
 
 /// `runner policy inspect`: show ceilings, gates, and air-gap status.
@@ -2411,6 +2442,14 @@ async fn main() -> Result<()> {
             if let Err(e) = write_current_pid(&pid_path) {
                 eprintln!("runner: pid file unavailable ({e})");
             }
+            if let Err(err) = config.governor.validate() {
+                eprintln!("runner: {err}");
+                std::process::exit(1);
+            }
+            let slice = runner_core::governor::cgroup::CgroupSlice::system_default();
+            if let Err(err) = slice.ensure_baseline_with_caps(&config.governor) {
+                eprintln!("runner: cgroup caps unavailable ({err})");
+            }
             if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
                 log.append(
                     runner_enterprise::audit::LogLevel::Info,
@@ -2789,10 +2828,12 @@ async fn main() -> Result<()> {
         },
         Commands::Bench {
             iterations,
+            warmup,
+            soak_secs,
             suite,
             format,
             out,
-        } => cmd_bench(iterations, &suite, &format, out).await?,
+        } => cmd_bench(iterations, warmup, soak_secs, &suite, &format, out).await?,
         Commands::Policy { command } => match command {
             PolicyCommands::Inspect => cmd_policy_inspect(&config)?,
             PolicyCommands::Chargeback {

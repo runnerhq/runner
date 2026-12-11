@@ -16,6 +16,46 @@ pub struct MetricsSnapshot {
     pub governor_cpu_ratio: f64,
     pub governor_vram_bytes: u64,
     pub mesh_peers: u64,
+    pub queue_wait: LatencyHistogram,
+    pub sandbox_start: LatencyHistogram,
+    pub cas_op: LatencyHistogram,
+}
+
+/// Cumulative second-scale histogram. `buckets[i]` counts observations
+/// `<=` [`LATENCY_BOUNDS_SECS`][i]. `count` is the `+Inf` bucket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatencyHistogram {
+    pub buckets: [u64; 7],
+    pub count: u64,
+    pub sum_secs: f64,
+}
+
+/// Upper bounds in seconds, excluding `+Inf`.
+pub const LATENCY_BOUNDS_SECS: [f64; 7] = [0.005, 0.025, 0.1, 0.5, 2.0, 10.0, 60.0];
+
+const LATENCY_BOUND_LABELS: [&str; 7] = ["0.005", "0.025", "0.1", "0.5", "2", "10", "60"];
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: [0; 7],
+            count: 0,
+            sum_secs: 0.0,
+        }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn observe(&mut self, secs: f64) {
+        let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+        self.count = self.count.saturating_add(1);
+        self.sum_secs += secs;
+        for (index, bound) in LATENCY_BOUNDS_SECS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[index] = self.buckets[index].saturating_add(1);
+            }
+        }
+    }
 }
 
 impl Default for MetricsSnapshot {
@@ -32,6 +72,9 @@ impl Default for MetricsSnapshot {
             governor_cpu_ratio: 0.0,
             governor_vram_bytes: 0,
             mesh_peers: 0,
+            queue_wait: LatencyHistogram::default(),
+            sandbox_start: LatencyHistogram::default(),
+            cas_op: LatencyHistogram::default(),
         }
     }
 }
@@ -110,6 +153,27 @@ pub fn render_prometheus_metrics(snapshot: &MetricsSnapshot) -> String {
         &service,
         snapshot.mesh_peers as f64,
     );
+    histogram(
+        &mut out,
+        "runner_queue_wait_seconds",
+        "Seconds a job waited before dispatch",
+        &service,
+        &snapshot.queue_wait,
+    );
+    histogram(
+        &mut out,
+        "runner_sandbox_start_seconds",
+        "Seconds to start the job sandbox",
+        &service,
+        &snapshot.sandbox_start,
+    );
+    histogram(
+        &mut out,
+        "runner_cas_op_seconds",
+        "Seconds spent in a cache or CAS operation",
+        &service,
+        &snapshot.cas_op,
+    );
     out
 }
 
@@ -124,6 +188,28 @@ fn gauge(out: &mut String, name: &str, help: &str, service: &str, value: f64) {
 fn metric(out: &mut String, name: &str, kind: &str, help: &str, service: &str, value: f64) {
     out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
     out.push_str(&format!("{name}{{service=\"{service}\"}} {value}\n"));
+}
+
+fn histogram(out: &mut String, name: &str, help: &str, service: &str, hist: &LatencyHistogram) {
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+    for (index, le) in LATENCY_BOUND_LABELS.iter().enumerate() {
+        let count = hist.buckets[index];
+        out.push_str(&format!(
+            "{name}_bucket{{service=\"{service}\",le=\"{le}\"}} {count}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "{name}_bucket{{service=\"{service}\",le=\"+Inf\"}} {}\n",
+        hist.count
+    ));
+    out.push_str(&format!(
+        "{name}_sum{{service=\"{service}\"}} {}\n",
+        hist.sum_secs
+    ));
+    out.push_str(&format!(
+        "{name}_count{{service=\"{service}\"}} {}\n",
+        hist.count
+    ));
 }
 
 pub fn escape_label(value: &str) -> String {
@@ -157,6 +243,7 @@ mod tests {
             governor_cpu_ratio: 0.25,
             governor_vram_bytes: 8,
             mesh_peers: 7,
+            ..MetricsSnapshot::default()
         };
         let text = render_prometheus_metrics(&snapshot);
         assert!(text.contains("# HELP runner_jobs_completed"));

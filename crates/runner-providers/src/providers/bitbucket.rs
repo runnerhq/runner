@@ -590,21 +590,34 @@ pub async fn poll_bitbucket_once(
             eprintln!("runner: bitbucket provider disabled mid-flight; dropping step {job_id}");
             let mut guard = state.write().await;
             guard.in_flight_dec();
-            guard.job_finished("bitbucket", &job_id);
+            guard.observe_queue_wait(0.0);
+            guard.observe_sandbox_start(0.0);
+            guard.job_finished_with_outcome("bitbucket", &job_id, false);
             return;
         };
-        match execute_step(
+        let succeeded = match execute_step(
             client, &workspace, &repo_slug, &claimed, no_sandbox, strict, timeout,
         )
         .await
         {
-            Ok(true) => eprintln!("runner: bitbucket step {job_id} succeeded"),
-            Ok(false) => eprintln!("runner: bitbucket step {job_id} failed"),
-            Err(e) => eprintln!("runner: bitbucket step {job_id} error: {e:#}"),
-        }
+            Ok(true) => {
+                eprintln!("runner: bitbucket step {job_id} succeeded");
+                true
+            }
+            Ok(false) => {
+                eprintln!("runner: bitbucket step {job_id} failed");
+                false
+            }
+            Err(e) => {
+                eprintln!("runner: bitbucket step {job_id} error: {e:#}");
+                false
+            }
+        };
         let mut guard = state.write().await;
         guard.in_flight_dec();
-        guard.job_finished("bitbucket", &job_id);
+        guard.observe_queue_wait(0.0);
+        guard.observe_sandbox_start(0.0);
+        guard.job_finished_with_outcome("bitbucket", &job_id, succeeded);
     });
     1
 }
