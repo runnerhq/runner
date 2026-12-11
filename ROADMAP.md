@@ -23,7 +23,7 @@ Milestone progression (Candidates L through Q shipped in v2.23.0):
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
-  -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R)
+  -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -241,6 +241,50 @@ above.
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. macOS `Virtualization.framework` guests stay parked
 under CI nested-virt.
+
+## Planned Horizon (v2.25.0): Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
+
+Not started. Candidate R stays the active horizon. This section only
+schedules the work.
+
+### Phase 1 — GPU model/SKU matching and default best-fit
+
+- Query the NVML device product name (`nvmlDeviceGetName`: H100, RTX
+  PRO 6000, A100, RTX 5090, RTX 4090, L4, T4, and the rest) and
+  architecture or compute metadata in `vram.rs`.
+- Apply lowest-qualifying ("best-fit") scheduling by default across
+  every resource dimension: GPU/VRAM, vCPU, RAM, and cloud SKUs.
+- Use that policy both when `vram.rs` picks a device on one host and
+  when `route_job` picks a fleet peer, so an H100, a high-core node,
+  or a large VM stays free when a smaller qualifying card or node
+  meets the job's floor.
+
+### Phase 2 — Explicit overrides and default transparency
+
+- Expose opt-out selection policies: `max-headroom`, `local-first`,
+  explicit GPU SKU labels (`gpu-h100`, `gpu-4090`, `gpu-t4`), node
+  pins, and CLI, config, and MCP overrides.
+- State the `best-fit` default and the manual choices in CLI
+  `--help`, `config.toml` / `runner.toml`, native MCP tool
+  descriptions and JSON output, `AGENTS.md`, and `README.md`, so a
+  person and an autonomous agent can both see the default and how to
+  override it on purpose.
+
+### Phase 3 — Multi-GPU single-job pinning and CDI hook policy
+
+- Support `gpu-count-N` multi-card holds and
+  `CUDA_VISIBLE_DEVICES=0,1,...` for one distributed job in
+  `HostCapabilities::pick_devices`.
+- Add scoped, audited CDI mount and runtime rules that stay
+  compatible with standard `nvidia-ctk` specs and keep fail-closed
+  security.
+
+### Phase 4 — Opt-in cloud GPU bursting
+
+- Add GPU instance and machine SKUs, plus cost-guardrail billing
+  rates, on AWS, GCP, Azure, and webhook burst configs.
+- Match the lowest-qualifying SKU. `route_job` may burst a GPU job
+  to cloud only after local and peer capacity is exhausted.
 
 ## Active Horizon (v2.24.0): Candidate R — Production, Security, Infrastructure & Performance Hardening
 
