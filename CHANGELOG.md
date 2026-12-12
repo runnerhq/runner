@@ -8,6 +8,26 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.25.0] - 2026-12-12
+
+Candidate S, Phases 1–4: resource-aware best-fit routing and GPU
+elasticity.
+
+- Phase 1: NVML GPU product-name/SKU sensing and universal
+  lowest-qualifying (best-fit) scheduling across VRAM, vCPU, and
+  RAM.
+- Phase 2: explicit overrides — `gpu-<sku>`, `policy-*`, and
+  `node-<id>` labels plus CLI, config, and MCP selection controls
+  with telemetry.
+- Phase 3: atomic `gpu-count-N` multi-GPU single-job pinning
+  (`CUDA_VISIBLE_DEVICES=0,1,...`) and a fail-closed
+  `nvidia-cdi-hook` `createContainer` allowlist wired to OCI
+  `hooks.createContainer`.
+- Phase 4: opt-in `CloudGpu` cloud GPU bursting across AWS, GCP,
+  Azure, and webhook providers with `allow_gpu_burst` defaulting to
+  `false`, `max_gpu_hourly_rate_usd` caps, fail-closed `gpu-<sku>`
+  pins, and real-rate `SpendLedger` accounting.
+
 ## [2.24.0] - 2026-12-12
 
 Candidate R, Waves 1–3, plus the supply-chain lock refresh and the
