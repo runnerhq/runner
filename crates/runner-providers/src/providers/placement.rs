@@ -8,6 +8,9 @@
 //! of duplicating the reserve/route blocks; the GitHub path
 //! imports them unchanged.
 
+use std::collections::HashMap;
+
+use runner_core::config::PeerRecord;
 use runner_core::governor::supervisor::SharedState;
 use runner_core::governor::vram::{DeviceId, HostCapabilities, SpawnPidSinks};
 use runner_core::mesh::cloud::CloudPool;
@@ -104,6 +107,21 @@ pub enum ForgeGpuPlan {
     },
 }
 
+/// Single-read snapshot plus probed telemetry: everything
+/// post-probe routing needs. Tests drive the route + reserve
+/// path with a synthetic host through this; production fills it
+/// from one state snapshot and one settle + probe.
+struct ForgeProbe {
+    free: u32,
+    peers: Vec<PeerRecord>,
+    drained: HashMap<String, String>,
+    peer_load: HashMap<String, u32>,
+    fleet_policy: SelectionPolicy,
+    liabilities: HashMap<DeviceId, u64>,
+    host: HostCapabilities,
+    host_seq: u64,
+}
+
 /// Route one claimed forge job with full GPU semantics: snapshot
 /// shared state, settle + probe when an accelerator is needed,
 /// route across local/peers/opt-in cloud, and seq-guard the
@@ -142,15 +160,7 @@ pub async fn plan_forge_gpu(
     // routes pre-reserve, so this matches its view of free
     // capacity instead of starving the last slot).
     let free = free.saturating_add(1);
-    let cloud_provider = pool.as_ref().and_then(|pool| pool.preferred_provider());
-    let gpu_candidates = if req.requires_accelerator() {
-        pool.as_ref()
-            .map(|pool| pool.qualifying_gpu_candidates())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let (mut host, mut host_seq) = if req.requires_accelerator() {
+    let (host, host_seq) = if req.requires_accelerator() {
         // No host cache on the forge path (one claim per poll):
         // settle + probe fresh every time so routing never
         // pairs current liabilities with stale telemetry.
@@ -166,6 +176,49 @@ pub async fn plan_forge_gpu(
     } else {
         // Node-pinned CPU jobs route on topology, not hardware.
         (HostCapabilities::default(), settle_seq)
+    };
+    let probe = ForgeProbe {
+        free,
+        peers,
+        drained,
+        peer_load,
+        fleet_policy,
+        liabilities,
+        host,
+        host_seq,
+    };
+    plan_forge_gpu_with_host(state, pool, req, provider, job_id, job_name, probe).await
+}
+
+/// Route + seq-guarded reserve over an already-probed host (the
+/// post-probe half of [`plan_forge_gpu`], shared by production
+/// and synthetic-host tests).
+async fn plan_forge_gpu_with_host(
+    state: &SharedState,
+    pool: &Option<CloudPool>,
+    req: &JobRequirements,
+    provider: &str,
+    job_id: &str,
+    job_name: &str,
+    probe: ForgeProbe,
+) -> ForgeGpuPlan {
+    let ForgeProbe {
+        free,
+        peers,
+        drained,
+        peer_load,
+        fleet_policy,
+        mut liabilities,
+        mut host,
+        mut host_seq,
+    } = probe;
+    let cloud_provider = pool.as_ref().and_then(|pool| pool.preferred_provider());
+    let gpu_candidates = if req.requires_accelerator() {
+        pool.as_ref()
+            .map(|pool| pool.qualifying_gpu_candidates())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     };
     // Local CPU/RAM totals for best-fit excess; unknown degrades
     // to zero totals (Local then compares as the smallest node).
@@ -234,8 +287,11 @@ pub async fn plan_forge_gpu(
                     break Some(hold_id);
                 }
                 // Lost the race: no hold was taken, so restore
-                // the reservation the release above dropped.
-                guard.try_reserve_slot();
+                // the exact slot the release above dropped —
+                // unconditional, since a concurrent
+                // `last_slots` shrink must never skip it (the
+                // caller's fail-closed release stays balanced).
+                guard.in_flight_inc();
                 break None;
             }
             drop(guard);
@@ -468,5 +524,68 @@ mod tests {
                 assert_eq!(guard.committed_vram_mb(), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn synthetic_twin_h100_host_always_swaps_atomically() {
+        use runner_core::governor::vram::VramSample;
+        // Deterministic on any CI runner: the host is
+        // synthetic, so no real GPU is needed to prove the
+        // swap (production reaches this helper after probing).
+        let state = runner_core::governor::supervisor::new_shared_state();
+        {
+            let mut guard = state.write().await;
+            guard.last_slots = 1;
+            assert!(guard.try_reserve_slot());
+        }
+        let card = |id: u32| VramSample {
+            id: DeviceId::Cuda(id),
+            total_mb: 80 * 1024,
+            free_mb: Some(80 * 1024),
+            product_name: Some("NVIDIA H100 80GB HBM3".to_string()),
+            gpu_sku: Some("h100".to_string()),
+            compute_cap: Some((9, 0)),
+        };
+        let probe = ForgeProbe {
+            free: 1,
+            peers: Vec::new(),
+            drained: HashMap::new(),
+            peer_load: HashMap::new(),
+            fleet_policy: SelectionPolicy::BestFit,
+            liabilities: HashMap::new(),
+            host: HostCapabilities {
+                vram_mb: Some(2 * 80 * 1024),
+                vram_free_mb: Some(2 * 80 * 1024),
+                cuda_devices: vec![card(0), card(1)],
+                rocm_devices: Vec::new(),
+                rocm_ordinals: Vec::new(),
+                capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            },
+            host_seq: 0,
+        };
+        let plan = plan_forge_gpu_with_host(
+            &state,
+            &None,
+            &req(&["gpu-h100", "gpu-count-2"]),
+            "gitlab",
+            "9",
+            "h100",
+            probe,
+        )
+        .await;
+        match plan {
+            ForgeGpuPlan::LocalGpu { hold_id, gpu_env } => {
+                assert!(hold_id > 0);
+                let pin = gpu_env
+                    .iter()
+                    .find(|(key, _)| key == "CUDA_VISIBLE_DEVICES")
+                    .expect("device pin");
+                assert_eq!(pin.1, "0,1");
+            }
+            other => panic!("expected LocalGpu, got {other:?}"),
+        }
+        let guard = state.read().await;
+        assert_eq!(guard.in_flight(), 1);
+        assert!(guard.committed_vram_mb() > 0);
     }
 }

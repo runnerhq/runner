@@ -300,12 +300,20 @@ impl AwsClient {
         // form the plaintext redacts never match, so redact the
         // exact transmitted form too.
         let user_data_b64 = bootstrap.map(|boot| base64_encode(boot.user_data.as_bytes()));
+        // Transport errors print the full GET URL, whose
+        // UserData value is percent-encoded (`=` -> `%3D`):
+        // redact the query form too, or the encoded blob
+        // leaks through the URL the plaintext never matches.
+        let user_data_query = user_data_b64.as_deref().map(aws_encode);
         if let Some(boot) = bootstrap {
             secrets.push(boot.user_data.as_str());
             secrets.push(boot.join_token.as_str());
         }
         if let Some(encoded) = user_data_b64.as_deref() {
             secrets.push(encoded);
+        }
+        if let Some(encoded_query) = user_data_query.as_deref() {
+            secrets.push(encoded_query);
         }
         let response = request
             .send()
@@ -441,7 +449,7 @@ pub fn canonical_query(params: &[(String, String)]) -> String {
         .join("&")
 }
 
-fn aws_encode(value: &str) -> String {
+pub(crate) fn aws_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {

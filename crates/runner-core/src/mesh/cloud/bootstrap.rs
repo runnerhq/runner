@@ -195,10 +195,14 @@ pub fn render_cloud_init_script(
         tar -xzf \"$TARBALL\"\n\
         rm -f \"$TARBALL\" \"$TARBALL.sha256\"\n\
         cd \"$STAGE\"\n\
-        ./runner join '{join_token}' --coordinator '{coordinator}' --coordinator-pubkey '{pubkey}'\n\
-        ./runner start --strict\n\
-        CODE=$?\n\
-        set +e\n\
+        if ./runner join '{join_token}' --coordinator '{coordinator}' --coordinator-pubkey '{pubkey}'; then\n\
+        \tset +e\n\
+        \t./runner start --strict\n\
+        \tCODE=$?\n\
+        \tset -e\n\
+        else\n\
+        \tCODE=$?\n\
+        fi\n\
         rm -f ./runner\n\
         echo \"runner: worker $WORKER exited ($CODE); shutting down\" >&2\n\
         shutdown -h now || poweroff -f || exit $CODE\n",
@@ -358,9 +362,46 @@ mod tests {
     #[test]
     fn shutdown_tail_runs_with_errexit_off() {
         let script = render_cloud_init_script(&config(), "worker-1", "tok", false).unwrap();
+        // errexit drops BEFORE start runs (a bare `set +e`
+        // after `CODE=$?` would never execute: `set -eu`
+        // aborts on the failing `start` line first).
+        let plus_e = script.find("set +e").expect("errexit guard");
+        let start = script.find("./runner start --strict").expect("start");
         let code = script.find("CODE=$?").expect("exit capture");
-        let plus_e = script.find("\nset +e\n").expect("errexit guard");
         let shutdown = script.find("shutdown -h now").expect("shutdown");
-        assert!(code < plus_e && plus_e < shutdown, "{script}");
+        assert!(
+            plus_e < start && start < code && code < shutdown,
+            "{script}"
+        );
+        // Both join and start failures still reach cleanup.
+        assert!(script.contains("if ./runner join 'tok'"), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rendered_script_parses_under_bin_sh() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        for gpu in [false, true] {
+            let script =
+                render_cloud_init_script(&config(), "worker-1", "tok", gpu).expect("renders");
+            let dir = std::env::temp_dir().join(format!(
+                "runner-bootstrap-check-{}-{gpu}",
+                std::process::id()
+            ));
+            std::fs::write(&dir, &script).expect("write check script");
+            let checked = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&dir)
+                .output()
+                .expect("run sh -n");
+            std::fs::remove_file(&dir).ok();
+            assert!(
+                checked.status.success(),
+                "gpu={gpu}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
     }
 }

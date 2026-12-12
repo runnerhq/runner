@@ -1071,6 +1071,65 @@ async fn azure_redacts_the_encoded_custom_data_echo() {
 }
 
 #[tokio::test]
+async fn aws_transport_error_redacts_all_three_user_data_forms() {
+    use super::aws::aws_encode;
+    let boot = test_bootstrap();
+    let encoded = base64_encode(boot.user_data.as_bytes());
+    let client = aws_test_client(vec![]).with_base_url("http://127.0.0.1:1");
+    let err = client
+        .run_instances_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    // reqwest prints the full GET URL: the percent-encoded
+    // query form, the base64 blob, and the plaintext must all
+    // redact (the URL carries only the first).
+    assert!(!err.contains(&aws_encode(&encoded)), "{err}");
+    assert!(!err.contains(&encoded), "{err}");
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[tokio::test]
+async fn gcp_redacts_the_echoed_startup_script() {
+    let boot = test_bootstrap();
+    let echo: &'static str =
+        Box::leak(format!("rejected startup-script {}", boot.user_data).into_boxed_str());
+    let (base, _hits) = spawn(vec![(500, echo)]).await;
+    let client = GcpClient::new("gcp-token", shaped_gcp_config())
+        .unwrap()
+        .with_base_url(base);
+    let err = client
+        .insert_instance_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[tokio::test]
+async fn webhook_redacts_the_echoed_user_data() {
+    let boot = test_bootstrap();
+    let echo: &'static str =
+        Box::leak(format!("rejected user_data {}", boot.user_data).into_boxed_str());
+    let (base, _hits) = spawn(vec![(500, echo)]).await;
+    let client = WebhookClient::new(
+        "hook-secret",
+        WebhookConfig {
+            endpoint: "https://burst.example/hook".to_string(),
+            ..WebhookConfig::default()
+        },
+    )
+    .unwrap()
+    .with_endpoint(base);
+    let err = client
+        .provision_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[tokio::test]
 async fn render_refuses_bootstrap() {
     let client = RenderClient::new("render-token")
         .unwrap()

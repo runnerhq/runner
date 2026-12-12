@@ -930,4 +930,62 @@ mod tests {
         assert!(provider.poll_pending_jobs().await.unwrap().is_empty());
         assert!(provider.claim_job("x").await.is_err());
     }
+
+    #[tokio::test]
+    async fn poll_bitbucket_once_fails_closed_on_unavailable_gpu() {
+        // CI runners carry no H100s, so the claimed GPU step
+        // routes to Wait and fails closed server-side. (On a
+        // real twin-H100 box this claim would dispatch — the
+        // fail-closed shape is environment-determined.)
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_stub = std::sync::Arc::clone(&seen);
+        let (base, server) = crate::test_stub::serve_many(4, move |head| {
+            seen_stub.lock().unwrap().push(head.to_string());
+            if head.contains("/site/oauth2/token") {
+                (
+                    200,
+                    "OK",
+                    JSON,
+                    r#"{"access_token":"bb-test-token","expires_in":3600,"token_type":"Bearer"}"#,
+                )
+            } else if head.contains("GET ") {
+                (
+                    200,
+                    "OK",
+                    JSON,
+                    r#"{"values":[{"uuid":"step-11","script":["true"],"labels":["gpu-h100","gpu-count-2"]}]}"#,
+                )
+            } else {
+                (200, "OK", JSON, "{}")
+            }
+        });
+        let provider = std::sync::Arc::new(
+            BitbucketProvider::new("id", "secret", "acme", "web", "runner-1", Vec::new())
+                .with_base_url(&base),
+        );
+        let state = runner_core::governor::supervisor::new_shared_state();
+        let dispatched = poll_bitbucket_once(
+            &provider,
+            &state,
+            true,
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        server.join();
+        assert_eq!(dispatched, 0);
+        assert_eq!(state.read().await.in_flight(), 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let log = seen
+            .iter()
+            .find(|h| h.starts_with("POST ") && !h.contains("oauth2/token"))
+            .expect("log upload");
+        assert!(log.contains("refused"), "{log}");
+        let status = seen.iter().find(|h| h.starts_with("PUT ")).expect("status");
+        assert!(status.contains(r#""result":"FAILED""#), "{status}");
+    }
 }

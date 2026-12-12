@@ -766,4 +766,52 @@ mod tests {
         assert!(!uploaded.contains(runner), "{uploaded}");
         assert!(!uploaded.contains(url_secret), "{uploaded}");
     }
+
+    #[tokio::test]
+    async fn poll_gitlab_once_fails_closed_on_unavailable_gpu() {
+        // CI runners carry no H100s, so the claimed GPU job
+        // routes to Wait and fails closed server-side. (On a
+        // real twin-H100 box this claim would dispatch — the
+        // fail-closed shape is environment-determined.)
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_stub = std::sync::Arc::clone(&seen);
+        let (base, server) = crate::test_stub::serve_many(3, move |head| {
+            seen_stub.lock().unwrap().push(head.to_string());
+            if head.contains("POST ") && head.contains("jobs/request") {
+                (
+                    201,
+                    "Created",
+                    JSON,
+                    r#"{"id":11,"token":"JT-11","tags":["gpu-h100","gpu-count-2"],"steps":[{"script":["true"]}]}"#,
+                )
+            } else {
+                (200, "OK", JSON, "{}")
+            }
+        });
+        let provider = std::sync::Arc::new(GitlabProvider::new(base, "RT", Vec::new()));
+        let state = runner_core::governor::supervisor::new_shared_state();
+        let dispatched = poll_gitlab_once(
+            &provider,
+            &state,
+            true,
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        server.join();
+        assert_eq!(dispatched, 0);
+        assert_eq!(state.read().await.in_flight(), 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let trace = seen.iter().find(|h| h.contains("PATCH ")).expect("trace");
+        assert!(trace.contains("refused"), "{trace}");
+        let update = seen
+            .iter()
+            .find(|h| h.contains("PUT ") && h.contains("/jobs/11"))
+            .expect("update");
+        assert!(update.contains(r#""state":"failed""#), "{update}");
+    }
 }
