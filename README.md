@@ -461,7 +461,7 @@ max_monthly_spend = 0     # USD ceiling; 0 disables cloud bursting
 
 # [[cloud.aws.gpu_profiles]]    # GPU shapes for opt-in bursting (aws/gcp/azure/webhook)
 # instance_sku = "g5.2xlarge"   # provider instance type to provision
-# gpu_sku = "a10g"              # GPU slug (unset = matches any pin at the VRAM floor)
+# gpu_sku = "a10g"              # GPU slug (unset = matches unpinned gpu/cuda/vram-N only, never gpu-<sku> pins)
 # gpu_count = 1                 # GPUs on the instance
 # vram_per_gpu_mb = 24576
 # cores = 8.0

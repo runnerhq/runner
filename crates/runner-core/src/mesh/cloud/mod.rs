@@ -55,8 +55,10 @@ pub struct CloudGpuProfile {
     /// `n1-standard-8`, or a webhook-defined shape name).
     pub instance_sku: String,
     /// GPU SKU slug when the shape pins one (`h100`, `a100`,
-    /// ...); `None` matches any `gpu-<sku>` pin at the profile's
-    /// VRAM floor.
+    /// ...); `None` matches unpinned GPU requests (`gpu`,
+    /// `cuda`, `vram-N`) at the profile's VRAM floor, never an
+    /// explicit `gpu-<sku>` pin (fail closed, like local and
+    /// peer matching).
     #[serde(default)]
     pub gpu_sku: Option<String>,
     /// GPUs on the instance (`>= 1`).
@@ -574,7 +576,12 @@ impl CloudPool {
             reject("hourly_rate_usd must be finite and > 0");
             return None;
         }
-        if self.max_gpu_hourly_rate_usd.is_some_and(|max| rate > max) {
+        // A non-finite cap fails closed: `rate > NaN` is false,
+        // so without this a NaN cap would admit every profile.
+        if self
+            .max_gpu_hourly_rate_usd
+            .is_some_and(|max| !max.is_finite() || rate > max)
+        {
             return None;
         }
         if spend + rate > self.spend_cap {
@@ -640,7 +647,12 @@ impl CloudPool {
                 "gpu profile '{instance_sku}' has an invalid hourly rate"
             ));
         }
-        if self.max_gpu_hourly_rate_usd.is_some_and(|max| rate > max) {
+        // A non-finite cap fails closed (see the gating twin
+        // above): refuse instead of comparing against NaN.
+        if self
+            .max_gpu_hourly_rate_usd
+            .is_some_and(|max| !max.is_finite() || rate > max)
+        {
             return Err(format!(
                 "gpu profile '{instance_sku}' at ${rate:.2}/h exceeds the GPU rate cap"
             ));

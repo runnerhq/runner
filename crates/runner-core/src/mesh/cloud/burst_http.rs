@@ -541,6 +541,35 @@ fn gpu_candidates_gate_on_opt_in_budget_and_shape() {
 }
 
 #[tokio::test]
+async fn nan_gpu_rate_cap_fails_closed() {
+    // `rate > NaN` is false, so a non-finite cap must refuse
+    // explicitly — otherwise it would admit every profile.
+    // Both gates fail before any HTTP (unreachable endpoint).
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(
+            aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)])
+                .with_base_url("http://127.0.0.1:1"),
+        )
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true)
+        .with_max_gpu_hourly_rate(Some(f64::NAN));
+    assert!(pool.qualifying_gpu_candidates().is_empty());
+    let err = pool
+        .provision_gpu("aws", "g5.2xlarge", "runner-ci-1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("rate cap"), "{err}");
+    for bad in [f64::INFINITY, f64::NEG_INFINITY] {
+        let pool = CloudPool::from_clients(None, None)
+            .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)]))
+            .with_spend_cap(100.0)
+            .with_gpu_burst(true)
+            .with_max_gpu_hourly_rate(Some(bad));
+        assert!(pool.qualifying_gpu_candidates().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn provision_gpu_records_the_profile_rate() {
     let dir = crate::test_support::TempDir::new("gpu-spend").unwrap();
     let ledger_path = dir.path().join("spend.json");

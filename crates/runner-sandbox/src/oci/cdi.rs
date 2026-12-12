@@ -532,30 +532,57 @@ fn validate_hook_args(spec_path: &Path, args: &[String]) -> Result<(), String> {
         "update-ldcache" => validate_hook_flag_pairs(&rest, &["--folder", "--ldconfig-path"], &err),
         "create-symlinks" => validate_hook_flag_pairs(&rest, &["--link"], &err),
         "chmod" => {
-            // Optional `--mode <octal>`, then bare paths.
-            let mut rest = rest.as_slice();
-            if rest.first() == Some(&"--mode") {
-                let mode = rest.get(1).ok_or_else(|| err("chmod hook needs a mode"))?;
-                if mode.is_empty()
-                    || mode.len() > 4
-                    || !mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
-                {
-                    return Err(err("chmod hook mode must be octal digits"));
+            // Real `nvidia-cdi-hook chmod` takes `--mode <octal>`
+            // and/or `--path <dir>` (space or `=` form), plus
+            // bare paths, in any order: every value validates,
+            // and anything option-shaped but unknown refuses via
+            // the path rule's leading-dash check.
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if token == "--mode" || token == "--path" {
+                    let value = rest
+                        .get(index + 1)
+                        .ok_or_else(|| err("chmod hook flag without a value"))?;
+                    if token == "--mode" {
+                        validate_hook_octal_mode(value).map_err(&err)?;
+                    } else {
+                        validate_hook_path_token(value).map_err(&err)?;
+                    }
+                    index += 2;
+                } else if let Some(mode) = token.strip_prefix("--mode=") {
+                    validate_hook_octal_mode(mode).map_err(&err)?;
+                    index += 1;
+                } else if let Some(path) = token.strip_prefix("--path=") {
+                    validate_hook_path_token(path).map_err(&err)?;
+                    index += 1;
+                } else {
+                    validate_hook_path_token(token).map_err(&err)?;
+                    index += 1;
                 }
-                rest = &rest[2..];
-            }
-            for token in rest {
-                validate_hook_path_token(token).map_err(&err)?;
             }
             Ok(())
         }
         "enable-cuda-compat" => {
-            // Generated specs pass no further arguments.
+            // Zero args, or exactly one `--host-driver-version`
+            // (space or `=` form) with a strict dotted version.
             if rest.is_empty() {
-                Ok(())
-            } else {
-                Err(err("enable-cuda-compat hook takes no arguments"))
+                return Ok(());
             }
+            let version = if rest.len() == 1 {
+                rest[0]
+                    .strip_prefix("--host-driver-version=")
+                    .ok_or_else(|| {
+                        err("enable-cuda-compat hook takes a driver version or nothing")
+                    })?
+            } else if rest.len() == 2 && rest[0] == "--host-driver-version" {
+                rest[1]
+            } else {
+                return Err(err(
+                    "enable-cuda-compat hook takes a driver version or nothing",
+                ));
+            };
+            validate_hook_driver_version(version).map_err(&err)
         }
         _ => Err(err("unknown hook subcommand")),
     }
@@ -632,6 +659,32 @@ fn validate_hook_path_token(token: &str) -> Result<(), &'static str> {
     });
     if hostile {
         return Err("unsafe characters in hook path");
+    }
+    Ok(())
+}
+
+/// One `chmod` hook mode: 1–4 octal digits (`755`, `0755`).
+/// Anything else (empty, long, non-octal) refuses — the value
+/// reaches a real chmod call, so only real modes pass.
+fn validate_hook_octal_mode(mode: &str) -> Result<(), &'static str> {
+    if mode.is_empty() || mode.len() > 4 || !mode.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err("chmod hook mode must be octal digits");
+    }
+    Ok(())
+}
+
+/// One `enable-cuda-compat` driver version (`570.133.20`):
+/// non-empty ASCII digits and single dots only — no
+/// leading/trailing dot, no `..`, nothing else. Anything weaker
+/// could smuggle hook arguments through the version string.
+fn validate_hook_driver_version(version: &str) -> Result<(), &'static str> {
+    if version.is_empty()
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+    {
+        return Err("malformed hook driver version");
     }
     Ok(())
 }
@@ -1356,6 +1409,47 @@ mod tests {
                 ],
                 vec![],
             ),
+            // chmod with mode + path flags (real nvidia-ctk
+            // shape), space and `=` forms.
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "chmod",
+                    "--mode",
+                    "0755",
+                    "--path",
+                    "/dev/nvidia-caps",
+                ],
+                vec!["NVIDIA_CTK_DEBUG=false"],
+            ),
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "chmod",
+                    "--mode=0755",
+                    "--path=/dev/nvidia-caps",
+                ],
+                vec![],
+            ),
+            // enable-cuda-compat with a driver version, `=` and
+            // space forms.
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "enable-cuda-compat",
+                    "--host-driver-version=570.133.20",
+                ],
+                vec![],
+            ),
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "enable-cuda-compat",
+                    "--host-driver-version",
+                    "570.133.20",
+                ],
+                vec![],
+            ),
         ];
         for (args, env) in cases {
             let edits = edits_with_hooks(vec![hook_json(bin_str, "createContainer", &args, &env)]);
@@ -1557,6 +1651,113 @@ mod tests {
                     bin_str,
                     "createContainer",
                     &["nvidia-cdi-hook", "chmod", "--mode"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // chmod: unknown flags, missing path values, empty
+            // `=` values, and hostile path values.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--evil", "/x"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--mode", "0755", "--path"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--mode=", "--path=/x"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--path=/x/../../etc"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // enable-cuda-compat: malformed versions (injection,
+            // leading dot, empty), bare flags, and extra args.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "enable-cuda-compat",
+                        "--host-driver-version=570;id",
+                    ],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "enable-cuda-compat",
+                        "--host-driver-version=.570",
+                    ],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "enable-cuda-compat",
+                        "--host-driver-version=",
+                    ],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "enable-cuda-compat",
+                        "--host-driver-version",
+                    ],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "enable-cuda-compat",
+                        "--host-driver-version=570.133.20",
+                        "--folder",
+                        "/x",
+                    ],
                     &[],
                 ),
                 "nvidia.com/gpu",

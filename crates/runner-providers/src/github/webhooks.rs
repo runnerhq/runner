@@ -321,12 +321,14 @@ fn select_cloud_gpu(
     let need_count = req.effective_gpu_count();
     let mut best: Option<((u64, u64, u64, u64), usize)> = None;
     for (index, candidate) in candidates.iter().enumerate() {
-        // SKU pin: an unpinned profile matches any pin at its
-        // VRAM floor; a pinned profile must equal the pin.
+        // SKU pin (fail closed, like local and peer matching):
+        // an explicit pin matches only the same pinned SKU — an
+        // unpinned profile never satisfies it. Unpinned requests
+        // skip this gate and match on floors + tokens below.
         if req
             .gpu_sku
             .as_deref()
-            .is_some_and(|pin| candidate.gpu_sku.as_deref().is_some_and(|sku| sku != pin))
+            .is_some_and(|pin| candidate.gpu_sku.as_deref() != Some(pin))
         {
             continue;
         }
@@ -4352,6 +4354,73 @@ mod tests {
             ),
             RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "g5.2xlarge"
         ));
+    }
+
+    /// Unpinned cloud GPU profiles (`gpu_sku: None`) satisfy
+    /// unpinned GPU requests on floors + tokens, but never an
+    /// explicit `gpu-<sku>` pin (fail closed, like local and
+    /// peer SKU matching).
+    #[test]
+    fn routing_cloud_gpu_unpinned_profiles_skip_explicit_pins() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let idle = HashMap::new();
+        let drained = HashMap::new();
+        // Local fleet (the shared one pins every SKU): a cheap
+        // unpinned shape plus a pricier h100 shape.
+        let fleet = vec![
+            gpu_candidate(
+                "aws",
+                "gpu-any",
+                None,
+                1,
+                24576,
+                8.0,
+                32768,
+                &["gpu", "cuda"],
+                500,
+            ),
+            gpu_candidate(
+                "aws",
+                "p5-h100",
+                Some("h100"),
+                1,
+                81920,
+                8.0,
+                32768,
+                &["gpu", "cuda"],
+                5000,
+            ),
+        ];
+        let route = |req: &runner_core::mesh::peer::JobRequirements| {
+            route_job_with_gpu_cloud(
+                local(0),
+                &plain_host(),
+                &[],
+                &drained,
+                &idle,
+                req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::BestFit,
+                &fleet,
+            )
+        };
+        // Unpinned request takes the cheap unpinned shape.
+        let open = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        assert!(matches!(
+            route(&open),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "gpu-any"
+        ));
+        // Explicit pin skips the unpinned shape for the h100 one.
+        let pinned = parse_job_requirements(&labels(&["gpu-h100", "cuda", "vram-8gb"])).unwrap();
+        assert!(matches!(
+            route(&pinned),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "p5-h100"
+        ));
+        // Pin with no matching shape waits (never the unpinned one).
+        let wrong = parse_job_requirements(&labels(&["gpu-a100", "cuda", "vram-8gb"])).unwrap();
+        assert_eq!(route(&wrong), RouteDecision::Wait);
     }
 
     /// Policy overrides: max-headroom takes the roomiest, local-first
