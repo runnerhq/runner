@@ -8,6 +8,24 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.26.0] - 2026-12-12
+
+Candidate T, Phases 1–4: multi-forge GPU parity and cloud
+auto-join.
+
+- Phase 1: GitLab `tags` / Bitbucket `labels` route through the
+  shared forge placement helper (`parse_job_requirements`,
+  best-fit/WAN/cloud routing, atomic GPU holds with device pins);
+  unplaceable claims fail closed instead of running anywhere.
+- Phase 2: opt-in `[cloud.bootstrap]` renders cloud-init
+  user-data on every provision (coordinator URL, WireGuard
+  pubkey, release pin, idle shutdown, validated labels).
+- Phase 3: HTTP HA (`HttpHaBackend` CAS + fencing) with gated
+  lease-expiry migration and audited lease/proxy console panels.
+- Phase 4: live `wan_peers` / `cloud_nodes` status arrays,
+  non-draining IPC policy checks, and lease-aware supervisor
+  failover.
+
 ## [2.25.0] - 2026-12-12
 
 Candidate S, Phases 1–4: resource-aware best-fit routing and GPU
