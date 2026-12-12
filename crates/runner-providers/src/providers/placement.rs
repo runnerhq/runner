@@ -224,7 +224,19 @@ pub async fn plan_forge_gpu(
         let held = loop {
             let mut guard = state.write().await;
             if guard.settlement_seq() == host_seq {
-                break guard.try_reserve_gpu_slot(&picks, needed, &sinks);
+                // Atomically swap the plain pre-poll reservation
+                // for the GPU hold under this same write lock:
+                // released slots without a replacing hold are
+                // lost to a racing poll, so the release and the
+                // reserve must happen as one guarded unit.
+                guard.release_slot_reservation();
+                if let Some(hold_id) = guard.try_reserve_gpu_slot(&picks, needed, &sinks) {
+                    break Some(hold_id);
+                }
+                // Lost the race: no hold was taken, so restore
+                // the reservation the release above dropped.
+                guard.try_reserve_slot();
+                break None;
             }
             drop(guard);
             if refreshed {
@@ -255,12 +267,10 @@ pub async fn plan_forge_gpu(
             }
         };
         match held {
-            Some(hold_id) => {
-                // The hold owns the slot now: drop the plain
-                // pre-poll reservation so in_flight counts one.
-                state.write().await.release_slot_reservation();
-                return ForgeGpuPlan::LocalGpu { hold_id, gpu_env };
-            }
+            // The swap loop already traded the plain pre-poll
+            // reservation for the hold atomically under one
+            // write lock: no second inc, no drop after the fact.
+            Some(hold_id) => return ForgeGpuPlan::LocalGpu { hold_id, gpu_env },
             None => {
                 eprintln!(
                     "runner: {provider} job {job_id} ({job_name}) lost local reserve; re-routing without local"
@@ -426,5 +436,37 @@ mod tests {
         // Reservation still held: the caller releases it on the
         // fail-closed path (no hold took ownership).
         assert_eq!(state.read().await.in_flight(), 1);
+    }
+
+    #[tokio::test]
+    async fn gpu_plan_holds_exactly_one_slot_on_any_host() {
+        let state = reserved_state().await;
+        let plan = plan_forge_gpu(
+            &state,
+            &None,
+            &req(&["cuda", "vram-8gb"]),
+            "bitbucket",
+            "3",
+            "gpu",
+        )
+        .await;
+        let guard = state.read().await;
+        match plan {
+            // The atomic swap traded the reservation for the
+            // hold: one slot, and the hold pins VRAM.
+            ForgeGpuPlan::LocalGpu { hold_id, gpu_env } => {
+                assert!(hold_id > 0);
+                assert!(!gpu_env.is_empty());
+                assert_eq!(guard.in_flight(), 1);
+                assert!(guard.committed_vram_mb() > 0);
+            }
+            // No hold was taken (Wait on GPU-less hosts): the
+            // pre-poll reservation survives untouched for the
+            // caller's release, and nothing is committed.
+            ForgeGpuPlan::Cpu | ForgeGpuPlan::NotLocal { .. } => {
+                assert_eq!(guard.in_flight(), 1);
+                assert_eq!(guard.committed_vram_mb(), 0);
+            }
+        }
     }
 }

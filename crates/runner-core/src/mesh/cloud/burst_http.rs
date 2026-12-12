@@ -11,6 +11,7 @@ use super::bootstrap::{render_cloud_init_script, CloudBootstrapConfig, RenderedB
 use super::digitalocean::{CreateDroplet, DoClient};
 use super::gcp::{GcpClient, GcpConfig};
 use super::hetzner::{HetznerClient, HetznerConfig};
+use super::redact::base64_encode;
 use super::render::RenderClient;
 use super::webhook::{sign_body, WebhookClient, WebhookConfig};
 use super::{CloudGpuProfile, CloudPool, SpendLedger};
@@ -1030,6 +1031,43 @@ async fn pool_refuses_bootstrap_without_a_token_before_http() {
         .await
         .unwrap_err();
     assert!(err.contains("RUNNER_CLOUD_JOIN_TOKEN"), "{err}");
+}
+
+#[tokio::test]
+async fn aws_redacts_the_encoded_user_data_echo() {
+    let boot = test_bootstrap();
+    let encoded = base64_encode(boot.user_data.as_bytes());
+    let echo: &'static str = Box::leak(format!("rejected UserData {encoded}").into_boxed_str());
+    let (base, _hits) = spawn(vec![(400, echo)]).await;
+    let client = aws_test_client(vec![]).with_base_url(base);
+    let err = client
+        .run_instances_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    // The echo carries the join token in encoded form only —
+    // the exact transmitted blob must redact, not just the
+    // plaintext the request never contained.
+    assert!(!err.contains(&encoded), "{err}");
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[tokio::test]
+async fn azure_redacts_the_encoded_custom_data_echo() {
+    let boot = test_bootstrap();
+    let encoded = base64_encode(boot.user_data.as_bytes());
+    let echo: &'static str = Box::leak(format!("rejected customData {encoded}").into_boxed_str());
+    let (base, _hits) = spawn(vec![(400, echo)]).await;
+    let client = AzureClient::new("azure-token", shaped_azure_config())
+        .unwrap()
+        .with_base_url(base);
+    let err = client
+        .put_vm_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    assert!(!err.contains(&encoded), "{err}");
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
 }
 
 #[tokio::test]

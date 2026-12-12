@@ -166,7 +166,8 @@ pub fn render_cloud_init_script(
     let coordinator = config.coordinator_url.as_str();
     let pubkey = config.coordinator_pubkey.as_str();
     // Single-quoted interpolations only (all validated above);
-    // `$VAR` form throughout so no braces meet `format!`.
+    // `$VAR` form except the download base, which renders the
+    // strict version inline so no shell expansion can restyle it.
     // Tarball layout mirrors release.yml: `runner-v<V>-<target>/`
     // stage dir holding the `runner` binary plus docs.
     Ok(format!(
@@ -178,7 +179,7 @@ pub fn render_cloud_init_script(
         RUNNER_EXTRA_LABELS='{labels}'\n\
         WORKER='{worker_name}'\n\
         VERSION='{version}'\n\
-        BASE='https://github.com/runnerhq/runner/releases/download/v$VERSION'\n\
+        BASE='https://github.com/runnerhq/runner/releases/download/v{version}'\n\
         ARCH=\"$(uname -m)\"\n\
         case \"$ARCH\" in\n\
         \tx86_64) TARGET='x86_64-unknown-linux-gnu' ;;\n\
@@ -197,6 +198,7 @@ pub fn render_cloud_init_script(
         ./runner join '{join_token}' --coordinator '{coordinator}' --coordinator-pubkey '{pubkey}'\n\
         ./runner start --strict\n\
         CODE=$?\n\
+        set +e\n\
         rm -f ./runner\n\
         echo \"runner: worker $WORKER exited ($CODE); shutting down\" >&2\n\
         shutdown -h now || poweroff -f || exit $CODE\n",
@@ -330,5 +332,35 @@ mod tests {
                 "version {bad_version:?}"
             );
         }
+    }
+
+    #[test]
+    fn download_base_renders_version_inline_with_no_shell_expansion() {
+        let mut cfg = config();
+        cfg.release_version = Some("2.24.0".to_string());
+        let script = render_cloud_init_script(&cfg, "worker-1", "tok", false).unwrap();
+        assert!(
+            script.contains("BASE='https://github.com/runnerhq/runner/releases/download/v2.24.0'"),
+            "{script}"
+        );
+        // The download base carries no `$VERSION`: the strict
+        // version is render-time text there, never
+        // shell-expandable (local STAGE/TARBALL names still
+        // derive from the shell variable — no URL steers them).
+        let base = script
+            .lines()
+            .find(|line| line.starts_with("BASE="))
+            .expect("BASE line");
+        assert!(!base.contains("$VERSION"), "{script}");
+        assert!(!base.contains("${VERSION}"), "{script}");
+    }
+
+    #[test]
+    fn shutdown_tail_runs_with_errexit_off() {
+        let script = render_cloud_init_script(&config(), "worker-1", "tok", false).unwrap();
+        let code = script.find("CODE=$?").expect("exit capture");
+        let plus_e = script.find("\nset +e\n").expect("errexit guard");
+        let shutdown = script.find("shutdown -h now").expect("shutdown");
+        assert!(code < plus_e && plus_e < shutdown, "{script}");
     }
 }

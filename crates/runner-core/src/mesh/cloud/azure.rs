@@ -260,9 +260,17 @@ impl AzureClient {
             None => self.vm_body_with_sku(name, vm_sku),
         };
         let mut secrets = vec![self.token.as_str()];
+        // Azure echoes the PUT body (base64 customData) in error
+        // payloads: redact the exact transmitted form, since the
+        // encoded script embeds the join token in a form the
+        // plaintext redacts never match.
+        let user_data_b64 = bootstrap.map(|boot| base64_encode(boot.user_data.as_bytes()));
         if let Some(boot) = bootstrap {
             secrets.push(boot.user_data.as_str());
             secrets.push(boot.join_token.as_str());
+        }
+        if let Some(encoded) = user_data_b64.as_deref() {
+            secrets.push(encoded);
         }
         let response = self
             .http
