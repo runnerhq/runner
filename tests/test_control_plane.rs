@@ -342,7 +342,7 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
 #[tokio::test]
 async fn mutation_endpoints_gate_rbac_then_ha_then_daemon() {
     let (solo, viewer, operator, admin) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
-    let (fenced, _, fenced_operator, fenced_admin) =
+    let (fenced, fenced_viewer, fenced_operator, fenced_admin) =
         spawn_app_ha(runner::ha::HaCoordinator::memory("standby-1", 60_000)).await;
     let http = reqwest::Client::new();
     // Every mutation: anonymous → 401, viewer → 403.
@@ -379,6 +379,37 @@ async fn mutation_endpoints_gate_rbac_then_ha_then_daemon() {
         .await
         .unwrap();
     assert_eq!(purge.status(), 403);
+    // Auth precedes the HA gate: anonymous and viewer calls
+    // fail 401/403 even against the fenced standby.
+    for url in [
+        format!("{fenced}/api/v1/nodes/n1/drain"),
+        format!("{fenced}/api/v1/nodes/n1/undrain"),
+        format!("{fenced}/api/v1/policy/selection"),
+        format!("{fenced}/api/v1/cloud/i-1/terminate"),
+        format!("{fenced}/api/v1/cloud/purge"),
+    ] {
+        assert_eq!(
+            http.post(&url)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "{url}"
+        );
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&fenced_viewer)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "{url}"
+        );
+    }
     // Standby coordinators fence every mutation with 409.
     let fenced_calls = [
         http.post(format!("{fenced}/api/v1/nodes/n1/drain"))
@@ -423,24 +454,40 @@ async fn mutation_endpoints_gate_rbac_then_ha_then_daemon() {
 }
 
 #[tokio::test]
-async fn health_carries_additive_fleet_keys() {
+async fn health_exposes_summaries_but_never_fleet_detail() {
     let (base, _, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
-    let health: serde_json::Value = reqwest::get(format!("{base}/health"))
+    let raw = reqwest::get(format!("{base}/health"))
         .await
         .unwrap()
-        .json()
+        .text()
         .await
         .unwrap();
+    let health: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    // Summary keys survive.
+    assert_eq!(health["status"], "healthy");
     for key in [
-        "selection_policy",
-        "gpu_devices",
-        "wan_peers",
-        "drained_nodes",
-        "cloud",
+        "version",
+        "psi",
+        "governor",
+        "cloud_nodes_active",
+        "cloud_spend_usd",
+        "cache",
     ] {
         assert!(health.get(key).is_some(), "missing {key}");
     }
-    // Pre-existing keys survive alongside.
-    assert_eq!(health["status"], "healthy");
-    assert!(health.get("cloud_nodes_active").is_some());
+    // Unauthenticated endpoint: fleet detail must never appear,
+    // neither as keys nor nested inside any value. (`cloud` is
+    // matched as an exact key so the summary scalars
+    // `cloud_nodes_active` / `cloud_spend_usd` still pass.)
+    for leaked in [
+        "wan_peers",
+        "drained_nodes",
+        "gpu_devices",
+        "selection_policy",
+        "\"cloud\":",
+        "public_key",
+        "endpoint",
+    ] {
+        assert!(!raw.contains(leaked), "leaks {leaked}: {raw}");
+    }
 }

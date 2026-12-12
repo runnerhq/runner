@@ -110,8 +110,9 @@ async fn health() -> impl IntoResponse {
     // this server may run on a host without one (nulls, still healthy).
     let (cloud_nodes_active, cloud_spend_usd) = cloud_stats().await;
     let cache = cache_stats().await;
-    let snapshot = ipc_result("snapshot").await;
-    let fleet = fleet_additives(&snapshot).await;
+    // Unauthenticated by design: summary scalars only. Fleet
+    // detail (peers, drains, GPUs, policy, cloud nodes) rides
+    // the authenticated event stream, never this endpoint.
     Json(serde_json::json!({
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION"),
@@ -120,11 +121,6 @@ async fn health() -> impl IntoResponse {
         "cloud_nodes_active": cloud_nodes_active,
         "cloud_spend_usd": cloud_spend_usd,
         "cache": cache,
-        "selection_policy": fleet.selection_policy,
-        "gpu_devices": fleet.gpu_devices,
-        "wan_peers": fleet.wan_peers,
-        "drained_nodes": fleet.drained_nodes,
-        "cloud": fleet.cloud,
     }))
 }
 
@@ -656,10 +652,30 @@ async fn fleet_additives(snapshot: &Option<serde_json::Value>) -> FleetAdditives
         }
         None => serde_json::Value::Null,
     };
+    // Peer records carry WireGuard key material and endpoints:
+    // the stream projects each entry down to the console-safe
+    // display keys, dropping everything else.
+    let wan_peers = match leg("wan_peers") {
+        serde_json::Value::Array(peers) => serde_json::Value::Array(
+            peers
+                .iter()
+                .map(|peer| {
+                    serde_json::json!({
+                        "node_id": peer.get("node_id").cloned().unwrap_or(serde_json::Value::Null),
+                        "status": peer.get("status").cloned().unwrap_or(serde_json::Value::Null),
+                        "max_cores": peer.get("max_cores").cloned().unwrap_or(serde_json::Value::Null),
+                        "gpu_skus": peer.get("gpu_skus").cloned().unwrap_or(serde_json::Value::Null),
+                        "gpu_count": peer.get("gpu_count").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                })
+                .collect(),
+        ),
+        other => other,
+    };
     FleetAdditives {
         selection_policy: leg("selection_policy"),
         gpu_devices: leg("gpu_devices"),
-        wan_peers: leg("wan_peers"),
+        wan_peers,
         drained_nodes: leg("drained_nodes"),
         cloud,
     }
@@ -851,22 +867,22 @@ async fn metrics_stream(
     axum::response::Sse::new(events).into_response()
 }
 
-/// Cancel one tracked job by id (Operator+): administrative —
-/// drops coordinator tracking and leases, never kills remote
-/// workers. Unknown ids 404; a silent daemon 503s.
+/// Drain one WAN peer by node id (Operator+): new jobs avoid
+/// it until undrained. Optional JSON `{ "reason" }` is recorded
+/// with the mark; a silent daemon 503s.
 async fn drain_node(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     axum::extract::Path(node_id): axum::extract::Path<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> axum::response::Response {
-    if let Err(response) = require_ha_active(&state) {
-        return *response;
-    }
     let grant = match authorize(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     if node_id.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -897,13 +913,13 @@ async fn undrain_node(
     headers: axum::http::HeaderMap,
     axum::extract::Path(node_id): axum::extract::Path<String>,
 ) -> axum::response::Response {
-    if let Err(response) = require_ha_active(&state) {
-        return *response;
-    }
     let grant = match authorize(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     if node_id.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -928,13 +944,13 @@ async fn set_selection(
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> axum::response::Response {
-    if let Err(response) = require_ha_active(&state) {
-        return *response;
-    }
     let grant = match authorize(&headers, &state, Role::Admin).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     // The daemon owns policy validation (`-32602` → 502); the
     // console only forwards the claimed value.
     let policy = body
@@ -959,13 +975,13 @@ async fn terminate_cloud(
     headers: axum::http::HeaderMap,
     axum::extract::Path(node_id): axum::extract::Path<String>,
 ) -> axum::response::Response {
-    if let Err(response) = require_ha_active(&state) {
-        return *response;
-    }
     let grant = match authorize(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     if node_id.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -989,13 +1005,13 @@ async fn purge_cloud(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    if let Err(response) = require_ha_active(&state) {
-        return *response;
-    }
     let grant = match authorize(&headers, &state, Role::Admin).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
     let who = actor_display(&grant);
     proxy_mutation(
         &state,
@@ -1007,6 +1023,9 @@ async fn purge_cloud(
     .await
 }
 
+/// Cancel one tracked job by id (Operator+): administrative —
+/// drops coordinator tracking and leases, never kills remote
+/// workers. Unknown ids 404; a silent daemon 503s.
 async fn cancel_job(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1791,6 +1810,7 @@ pub async fn serve_on(listener: tokio::net::TcpListener, state: AppState) -> any
 #[cfg(test)]
 mod tests {
     use super::chargeback_body;
+    use super::fleet_additives;
 
     #[test]
     fn metrics_fill_counters_gauges_and_histograms() {
@@ -1868,5 +1888,48 @@ mod tests {
         let err = chargeback_body(Some(&path), None, None, "text").unwrap_err();
         assert!(err.contains("rejecting"), "{err}");
         assert!(!err.contains("permissive"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fleet_additives_project_peers_to_display_keys() {
+        // Full peer record in, display projection out: key
+        // material and endpoints never reach the stream.
+        let snapshot = serde_json::json!({
+            "selection_policy": "best-fit",
+            "gpu_devices": [],
+            "wan_peers": [{
+                "node_id": "peer-1",
+                "public_key": "wg-secret",
+                "endpoint": "10.0.0.2:51820",
+                "max_cores": 8,
+                "max_ram_mb": 16384,
+                "status": "active",
+                "capabilities": ["cuda"],
+                "gpu_skus": ["h100"],
+                "gpu_count": 2,
+            }],
+            "drained_nodes": {},
+        });
+        let fleet = fleet_additives(&Some(snapshot)).await;
+        assert_eq!(fleet.selection_policy, "best-fit");
+        let peers = fleet.wan_peers.as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0],
+            serde_json::json!({
+                "node_id": "peer-1",
+                "status": "active",
+                "max_cores": 8,
+                "gpu_skus": ["h100"],
+                "gpu_count": 2,
+            })
+        );
+        let wire = serde_json::to_string(&peers[0]).unwrap();
+        assert!(!wire.contains("wg-secret"), "{wire}");
+        assert!(!wire.contains("10.0.0.2"), "{wire}");
+        // Absent snapshot degrades every leg to null.
+        let fleet = fleet_additives(&None).await;
+        assert!(fleet.wan_peers.is_null());
+        assert!(fleet.selection_policy.is_null());
     }
 }

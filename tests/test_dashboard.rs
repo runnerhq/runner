@@ -183,6 +183,34 @@ async fn stream_serves_every_role_with_shaped_events() {
     }
     assert!(event["ts_secs"].as_u64().unwrap() > 0);
     assert!(event["oci_cache"]["images"].as_u64().is_some());
+    // WireGuard key material never rides the stream: peer
+    // entries project to display keys only (null-safe when the
+    // daemon is absent).
+    let wire = serde_json::to_string(&event).unwrap();
+    assert!(!wire.contains("public_key"), "{wire}");
+    assert!(!wire.contains("endpoint"), "{wire}");
+    if let Some(peers) = event["wan_peers"].as_array() {
+        for peer in peers {
+            let mut keys: Vec<String> = peer
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|key| key.to_string())
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec![
+                    "gpu_count".to_string(),
+                    "gpu_skus".to_string(),
+                    "max_cores".to_string(),
+                    "node_id".to_string(),
+                    "status".to_string(),
+                ],
+                "{peer}"
+            );
+        }
+    }
 
     // Operators and admins stream too.
     for (groups, role) in [
