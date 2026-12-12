@@ -353,8 +353,8 @@ Shipped (Phases 1–4) in the v2.25.0 tag.
 
 ## Planned Horizon (v2.26.0): Candidate T — Multi-Forge GPU Parity & Cloud Auto-Join
 
-In progress (Phases 1–2 implemented on `main`, unreleased;
-Phases 3–4 scoped with Part 2).
+Implemented on `main`, unreleased (Phases 1–4; Part 1
+audited and merged, Part 2 held for audit).
 
 - **Phase 1**: GitLab `tags` / Bitbucket `labels` route through
   the shared forge placement helper (`parse_job_requirements`,
@@ -366,8 +366,15 @@ Phases 3–4 scoped with Part 2).
   `startup-script`, Azure `customData`, and DigitalOcean /
   Hetzner / webhook `user_data` (join secret via
   `RUNNER_CLOUD_JOIN_TOKEN`, redacted from every error path).
-- **Phases 3–4**: planned (scope lands with the Part 2
-  directive).
+- **Phase 3**: NFS-free cross-host HA via `HttpHaBackend`
+  over `GET`/`POST /api/v1/ha/lease` (mutex-guarded CAS store,
+  typed `409` fencing, air-gap refusal); daemon `status` reports
+  live `active_jobs`, `mesh_nodes`, and `active_slots`.
+- **Phase 4**: interactive console upgrades — daemon IPC
+  `undrain` / `set_selection_policy` plus `selection_policy` and
+  `gpu_devices` on `snapshot`; RBAC + HA-gated
+  drain/undrain/policy/terminate/purge proxy routes with audit;
+  single-file dashboard panels for GPUs, peers, and cloud spend.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 

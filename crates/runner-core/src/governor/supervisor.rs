@@ -648,6 +648,13 @@ impl SupervisorState {
         self.drained.insert(node_id, reason);
     }
 
+    /// Lift a drain mark. Returns whether one was present (unknown
+    /// ids report `false` rather than erroring: undrain is
+    /// idempotent).
+    pub fn undrain_node(&mut self, node_id: &str) -> bool {
+        self.drained.remove(node_id).is_some()
+    }
+
     pub fn drained_nodes(&self) -> HashMap<String, String> {
         self.drained.clone()
     }

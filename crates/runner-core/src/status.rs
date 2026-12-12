@@ -88,8 +88,82 @@ pub fn status_report_with_state(state: &SupervisorState) -> StatusReport {
     report.forges = Some(state.forge_health());
     report.concurrency.afk_boost = state.afk.boosted();
     report.concurrency.afk_mode = state.afk_mode.name().to_string();
+    report.concurrency.active_slots = state.in_flight();
+    report.concurrency.queued_github_jobs = state.queue_depth();
     report.scheduling.default_selection_policy = state.selection_policy.name().to_string();
+    report.active_jobs = state
+        .in_flight_jobs()
+        .iter()
+        .map(|job| {
+            serde_json::json!({
+                "id": job.id,
+                "provider": job.provider,
+                "name": job.name,
+                "started_unix_ms": job.started_unix_ms,
+            })
+        })
+        .collect();
+    report.mesh_nodes = mesh_nodes_from(state);
     report
+}
+
+/// Live fleet view: WAN peers plus cloud burst nodes. Explicit
+/// projections (never whole-record serialization: peer records
+/// carry key material and endpoints the status surface must not
+/// repeat).
+fn mesh_nodes_from(state: &SupervisorState) -> Vec<serde_json::Value> {
+    let drained = state.drained_nodes();
+    let load = state.peer_load();
+    let mut nodes: Vec<serde_json::Value> = state
+        .peers()
+        .iter()
+        .map(|peer| {
+            let reason = drained.get(&peer.node_id);
+            serde_json::json!({
+                "kind": "peer",
+                "node_id": peer.node_id,
+                "status": peer.status,
+                "drained": reason.is_some(),
+                "drain_reason": reason,
+                "active_jobs": load.get(&peer.node_id).copied().unwrap_or(0),
+                "max_cores": peer.max_cores,
+                "max_ram_mb": peer.max_ram_mb,
+                "max_vram_mb": peer.max_vram_mb,
+                "gpu_skus": peer.gpu_skus,
+                "gpu_count": peer.gpu_count,
+                "capabilities": peer.capabilities,
+            })
+        })
+        .collect();
+    nodes.extend(state.cloud_nodes().iter().map(|node| {
+        serde_json::json!({
+            "kind": "cloud",
+            "node_id": node.id,
+            "provider": node.provider,
+            "status": node.status,
+            "name": node.name,
+            "created_unix_ms": node.launched_at.saturating_mul(1000),
+        })
+    }));
+    nodes
+}
+
+/// Sensed local GPUs in status shape, shared by `status_report`
+/// and the IPC `snapshot` (fail-open: no sensor means an empty
+/// list, never an error).
+pub fn gpu_device_statuses() -> Vec<GpuDeviceStatus> {
+    let caps = crate::governor::vram::detect_host_capabilities();
+    caps.cuda_devices
+        .iter()
+        .chain(caps.rocm_devices.iter())
+        .map(|sample| GpuDeviceStatus {
+            id: sample.id.key(),
+            sku: sample.gpu_sku.clone(),
+            total_mb: sample.total_mb,
+            free_mb: sample.free_mb,
+            compute_cap: sample.compute_cap_tag(),
+        })
+        .collect()
 }
 
 /// Build a live status report from kernel interfaces. Never fails: read
@@ -124,19 +198,7 @@ pub fn status_report() -> StatusReport {
         == crate::governor::thermal::PowerState::Discharging;
     // Local GPU inventory for `gpu-<sku>` pins (fail-open: no
     // sensor means an empty list, never an error).
-    let caps = crate::governor::vram::detect_host_capabilities();
-    let gpu_devices: Vec<GpuDeviceStatus> = caps
-        .cuda_devices
-        .iter()
-        .chain(caps.rocm_devices.iter())
-        .map(|sample| GpuDeviceStatus {
-            id: sample.id.key(),
-            sku: sample.gpu_sku.clone(),
-            total_mb: sample.total_mb,
-            free_mb: sample.free_mb,
-            compute_cap: sample.compute_cap_tag(),
-        })
-        .collect();
+    let gpu_devices = gpu_device_statuses();
 
     StatusReport {
         status: "healthy",
@@ -197,5 +259,60 @@ mod tests {
         let report = status_report_with_state(&state);
         assert_eq!(report.scheduling.default_selection_policy, "max-headroom");
         assert!(report.forges.is_some());
+    }
+
+    #[test]
+    fn stateless_arrays_stay_empty_while_state_populates_them() {
+        let bare = status_report();
+        assert!(bare.active_jobs.is_empty());
+        assert!(bare.mesh_nodes.is_empty());
+        assert_eq!(bare.concurrency.active_slots, 0);
+
+        let mut state = SupervisorState::new();
+        state.job_started("github", "42", "build");
+        state.in_flight_inc();
+        state.set_queue_depth(3);
+        state.add_peer(crate::config::PeerRecord {
+            node_id: "peer-1".to_string(),
+            public_key: "pk".to_string(),
+            endpoint: None,
+            max_cores: 8,
+            max_ram_mb: 16384,
+            max_vram_mb: Some(24576),
+            capabilities: vec!["cuda".to_string()],
+            gpu_skus: vec!["h100".to_string()],
+            gpu_count: Some(2),
+            status: "active".to_string(),
+        });
+        state.drain_node("peer-1".to_string(), "kernel upgrade".to_string());
+        state.add_cloud_node(crate::mesh::cloud::CloudNode {
+            id: "i-1".to_string(),
+            provider: "aws".to_string(),
+            status: "running".to_string(),
+            launched_at: 1000,
+            name: "runner-ci-1".to_string(),
+        });
+        let report = status_report_with_state(&state);
+        assert_eq!(report.concurrency.active_slots, 1);
+        assert_eq!(report.concurrency.queued_github_jobs, 3);
+        assert_eq!(report.active_jobs.len(), 1);
+        assert_eq!(report.active_jobs[0]["id"], "42");
+        assert_eq!(report.active_jobs[0]["provider"], "github");
+        assert_eq!(report.mesh_nodes.len(), 2);
+        let peer = &report.mesh_nodes[0];
+        assert_eq!(peer["kind"], "peer");
+        assert_eq!(peer["node_id"], "peer-1");
+        assert_eq!(peer["drained"], true);
+        assert_eq!(peer["drain_reason"], "kernel upgrade");
+        assert_eq!(peer["gpu_skus"], serde_json::json!(["h100"]));
+        assert_eq!(peer["gpu_count"], 2);
+        // Key material and endpoints never reach the surface.
+        assert!(peer.get("public_key").is_none(), "{peer}");
+        assert!(peer.get("endpoint").is_none(), "{peer}");
+        let cloud = &report.mesh_nodes[1];
+        assert_eq!(cloud["kind"], "cloud");
+        assert_eq!(cloud["node_id"], "i-1");
+        assert_eq!(cloud["provider"], "aws");
+        assert_eq!(cloud["created_unix_ms"], 1_000_000);
     }
 }

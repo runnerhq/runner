@@ -30,8 +30,17 @@ local kernel read when the daemon is down.
   default jobs use unless a `policy-*` label overrides them.
   Daemon-enriched reports carry the live fleet default;
   local reads report the compiled default.
-- `active_jobs`: array, currently always empty (reserved).
-- `mesh_nodes`: array, currently always empty (reserved).
+- `active_jobs`: array of `id`, `provider`, `name`,
+  `started_unix_ms` — populated on daemon-enriched reports,
+  empty on stateless local reads.
+- `mesh_nodes`: array of fleet nodes — populated on
+  daemon-enriched reports, empty on stateless local reads.
+  Peers carry `kind: "peer"`, `node_id`, `status`, `drained`,
+  `drain_reason` (null unless drained), `active_jobs` (count),
+  `max_cores`, `max_ram_mb`, `max_vram_mb`, `gpu_skus`,
+  `gpu_count`, `capabilities`. Cloud nodes carry
+  `kind: "cloud"`, `node_id`, `provider`, `status`, `name`,
+  `created_unix_ms`.
 - `governor_error`: optional string, present only when a kernel
   read failed (safe fallbacks used for the affected fields).
 - `forges`: optional per-forge poll-health map, present only on

@@ -807,6 +807,17 @@ pub struct HaConfig {
     /// `RUNNER_HA_TOKEN`. Never log the value.
     #[serde(default)]
     pub replication_token: Option<String>,
+    /// Lease backend selector: `None` keeps the legacy rule
+    /// (`checkpoint_path` set = file, else memory); `"http"`,
+    /// `"file"`, `"memory"` are explicit; anything else fails
+    /// closed at coordinator construction.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Control-plane lease endpoint root for `"http"` mode
+    /// (requires an `http://`/`https://` URL; refused when the
+    /// host is air-gapped).
+    #[serde(default)]
+    pub lease_url: Option<String>,
 }
 
 /// Replication bearer: config first, then `RUNNER_HA_TOKEN`.
@@ -835,6 +846,8 @@ impl Default for HaConfig {
             standby_url: None,
             checkpoint_path: None,
             replication_token: None,
+            backend: None,
+            lease_url: None,
         }
     }
 }

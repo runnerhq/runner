@@ -166,7 +166,19 @@ async fn stream_serves_every_role_with_shaped_events() {
         "text/event-stream"
     );
     let event = read_first_event(&mut res).await;
-    for key in ["ts_secs", "psi", "governor", "jobs", "oci_cache", "swarms"] {
+    for key in [
+        "ts_secs",
+        "psi",
+        "governor",
+        "jobs",
+        "oci_cache",
+        "swarms",
+        "selection_policy",
+        "gpu_devices",
+        "wan_peers",
+        "drained_nodes",
+        "cloud",
+    ] {
         assert!(event.get(key).is_some(), "missing {key}");
     }
     assert!(event["ts_secs"].as_u64().unwrap() > 0);
@@ -268,6 +280,25 @@ async fn dashboard_page_serves_single_bundle_airgapped() {
         "id=\"oci-images\"",
         "id=\"swarms\"",
         "id=\"tick\"",
+        "id=\"gpus\"",
+        "id=\"policy-select\"",
+        "id=\"peers\"",
+        "id=\"cloud-nodes\"",
+        "id=\"spend-now\"",
+        "id=\"spend-cap\"",
+        "id=\"btn-purge\"",
+        "data-action=\\\"drain\\\"",
+        "data-action=\\\"undrain\\\"",
+        "data-action=\\\"terminate\\\"",
+        "data-action=\"purge-cloud\"",
+        "doDrain(",
+        "doUndrain(",
+        "doTerminate(",
+        "doPurgeCloud()",
+        "doPolicy(",
+        "/api/v1/policy/selection",
+        "/api/v1/cloud/purge",
+        "Purge idle cloud nodes",
         "sessionStorage",
         "clearToken()",
         "id=\"role\"",

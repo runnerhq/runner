@@ -162,6 +162,8 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                 "drained_nodes": guard.drained_nodes(),
                 "afk_boosted": guard.afk.boosted(),
                 "afk_mode": guard.afk_mode.name(),
+                "selection_policy": guard.selection_policy.name(),
+                "gpu_devices": crate::status::gpu_device_statuses(),
                 "psi_warn": guard.psi_warn,
                 "psi_crit": guard.psi_crit,
                 "metrics": {
@@ -475,6 +477,38 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
             serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "node_id": node_id,
                 "drained": true,
+            } })
+        }
+        "undrain" => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let node_id = params
+                .get("node_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if node_id.trim().is_empty() {
+                return serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "node_id must not be empty" } });
+            }
+            let undrained = state.write().await.undrain_node(&node_id);
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "node_id": node_id,
+                "undrained": undrained,
+            } })
+        }
+        "set_selection_policy" => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let policy = params.get("policy").and_then(Value::as_str).unwrap_or("");
+            let parsed = match crate::mesh::peer::SelectionPolicy::parse(policy) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32602, "message": err } });
+                }
+            };
+            state.write().await.set_selection_policy(parsed);
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "selection_policy": parsed.name(),
             } })
         }
         "cloud_capacity" => {
@@ -1194,5 +1228,92 @@ mod tests {
                 .contains("cap hit"),
             "{res}"
         );
+    }
+
+    #[tokio::test]
+    async fn undrain_is_idempotent_and_validates() {
+        let state = new_shared_state();
+        state
+            .write()
+            .await
+            .drain_node("node-1".to_string(), "upgrade".to_string());
+        let params = serde_json::json!({ "node_id": "node-1" });
+        let res = handle_ipc_request(cloud_req("undrain", params.clone()), &state).await;
+        assert_eq!(res["result"]["node_id"], "node-1");
+        assert_eq!(res["result"]["undrained"], true);
+        assert!(state.read().await.drained_nodes().is_empty());
+        // Second lift reports false instead of erroring.
+        let res = handle_ipc_request(cloud_req("undrain", params), &state).await;
+        assert_eq!(res["result"]["undrained"], false);
+        // Unknown ids report false too.
+        let res = handle_ipc_request(
+            cloud_req("undrain", serde_json::json!({ "node_id": "ghost" })),
+            &state,
+        )
+        .await;
+        assert_eq!(res["result"]["undrained"], false);
+        // Empty ids fail closed.
+        let res = handle_ipc_request(
+            cloud_req("undrain", serde_json::json!({ "node_id": "  " })),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn set_selection_policy_roundtrips_and_rejects_unknown() {
+        let state = new_shared_state();
+        for (policy, name) in [
+            ("max-headroom", "max-headroom"),
+            ("local-first", "local-first"),
+            ("best-fit", "best-fit"),
+        ] {
+            let res = handle_ipc_request(
+                cloud_req(
+                    "set_selection_policy",
+                    serde_json::json!({ "policy": policy }),
+                ),
+                &state,
+            )
+            .await;
+            assert_eq!(res["result"]["selection_policy"], name, "{res}");
+        }
+        // Unknown policies fail closed without touching state.
+        let res = handle_ipc_request(
+            cloud_req(
+                "set_selection_policy",
+                serde_json::json!({ "policy": "round-robin" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+        assert_eq!(
+            state.read().await.selection_policy,
+            crate::mesh::peer::SelectionPolicy::BestFit
+        );
+        // Missing policy param fails closed too.
+        let res = handle_ipc_request(
+            cloud_req("set_selection_policy", serde_json::json!({})),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_policy_and_gpu_devices() {
+        let state = new_shared_state();
+        state
+            .write()
+            .await
+            .set_selection_policy(crate::mesh::peer::SelectionPolicy::MaxHeadroom);
+        let res = handle_ipc_request(cloud_req("snapshot", serde_json::json!({})), &state).await;
+        assert_eq!(res["result"]["selection_policy"], "max-headroom");
+        assert!(res["result"]["gpu_devices"].is_array(), "{res}");
+        // Pre-existing keys survive alongside.
+        assert!(res["result"]["in_flight"].is_number(), "{res}");
+        assert!(res["result"]["wan_peers"].is_array(), "{res}");
     }
 }

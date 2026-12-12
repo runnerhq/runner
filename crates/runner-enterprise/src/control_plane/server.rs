@@ -35,6 +35,9 @@ pub struct AppState {
     pub prometheus_enabled: bool,
     /// Fenced HA lease. Disabled coordinators reject mutations.
     pub ha: crate::ha::HaCoordinator,
+    /// Shared CAS lease register behind `/api/v1/ha/lease`: the
+    /// NFS-free meeting point for HTTP-backend coordinators.
+    pub ha_leases: std::sync::Arc<HaLeaseStore>,
     /// Fleet policy file for chargeback budgets. `None` is permissive.
     pub fleet_policy: Option<PathBuf>,
     /// Chargeback ledger file. `None` is an empty ledger.
@@ -60,6 +63,7 @@ impl AppState {
             oci_memo: Arc::new(Mutex::new(None)),
             prometheus_enabled: true,
             ha: crate::ha::HaCoordinator::disabled(),
+            ha_leases: std::sync::Arc::new(HaLeaseStore::default()),
             fleet_policy: None,
             chargeback_ledger: None,
         }
@@ -106,6 +110,8 @@ async fn health() -> impl IntoResponse {
     // this server may run on a host without one (nulls, still healthy).
     let (cloud_nodes_active, cloud_spend_usd) = cloud_stats().await;
     let cache = cache_stats().await;
+    let snapshot = ipc_result("snapshot").await;
+    let fleet = fleet_additives(&snapshot).await;
     Json(serde_json::json!({
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION"),
@@ -114,6 +120,11 @@ async fn health() -> impl IntoResponse {
         "cloud_nodes_active": cloud_nodes_active,
         "cloud_spend_usd": cloud_spend_usd,
         "cache": cache,
+        "selection_policy": fleet.selection_policy,
+        "gpu_devices": fleet.gpu_devices,
+        "wan_peers": fleet.wan_peers,
+        "drained_nodes": fleet.drained_nodes,
+        "cloud": fleet.cloud,
     }))
 }
 
@@ -602,6 +613,107 @@ async fn ipc_result(method: &str) -> Option<serde_json::Value> {
     proxy_ipc(method, None).await.ok()
 }
 
+/// Additive fleet fields shared by `/health` and the metrics
+/// stream: every leg is null when its source is unreachable.
+struct FleetAdditives {
+    selection_policy: serde_json::Value,
+    gpu_devices: serde_json::Value,
+    wan_peers: serde_json::Value,
+    drained_nodes: serde_json::Value,
+    cloud: serde_json::Value,
+}
+
+/// Project fleet fields out of one `snapshot` result plus a
+/// `cloud_list` fetch. Callers pass the snapshot they already
+/// hold so no path pays for it twice.
+async fn fleet_additives(snapshot: &Option<serde_json::Value>) -> FleetAdditives {
+    let leg = |key: &str| {
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get(key))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let cloud = match ipc_result("cloud_list").await {
+        Some(list) => {
+            // A ledger error means spend is unknown, not zero.
+            let spend_error = list
+                .get("spend_error")
+                .and_then(|error| error.as_str())
+                .is_some();
+            let spend_usd = if spend_error {
+                serde_json::Value::Null
+            } else {
+                list.get("spend_usd")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            serde_json::json!({
+                "nodes": list.get("nodes").cloned().unwrap_or(serde_json::Value::Null),
+                "spend_usd": spend_usd,
+                "spend_cap_usd": list.get("max_monthly_spend_usd").cloned().unwrap_or(serde_json::Value::Null),
+            })
+        }
+        None => serde_json::Value::Null,
+    };
+    FleetAdditives {
+        selection_policy: leg("selection_policy"),
+        gpu_devices: leg("gpu_devices"),
+        wan_peers: leg("wan_peers"),
+        drained_nodes: leg("drained_nodes"),
+        cloud,
+    }
+}
+
+/// Proxy one daemon mutation: 503 when the daemon is silent, 502
+/// on daemon errors, the result JSON on success. Every outcome is
+/// audit-logged; `action` names the mutation for the trail.
+async fn proxy_mutation(
+    state: &AppState,
+    who: &str,
+    action: String,
+    method: &str,
+    params: Option<serde_json::Value>,
+) -> axum::response::Response {
+    match proxy_ipc(method, params).await {
+        Err(ProxyError::Unreachable) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Error,
+                format!("{action} by {who}: daemon unreachable"),
+            )
+            .await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "daemon unreachable" })),
+            )
+                .into_response()
+        }
+        Err(ProxyError::Daemon(message)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Error,
+                format!("{action} by {who}: daemon error: {message}"),
+            )
+            .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": message })),
+            )
+                .into_response()
+        }
+        Ok(result) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("{action} by {who}"),
+            )
+            .await;
+            (StatusCode::OK, Json(result)).into_response()
+        }
+    }
+}
+
 /// One metrics snapshot: PSI pressure, governor weights, active
 /// jobs, OCI cache stats, swarm sessions. Every daemon-owned
 /// source is best-effort (null when unreachable); the local OCI
@@ -634,6 +746,7 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let fleet = fleet_additives(&snapshot).await;
     serde_json::json!({
         "ts_secs": ts_secs,
         "psi": psi,
@@ -646,6 +759,11 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
             "size_bytes": oci_cache.size_bytes,
         },
         "swarms": swarms,
+        "selection_policy": fleet.selection_policy,
+        "gpu_devices": fleet.gpu_devices,
+        "wan_peers": fleet.wan_peers,
+        "drained_nodes": fleet.drained_nodes,
+        "cloud": fleet.cloud,
     })
 }
 
@@ -736,6 +854,159 @@ async fn metrics_stream(
 /// Cancel one tracked job by id (Operator+): administrative —
 /// drops coordinator tracking and leases, never kills remote
 /// workers. Unknown ids 404; a silent daemon 503s.
+async fn drain_node(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node_id): axum::extract::Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let grant = match authorize(&headers, &state, Role::Operator).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    if node_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "node id must not be empty" })),
+        )
+            .into_response();
+    }
+    let who = actor_display(&grant);
+    let reason = body
+        .as_ref()
+        .and_then(|body| body.get("reason"))
+        .and_then(|reason| reason.as_str())
+        .unwrap_or("")
+        .to_string();
+    let params = serde_json::json!({ "node_id": node_id, "reason": reason });
+    proxy_mutation(
+        &state,
+        &who,
+        format!("drain node '{node_id}'"),
+        "drain",
+        Some(params),
+    )
+    .await
+}
+
+async fn undrain_node(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node_id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let grant = match authorize(&headers, &state, Role::Operator).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    if node_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "node id must not be empty" })),
+        )
+            .into_response();
+    }
+    let who = actor_display(&grant);
+    let params = serde_json::json!({ "node_id": node_id });
+    proxy_mutation(
+        &state,
+        &who,
+        format!("undrain node '{node_id}'"),
+        "undrain",
+        Some(params),
+    )
+    .await
+}
+
+async fn set_selection(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    // The daemon owns policy validation (`-32602` → 502); the
+    // console only forwards the claimed value.
+    let policy = body
+        .get("policy")
+        .and_then(|policy| policy.as_str())
+        .unwrap_or("")
+        .to_string();
+    let who = actor_display(&grant);
+    let params = serde_json::json!({ "policy": policy });
+    proxy_mutation(
+        &state,
+        &who,
+        format!("set selection policy '{policy}'"),
+        "set_selection_policy",
+        Some(params),
+    )
+    .await
+}
+
+async fn terminate_cloud(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(node_id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let grant = match authorize(&headers, &state, Role::Operator).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    if node_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "node id must not be empty" })),
+        )
+            .into_response();
+    }
+    let who = actor_display(&grant);
+    let params = serde_json::json!({ "instance_id": node_id });
+    proxy_mutation(
+        &state,
+        &who,
+        format!("terminate cloud node '{node_id}'"),
+        "cloud_terminate",
+        Some(params),
+    )
+    .await
+}
+
+async fn purge_cloud(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    let who = actor_display(&grant);
+    proxy_mutation(
+        &state,
+        &who,
+        "purge idle cloud nodes".to_string(),
+        "cloud_purge",
+        None,
+    )
+    .await
+}
+
 async fn cancel_job(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1021,6 +1292,64 @@ async fn prune_cache(
     (StatusCode::OK, Json(payload)).into_response()
 }
 
+/// Mutex-guarded CAS register behind `/api/v1/ha/lease`: one
+/// lease plus one snapshot, committed atomically. Fresh stores
+/// hold the default pair (term 0, no holder).
+#[derive(Debug, Default)]
+pub struct HaLeaseStore {
+    inner: Mutex<HaLeasePair>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HaLeasePair {
+    lease: crate::ha::HaLease,
+    snapshot: crate::ha::CoordinatorSnapshot,
+}
+
+impl HaLeaseStore {
+    fn pair(&self) -> HaLeasePair {
+        lock_mutex(&self.inner).clone()
+    }
+
+    /// Atomic CAS commit. `expected_term` must equal the stored
+    /// term; a live stored holder different from the incoming
+    /// non-empty holder is a foreign primary. Either half may be
+    /// omitted (`None` keeps the stored value).
+    fn commit(
+        &self,
+        expected_term: u64,
+        lease: Option<crate::ha::HaLease>,
+        snapshot: Option<crate::ha::CoordinatorSnapshot>,
+        now_ms: u64,
+    ) -> Result<HaLeasePair, crate::ha::HaReject> {
+        let mut guard = lock_mutex(&self.inner);
+        if expected_term != guard.lease.term {
+            return Err(crate::ha::HaReject::StaleTerm {
+                have: guard.lease.term,
+                got: expected_term,
+            });
+        }
+        if let Some(next) = lease.as_ref() {
+            let live = guard.lease.role == crate::ha::HaRole::Active
+                && !guard.lease.holder_id.is_empty()
+                && now_ms < guard.lease.leased_until_ms;
+            // An empty incoming holder clears (step-down, already
+            // holder-checked client-side); a different non-empty
+            // holder against a live lease is a split-brain attempt.
+            if live && !next.holder_id.is_empty() && guard.lease.holder_id != next.holder_id {
+                return Err(crate::ha::HaReject::ForeignHolder {
+                    holder: guard.lease.holder_id.clone(),
+                });
+            }
+            guard.lease = next.clone();
+        }
+        if let Some(next) = snapshot {
+            guard.snapshot = next;
+        }
+        Ok(guard.clone())
+    }
+}
+
 fn ha_conflict(reject: crate::ha::HaReject) -> axum::response::Response {
     let status = if reject.is_conflict() {
         StatusCode::CONFLICT
@@ -1243,6 +1572,88 @@ async fn ha_step_down(
     (StatusCode::OK, Json(state.ha.status())).into_response()
 }
 
+async fn ha_lease_get(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Operator).await {
+        return *response;
+    }
+    let pair = state.ha_leases.pair();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "lease": pair.lease, "snapshot": pair.snapshot })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HaLeaseCommit {
+    expected_term: u64,
+    #[serde(default)]
+    lease: Option<crate::ha::HaLease>,
+    #[serde(default)]
+    snapshot: Option<crate::ha::CoordinatorSnapshot>,
+    #[serde(default)]
+    now_ms: u64,
+}
+
+async fn ha_lease_post(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<HaLeaseCommit>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Operator).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    let who = actor_display(&grant);
+    match state.ha_leases.commit(
+        request.expected_term,
+        request.lease,
+        request.snapshot,
+        request.now_ms,
+    ) {
+        Ok(pair) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("ha lease CAS term {} by {who}", pair.lease.term),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "lease": pair.lease, "snapshot": pair.snapshot })),
+            )
+                .into_response()
+        }
+        Err(reject) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("ha lease CAS by {who}: {}", reject.message()),
+            )
+            .await;
+            lease_conflict(reject)
+        }
+    }
+}
+
+/// 409 with a machine-readable `code` leg so HTTP backends map
+/// conflicts back to typed rejects instead of strings.
+fn lease_conflict(reject: crate::ha::HaReject) -> axum::response::Response {
+    let body = match &reject {
+        crate::ha::HaReject::StaleTerm { have, got } => {
+            serde_json::json!({ "error": reject.message(), "code": "stale_term", "have": have, "got": got })
+        }
+        crate::ha::HaReject::ForeignHolder { holder } => {
+            serde_json::json!({ "error": reject.message(), "code": "foreign_holder", "holder": holder })
+        }
+        _ => serde_json::json!({ "error": reject.message() }),
+    };
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct ChargebackQuery {
     #[serde(default)]
@@ -1361,6 +1772,12 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/v1/ha/replicate", post(ha_replicate))
         .route("/api/v1/ha/promote", post(ha_promote))
         .route("/api/v1/ha/step-down", post(ha_step_down))
+        .route("/api/v1/ha/lease", get(ha_lease_get).post(ha_lease_post))
+        .route("/api/v1/nodes/:id/drain", post(drain_node))
+        .route("/api/v1/nodes/:id/undrain", post(undrain_node))
+        .route("/api/v1/policy/selection", post(set_selection))
+        .route("/api/v1/cloud/:id/terminate", post(terminate_cloud))
+        .route("/api/v1/cloud/purge", post(purge_cloud))
         .route("/api/v1/chargeback", get(chargeback))
         .with_state(state)
 }

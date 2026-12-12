@@ -202,3 +202,245 @@ async fn dashboard_routes_serve_embedded_html() {
         assert!(body.contains("cloud_nodes_active"), "{path}");
     }
 }
+
+/// App with minted per-role sessions and a caller-chosen HA
+/// coordinator (solo by default: `HaCoordinator::disabled()`).
+async fn spawn_app_ha(ha: runner::ha::HaCoordinator) -> (String, String, String, String) {
+    std::env::set_var(
+        "RUNNER_AUDIT_LOG",
+        std::env::temp_dir().join("runner-test-audit-sink.jsonl"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = AppState::new(
+        FleetRegistry::new(),
+        SessionStore::new(Duration::from_secs(60)),
+        None,
+        None,
+        None,
+        None,
+    );
+    state.ha = ha;
+    let viewer = state
+        .sessions
+        .create(Some("v@x.y".to_string()), vec![])
+        .await
+        .token;
+    let operator = state
+        .sessions
+        .create(Some("o@x.y".to_string()), vec!["operator".to_string()])
+        .await
+        .token;
+    let admin = state
+        .sessions
+        .create(Some("a@x.y".to_string()), vec!["admin".to_string()])
+        .await
+        .token;
+    tokio::spawn(async move { serve_on(listener, state).await });
+    for _ in 0..50 {
+        if reqwest::get(format!("{base}/health")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (base, viewer, operator, admin)
+}
+
+#[tokio::test]
+async fn lease_endpoints_gate_rbac_and_cas_conflict() {
+    let (base, viewer, operator, _admin) =
+        spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let http = reqwest::Client::new();
+    let endpoint = format!("{base}/api/v1/ha/lease");
+    // Missing bearer → 401; viewer → 403 (operator floor).
+    assert_eq!(http.get(&endpoint).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(&endpoint)
+            .bearer_auth(&viewer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.post(&endpoint)
+            .bearer_auth(&viewer)
+            .json(&serde_json::json!({ "expected_term": 0, "now_ms": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // Fresh store reads term 0 with an empty holder.
+    let pair: serde_json::Value = http
+        .get(&endpoint)
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pair["lease"]["term"], 0);
+    // Commit term 1 as a live primary.
+    let now_ms = runner::ha::unix_ms();
+    let committed: serde_json::Value = http
+        .post(&endpoint)
+        .bearer_auth(&operator)
+        .json(&serde_json::json!({
+            "expected_term": 0,
+            "lease": { "term": 1, "holder_id": "node-a", "role": "active",
+                       "leased_until_ms": now_ms + 60_000 },
+            "now_ms": now_ms,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(committed["lease"]["holder_id"], "node-a");
+    // Stale basis → 409 with the machine-readable legs.
+    let stale = http
+        .post(&endpoint)
+        .bearer_auth(&operator)
+        .json(&serde_json::json!({
+            "expected_term": 0,
+            "lease": { "term": 1, "holder_id": "node-b", "role": "active",
+                       "leased_until_ms": now_ms + 60_000 },
+            "now_ms": now_ms,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    let stale: serde_json::Value = stale.json().await.unwrap();
+    assert_eq!(stale["code"], "stale_term");
+    assert_eq!(stale["have"], 1);
+    assert_eq!(stale["got"], 0);
+    // Live foreign holder at the current term → 409.
+    let foreign = http
+        .post(&endpoint)
+        .bearer_auth(&operator)
+        .json(&serde_json::json!({
+            "expected_term": 1,
+            "lease": { "term": 2, "holder_id": "node-b", "role": "active",
+                       "leased_until_ms": now_ms + 60_000 },
+            "now_ms": now_ms,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 409);
+    let foreign: serde_json::Value = foreign.json().await.unwrap();
+    assert_eq!(foreign["code"], "foreign_holder");
+    assert_eq!(foreign["holder"], "node-a");
+}
+
+#[tokio::test]
+async fn mutation_endpoints_gate_rbac_then_ha_then_daemon() {
+    let (solo, viewer, operator, admin) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let (fenced, _, fenced_operator, fenced_admin) =
+        spawn_app_ha(runner::ha::HaCoordinator::memory("standby-1", 60_000)).await;
+    let http = reqwest::Client::new();
+    // Every mutation: anonymous → 401, viewer → 403.
+    let mutations = [
+        (format!("{solo}/api/v1/nodes/n1/drain"), true),
+        (format!("{solo}/api/v1/nodes/n1/undrain"), false),
+        (format!("{solo}/api/v1/policy/selection"), true),
+        (format!("{solo}/api/v1/cloud/i-1/terminate"), false),
+        (format!("{solo}/api/v1/cloud/purge"), false),
+    ];
+    for (url, has_body) in &mutations {
+        let mut anonymous = http.post(url);
+        let mut viewed = http.post(url).bearer_auth(&viewer);
+        if *has_body {
+            anonymous = anonymous.json(&serde_json::json!({}));
+            viewed = viewed.json(&serde_json::json!({}));
+        }
+        assert_eq!(anonymous.send().await.unwrap().status(), 401, "{url}");
+        assert_eq!(viewed.send().await.unwrap().status(), 403, "{url}");
+    }
+    // Admin-only mutations refuse operators.
+    let policy = http
+        .post(format!("{solo}/api/v1/policy/selection"))
+        .bearer_auth(&operator)
+        .json(&serde_json::json!({ "policy": "best-fit" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(policy.status(), 403);
+    let purge = http
+        .post(format!("{solo}/api/v1/cloud/purge"))
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(purge.status(), 403);
+    // Standby coordinators fence every mutation with 409.
+    let fenced_calls = [
+        http.post(format!("{fenced}/api/v1/nodes/n1/drain"))
+            .bearer_auth(&fenced_operator)
+            .json(&serde_json::json!({ "reason": "x" })),
+        http.post(format!("{fenced}/api/v1/nodes/n1/undrain"))
+            .bearer_auth(&fenced_operator),
+        http.post(format!("{fenced}/api/v1/policy/selection"))
+            .bearer_auth(&fenced_admin)
+            .json(&serde_json::json!({ "policy": "best-fit" })),
+        http.post(format!("{fenced}/api/v1/cloud/i-1/terminate"))
+            .bearer_auth(&fenced_operator),
+        http.post(format!("{fenced}/api/v1/cloud/purge"))
+            .bearer_auth(&fenced_admin),
+    ];
+    for call in fenced_calls {
+        assert_eq!(call.send().await.unwrap().status(), 409);
+    }
+    // Solo mode passes the gate and reaches the (absent) daemon.
+    let drain = http
+        .post(format!("{solo}/api/v1/nodes/n1/drain"))
+        .bearer_auth(&operator)
+        .json(&serde_json::json!({ "reason": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drain.status(), 503);
+    let undrain = http
+        .post(format!("{solo}/api/v1/nodes/n1/undrain"))
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undrain.status(), 503);
+    let purge = http
+        .post(format!("{solo}/api/v1/cloud/purge"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(purge.status(), 503);
+}
+
+#[tokio::test]
+async fn health_carries_additive_fleet_keys() {
+    let (base, _, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let health: serde_json::Value = reqwest::get(format!("{base}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for key in [
+        "selection_policy",
+        "gpu_devices",
+        "wan_peers",
+        "drained_nodes",
+        "cloud",
+    ] {
+        assert!(health.get(key).is_some(), "missing {key}");
+    }
+    // Pre-existing keys survive alongside.
+    assert_eq!(health["status"], "healthy");
+    assert!(health.get("cloud_nodes_active").is_some());
+}

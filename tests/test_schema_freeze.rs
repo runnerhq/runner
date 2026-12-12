@@ -276,6 +276,81 @@ fn status_json_pins_key_sets() {
     );
     assert_key_set(&value["scheduling"], &["default_selection_policy"], &[]);
     assert_eq!(value["scheduling"]["default_selection_policy"], "best-fit");
+    // Stateless reads never populate the live arrays.
+    assert!(value["active_jobs"].as_array().unwrap().is_empty());
+    assert!(value["mesh_nodes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn status_json_with_state_pins_live_array_shapes() {
+    let mut state = runner::governor::supervisor::SupervisorState::new();
+    state.job_started("github", "42", "build");
+    state.in_flight_inc();
+    state.set_queue_depth(3);
+    state.add_peer(runner::config::PeerRecord {
+        node_id: "peer-1".to_string(),
+        public_key: "pk".to_string(),
+        endpoint: None,
+        max_cores: 8,
+        max_ram_mb: 16384,
+        max_vram_mb: Some(24576),
+        capabilities: vec!["cuda".to_string()],
+        gpu_skus: vec!["h100".to_string()],
+        gpu_count: Some(2),
+        status: "active".to_string(),
+    });
+    state.add_cloud_node(runner::mesh::cloud::CloudNode {
+        id: "i-1".to_string(),
+        provider: "aws".to_string(),
+        status: "running".to_string(),
+        launched_at: 1000,
+        name: "runner-ci-1".to_string(),
+    });
+    let report = runner::status::status_report_with_state(&state);
+    let value = serde_json::to_value(&report).unwrap();
+    assert_eq!(value["concurrency"]["active_slots"], 1);
+    assert_eq!(value["concurrency"]["queued_github_jobs"], 3);
+    let jobs = value["active_jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_key_set(
+        &jobs[0],
+        &["id", "provider", "name", "started_unix_ms"],
+        &[],
+    );
+    let nodes = value["mesh_nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_key_set(
+        &nodes[0],
+        &[
+            "kind",
+            "node_id",
+            "status",
+            "drained",
+            "drain_reason",
+            "active_jobs",
+            "max_cores",
+            "max_ram_mb",
+            "max_vram_mb",
+            "gpu_skus",
+            "gpu_count",
+            "capabilities",
+        ],
+        &[],
+    );
+    assert_eq!(nodes[0]["kind"], "peer");
+    assert_key_set(
+        &nodes[1],
+        &[
+            "kind",
+            "node_id",
+            "provider",
+            "status",
+            "name",
+            "created_unix_ms",
+        ],
+        &[],
+    );
+    assert_eq!(nodes[1]["kind"], "cloud");
 }
 
 #[test]

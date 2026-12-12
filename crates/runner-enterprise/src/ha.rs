@@ -139,6 +139,23 @@ pub trait HaBackend: Send {
     fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String>;
     fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String>;
 
+    /// Persist lease + snapshot as one unit. The default is two
+    /// ordered writes (matching the file backend's two renames);
+    /// the HTTP backend overrides this with a single CAS POST so
+    /// no foreign commit can interleave between the halves.
+    fn store_all(&mut self, lease: &HaLease, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        self.store_lease(lease)?;
+        self.store_snapshot(snapshot)
+    }
+
+    /// Typed CAS rejection from the last failed store, if the
+    /// backend classifies conflicts (the HTTP backend maps 409s
+    /// here so fencing decisions keep their `StaleTerm` /
+    /// `ForeignHolder` type instead of degrading to `Backend`).
+    fn take_conflict(&mut self) -> Option<HaReject> {
+        None
+    }
+
     /// Cross-process exclusive lock for one read-check-modify-persist.
     /// The default is no lock (in-memory backends have no external writer).
     /// The returned guard must be held across the whole update. Callers
@@ -217,6 +234,301 @@ impl HaBackend for FileHaBackend {
         runner_core::auth::store::StoreLock::acquire(&path)
             .map(Some)
             .map_err(|err| format!("ha lock: {err}"))
+    }
+}
+
+/// One round trip the HTTP worker runs for the sync backend.
+enum HaHttpOp {
+    Load,
+    Store {
+        expected_term: u64,
+        lease: Option<HaLease>,
+        snapshot: Option<CoordinatorSnapshot>,
+        now_ms: u64,
+    },
+}
+
+/// Worker answers: the stored pair on load, the committed pair on store.
+struct HaHttpPair {
+    lease: HaLease,
+    snapshot: CoordinatorSnapshot,
+}
+
+struct HaHttpJob {
+    op: HaHttpOp,
+    respond: std::sync::mpsc::Sender<Result<HaHttpPair, HaHttpFail>>,
+}
+
+/// Classified store failure: typed CAS conflicts survive the trip
+/// back so fencing decisions keep their reject type.
+enum HaHttpFail {
+    Conflict(HaReject),
+    Transport(String),
+}
+
+/// NFS-free lease backend over a control-plane `/api/v1/ha/lease`
+/// endpoint. The [`HaBackend`] trait is sync while `reqwest` is
+/// async, so one tiny helper OS thread owns a `current_thread`
+/// Tokio runtime and answers blocking `mpsc` round trips (never
+/// `block_in_place`, which panics under `current_thread`).
+/// Interior mutability: the trait borrows `&self` for loads, and
+/// the CAS basis moves on every successful round trip.
+pub struct HttpHaBackend {
+    inner: Mutex<HttpInner>,
+}
+
+struct HttpInner {
+    tx: std::sync::mpsc::Sender<HaHttpJob>,
+    /// Lease term the last successful round trip observed: the
+    /// CAS basis every store presents, so a concurrent foreign
+    /// commit fails the store instead of silently winning.
+    base_term: u64,
+    pending_conflict: Option<HaReject>,
+}
+
+impl HttpHaBackend {
+    /// `lease_url` is the control-plane root
+    /// (`{root}/api/v1/ha/lease` is derived); `token` rides as
+    /// the endpoint bearer. Both were validated by
+    /// [`coordinator_from_config`]; this never touches the network.
+    pub fn new(lease_url: &str, token: Option<String>) -> Self {
+        let base = lease_url.trim().trim_end_matches('/').to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<HaHttpJob>();
+        std::thread::spawn(move || {
+            // Dedicated client per backend: pooled connections are
+            // bound to the I/O reactor of the runtime that opened
+            // them, so sharing one client across worker runtimes
+            // would hang reuse on a foreign reactor.
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .ok();
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            while let Ok(job) = rx.recv() {
+                let out = match client.as_ref() {
+                    Some(client) => runtime.block_on(ha_http_round_trip(
+                        client,
+                        &base,
+                        token.as_deref(),
+                        job.op,
+                    )),
+                    None => Err(HaHttpFail::Transport(
+                        "ha http client build failed".to_string(),
+                    )),
+                };
+                let _ = job.respond.send(out);
+            }
+        });
+        Self {
+            inner: Mutex::new(HttpInner {
+                tx,
+                base_term: 0,
+                pending_conflict: None,
+            }),
+        }
+    }
+
+    fn round_trip(&self, op: HaHttpOp) -> Result<HaHttpPair, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A new op supersedes any earlier conflict: only the
+        // immediately following `take_conflict` may observe one.
+        inner.pending_conflict = None;
+        let (respond, recv) = std::sync::mpsc::channel();
+        inner
+            .tx
+            .send(HaHttpJob { op, respond })
+            .map_err(|_| "ha http worker gone".to_string())?;
+        // Never hold the basis lock across the blocking wait: a
+        // second coordinator sharing this backend must still
+        // reach the worker (each `HaCoordinator` owns its own
+        // backend, so this is re-entrancy hygiene, not sharing).
+        drop(inner);
+        let out = recv.recv().map_err(|_| "ha http worker gone".to_string())?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match out {
+            Ok(pair) => {
+                inner.base_term = pair.lease.term;
+                Ok(pair)
+            }
+            Err(HaHttpFail::Conflict(reject)) => {
+                inner.pending_conflict = Some(reject);
+                Err("ha lease CAS conflict".to_string())
+            }
+            Err(HaHttpFail::Transport(err)) => Err(err),
+        }
+    }
+
+    fn store_op(
+        &self,
+        lease: Option<&HaLease>,
+        snapshot: Option<&CoordinatorSnapshot>,
+    ) -> Result<(), String> {
+        let expected_term = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .base_term;
+        self.round_trip(HaHttpOp::Store {
+            expected_term,
+            lease: lease.cloned(),
+            snapshot: snapshot.cloned(),
+            now_ms: unix_ms(),
+        })?;
+        Ok(())
+    }
+}
+
+impl HaBackend for HttpHaBackend {
+    fn load_lease(&self) -> Result<Option<HaLease>, String> {
+        Ok(Some(self.round_trip(HaHttpOp::Load)?.lease))
+    }
+
+    fn store_lease(&mut self, lease: &HaLease) -> Result<(), String> {
+        self.store_op(Some(lease), None)
+    }
+
+    fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String> {
+        Ok(Some(self.round_trip(HaHttpOp::Load)?.snapshot))
+    }
+
+    fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        self.store_op(None, Some(snapshot))
+    }
+
+    fn store_all(&mut self, lease: &HaLease, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        self.store_op(Some(lease), Some(snapshot))
+    }
+
+    fn take_conflict(&mut self) -> Option<HaReject> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pending_conflict
+            .take()
+    }
+}
+
+/// One HTTP round trip on the worker runtime: GET the pair, or
+/// POST one CAS commit. 409s classify into typed rejects; every
+/// other failure is a transport string (never containing the
+/// bearer — it rides a header `reqwest` never prints).
+async fn ha_http_round_trip(
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    op: HaHttpOp,
+) -> Result<HaHttpPair, HaHttpFail> {
+    let endpoint = format!("{base}/api/v1/ha/lease");
+    let transport = |err: String| HaHttpFail::Transport(err);
+    match op {
+        HaHttpOp::Load => {
+            let mut request = client.get(&endpoint);
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|err| transport(format!("ha lease GET: {err}")))?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let body: String = body.chars().take(300).collect();
+                return Err(transport(format!("ha lease GET: HTTP {status} {body}")));
+            }
+            let pair: HaLeasePair = response
+                .json()
+                .await
+                .map_err(|err| transport(format!("ha lease decode: {err}")))?;
+            Ok(HaHttpPair {
+                lease: pair.lease,
+                snapshot: pair.snapshot,
+            })
+        }
+        HaHttpOp::Store {
+            expected_term,
+            lease,
+            snapshot,
+            now_ms,
+        } => {
+            let body = serde_json::json!({
+                "expected_term": expected_term,
+                "lease": lease,
+                "snapshot": snapshot,
+                "now_ms": now_ms,
+            });
+            let mut request = client.post(&endpoint).json(&body);
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|err| transport(format!("ha lease POST: {err}")))?;
+            let status = response.status();
+            if status.is_success() {
+                let pair: HaLeasePair = response
+                    .json()
+                    .await
+                    .map_err(|err| transport(format!("ha lease decode: {err}")))?;
+                return Ok(HaHttpPair {
+                    lease: pair.lease,
+                    snapshot: pair.snapshot,
+                });
+            }
+            let raw: serde_json::Value = response.json().await.unwrap_or_default();
+            if status == reqwest::StatusCode::CONFLICT {
+                if let Some(reject) = classify_lease_conflict(&raw, expected_term) {
+                    return Err(HaHttpFail::Conflict(reject));
+                }
+            }
+            let error = raw
+                .get("error")
+                .and_then(|error| error.as_str())
+                .unwrap_or("ha lease store refused");
+            let error: String = error.chars().take(300).collect();
+            Err(transport(format!("ha lease POST: HTTP {status} {error}")))
+        }
+    }
+}
+
+/// The GET shape and the POST-commit echo: the full stored pair.
+#[derive(Debug, Deserialize)]
+struct HaLeasePair {
+    lease: HaLease,
+    snapshot: CoordinatorSnapshot,
+}
+
+/// Map a 409 body (`code` + legs) back to the typed reject. `None`
+/// degrades to a transport string (unknown server, old shape).
+fn classify_lease_conflict(body: &serde_json::Value, expected_term: u64) -> Option<HaReject> {
+    match body.get("code").and_then(|code| code.as_str())? {
+        "stale_term" => Some(HaReject::StaleTerm {
+            have: body.get("have").and_then(|have| have.as_u64())?,
+            got: body
+                .get("got")
+                .and_then(|got| got.as_u64())
+                .unwrap_or(expected_term),
+        }),
+        "foreign_holder" => Some(HaReject::ForeignHolder {
+            holder: body
+                .get("holder")
+                .and_then(|holder| holder.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -648,12 +960,12 @@ impl HaInner {
     }
 
     fn persist(&mut self) -> Result<(), HaReject> {
-        self.backend
-            .store_lease(&self.lease)
-            .map_err(HaReject::Backend)?;
-        self.backend
-            .store_snapshot(&self.snapshot)
-            .map_err(HaReject::Backend)?;
+        if let Err(err) = self.backend.store_all(&self.lease, &self.snapshot) {
+            if let Some(conflict) = self.backend.take_conflict() {
+                return Err(conflict);
+            }
+            return Err(HaReject::Backend(err));
+        }
         Ok(())
     }
 }
@@ -695,20 +1007,59 @@ pub fn coordinator_from_config(
     } else {
         config.ha.role.trim()
     };
-    let coordinator = match &config.ha.checkpoint_path {
-        Some(path) => {
-            let backend = FileHaBackend::open(path)?;
-            HaCoordinator::open(Box::new(backend), node_id, role, ttl_ms, true)?
+    let open = |backend: Box<dyn HaBackend>| {
+        HaCoordinator::open(backend, node_id.clone(), role, ttl_ms, true)
+    };
+    let file_backend = || -> Result<HaCoordinator, String> {
+        let Some(path) = config.ha.checkpoint_path.as_ref() else {
+            return Err("ha backend \"file\" requires ha.checkpoint_path".to_string());
+        };
+        open(Box::new(FileHaBackend::open(path)?))
+    };
+    let backend = config
+        .ha
+        .backend
+        .as_deref()
+        .map(|name| name.trim().to_ascii_lowercase());
+    let coordinator = match backend.as_deref() {
+        // Legacy rule: a checkpoint path means the file
+        // backend, otherwise memory (existing configs without
+        // the new keys behave exactly as before).
+        None => match config.ha.checkpoint_path.as_ref() {
+            Some(_) => file_backend()?,
+            None => open(Box::<MemoryHaBackend>::default())?,
+        },
+        Some("file") => file_backend()?,
+        Some("memory") => open(Box::<MemoryHaBackend>::default())?,
+        Some("http") => {
+            if config.security.air_gapped {
+                return Err("air-gapped: refusing ha http backend".to_string());
+            }
+            let url = config
+                .ha
+                .lease_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .ok_or_else(|| "ha backend \"http\" requires ha.lease_url".to_string())?;
+            if !valid_lease_url(url) {
+                return Err(format!("ha.lease_url must be an http(s) URL, got {url:?}"));
+            }
+            let token = runner_core::config::ha_replication_token(&config.ha);
+            open(Box::new(HttpHaBackend::new(url, token)))?
         }
-        None => HaCoordinator::open(
-            Box::new(MemoryHaBackend::default()),
-            node_id,
-            role,
-            ttl_ms,
-            true,
-        )?,
+        Some(other) => {
+            return Err(format!("unknown ha backend: {other:?}"));
+        }
     };
     Ok(coordinator)
+}
+
+/// Control-plane lease roots: parseable URLs with an `http` or
+/// `https` scheme (the bearer authenticates; plain HTTP stays
+/// available for loopback test rigs).
+fn valid_lease_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
 fn ha_http() -> &'static reqwest::Client {
@@ -765,14 +1116,36 @@ pub async fn push_standby_authed(
 }
 
 /// `--strict` refuses an enabled HA node that would fall back to the
-/// `"local"` id or the in-memory backend.
+/// `"local"` id, the in-memory backend, or an unusable HTTP backend:
+/// either a checkpoint path (legacy/`"file"`) or `backend = "http"`
+/// with a valid `http(s)` lease URL passes.
 pub fn validate_ha_strict(config: &runner_core::config::HaConfig) -> Result<(), String> {
-    if config.enabled && (config.node_id.trim().is_empty() || config.checkpoint_path.is_none()) {
-        return Err(
-            "ha --strict requires an explicit ha.node_id and ha.checkpoint_path".to_string(),
-        );
+    if !config.enabled {
+        return Ok(());
     }
-    Ok(())
+    if config.node_id.trim().is_empty() {
+        return Err("ha --strict requires an explicit ha.node_id".to_string());
+    }
+    let backend = config
+        .backend
+        .as_deref()
+        .map(|name| name.trim().to_ascii_lowercase());
+    let file_ok =
+        matches!(backend.as_deref(), None | Some("file")) && config.checkpoint_path.is_some();
+    let http_ok = backend.as_deref() == Some("http")
+        && config
+            .lease_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .is_some_and(valid_lease_url);
+    if file_ok || http_ok {
+        return Ok(());
+    }
+    Err(
+        "ha --strict requires ha.checkpoint_path or backend \"http\" with a valid ha.lease_url"
+            .to_string(),
+    )
 }
 
 /// One HA cadence: active holders renew, publish the fleet, and push.
@@ -1273,7 +1646,6 @@ mod tests {
         config.enabled = true;
         let err = validate_ha_strict(&config).unwrap_err();
         assert!(err.contains("ha.node_id"), "{err}");
-        assert!(err.contains("ha.checkpoint_path"), "{err}");
         config.node_id = "node-a".to_string();
         assert!(validate_ha_strict(&config).is_err());
         config.checkpoint_path = Some(std::path::PathBuf::from("/tmp/runner-ha"));
@@ -1448,5 +1820,279 @@ mod tests {
         serve_a.abort();
         serve_b.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Control plane on loopback with a fresh lease store; returns
+    /// the root URL, the server task, and the hermetic dir.
+    async fn spawn_lease_server() -> (
+        String,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        std::path::PathBuf,
+    ) {
+        use crate::control_plane::auth::SessionStore;
+        use crate::control_plane::server::{serve_on, AppState};
+
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-http-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let state = AppState::new(
+            FleetRegistry::new(),
+            SessionStore::new(Duration::from_secs(60)),
+            None,
+            Some("ha-http-token".to_string()),
+            Some(dir.join("cache")),
+            Some(dir.join("audit.jsonl")),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move { serve_on(listener, state).await });
+        let http = reqwest::Client::new();
+        for _ in 0..50 {
+            let probe = http
+                .get(format!("{base}/api/v1/ha/lease"))
+                .bearer_auth("ha-http-token")
+                .send()
+                .await;
+            if probe.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (base, serve, dir)
+    }
+
+    fn http_ha_config(node_id: &str, base: &str, ttl_ms: u64) -> runner_core::config::RunnerConfig {
+        let mut config = runner_core::config::RunnerConfig::default();
+        config.ha.enabled = true;
+        config.ha.node_id = node_id.to_string();
+        config.ha.backend = Some("http".to_string());
+        config.ha.lease_url = Some(base.to_string());
+        config.ha.lease_ttl_ms = ttl_ms;
+        config.ha.replication_token = Some("ha-http-token".to_string());
+        config
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_dual_acquire_fences_the_secondary() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let node_a = coordinator_from_config(&http_ha_config("node-a", &base, 60_000)).unwrap();
+        let node_b = coordinator_from_config(&http_ha_config("node-b", &base, 60_000)).unwrap();
+        let lease = node_a
+            .acquire_or_renew("node-a", unix_ms(), 60_000)
+            .unwrap();
+        assert_eq!(lease.term, 1);
+        assert_eq!(lease.holder_id, "node-a");
+        // Same term, live foreign holder: typed, not a string.
+        let clash = node_b.acquire_or_renew("node-b", unix_ms(), 60_000);
+        assert!(
+            matches!(clash, Err(HaReject::ForeignHolder { .. })),
+            "{clash:?}"
+        );
+        // Renewals keep the term and the holder.
+        let renewed = node_a
+            .acquire_or_renew("node-a", unix_ms(), 60_000)
+            .unwrap();
+        assert_eq!(renewed.term, 1);
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_ttl_expiry_promote_fences_the_stale_primary() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let node_a = coordinator_from_config(&http_ha_config("node-a", &base, 100)).unwrap();
+        let node_b = coordinator_from_config(&http_ha_config("node-b", &base, 60_000)).unwrap();
+        node_a.acquire_or_renew("node-a", unix_ms(), 100).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let promoted = node_b.promote("node-b", None, unix_ms()).unwrap();
+        assert_eq!(promoted.term, 2);
+        assert_eq!(promoted.holder_id, "node-b");
+        // Stale primary: re-acquire sees the live foreign holder.
+        let clash = node_a.acquire_or_renew("node-a", unix_ms(), 60_000);
+        assert!(
+            matches!(clash, Err(HaReject::ForeignHolder { .. })),
+            "{clash:?}"
+        );
+        // And its old term no longer validates.
+        let fence = node_a.validate_fence("node-a", 1, unix_ms());
+        assert!(
+            matches!(fence, Err(HaReject::StaleTerm { have: 2, got: 1 })),
+            "{fence:?}"
+        );
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_concurrent_acquire_has_a_single_winner() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let node_a = coordinator_from_config(&http_ha_config("node-a", &base, 60_000)).unwrap();
+        let node_b = coordinator_from_config(&http_ha_config("node-b", &base, 60_000)).unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (wins_a, wins_b) = std::thread::scope(|scope| {
+            let gate_a = std::sync::Arc::clone(&gate);
+            let won_a = scope.spawn(move || {
+                gate_a.wait();
+                node_a.acquire_or_renew("node-a", unix_ms(), 60_000).is_ok()
+            });
+            gate.wait();
+            let won_b = node_b.acquire_or_renew("node-b", unix_ms(), 60_000).is_ok();
+            (won_a.join().unwrap(), won_b)
+        });
+        assert_ne!(wins_a, wins_b, "exactly one primary");
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_backend_maps_409_to_typed_rejects() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let http = reqwest::Client::new();
+        let endpoint = format!("{base}/api/v1/ha/lease");
+        // Stale basis: the store moved since our (zero) basis.
+        let bumped: serde_json::Value = http
+            .post(&endpoint)
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({
+                "expected_term": 0,
+                "lease": { "term": 1, "holder_id": "raw", "role": "standby", "leased_until_ms": 0 },
+                "now_ms": unix_ms(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bumped["lease"]["term"], 1);
+        let mut backend = HttpHaBackend::new(&base, Some("ha-http-token".to_string()));
+        let stale_lease = HaLease {
+            term: 1,
+            holder_id: "node-a".to_string(),
+            role: HaRole::Active,
+            leased_until_ms: unix_ms() + 60_000,
+        };
+        assert!(backend.store_lease(&stale_lease).is_err());
+        assert!(
+            matches!(
+                backend.take_conflict(),
+                Some(HaReject::StaleTerm { have: 1, got: 0 })
+            ),
+            "stale basis maps typed"
+        );
+        // Live foreign holder at the current basis.
+        let live: serde_json::Value = http
+            .post(&endpoint)
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({
+                "expected_term": 1,
+                "lease": { "term": 1, "holder_id": "raw-live", "role": "active",
+                           "leased_until_ms": unix_ms() + 60_000 },
+                "now_ms": unix_ms(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(live["lease"]["holder_id"], "raw-live");
+        assert!(backend.load_lease().is_ok());
+        assert!(backend.store_lease(&stale_lease).is_err());
+        assert!(
+            matches!(
+                backend.take_conflict(),
+                Some(HaReject::ForeignHolder { .. })
+            ),
+            "foreign holder maps typed"
+        );
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_backend_selection_fails_closed() {
+        let mut config = runner_core::config::RunnerConfig::default();
+        config.ha.enabled = true;
+        config.ha.node_id = "node-a".to_string();
+        // Unknown backend names never construct.
+        config.ha.backend = Some("sqlite".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        // Explicit file without a path cannot be honored.
+        config.ha.backend = Some("file".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        // HTTP without a URL, or with a non-HTTP URL, refuses.
+        config.ha.backend = Some("http".to_string());
+        config.ha.lease_url = None;
+        assert!(coordinator_from_config(&config).is_err());
+        config.ha.lease_url = Some("ftp://ha.internal/lease".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        config.ha.lease_url = Some("not a url".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        // Air-gapped hosts refuse before any dial (the error
+        // names the policy, never a transport failure).
+        config.ha.lease_url = Some("http://127.0.0.1:1".to_string());
+        config.security.air_gapped = true;
+        let err = coordinator_from_config(&config).err().expect("refused");
+        assert!(err.contains("air-gapped"), "{err}");
+        assert!(!err.contains("ha lease GET"), "{err}");
+        config.security.air_gapped = false;
+        // Otherwise construction hydrates over HTTP like the file
+        // backend hydrates from disk: an unreachable endpoint
+        // fails here, before any coordinator exists.
+        let err = coordinator_from_config(&config).err().expect("dials");
+        assert!(err.contains("ha lease GET"), "{err}");
+        // Explicit memory ignores any checkpoint path.
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-mem-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        config.ha.backend = Some("memory".to_string());
+        config.ha.checkpoint_path = Some(dir.clone());
+        assert!(coordinator_from_config(&config).is_ok());
+        assert!(!dir.exists(), "memory backend touches no path");
+        // Legacy rule: a path means the file backend (dir created).
+        config.ha.backend = None;
+        assert!(coordinator_from_config(&config).is_ok());
+        assert!(dir.is_dir(), "legacy path opens the file backend");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_validation_covers_backends() {
+        use runner_core::config::HaConfig;
+        let mut ha = HaConfig::default();
+        // Disabled nodes always pass.
+        assert!(validate_ha_strict(&ha).is_ok());
+        ha.enabled = true;
+        // Missing node id fails first.
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.node_id = "node-a".to_string();
+        // Legacy: path required without an http backend.
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.checkpoint_path = Some(std::path::PathBuf::from("/var/lib/runner/ha"));
+        assert!(validate_ha_strict(&ha).is_ok());
+        // Explicit memory refuses under strict.
+        ha.backend = Some("memory".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
+        // Explicit file honors the path.
+        ha.backend = Some("file".to_string());
+        assert!(validate_ha_strict(&ha).is_ok());
+        ha.checkpoint_path = None;
+        assert!(validate_ha_strict(&ha).is_err());
+        // HTTP needs a valid URL and nothing else.
+        ha.backend = Some("http".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.lease_url = Some("gopher://ha.internal".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.lease_url = Some("https://ha.internal:8443".to_string());
+        assert!(validate_ha_strict(&ha).is_ok());
+        // Unknown backend names refuse.
+        ha.backend = Some("sqlite".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
     }
 }
