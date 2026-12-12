@@ -435,7 +435,11 @@ cloud nodes: 0 (spend $0.00 / cap $50.00/mo)
 
 Ephemeral workers burst within the `max_monthly_spend` cap and a
 5-minute idle watchdog terminates them automatically (scale-to-zero);
-the CLI manages the same daemon-tracked nodes on demand.
+the CLI manages the same daemon-tracked nodes on demand. GPU jobs
+burst only when explicitly opted in (`[cloud] allow_gpu_burst` plus
+configured `gpu_profiles`): after local slots and WAN peers exhaust,
+the cheapest sufficient shape wins under best-fit/local-first, and
+KVM jobs still wait.
 
 ---
 
@@ -449,9 +453,21 @@ system installs), written with `0600` permissions:
 
 [cloud]
 max_monthly_spend = 0     # USD ceiling; 0 disables cloud bursting
+# allow_gpu_burst = false       # true = GPU jobs may burst when local + peers exhaust
+# max_gpu_hourly_rate_usd = 2.0 # per-worker GPU rate ceiling (unset = spend cap only)
 # digitalocean_token = "..."
 # render_token = "..."
 # render_owner_id = "..."
+
+# [[cloud.aws.gpu_profiles]]    # GPU shapes for opt-in bursting (aws/gcp/azure/webhook)
+# instance_sku = "g5.2xlarge"   # provider instance type to provision
+# gpu_sku = "a10g"              # GPU slug (unset = matches any pin at the VRAM floor)
+# gpu_count = 1                 # GPUs on the instance
+# vram_per_gpu_mb = 24576
+# cores = 8.0
+# ram_mb = 32768
+# capabilities = ["gpu", "cuda"]
+# hourly_rate_usd = 1.21
 
 [coordinator]
 # repo_owner = "octocat"  # queue polling repo (both required to poll)
@@ -719,17 +735,24 @@ so small jobs never occupy a 96 GB RTX PRO 6000, an 80 GB H100,
 or a high-core host while a smaller fit exists. Jobs declare
 needs with labels — `cpu-N`, `ram-Ngb`, `vram-Ngb`, `cuda`,
 `rocm`, plus `gpu-<sku>` pins (`gpu-h100`, `gpu-rtx-pro-6000`,
-`gpu-4090`, `gpu-l4`, `gpu-t4`, ...). Manual overrides, in
+`gpu-4090`, `gpu-l4`, `gpu-t4`, ...) and `gpu-count-N` multi-card
+pins (N cards on one vendor side, atomic — fewer than N
+qualifying cards waits instead of degrading). Manual overrides, in
 precedence order: per-job `policy-best-fit` / `policy-max-headroom` /
 `policy-local-first` and `node-<id>` labels → `runner start
 --selection-policy` → `[coordinator] selection_policy` → the
-`best-fit` default. `runner exec --selection-policy --gpu-sku`
-constrains one local command to a chosen card (process tier),
-and the MCP `exec_command` args do the same for agents.
+`best-fit` default. `runner exec --selection-policy --gpu-sku
+--gpu-count` constrains one local command to chosen cards
+(process tier), and the MCP `exec_command` args do the same for
+agents. Container GPU requests verify CDI device nodes against
+the live host, audit `nvidia-ctk` `createContainer` hooks
+(allowlisted binary, subcommands, args, and env — everything
+else fails closed), and confine bind mounts to
+non-sensitive host paths.
 Inspect inventory and the live default with `runner status
 --format json` (`host.gpu_devices`, `scheduling`), `runner doctor`
 (`gpu`, `scheduling` checks), `get_ci_status`, and
-`get_fleet_topology` (per-peer `gpu_skus`).
+`get_fleet_topology` (per-peer `gpu_skus`, `gpu_count`).
 
 ---
 

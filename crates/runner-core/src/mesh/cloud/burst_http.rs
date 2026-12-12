@@ -10,7 +10,7 @@ use super::azure::{AzureClient, AzureConfig};
 use super::gcp::{GcpClient, GcpConfig};
 use super::hetzner::{HetznerClient, HetznerConfig};
 use super::webhook::{sign_body, WebhookClient, WebhookConfig};
-use super::CloudPool;
+use super::{CloudGpuProfile, CloudPool, SpendLedger};
 
 struct Hit {
     method: String,
@@ -340,6 +340,277 @@ async fn spend_cap_refuses_before_the_provider_is_contacted() {
         .with_spend_cap(0.0);
     let err = pool.provision("hetzner", "runner-ci-1").await.unwrap_err();
     assert!(err.contains("pre-approved"), "{err}");
+}
+
+fn gpu_profile(sku: &str, rate: f64) -> CloudGpuProfile {
+    CloudGpuProfile {
+        instance_sku: sku.to_string(),
+        gpu_sku: Some("H100".to_string()),
+        gpu_count: 1,
+        vram_per_gpu_mb: 81920,
+        cores: 8.0,
+        ram_mb: 65536,
+        capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        hourly_rate_usd: rate,
+    }
+}
+
+fn aws_test_client(profiles: Vec<CloudGpuProfile>) -> AwsClient {
+    AwsClient::new(
+        AwsCreds {
+            access_key: "AKIATEST".to_string(),
+            secret_key: "secret-key-value".to_string(),
+            session_token: None,
+        },
+        AwsConfig {
+            ami_id: "ami-1".to_string(),
+            subnet_id: "subnet-1".to_string(),
+            security_group_id: "sg-1".to_string(),
+            gpu_profiles: profiles,
+            ..AwsConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn gpu_typed_helpers_send_the_profile_shape() {
+    // AWS: the profile SKU lands in InstanceType.
+    let (base, hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-9</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    let client = aws_test_client(vec![]).with_base_url(base);
+    assert_eq!(
+        client
+            .run_instances_with_type("runner-ci-9", "g5.2xlarge")
+            .await
+            .unwrap(),
+        "i-9"
+    );
+    {
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits[0].path.contains("InstanceType=g5.2xlarge"),
+            "{}",
+            hits[0].path
+        );
+        assert!(
+            hits[0].path.contains("Action=RunInstances"),
+            "{}",
+            hits[0].path
+        );
+    }
+    // GCP: the profile SKU lands in machineType.
+    let (base, hits) = spawn(vec![(200, r#"{"name":"runner-ci-9"}"#)]).await;
+    let client = GcpClient::new(
+        "gcp-token",
+        GcpConfig {
+            project: "proj".to_string(),
+            zone: "us-central1-a".to_string(),
+            ..GcpConfig::default()
+        },
+    )
+    .unwrap()
+    .with_base_url(base);
+    client
+        .insert_instance_with_type("runner-ci-9", "n1-standard-8")
+        .await
+        .unwrap();
+    {
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits[0].body.contains("machineTypes/n1-standard-8"),
+            "{}",
+            hits[0].body
+        );
+    }
+    // Azure: the profile SKU lands in vmSize.
+    let (base, hits) = spawn(vec![(201, r#"{"name":"runner-ci-9"}"#)]).await;
+    let client = AzureClient::new(
+        "azure-token",
+        AzureConfig {
+            subscription_id: "sub".to_string(),
+            resource_group: "rg".to_string(),
+            ..AzureConfig::default()
+        },
+    )
+    .unwrap()
+    .with_base_url(base);
+    client
+        .put_vm_with_sku("runner-ci-9", "Standard_NC6s_v3")
+        .await
+        .unwrap();
+    {
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits[0].body.contains("\"vmSize\":\"Standard_NC6s_v3\""),
+            "{}",
+            hits[0].body
+        );
+    }
+    // Webhook: the full GPU spec rides in the provision body.
+    let (base, hits) = spawn(vec![(200, r#"{"id":"n-9"}"#)]).await;
+    let client = WebhookClient::new(
+        "hook-secret",
+        WebhookConfig {
+            endpoint: "https://burst.example/hook".to_string(),
+            ..WebhookConfig::default()
+        },
+    )
+    .unwrap()
+    .with_endpoint(base);
+    let profile = gpu_profile("hook-gpu-1", 1.25);
+    assert_eq!(
+        client
+            .provision_with_spec("runner-ci-9", &profile)
+            .await
+            .unwrap(),
+        "n-9"
+    );
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits[0].body.contains("\"action\":\"provision\""),
+        "{}",
+        hits[0].body
+    );
+    assert!(hits[0].body.contains("\"gpu\":"), "{}", hits[0].body);
+    assert!(hits[0].body.contains("hook-gpu-1"), "{}", hits[0].body);
+    assert!(hits[0].body.contains("81920"), "{}", hits[0].body);
+}
+
+#[test]
+fn gpu_candidates_gate_on_opt_in_budget_and_shape() {
+    // Opt-in off: no candidates even with profiles + cap.
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)]))
+        .with_spend_cap(100.0);
+    assert!(pool.qualifying_gpu_candidates().is_empty());
+    // Opted in: the sane profile qualifies (SKU normalized,
+    // rate converted to millies once).
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)]))
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true);
+    let candidates = pool.qualifying_gpu_candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].provider, "aws");
+    assert_eq!(candidates[0].instance_sku, "g5.2xlarge");
+    assert_eq!(candidates[0].gpu_sku.as_deref(), Some("h100"));
+    assert_eq!(candidates[0].hourly_rate_millies, 1000);
+    // Malformed profiles drop loudly; the good one survives.
+    let bad_rate = gpu_profile("bad-rate", f64::NAN);
+    let no_sku = gpu_profile("", 1.0);
+    let mut no_count = gpu_profile("no-count", 1.0);
+    no_count.gpu_count = 0;
+    let mut no_cores = gpu_profile("no-cores", 1.0);
+    no_cores.cores = 0.0;
+    let mut bad_sku = gpu_profile("bad-sku", 1.0);
+    bad_sku.gpu_sku = Some("tpu-v4".to_string());
+    let zero_rate = gpu_profile("zero-rate", 0.0);
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![
+            bad_rate,
+            no_sku,
+            no_count,
+            no_cores,
+            bad_sku,
+            zero_rate,
+            gpu_profile("g5.2xlarge", 1.0),
+        ]))
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true);
+    let candidates = pool.qualifying_gpu_candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].instance_sku, "g5.2xlarge");
+    // The GPU rate cap excludes expensive profiles silently
+    // (operator policy, not operator error).
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)]))
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true)
+        .with_max_gpu_hourly_rate(Some(0.5));
+    assert!(pool.qualifying_gpu_candidates().is_empty());
+    // No pre-approved spend: nothing qualifies.
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)]))
+        .with_spend_cap(0.0)
+        .with_gpu_burst(true);
+    assert!(pool.qualifying_gpu_candidates().is_empty());
+}
+
+#[tokio::test]
+async fn provision_gpu_records_the_profile_rate() {
+    let dir = crate::test_support::TempDir::new("gpu-spend").unwrap();
+    let ledger_path = dir.path().join("spend.json");
+    let ledger = SpendLedger::new(ledger_path);
+    let (base, _hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-9</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.25)]).with_base_url(base))
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true)
+        .with_ledger(ledger.clone());
+    let node = pool
+        .provision_gpu("aws", "g5.2xlarge", "runner-ci-9")
+        .await
+        .unwrap();
+    assert_eq!(node.id, "i-9");
+    assert_eq!(node.provider, "aws");
+    // The ledger carries the profile's actual rate (not the CPU
+    // override, not the built-in default).
+    let entries = ledger.load().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].rate_usd, Some(1.25));
+}
+
+#[tokio::test]
+async fn provision_gpu_rechecks_every_gate() {
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(aws_test_client(vec![gpu_profile("g5.2xlarge", 1.25)]))
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true);
+    // Unknown shape fails before any HTTP.
+    let err = pool
+        .provision_gpu("aws", "p4d.24xlarge", "runner-ci-1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("no gpu profile"), "{err}");
+    // Unknown provider too.
+    let err = pool
+        .provision_gpu("hetzner", "g5.2xlarge", "runner-ci-1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("no gpu profile"), "{err}");
+    // Disabled burst refuses without touching the provider.
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(
+            aws_test_client(vec![gpu_profile("g5.2xlarge", 1.25)])
+                .with_base_url("http://127.0.0.1:1"),
+        )
+        .with_spend_cap(100.0);
+    let err = pool
+        .provision_gpu("aws", "g5.2xlarge", "runner-ci-1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("not enabled"), "{err}");
+    // Spend already at the cap refuses before HTTP.
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(
+            aws_test_client(vec![gpu_profile("g5.2xlarge", 1.25)])
+                .with_base_url("http://127.0.0.1:1"),
+        )
+        .with_spend_cap(0.5)
+        .with_gpu_burst(true);
+    let err = pool
+        .provision_gpu("aws", "g5.2xlarge", "runner-ci-1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("cap"), "{err}");
 }
 
 fn header_value(headers: &str, name: &str) -> String {

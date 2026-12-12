@@ -25,6 +25,10 @@ pub struct GcpConfig {
     pub network: String,
     #[serde(default)]
     pub hourly_rate_usd: Option<f64>,
+    /// GPU instance shapes (`[[cloud.gcp.gpu_profiles]]`).
+    /// Empty (default) disables GPU bursting on GCP.
+    #[serde(default)]
+    pub gpu_profiles: Vec<super::CloudGpuProfile>,
 }
 
 fn default_machine_type() -> String {
@@ -47,6 +51,7 @@ impl Default for GcpConfig {
             provisioning_model: default_provisioning_model(),
             network: default_network(),
             hourly_rate_usd: None,
+            gpu_profiles: Vec::new(),
         }
     }
 }
@@ -91,6 +96,11 @@ impl GcpClient {
         self.config.hourly_rate_usd
     }
 
+    /// Configured GPU instance shapes.
+    pub fn gpu_profiles(&self) -> &[super::CloudGpuProfile] {
+        &self.config.gpu_profiles
+    }
+
     fn collection(&self) -> String {
         format!(
             "{}/projects/{}/zones/{}/instances",
@@ -99,10 +109,19 @@ impl GcpClient {
     }
 
     pub async fn insert_instance(&self, name: &str) -> Result<String, String> {
-        let machine = format!(
-            "zones/{}/machineTypes/{}",
-            self.config.zone, self.config.machine_type
-        );
+        self.insert_instance_with_type(name, &self.config.machine_type)
+            .await
+    }
+
+    /// [`Self::insert_instance`] with an explicit machine type
+    /// (GPU profiles provision their own shape; labels,
+    /// scheduling, disks, and networking stay shared).
+    pub async fn insert_instance_with_type(
+        &self,
+        name: &str,
+        machine_type: &str,
+    ) -> Result<String, String> {
+        let machine = format!("zones/{}/machineTypes/{machine_type}", self.config.zone);
         let body = json!({
             "name": name,
             "machineType": machine,

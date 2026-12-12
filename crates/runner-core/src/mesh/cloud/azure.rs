@@ -29,6 +29,10 @@ pub struct AzureConfig {
     pub image_reference: AzureImage,
     #[serde(default)]
     pub hourly_rate_usd: Option<f64>,
+    /// GPU instance shapes (`[[cloud.azure.gpu_profiles]]`).
+    /// Empty (default) disables GPU bursting on Azure.
+    #[serde(default)]
+    pub gpu_profiles: Vec<super::CloudGpuProfile>,
 }
 
 fn default_location() -> String {
@@ -88,6 +92,7 @@ impl Default for AzureConfig {
             priority: default_priority(),
             image_reference: AzureImage::default(),
             hourly_rate_usd: None,
+            gpu_profiles: Vec::new(),
         }
     }
 }
@@ -132,6 +137,11 @@ impl AzureClient {
         self.config.hourly_rate_usd
     }
 
+    /// Configured GPU instance shapes.
+    pub fn gpu_profiles(&self) -> &[super::CloudGpuProfile] {
+        &self.config.gpu_profiles
+    }
+
     fn vm_url(&self, name: &str) -> String {
         format!(
             "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{name}?api-version={API_VERSION}",
@@ -147,10 +157,17 @@ impl AzureClient {
     }
 
     pub fn vm_body(&self, name: &str) -> Value {
+        self.vm_body_with_sku(name, &self.config.vm_sku)
+    }
+
+    /// [`Self::vm_body`] with an explicit VM size (GPU profiles
+    /// provision their own shape; priority, image, networking,
+    /// and scale-set attachment stay shared).
+    pub fn vm_body_with_sku(&self, name: &str, vm_sku: &str) -> Value {
         let mut properties = json!({
             "priority": self.config.priority,
             "evictionPolicy": "Delete",
-            "hardwareProfile": { "vmSize": self.config.vm_sku },
+            "hardwareProfile": { "vmSize": vm_sku },
             "storageProfile": {
                 "imageReference": {
                     "publisher": self.config.image_reference.publisher,
@@ -186,11 +203,18 @@ impl AzureClient {
     }
 
     pub async fn put_vm(&self, name: &str) -> Result<String, String> {
+        let vm_sku = self.config.vm_sku.clone();
+        self.put_vm_with_sku(name, &vm_sku).await
+    }
+
+    /// [`Self::put_vm`] with an explicit VM size (GPU profiles
+    /// provision their own shape).
+    pub async fn put_vm_with_sku(&self, name: &str, vm_sku: &str) -> Result<String, String> {
         let response = self
             .http
             .put(self.vm_url(name))
             .bearer_auth(&self.token)
-            .json(&self.vm_body(name))
+            .json(&self.vm_body_with_sku(name, vm_sku))
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;

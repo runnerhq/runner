@@ -105,18 +105,20 @@ with explicit human intent.
 
 - **Inspect first**: read `get_ci_status` (`host.gpu_devices`,
   `scheduling.default_selection_policy`) and
-  `get_fleet_topology` (per-peer `gpu_skus`) before pinning
-  anything. `runner status --format json` and `runner doctor`
-  carry the same shapes for terminal use.
+  `get_fleet_topology` (per-peer `gpu_skus`, `gpu_count`)
+  before pinning anything. `runner status --format json` and
+  `runner doctor` carry the same shapes for terminal use.
 - **Pin by labels**: `gpu-<sku>` (`gpu-h100`,
   `gpu-rtx-pro-6000`, `gpu-4090`, `gpu-l4`, `gpu-t4`, ...),
+  `gpu-count-N` (pins N cards on one vendor side, fails closed
+  when fewer qualify — never a smaller pin),
   `policy-max-headroom` / `policy-local-first`,
   `node-<id>`. Unknown `gpu-*` / `policy-*` tokens fail the
   job closed — never guess a slug; copy it from inventory.
 - **One-shot commands**: `exec_command` accepts process-tier
-  `selection_policy` / `gpu_sku` args (container tier uses
-  `gpus` CDI requests instead). Explicit `env` wins over
-  resolved placement key-by-key.
+  `selection_policy` / `gpu_sku` / `gpu_count` args (container
+  tier uses `gpus` CDI requests instead). Explicit `env` wins
+  over resolved placement key-by-key.
 - **Fleet default**: `[coordinator] selection_policy` or
   `runner start --selection-policy`; per-job labels always win.
   Never change the fleet default to satisfy one job — use a

@@ -304,6 +304,10 @@ pub struct JobRequirements {
     /// device). Hosts and peers without a matching sensed SKU
     /// refuse the job.
     pub gpu_sku: Option<String>,
+    /// `gpu-count-N` multi-card pin (`None` = one card). Hosts
+    /// and peers with fewer than N qualifying cards refuse the
+    /// job (fail closed, never a smaller pin).
+    pub gpu_count: Option<u32>,
     /// Per-job policy override (`None` = fleet default).
     pub selection_policy: Option<SelectionPolicy>,
     /// Pinned node id from a `node-<id>` label (`None` = any
@@ -336,17 +340,31 @@ impl JobRequirements {
         }
     }
 
-    /// Donor-quota charge for authorization: dual-vendor jobs pin
-    /// a full floor on TWO cards, so they charge 2x against the
-    /// cross-device donor cap; everything else charges its floor.
+    /// Pinned card count for authorization: the `gpu-count-N`
+    /// pin for accelerator jobs (`None` = one card), zero for
+    /// CPU/KVM-only jobs (which never pin a device).
+    pub fn effective_gpu_count(&self) -> u32 {
+        if self.requires_accelerator() {
+            self.gpu_count.unwrap_or(1)
+        } else {
+            0
+        }
+    }
+
+    /// Donor-quota charge for authorization: each pinned card
+    /// charges a full floor, so a `gpu-count-N` job charges Nx
+    /// against the cross-device donor cap; dual-vendor jobs pin
+    /// N cards on TWO sides and charge 2Nx. Saturates (never
+    /// wraps past the cap into a smaller charge).
     pub fn donor_quota_vram_mb(&self) -> u64 {
         let needed = self.effective_min_vram_mb();
+        let per_side = needed.saturating_mul(u64::from(self.effective_gpu_count()));
         let dual = self.capabilities.iter().any(|t| t == "cuda")
             && self.capabilities.iter().any(|t| t == "rocm");
         if dual {
-            needed.saturating_mul(2)
+            per_side.saturating_mul(2)
         } else {
-            needed
+            per_side
         }
     }
 
@@ -360,15 +378,17 @@ impl JobRequirements {
         }
         let need = self.effective_min_vram_mb();
         // Zero floors (CPU/KVM-only) never need a device; anything
-        // else must pin at least one eligible card (SKU pins
-        // restrict to matching sensed devices).
+        // else must pin the full effective card count (SKU pins
+        // restrict to matching sensed devices; fewer than N
+        // qualifying cards fails closed, never a smaller pin).
         if need == 0 {
             return true;
         }
         !host
-            .pick_devices_with_policy(
+            .pick_n_devices_with_policy(
                 &self.capabilities,
                 need,
+                self.effective_gpu_count(),
                 SelectionPolicy::default(),
                 self.gpu_sku.as_deref(),
             )
@@ -384,8 +404,9 @@ impl JobRequirements {
 /// `node-<id>` pins. Standard scheduling labels (`self-hosted`,
 /// `linux`, `macos`, `windows`, `x64`, `arm64`, `runner`,
 /// anything unrecognized) never block; malformed resource tokens
-/// (`vram-0`, `vram-bad`, unknown `gpu-*` suffixes, unknown
-/// `policy-*` suffixes, bare `node-`) fail closed.
+/// (`vram-0`, `vram-bad`, unknown `gpu-*` suffixes, malformed
+/// `gpu-count` forms, unknown `policy-*` suffixes, bare `node-`)
+/// fail closed.
 pub fn parse_job_requirements(labels: &[String]) -> Result<JobRequirements, String> {
     const KNOWN_GPU_SUFFIXES: [&str; 4] = ["gpu", "cuda", "metal", "rocm"];
     let mut req = JobRequirements::default();
@@ -436,6 +457,24 @@ pub fn parse_job_requirements(labels: &[String]) -> Result<JobRequirements, Stri
             require_token(&mut req.capabilities, text.as_str());
             continue;
         }
+        // `gpu-count-N` MUST parse before the `gpu-<sku>` arm
+        // below (`count-2` is not a SKU): N >= 1 pins that many
+        // cards and implies the `gpu` token, exactly like a SKU
+        // pin. Bare `gpu-count`, `gpu-count-0`, and non-numeric
+        // suffixes fail closed.
+        if text == "gpu-count" {
+            return Err(format!("malformed gpu count: '{label}'"));
+        }
+        if let Some(n) = text.strip_prefix("gpu-count-") {
+            let count: u32 = n
+                .parse()
+                .ok()
+                .filter(|count| *count >= 1)
+                .ok_or_else(|| format!("malformed gpu count: '{label}'"))?;
+            req.gpu_count = Some(req.gpu_count.unwrap_or(0).max(count));
+            require_token(&mut req.capabilities, "gpu");
+            continue;
+        }
         if let Some(sku) = text.strip_prefix("gpu-") {
             let slug = crate::governor::vram::normalize_gpu_sku(sku)
                 .ok_or_else(|| format!("unknown gpu capability: '{label}'"))?;
@@ -484,6 +523,20 @@ pub fn skus_from_tokens(capabilities: &[String]) -> Vec<String> {
     skus.sort();
     skus.dedup();
     skus
+}
+
+/// Parse an announced `gpu-count:<N>` token back into its count
+/// (the max valid N >= 1; `None` when no valid token is
+/// present). Lenient by design, like [`skus_from_tokens`]:
+/// malformed tokens drop, since these are peer-claimed routing
+/// hints re-verified live at admission.
+pub fn gpu_count_from_tokens(capabilities: &[String]) -> Option<u32> {
+    capabilities
+        .iter()
+        .filter_map(|token| token.strip_prefix("gpu-count:"))
+        .filter_map(|n| n.trim().parse::<u32>().ok())
+        .filter(|n| *n >= 1)
+        .max()
 }
 
 #[cfg(test)]
@@ -1006,6 +1059,78 @@ mod tests {
     }
 
     #[test]
+    fn gpu_count_labels_parse_and_imply_gpu() {
+        // `gpu-count-N` pins N cards and implies the `gpu` token.
+        let req = parse_job_requirements(&sku_labels(&["gpu-count-2", "vram-8gb"])).unwrap();
+        assert_eq!(req.gpu_count, Some(2));
+        assert_eq!(req.effective_gpu_count(), 2);
+        assert!(req.requires_accelerator());
+        assert!(req.capabilities.iter().any(|t| t == "gpu"));
+        // Bare `gpu-count-2` (no vram floor) is still a GPU job.
+        let bare = parse_job_requirements(&sku_labels(&["gpu-count-2"])).unwrap();
+        assert_eq!(bare.effective_gpu_count(), 2);
+        assert_eq!(bare.effective_min_vram_mb(), 1);
+        // Repeated pins take the max; unset means one card.
+        let multi =
+            parse_job_requirements(&sku_labels(&["gpu-count-2", "gpu-count-4", "gpu"])).unwrap();
+        assert_eq!(multi.gpu_count, Some(4));
+        let single = parse_job_requirements(&sku_labels(&["gpu", "vram-8gb"])).unwrap();
+        assert_eq!(single.gpu_count, None);
+        assert_eq!(single.effective_gpu_count(), 1);
+        let cpu = parse_job_requirements(&sku_labels(&["cpu-2"])).unwrap();
+        assert_eq!(cpu.effective_gpu_count(), 0);
+    }
+
+    #[test]
+    fn malformed_gpu_count_labels_fail_closed() {
+        for bad in [
+            "gpu-count",
+            "gpu-count-0",
+            "gpu-count-bad",
+            "gpu-count-",
+            "gpu-count-2x",
+            "gpu-count--2",
+        ] {
+            let err = parse_job_requirements(&sku_labels(&[bad])).unwrap_err();
+            assert!(err.contains("gpu count"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn donor_quota_scales_with_card_count() {
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Single-card behavior unchanged (2x iff dual-vendor).
+        let single = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
+        assert_eq!(single.donor_quota_vram_mb(), 8192);
+        // Nx per side; dual-vendor 2Nx.
+        let pair = parse_job_requirements(&labels(&["cuda", "vram-8gb", "gpu-count-2"])).unwrap();
+        assert_eq!(pair.donor_quota_vram_mb(), 16384);
+        let dual =
+            parse_job_requirements(&labels(&["cuda", "rocm", "vram-8gb", "gpu-count-2"])).unwrap();
+        assert_eq!(dual.donor_quota_vram_mb(), 32768);
+    }
+
+    #[test]
+    fn gpu_count_from_tokens_parses_leniently() {
+        assert_eq!(
+            gpu_count_from_tokens(&sku_labels(&["gpu", "gpu-count:2", "cuda"])),
+            Some(2)
+        );
+        // Malformed and zero tokens drop; dupes take the max.
+        assert_eq!(
+            gpu_count_from_tokens(&sku_labels(&[
+                "gpu-count:0",
+                "gpu-count:bad",
+                "gpu-count:",
+                "gpu-count:2",
+                "gpu-count:4",
+            ])),
+            Some(4)
+        );
+        assert_eq!(gpu_count_from_tokens(&sku_labels(&["gpu", "cuda"])), None);
+    }
+
+    #[test]
     fn satisfied_by_enforces_sku_pins() {
         use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
         let card = |id: u32, total: u64, sku: Option<&str>| VramSample {
@@ -1037,5 +1162,39 @@ mod tests {
         assert!(!pinned.satisfied_by(&bare));
         let open = parse_job_requirements(&sku_labels(&["vram-8gb"])).unwrap();
         assert!(open.satisfied_by(&bare));
+    }
+
+    #[test]
+    fn satisfied_by_enforces_card_count() {
+        use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let card = |id: u32, total: u64| VramSample {
+            id: DeviceId::Cuda(id),
+            total_mb: total,
+            free_mb: Some(total),
+            product_name: None,
+            gpu_sku: None,
+            compute_cap: None,
+        };
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![card(0, 81920), card(1, 81920)],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        // Two fitting cards satisfy count 2, not count 3.
+        let pair =
+            parse_job_requirements(&sku_labels(&["cuda", "vram-8gb", "gpu-count-2"])).unwrap();
+        assert!(pair.satisfied_by(&host));
+        let triple =
+            parse_job_requirements(&sku_labels(&["cuda", "vram-8gb", "gpu-count-3"])).unwrap();
+        assert!(!triple.satisfied_by(&host));
+        // One card below the floor breaks the pair (no partial pin).
+        let uneven = HostCapabilities {
+            cuda_devices: vec![card(0, 81920), card(1, 4096)],
+            ..host.clone()
+        };
+        assert!(!pair.satisfied_by(&uneven));
     }
 }

@@ -192,6 +192,16 @@ pub enum RouteDecision {
     WanPeer { node_id: String },
     /// Ephemeral cloud burst (provider).
     Cloud { provider: String },
+    /// Ephemeral cloud GPU burst: the winning profile shape plus
+    /// its hourly rate in millidollars (integers only — the enum
+    /// derives `Eq`, so no `f64`).
+    CloudGpu {
+        provider: String,
+        instance_sku: String,
+        gpu_sku: Option<String>,
+        gpu_count: u32,
+        hourly_rate_millies: u64,
+    },
     /// No capacity anywhere: leave queued for the next poll.
     Wait,
 }
@@ -236,8 +246,9 @@ pub fn resolve_selection_policy(
 /// (fail closed: `join` persists `joining`, so unproven peers
 /// never receive jobs), not drained, donor caps covering every
 /// floor, all capability tokens present, the `gpu-<sku>` pin
-/// (when set) present in the advertised inventory, and in-flight
-/// load below the cap-derived max.
+/// (when set) present in the advertised inventory, the claimed
+/// `gpu-count` covering the effective pin (unclaimed peers count
+/// as one card), and in-flight load below the cap-derived max.
 fn peer_qualifies(
     peer: &runner_core::config::PeerRecord,
     drained: &std::collections::HashMap<String, String>,
@@ -257,6 +268,11 @@ fn peer_qualifies(
             .gpu_sku
             .as_deref()
             .is_none_or(|sku| peer.gpu_skus.iter().any(|have| have == sku))
+        // Multi-card gate: the peer's claimed count must cover
+        // the effective pin. Unclaimed (pre-S) peers route as
+        // one card, so single-GPU routing is unchanged; the live
+        // count is re-verified at admission.
+        && peer.gpu_count.unwrap_or(1) >= req.effective_gpu_count()
         && peer_load.get(&peer.node_id).copied().unwrap_or(0)
             < runner_core::mesh::peer::peer_max_jobs(peer.max_cores, peer.max_ram_mb)
 }
@@ -278,6 +294,80 @@ fn excess_key(
         core_millies,
         ram_mb.saturating_sub(req.min_ram_mb),
     )
+}
+
+/// Pick the winning cloud GPU offering for one accelerator job
+/// from pool-gated [`CloudBurstCandidate`](runner_core::mesh::cloud::CloudBurstCandidate)s.
+/// Pure for table tests: the pool already enforced opt-in,
+/// client, rate, and spend gates; this matches the job's floors
+/// (SKU pin, card count, per-GPU VRAM, cores, RAM, capability
+/// tokens) and ranks the survivors. CPU and KVM jobs never
+/// match (they take the CPU burst path or wait). Best-fit and
+/// local-first take the cheapest sufficient shape
+/// (`hourly_rate_millies`, then excess VRAM/cores/RAM,
+/// ascending); max-headroom takes the roomiest (the same tuple
+/// descending). Ties keep the earlier candidate (provider order
+/// from the pool).
+fn select_cloud_gpu(
+    candidates: &[runner_core::mesh::cloud::CloudBurstCandidate],
+    req: &runner_core::mesh::peer::JobRequirements,
+    policy: runner_core::mesh::peer::SelectionPolicy,
+) -> Option<runner_core::mesh::cloud::CloudBurstCandidate> {
+    use runner_core::mesh::peer::SelectionPolicy;
+    if !req.requires_accelerator() || req.capabilities.iter().any(|t| t == "kvm") {
+        return None;
+    }
+    let need_vram = req.effective_min_vram_mb();
+    let need_count = req.effective_gpu_count();
+    let mut best: Option<((u64, u64, u64, u64), usize)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        // SKU pin: an unpinned profile matches any pin at its
+        // VRAM floor; a pinned profile must equal the pin.
+        if req
+            .gpu_sku
+            .as_deref()
+            .is_some_and(|pin| candidate.gpu_sku.as_deref().is_some_and(|sku| sku != pin))
+        {
+            continue;
+        }
+        if candidate.gpu_count < need_count
+            || candidate.vram_per_gpu_mb < need_vram
+            || candidate.cores < req.min_cores
+            || candidate.ram_mb < req.min_ram_mb
+        {
+            continue;
+        }
+        if !req
+            .capabilities
+            .iter()
+            .all(|token| candidate.capabilities.iter().any(|have| have == token))
+        {
+            continue;
+        }
+        let core_millies = ((candidate.cores - req.min_cores).max(0.0) * 1000.0) as u64;
+        let key = (
+            candidate.hourly_rate_millies,
+            candidate.vram_per_gpu_mb.saturating_sub(need_vram),
+            core_millies,
+            candidate.ram_mb.saturating_sub(req.min_ram_mb),
+        );
+        // Strict improvement only: ties keep the earlier
+        // candidate (pool provider order).
+        let wins = match &best {
+            None => true,
+            Some((best_key, _)) => {
+                if policy == SelectionPolicy::MaxHeadroom {
+                    key > *best_key
+                } else {
+                    key < *best_key
+                }
+            }
+        };
+        if wins {
+            best = Some((key, index));
+        }
+    }
+    best.map(|(_, index)| candidates[index].clone())
 }
 
 /// Route one job across Local + active, non-drained WAN peers
@@ -322,6 +412,8 @@ pub fn route_job(
 /// Eight positional args mirror [`route_job`]'s seven plus the
 /// fleet default; bundling would churn every table test for no
 /// readability gain (each arg is a distinct routing input).
+/// GPU cloud bursting is out of scope here (no candidates): the
+/// GPU-aware sibling decides that branch.
 #[allow(clippy::too_many_arguments)]
 pub fn route_job_with_policy(
     local: LocalCapacity,
@@ -332,6 +424,38 @@ pub fn route_job_with_policy(
     req: &runner_core::mesh::peer::JobRequirements,
     cloud_provider: Option<&str>,
     fleet_default: runner_core::mesh::peer::SelectionPolicy,
+) -> RouteDecision {
+    route_job_with_gpu_cloud(
+        local,
+        host,
+        peers,
+        drained,
+        peer_load,
+        req,
+        cloud_provider,
+        fleet_default,
+        &[],
+    )
+}
+
+/// [`route_job_with_policy`] plus the cloud GPU branch: after
+/// Local + peers exhaust, accelerator jobs (never KVM jobs, never
+/// `node-<id>` pins) may take the cheapest sufficient
+/// [`CloudBurstCandidate`](runner_core::mesh::cloud::CloudBurstCandidate)
+/// via `select_cloud_gpu`. Callers pass
+/// `pool.qualifying_gpu_candidates()` (empty when bursting is off,
+/// so the branch vanishes and every CPU test below holds).
+#[allow(clippy::too_many_arguments)]
+pub fn route_job_with_gpu_cloud(
+    local: LocalCapacity,
+    host: &runner_core::governor::vram::HostCapabilities,
+    peers: &[runner_core::config::PeerRecord],
+    drained: &std::collections::HashMap<String, String>,
+    peer_load: &std::collections::HashMap<String, u32>,
+    req: &runner_core::mesh::peer::JobRequirements,
+    cloud_provider: Option<&str>,
+    fleet_default: runner_core::mesh::peer::SelectionPolicy,
+    gpu_candidates: &[runner_core::mesh::cloud::CloudBurstCandidate],
 ) -> RouteDecision {
     use runner_core::mesh::peer::SelectionPolicy;
     let policy = req.selection_policy.unwrap_or(fleet_default);
@@ -398,16 +522,26 @@ pub fn route_job_with_policy(
             node_id: peers[index].node_id.clone(),
         },
         None => {
-            // Cloud pools provision CPU-only instances:
-            // accelerator and KVM jobs wait for capable
-            // capacity instead of bursting somewhere they
-            // cannot run.
-            let needs_metal =
-                req.requires_accelerator() || req.capabilities.iter().any(|t| t == "kvm");
+            // CPU jobs burst to the CPU pool; accelerator jobs
+            // (never KVM jobs) may take a qualifying GPU shape;
+            // KVM jobs wait for capable capacity instead of
+            // bursting somewhere they cannot run.
+            let has_kvm = req.capabilities.iter().any(|t| t == "kvm");
+            let needs_metal = req.requires_accelerator() || has_kvm;
             if !needs_metal {
                 if let Some(provider) = cloud_provider {
                     return RouteDecision::Cloud {
                         provider: provider.to_string(),
+                    };
+                }
+            } else if req.requires_accelerator() && !has_kvm {
+                if let Some(winner) = select_cloud_gpu(gpu_candidates, req, policy) {
+                    return RouteDecision::CloudGpu {
+                        provider: winner.provider.clone(),
+                        instance_sku: winner.instance_sku.clone(),
+                        gpu_sku: winner.gpu_sku.clone(),
+                        gpu_count: winner.gpu_count,
+                        hourly_rate_millies: winner.hourly_rate_millies,
                     };
                 }
             }
@@ -467,6 +601,12 @@ enum DeclineAction {
     RetryPeer { node_id: String },
     /// Fleet exhausted: burst to cloud.
     Cloud { provider: String },
+    /// Fleet exhausted: burst to a cloud GPU shape.
+    CloudGpu {
+        provider: String,
+        instance_sku: String,
+        hourly_rate_millies: u64,
+    },
     /// Fleet exhausted with nowhere to burst: leave queued.
     Wait,
 }
@@ -505,6 +645,16 @@ fn reroute_over_remaining(
     match route(&remaining) {
         RouteDecision::WanPeer { node_id } => DeclineAction::RetryPeer { node_id },
         RouteDecision::Cloud { provider } => DeclineAction::Cloud { provider },
+        RouteDecision::CloudGpu {
+            provider,
+            instance_sku,
+            hourly_rate_millies,
+            ..
+        } => DeclineAction::CloudGpu {
+            provider,
+            instance_sku,
+            hourly_rate_millies,
+        },
         _ => DeclineAction::Wait,
     }
 }
@@ -1493,6 +1643,17 @@ pub async fn run_coordinator_with_gate(
                     continue;
                 }
             };
+            // GPU burst snapshot for the CloudGpu branch: the
+            // pool's gated offerings (empty when bursting is off,
+            // so CPU jobs and legacy tests never see the branch).
+            let gpu_candidates = if req.requires_accelerator() {
+                cloud
+                    .as_ref()
+                    .map(|pool| pool.qualifying_gpu_candidates())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let (mut host, mut host_seq) = if req.requires_accelerator() {
                 match host_cache.clone() {
                     Some((host, cached_seq)) => {
@@ -1565,7 +1726,7 @@ pub async fn run_coordinator_with_gate(
                 total_cores: local_cores,
                 total_ram_mb: local_ram_mb,
             };
-            let mut decision = route_job_with_policy(
+            let mut decision = route_job_with_gpu_cloud(
                 local_capacity(free),
                 &route_host,
                 &route_peers,
@@ -1574,6 +1735,7 @@ pub async fn run_coordinator_with_gate(
                 &req,
                 cloud_provider.as_deref(),
                 fleet_policy,
+                &gpu_candidates,
             );
             for _ in 0..2 {
                 if let RouteDecision::Local = decision {
@@ -1598,7 +1760,7 @@ pub async fn run_coordinator_with_gate(
                                 );
                                 free = 0;
                                 let route_peers = filtered_route_peers(&peers, &exclusions);
-                                decision = route_job_with_policy(
+                                decision = route_job_with_gpu_cloud(
                                     local_capacity(free),
                                     &route_host,
                                     &route_peers,
@@ -1607,6 +1769,7 @@ pub async fn run_coordinator_with_gate(
                                     &req,
                                     cloud_provider.as_deref(),
                                     fleet_policy,
+                                    &gpu_candidates,
                                 );
                                 debug_assert!(
                                     !matches!(decision, RouteDecision::Local),
@@ -1617,14 +1780,15 @@ pub async fn run_coordinator_with_gate(
                             (None, Vec::new())
                         } else {
                             let mut route_host = route_host.clone();
-                            // Reserve pins the routed devices: same policy
-                            // and SKU pin as routing, so the reserved
-                            // cards are the routed cards.
+                            // Reserve pins the routed devices: same policy,
+                            // SKU pin, and card count as routing, so the
+                            // reserved cards are the routed cards.
                             let route_policy = resolve_selection_policy(&req, Some(fleet_policy));
                             let mut picks =
-                                host.reanchor_picks(&route_host.pick_devices_with_policy(
+                                host.reanchor_picks(&route_host.pick_n_devices_with_policy(
                                     &req.capabilities,
                                     needed,
+                                    req.effective_gpu_count(),
                                     route_policy,
                                     req.gpu_sku.as_deref(),
                                 ));
@@ -1670,12 +1834,14 @@ pub async fn run_coordinator_with_gate(
                                     host_cache = None;
                                 }
                                 route_host = host.with_committed_vram_holds(&liabilities);
-                                picks = host.reanchor_picks(&route_host.pick_devices_with_policy(
-                                    &req.capabilities,
-                                    needed,
-                                    route_policy,
-                                    req.gpu_sku.as_deref(),
-                                ));
+                                picks =
+                                    host.reanchor_picks(&route_host.pick_n_devices_with_policy(
+                                        &req.capabilities,
+                                        needed,
+                                        req.effective_gpu_count(),
+                                        route_policy,
+                                        req.gpu_sku.as_deref(),
+                                    ));
                                 gpu_env = host.placement_env(&picks);
                                 if picks.is_empty() {
                                     break None;
@@ -1691,7 +1857,7 @@ pub async fn run_coordinator_with_gate(
                                 // slots would route Local into the wait arm.
                                 free = 0;
                                 let route_peers = filtered_route_peers(&peers, &exclusions);
-                                decision = route_job_with_policy(
+                                decision = route_job_with_gpu_cloud(
                                     local_capacity(free),
                                     &route_host,
                                     &route_peers,
@@ -1700,6 +1866,7 @@ pub async fn run_coordinator_with_gate(
                                     &req,
                                     cloud_provider.as_deref(),
                                     fleet_policy,
+                                    &gpu_candidates,
                                 );
                                 debug_assert!(
                                     !matches!(decision, RouteDecision::Local),
@@ -1811,6 +1978,27 @@ pub async fn run_coordinator_with_gate(
                             job.id, job.name
                         );
                         burst_cloud(&job, &provider, &cloud, auto, &state).await;
+                    }
+                    RouteDecision::CloudGpu {
+                        provider,
+                        instance_sku,
+                        hourly_rate_millies,
+                        ..
+                    } => {
+                        eprintln!(
+                            "runner: job {} ({}) routed to cloud gpu {provider}/{instance_sku}",
+                            job.id, job.name
+                        );
+                        burst_cloud_gpu(
+                            &job,
+                            &provider,
+                            &instance_sku,
+                            hourly_rate_millies,
+                            &cloud,
+                            auto,
+                            &state,
+                        )
+                        .await;
                     }
                     _ => {
                         eprintln!("runner: job {} ({}) waiting for capacity", job.id, job.name);
@@ -1957,7 +2145,12 @@ async fn run_wan_retry_loop(mut task: WanRetryTask) {
                 // stay untouched (no peer did anything wrong).
                 live = read_retry_inputs(&task.state, &task.job_id).await;
                 let route_host = task.host.with_committed_vram_holds(&live.liabilities);
-                match route_job_with_policy(
+                let gpu_candidates = task
+                    .cloud
+                    .as_ref()
+                    .map(|pool| pool.qualifying_gpu_candidates())
+                    .unwrap_or_default();
+                match route_job_with_gpu_cloud(
                     LocalCapacity {
                         slots_free: 0,
                         total_cores: 0.0,
@@ -1970,10 +2163,28 @@ async fn run_wan_retry_loop(mut task: WanRetryTask) {
                     &task.req,
                     task.provider.as_deref(),
                     live.fleet_policy,
+                    &gpu_candidates,
                 ) {
                     RouteDecision::Cloud { provider } => {
                         burst_cloud(&task.job, &provider, &task.cloud, task.auto, &task.state)
                             .await;
+                    }
+                    RouteDecision::CloudGpu {
+                        provider,
+                        instance_sku,
+                        hourly_rate_millies,
+                        ..
+                    } => {
+                        burst_cloud_gpu(
+                            &task.job,
+                            &provider,
+                            &instance_sku,
+                            hourly_rate_millies,
+                            &task.cloud,
+                            task.auto,
+                            &task.state,
+                        )
+                        .await;
                     }
                     _ => {
                         eprintln!(
@@ -2024,8 +2235,13 @@ async fn run_wan_retry_loop(mut task: WanRetryTask) {
                 // freed GPU would otherwise
                 // return Local and strand the
                 // remaining peers and Cloud.
+                let gpu_candidates = task
+                    .cloud
+                    .as_ref()
+                    .map(|pool| pool.qualifying_gpu_candidates())
+                    .unwrap_or_default();
                 let route = |remaining: &[runner_core::config::PeerRecord]| {
-                    route_job_with_policy(
+                    route_job_with_gpu_cloud(
                         LocalCapacity {
                             slots_free: 0,
                             total_cores: 0.0,
@@ -2038,6 +2254,7 @@ async fn run_wan_retry_loop(mut task: WanRetryTask) {
                         &task.req,
                         task.provider.as_deref(),
                         resolve_selection_policy(&task.req, Some(live.fleet_policy)),
+                        &gpu_candidates,
                     )
                 };
                 match decline_next_action(&target, &mut excluded, &live.peers, route) {
@@ -2057,6 +2274,27 @@ async fn run_wan_retry_loop(mut task: WanRetryTask) {
                         // row atomically under one lock.
                         burst_cloud(&task.job, &provider, &task.cloud, task.auto, &task.state)
                             .await;
+                        break;
+                    }
+                    DeclineAction::CloudGpu {
+                        provider,
+                        instance_sku,
+                        hourly_rate_millies,
+                    } => {
+                        // Same wholesale transfer for GPU
+                        // shapes (every gate re-checks at
+                        // provision, so a stale route can
+                        // only refuse, never overspend).
+                        burst_cloud_gpu(
+                            &task.job,
+                            &provider,
+                            &instance_sku,
+                            hourly_rate_millies,
+                            &task.cloud,
+                            task.auto,
+                            &task.state,
+                        )
+                        .await;
                         break;
                     }
                     DeclineAction::Wait => {
@@ -2316,6 +2554,105 @@ async fn burst_cloud(
                 // Release the dedup record so the next
                 // tick retries instead of deadlocking.
                 eprintln!("runner: cloud burst failed: {e}");
+                state.write().await.job_finished("github", &job_id);
+            }
+        }
+    });
+}
+
+/// GPU twin of [`burst_cloud`]: same pending-offer ownership,
+/// same dedup swap, same detached provision — but the budget
+/// stop prices THIS shape (`spend + rate > cap` refuses, since
+/// GPU rates dwarf CPU ones) and provision goes through
+/// [`CloudPool::provision_gpu`](runner_core::mesh::cloud::CloudPool::provision_gpu),
+/// which re-gates opt-in, rate cap, and budget before any HTTP.
+async fn burst_cloud_gpu(
+    job: &QueuedJob,
+    provider: &str,
+    instance_sku: &str,
+    hourly_rate_millies: u64,
+    cloud: &Option<runner_core::mesh::cloud::CloudPool>,
+    auto: bool,
+    state: &runner_core::governor::supervisor::SharedState,
+) {
+    let (Some(pool), true) = (cloud.clone(), auto) else {
+        let mut guard = state.write().await;
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.clear_tried_exclusions("github", &job.id.to_string());
+        return;
+    };
+    // Priced budget stop: the routed shape must fit under the
+    // cap on top of accrued spend. A ledger read failure also
+    // refuses (fail closed).
+    let rate_usd = hourly_rate_millies as f64 / 1000.0;
+    let spend = pool.month_spend();
+    let cap = state.read().await.cloud_spend_cap();
+    let priced_ok = match spend.clone() {
+        Ok(usd) => cap > 0.0 && usd + rate_usd <= cap,
+        Err(_) => false,
+    };
+    if !priced_ok {
+        match spend {
+            Ok(usd) => eprintln!(
+                "runner: budget stop: month spend ${usd:.2} + ${rate_usd:.2}/h gpu shape reached cap ${cap:.2}; job {} waits",
+                job.id
+            ),
+            Err(e) => eprintln!(
+                "runner: budget stop: spend ledger unreadable ({e}); refusing gpu burst for job {} until fixed",
+                job.id
+            ),
+        }
+        let mut guard = state.write().await;
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.clear_tried_exclusions("github", &job.id.to_string());
+        return;
+    }
+    {
+        let mut guard = state.write().await;
+        if guard.is_cancelled_cooling("github", &job.id.to_string()) {
+            eprintln!(
+                "runner: job {} ({}) cancelled; abandoning gpu burst",
+                job.id, job.name
+            );
+            guard.remove_pending_offer("github", &job.id.to_string());
+            return;
+        }
+        if guard
+            .in_flight_jobs()
+            .iter()
+            .any(|j| j.provider == "github" && j.id == job.id.to_string())
+        {
+            eprintln!(
+                "runner: job {} ({}) already placed; abandoning duplicate gpu burst",
+                job.id, job.name
+            );
+            guard.remove_pending_offer("github", &job.id.to_string());
+            return;
+        }
+        guard.remove_pending_offer("github", &job.id.to_string());
+        guard.job_started("github", &job.id.to_string(), &job.name);
+    }
+    let state = state.clone();
+    let pool = pool.clone();
+    let job_id = job.id.to_string();
+    let run_id = job.run_id;
+    let numeric_id = job.id;
+    let provider = provider.to_string();
+    let instance_sku = instance_sku.to_string();
+    tokio::spawn(async move {
+        let name = format!("runner-ci-{run_id}-{numeric_id}");
+        match pool.provision_gpu(&provider, &instance_sku, &name).await {
+            Ok(node) => {
+                eprintln!(
+                    "runner: gpu node {} ({instance_sku}) up for job {numeric_id}",
+                    node.id
+                );
+                state.write().await.add_cloud_node(node);
+            }
+            Err(e) => {
+                // Release the dedup record so the next
+                // tick retries instead of deadlocking.
+                eprintln!("runner: gpu burst failed: {e}");
                 state.write().await.job_finished("github", &job_id);
             }
         }
@@ -3187,6 +3524,7 @@ mod tests {
         use std::collections::HashMap;
         let peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "n1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -3271,6 +3609,7 @@ mod tests {
         // 4 cores / 8192 MB donor: peer_max_jobs == 2.
         let peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "n1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -3367,6 +3706,7 @@ mod tests {
         // routing falls through to cloud, else waits.
         let joining = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "n1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -3450,6 +3790,7 @@ mod tests {
         };
         let gpu_peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "gpu1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -3461,6 +3802,7 @@ mod tests {
         };
         let cpu_peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "cpu1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -3545,6 +3887,7 @@ mod tests {
             max_vram_mb: vram,
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             gpu_skus: skus.iter().map(|sku| sku.to_string()).collect(),
+            gpu_count: None,
             status: "active".to_string(),
         }
     }
@@ -3709,6 +4052,306 @@ mod tests {
                 node_id: "t4".to_string()
             }
         );
+    }
+
+    /// `gpu-count-N` routing: peers whose claimed count covers
+    /// the pin qualify; unclaimed (pre-S) peers count as one
+    /// card, so single-GPU jobs still route to them while
+    /// multi-card jobs skip them.
+    #[test]
+    fn routing_enforces_peer_gpu_count_claims() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let idle = HashMap::new();
+        let drained = HashMap::new();
+        let mut quad = fleet_peer("quad", 16, 131072, Some(81920), &[]);
+        quad.gpu_count = Some(4);
+        let mut solo = fleet_peer("solo", 16, 131072, Some(81920), &[]);
+        solo.gpu_count = Some(1);
+        let legacy = fleet_peer("legacy", 16, 131072, Some(81920), &[]);
+        let pair =
+            parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb", "gpu-count-2"])).unwrap();
+        // Multi-card job skips the 1-card and unclaimed peers.
+        let peers = [legacy.clone(), solo.clone(), quad.clone()];
+        assert_eq!(
+            route_job(
+                local(0),
+                &plain_host(),
+                &peers,
+                &drained,
+                &idle,
+                &pair,
+                None,
+            ),
+            RouteDecision::WanPeer {
+                node_id: "quad".to_string()
+            }
+        );
+        // No peer covers count 8: wait (never a smaller pin).
+        let oct =
+            parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb", "gpu-count-8"])).unwrap();
+        assert_eq!(
+            route_job(local(0), &plain_host(), &peers, &drained, &idle, &oct, None,),
+            RouteDecision::Wait
+        );
+        // Single-GPU job still takes the unclaimed peer first
+        // (fleet order among equal fits).
+        let one = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        assert_eq!(
+            route_job(local(0), &plain_host(), &peers, &drained, &idle, &one, None,),
+            RouteDecision::WanPeer {
+                node_id: "legacy".to_string()
+            }
+        );
+    }
+
+    /// Pool-gated GPU offering for routing table tests.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_candidate(
+        provider: &str,
+        instance_sku: &str,
+        gpu_sku: Option<&str>,
+        gpu_count: u32,
+        vram_per_gpu_mb: u64,
+        cores: f64,
+        ram_mb: u64,
+        caps: &[&str],
+        hourly_rate_millies: u64,
+    ) -> runner_core::mesh::cloud::CloudBurstCandidate {
+        runner_core::mesh::cloud::CloudBurstCandidate {
+            provider: provider.to_string(),
+            instance_sku: instance_sku.to_string(),
+            gpu_sku: gpu_sku.map(str::to_string),
+            gpu_count,
+            vram_per_gpu_mb,
+            cores,
+            ram_mb,
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            hourly_rate_millies,
+        }
+    }
+
+    fn gpu_fleet() -> Vec<runner_core::mesh::cloud::CloudBurstCandidate> {
+        vec![
+            gpu_candidate(
+                "aws",
+                "g5.2xlarge",
+                Some("a10g"),
+                1,
+                24576,
+                8.0,
+                32768,
+                &["gpu", "cuda"],
+                1210,
+            ),
+            gpu_candidate(
+                "gcp",
+                "a2-highgpu-1g",
+                Some("a100"),
+                1,
+                40960,
+                12.0,
+                87040,
+                &["gpu", "cuda"],
+                4000,
+            ),
+            gpu_candidate(
+                "aws",
+                "p4d.24xlarge",
+                Some("a100"),
+                8,
+                40960,
+                96.0,
+                1179648,
+                &["gpu", "cuda"],
+                32000,
+            ),
+        ]
+    }
+
+    /// Cloud GPU routing: only after Local + peers exhaust, only
+    /// for accelerator jobs without KVM, only for matching shapes
+    /// — and the cheapest sufficient shape wins.
+    #[test]
+    fn routing_bursts_gpu_to_cheapest_sufficient_shape() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let idle = HashMap::new();
+        let drained = HashMap::new();
+        let fleet = gpu_fleet();
+        let route = |req: &runner_core::mesh::peer::JobRequirements| {
+            route_job_with_gpu_cloud(
+                local(0),
+                &plain_host(),
+                &[],
+                &drained,
+                &idle,
+                req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::BestFit,
+                &fleet,
+            )
+        };
+        // Small CUDA job: cheapest shape (g5).
+        let small = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        assert_eq!(
+            route(&small),
+            RouteDecision::CloudGpu {
+                provider: "aws".to_string(),
+                instance_sku: "g5.2xlarge".to_string(),
+                gpu_sku: Some("a10g".to_string()),
+                gpu_count: 1,
+                hourly_rate_millies: 1210,
+            }
+        );
+        // 32 GB floor excludes the 24 GB shape: next cheapest.
+        let big = parse_job_requirements(&labels(&["gpu", "cuda", "vram-32gb"])).unwrap();
+        assert!(matches!(
+            route(&big),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "a2-highgpu-1g"
+        ));
+        // SKU pin only the a100 shapes carry.
+        let pinned = parse_job_requirements(&labels(&["gpu-a100", "cuda", "vram-8gb"])).unwrap();
+        assert!(matches!(
+            route(&pinned),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "a2-highgpu-1g"
+        ));
+        // Unmatched SKU pin waits (never a wrong card).
+        let wrong = parse_job_requirements(&labels(&["gpu-h100", "cuda", "vram-8gb"])).unwrap();
+        assert_eq!(route(&wrong), RouteDecision::Wait);
+        // Count 2 needs the 8-GPU shape.
+        let pair =
+            parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb", "gpu-count-2"])).unwrap();
+        assert!(matches!(
+            route(&pair),
+            RouteDecision::CloudGpu { instance_sku, gpu_count: 8, .. }
+                if instance_sku == "p4d.24xlarge"
+        ));
+        // ROCm job: no ROCm shape offered, waits.
+        let rocm = parse_job_requirements(&labels(&["gpu", "rocm", "vram-8gb"])).unwrap();
+        assert_eq!(route(&rocm), RouteDecision::Wait);
+        // KVM + GPU stays fail-closed (cloud has no KVM).
+        let kvm = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb", "kvm"])).unwrap();
+        assert_eq!(route(&kvm), RouteDecision::Wait);
+        // CPU jobs take the CPU burst path, never a GPU shape.
+        let cpu = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
+        assert_eq!(
+            route(&cpu),
+            RouteDecision::Cloud {
+                provider: "hetzner".to_string()
+            }
+        );
+        // Node pins stay confined (never burst elsewhere).
+        let pinned_node =
+            parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb", "node-ghost"])).unwrap();
+        assert_eq!(route(&pinned_node), RouteDecision::Wait);
+    }
+
+    /// Local + peers always win over cloud GPU shapes.
+    #[test]
+    fn routing_prefers_local_and_peers_over_cloud_gpu() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let idle = HashMap::new();
+        let drained = HashMap::new();
+        let fleet = gpu_fleet();
+        let req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        // Qualifying local slot beats every shape.
+        let host = {
+            use runner_core::governor::vram::{DeviceId, HostCapabilities, VramSample};
+            HostCapabilities {
+                vram_mb: Some(16384),
+                vram_free_mb: Some(16384),
+                cuda_devices: vec![VramSample {
+                    id: DeviceId::Cuda(0),
+                    total_mb: 16384,
+                    free_mb: Some(16384),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
+                }],
+                rocm_devices: Vec::new(),
+                rocm_ordinals: Vec::new(),
+                capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+            }
+        };
+        assert_eq!(
+            route_job_with_gpu_cloud(
+                local(2),
+                &host,
+                &[],
+                &drained,
+                &idle,
+                &req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::BestFit,
+                &fleet,
+            ),
+            RouteDecision::Local
+        );
+        // Qualifying peer beats every shape.
+        let peer = fleet_peer("n1", 8, 65536, Some(16384), &[]);
+        assert_eq!(
+            route_job_with_gpu_cloud(
+                local(0),
+                &plain_host(),
+                std::slice::from_ref(&peer),
+                &drained,
+                &idle,
+                &req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::BestFit,
+                &fleet,
+            ),
+            RouteDecision::WanPeer {
+                node_id: "n1".to_string()
+            }
+        );
+    }
+
+    /// Max-headroom takes the priciest roomiest GPU shape (the
+    /// cost tuple descending); ties keep pool order.
+    #[test]
+    fn routing_cloud_gpu_max_headroom_reverses() {
+        use runner_core::mesh::peer::parse_job_requirements;
+        use std::collections::HashMap;
+        let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let idle = HashMap::new();
+        let drained = HashMap::new();
+        let fleet = gpu_fleet();
+        let req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
+        assert!(matches!(
+            route_job_with_gpu_cloud(
+                local(0),
+                &plain_host(),
+                &[],
+                &drained,
+                &idle,
+                &req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::MaxHeadroom,
+                &fleet,
+            ),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "p4d.24xlarge"
+        ));
+        // Local-first matches best-fit pricing.
+        assert!(matches!(
+            route_job_with_gpu_cloud(
+                local(0),
+                &plain_host(),
+                &[],
+                &drained,
+                &idle,
+                &req,
+                Some("hetzner"),
+                runner_core::mesh::peer::SelectionPolicy::LocalFirst,
+                &fleet,
+            ),
+            RouteDecision::CloudGpu { instance_sku, .. } if instance_sku == "g5.2xlarge"
+        ));
     }
 
     /// Policy overrides: max-headroom takes the roomiest, local-first
@@ -4038,6 +4681,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: node_id.to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4102,6 +4746,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let gpu_peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "gpu1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4155,6 +4800,7 @@ mod tests {
         let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
         let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: node_id.to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4237,6 +4883,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let gpu_peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "gpu1".to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4453,6 +5100,7 @@ mod tests {
         let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
         let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: node_id.to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4545,6 +5193,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: node_id.to_string(),
             public_key: "k".to_string(),
             endpoint: None,
@@ -4589,6 +5238,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let gpu_peer = |node_id: &str| runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: node_id.to_string(),
             public_key: "k".to_string(),
             endpoint: None,

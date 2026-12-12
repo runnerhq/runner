@@ -151,7 +151,8 @@ async fn mcp_tools_list_pins_tool_names_and_schemas() {
                 "kvm": { "type": "boolean" },
                 "strict_devices": { "type": "boolean" },
                 "selection_policy": { "type": "string", "enum": ["best-fit", "max-headroom", "local-first"] },
-                "gpu_sku": { "type": "string" }},
+                "gpu_sku": { "type": "string" },
+                "gpu_count": { "type": "integer", "minimum": 1 }},
             "required": ["command"]}),
     );
     expected.insert(

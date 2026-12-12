@@ -169,6 +169,11 @@ pub struct ExecCommandArgs {
     /// card with that SKU qualifies.
     #[serde(default)]
     pub gpu_sku: Option<String>,
+    /// Process tier: pin N local GPU cards (`>= 1`; default 1).
+    /// Fails closed on 0 and when fewer than N local cards
+    /// qualify (never a smaller pin).
+    #[serde(default)]
+    pub gpu_count: Option<u32>,
 }
 
 /// Normalized exec request: validated driver plus container options.
@@ -194,6 +199,8 @@ pub struct ExecRequest {
     pub selection_policy: Option<crate::mesh::peer::SelectionPolicy>,
     /// Process tier: normalized GPU SKU slug pin.
     pub gpu_sku: Option<String>,
+    /// Process tier: pinned card count (`>= 1`, default 1).
+    pub gpu_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -919,9 +926,15 @@ pub async fn execute_tool(
                 })
                 .transpose()
                 .map_err(ToolError::invalid_params)?;
-            if driver != "process" && (selection_policy.is_some() || gpu_sku.is_some()) {
+            let gpu_count = args.gpu_count;
+            if gpu_count.is_some_and(|count| count == 0) {
+                return Err(ToolError::invalid_params("gpu_count must be at least 1"));
+            }
+            if driver != "process"
+                && (selection_policy.is_some() || gpu_sku.is_some() || gpu_count.is_some())
+            {
                 return Err(ToolError::invalid_params(
-                    "selection_policy/gpu_sku require driver \"process\" (container tier maps GPUs through gpus CDI requests)",
+                    "selection_policy/gpu_sku/gpu_count require driver \"process\" (container tier maps GPUs through gpus CDI requests)",
                 ));
             }
             let env: Vec<(String, String)> = args.env.unwrap_or_default().into_iter().collect();
@@ -939,6 +952,7 @@ pub async fn execute_tool(
                     strict_devices,
                     selection_policy,
                     gpu_sku,
+                    gpu_count,
                 })
                 .await
         }
@@ -1408,6 +1422,7 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
                 "strict_devices": { "type": "boolean" },
                 "selection_policy": { "type": "string", "enum": ["best-fit", "max-headroom", "local-first"] },
                 "gpu_sku": { "type": "string" },
+                "gpu_count": { "type": "integer", "minimum": 1 },
             }),
             vec!["command"],
         ),
@@ -2271,6 +2286,7 @@ mod tests {
             "command": ["nvidia-smi"],
             "selection_policy": "max-headroom",
             "gpu_sku": "H100",
+            "gpu_count": 2,
         });
         execute_tool(TOOL_EXEC_COMMAND, Some(&args), &ctx)
             .await
@@ -2285,6 +2301,7 @@ mod tests {
             );
             // SKU normalizes (case-insensitive product slug).
             assert_eq!(calls[0].gpu_sku.as_deref(), Some("h100"));
+            assert_eq!(calls[0].gpu_count, Some(2));
         }
         // Defaults stay empty when unset.
         let args = serde_json::json!({ "command": ["true"] });
@@ -2295,13 +2312,17 @@ mod tests {
             let calls = agent.execs.lock().unwrap();
             assert_eq!(calls[1].selection_policy, None);
             assert_eq!(calls[1].gpu_sku, None);
+            assert_eq!(calls[1].gpu_count, None);
         }
-        // Unknown names and wrong-driver overrides fail closed.
+        // Unknown names, zero counts, and wrong-driver overrides
+        // fail closed.
         for bad in [
             serde_json::json!({ "command": ["true"], "selection_policy": "round-robin" }),
             serde_json::json!({ "command": ["true"], "gpu_sku": "tpu-v4" }),
+            serde_json::json!({ "command": ["true"], "gpu_count": 0 }),
             serde_json::json!({ "command": ["true"], "driver": "container", "selection_policy": "best-fit" }),
             serde_json::json!({ "command": ["true"], "driver": "container", "gpu_sku": "h100" }),
+            serde_json::json!({ "command": ["true"], "driver": "container", "gpu_count": 2 }),
         ] {
             let err = execute_tool(TOOL_EXEC_COMMAND, Some(&bad), &ctx)
                 .await

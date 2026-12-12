@@ -293,6 +293,12 @@ enum Commands {
         /// (container tier uses --gpu CDI requests).
         #[arg(long)]
         gpu_sku: Option<String>,
+        /// Pin N local GPU cards for the command (CUDA_VISIBLE_DEVICES
+        /// lists all N). Fails closed when fewer than N local cards
+        /// qualify (never a smaller pin) and on 0. Process tier only
+        /// (container tier uses --gpu CDI requests).
+        #[arg(long)]
+        gpu_count: Option<u32>,
     },
 }
 
@@ -733,6 +739,7 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
     let caps = runner_core::governor::vram::detect_host_capabilities();
     let record = PeerRecord {
         gpu_skus: caps.sku_inventory(),
+        gpu_count: std::num::NonZeroU32::new(caps.gpu_count()).map(|n| n.get()),
         node_id: node_id.clone(),
         public_key: keys.public_b64.clone(),
         endpoint: None,
@@ -2176,13 +2183,14 @@ fn container_flags_for_driver(
     }
 }
 
-/// Resolve `exec --selection-policy`/`--gpu-sku` into child
-/// GPU-visibility env: parse both flags fail-closed, then share
-/// the provider device resolver (pure selection on the sensed
-/// host; the daemon is not consulted).
+/// Resolve `exec --selection-policy`/`--gpu-sku`/`--gpu-count`
+/// into child GPU-visibility env: parse all flags fail-closed,
+/// then share the provider device resolver (pure selection on
+/// the sensed host; the daemon is not consulted).
 fn exec_device_env(
     selection_policy: Option<String>,
     gpu_sku: Option<String>,
+    gpu_count: Option<u32>,
 ) -> Result<Vec<(String, String)>, String> {
     use runner_core::mesh::peer::SelectionPolicy;
     let policy = selection_policy
@@ -2194,9 +2202,15 @@ fn exec_device_env(
                 .ok_or_else(|| format!("unknown gpu sku: '{raw}'"))
         })
         .transpose()?;
-    runner_providers::providers::local::resolve_device_env(
+    // Zero pins nothing successfully — reject before sensing.
+    let count = gpu_count.unwrap_or(1);
+    if count == 0 {
+        return Err("gpu count must be at least 1".to_string());
+    }
+    runner_providers::providers::local::resolve_device_env_with_count(
         policy.unwrap_or_default(),
         sku.as_deref(),
+        count,
     )
     .map_err(|e| format!("{e} for this exec"))
 }
@@ -3004,6 +3018,7 @@ async fn main() -> Result<()> {
             kvm,
             selection_policy,
             gpu_sku,
+            gpu_count,
         } => {
             let timeout = std::time::Duration::from_secs(timeout_mins.max(1) * 60);
             let strict = runner_core::config::is_strict(strict, &config);
@@ -3029,15 +3044,16 @@ async fn main() -> Result<()> {
             // tier maps GPUs through --gpu CDI requests and the
             // microvm tier has no GPU passthrough. Fail closed
             // rather than silently ignoring the flags.
-            let wants_device_pick = selection_policy.is_some() || gpu_sku.is_some();
+            let wants_device_pick =
+                selection_policy.is_some() || gpu_sku.is_some() || gpu_count.is_some();
             if wants_device_pick && tier != runner_sandbox::driver::SandboxDriver::Process {
                 eprintln!(
-                    "runner exec failed: --selection-policy/--gpu-sku require the process tier"
+                    "runner exec failed: --selection-policy/--gpu-sku/--gpu-count require the process tier"
                 );
                 std::process::exit(1);
             }
             let device_env = if wants_device_pick {
-                match exec_device_env(selection_policy, gpu_sku) {
+                match exec_device_env(selection_policy, gpu_sku, gpu_count) {
                     Ok(env) => env,
                     Err(e) => {
                         eprintln!("runner exec failed: {e}");
@@ -3281,6 +3297,8 @@ mod tests {
             "local-first",
             "--gpu-sku",
             "h100",
+            "--gpu-count",
+            "2",
             "--",
             "nvidia-smi",
         ])
@@ -3289,11 +3307,13 @@ mod tests {
             Commands::Exec {
                 selection_policy,
                 gpu_sku,
+                gpu_count,
                 command,
                 ..
             } => {
                 assert_eq!(selection_policy.as_deref(), Some("local-first"));
                 assert_eq!(gpu_sku.as_deref(), Some("h100"));
+                assert_eq!(gpu_count, Some(2));
                 assert_eq!(command, vec!["nvidia-smi".to_string()]);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -3304,10 +3324,13 @@ mod tests {
     fn exec_device_env_rejects_bad_flags_before_sensing() {
         // Unknown policy and SKU names fail without touching
         // hardware (parse errors precede the NVML/sysfs probe).
-        let err = exec_device_env(Some("round-robin".to_string()), None).unwrap_err();
+        let err = exec_device_env(Some("round-robin".to_string()), None, None).unwrap_err();
         assert!(err.contains("unknown selection policy"), "{err}");
-        let err = exec_device_env(None, Some("tpu-v4".to_string())).unwrap_err();
+        let err = exec_device_env(None, Some("tpu-v4".to_string()), None).unwrap_err();
         assert!(err.contains("unknown gpu sku"), "{err}");
+        // Zero count fails before sensing too.
+        let err = exec_device_env(None, None, Some(0)).unwrap_err();
+        assert!(err.contains("at least 1"), "{err}");
     }
 
     #[test]

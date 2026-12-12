@@ -38,6 +38,18 @@ pub struct CloudPolicy {
     /// Generic burst webhook. The secret is `RUNNER_CLOUD_WEBHOOK_SECRET`.
     #[serde(default)]
     pub webhook: crate::mesh::cloud::webhook::WebhookConfig,
+    /// Opt in to GPU bursting (default `false`: GPU jobs that
+    /// cannot place locally or on peers wait instead of
+    /// spending). Even when set, bursting needs configured
+    /// `[[cloud.<provider>.gpu_profiles]]` plus pre-approved
+    /// spend.
+    #[serde(default)]
+    pub allow_gpu_burst: bool,
+    /// Maximum hourly USD rate for one GPU worker (`None` =
+    /// uncapped, the spend cap still binds). Profiles above
+    /// this rate never route.
+    #[serde(default)]
+    pub max_gpu_hourly_rate_usd: Option<f64>,
 }
 
 fn default_max_spend() -> f64 {
@@ -56,6 +68,8 @@ impl Default for CloudPolicy {
             gcp: crate::mesh::cloud::gcp::GcpConfig::default(),
             azure: crate::mesh::cloud::azure::AzureConfig::default(),
             webhook: crate::mesh::cloud::webhook::WebhookConfig::default(),
+            allow_gpu_burst: false,
+            max_gpu_hourly_rate_usd: None,
         }
     }
 }
@@ -132,6 +146,12 @@ pub struct PeerRecord {
     /// re-verified live at admission. Absent on pre-S records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_skus: Vec<String>,
+    /// Peer-claimed discrete card count (parsed from the
+    /// `gpu-count:<N>` announce token): routing hint for
+    /// `gpu-count-N` pins, re-verified live at admission.
+    /// Absent on pre-S records (which route as one card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u32>,
     #[serde(default = "default_peer_status")]
     pub status: String,
 }
@@ -1771,6 +1791,40 @@ mod tests {
     }
 
     #[test]
+    fn gpu_burst_sections_default_off_and_parse() {
+        // Strictly opt-in: bursting off, no profiles, no cap.
+        let config: RunnerConfig = toml::from_str("[cloud]\nmax_monthly_spend = 12\n").unwrap();
+        assert!(!config.cloud.allow_gpu_burst);
+        assert_eq!(config.cloud.max_gpu_hourly_rate_usd, None);
+        assert!(config.cloud.aws.gpu_profiles.is_empty());
+        assert!(config.cloud.gcp.gpu_profiles.is_empty());
+        assert!(config.cloud.azure.gpu_profiles.is_empty());
+        assert!(config.cloud.webhook.gpu_profiles.is_empty());
+        let config: RunnerConfig = toml::from_str(
+            "[cloud]\nallow_gpu_burst = true\nmax_gpu_hourly_rate_usd = 2.5\n\
+             [[cloud.aws.gpu_profiles]]\ninstance_sku = \"g5.2xlarge\"\ngpu_sku = \"a10g\"\n\
+             gpu_count = 1\nvram_per_gpu_mb = 24576\ncores = 8.0\nram_mb = 32768\n\
+             capabilities = [\"gpu\", \"cuda\"]\nhourly_rate_usd = 1.21\n",
+        )
+        .unwrap();
+        assert!(config.cloud.allow_gpu_burst);
+        assert_eq!(config.cloud.max_gpu_hourly_rate_usd, Some(2.5));
+        assert_eq!(config.cloud.aws.gpu_profiles.len(), 1);
+        let profile = &config.cloud.aws.gpu_profiles[0];
+        assert_eq!(profile.instance_sku, "g5.2xlarge");
+        assert_eq!(profile.gpu_sku.as_deref(), Some("a10g"));
+        assert_eq!(profile.vram_per_gpu_mb, 24576);
+        assert_eq!(profile.hourly_rate_usd, 1.21);
+        // A profile missing required shape fails loudly (strict
+        // per-profile, so typos never silently disable bursting).
+        let err = toml::from_str::<RunnerConfig>(
+            "[[cloud.aws.gpu_profiles]]\ninstance_sku = \"g5.2xlarge\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("gpu_count"), "{}", err);
+    }
+
+    #[test]
     fn telemetry_defaults_and_parses() {
         let config = RunnerConfig::default();
         assert!(!config.telemetry.enabled);
@@ -2198,6 +2252,7 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             gpu_skus: Vec::new(),
+            gpu_count: None,
             status: "active".to_string(),
         };
         let text = toml::to_string(&bare).unwrap();

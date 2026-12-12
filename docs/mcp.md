@@ -104,7 +104,8 @@ fleet overrides it; per-job `policy-*` labels override),
 (`total_cores`, `physical_cores`, `available_memory_bytes`,
 `max_slots`, `cpu_level`, `gpu_devices`), `scheduling`
 (`default_selection_policy`), `wan_peers` (each with
-`gpu_skus` when advertised), `cloud_nodes`, `drained_nodes`.
+`gpu_skus` and `gpu_count` when advertised), `cloud_nodes`,
+`drained_nodes`.
 
 `reserve_host_resources` — input: `cores` (number, required, finite
 \> 0), `reason` (string, optional), plus memory from `memory_mb`
@@ -163,9 +164,11 @@ non-empty), `timeout_secs` (integer, optional, default 60, ≥ 1),
 `all`, `kind=name`, or a bare device name), `kvm` (boolean),
 `strict_devices` (boolean; fail closed when GPU or KVM
 verification fails), plus process-only `selection_policy`
-(`best-fit`|`max-headroom`|`local-first`) and `gpu_sku` (e.g.
+(`best-fit`|`max-headroom`|`local-first`), `gpu_sku` (e.g.
 `h100`, `rtx-4090`, `t4`; fails closed when no local card
-matches — see `get_ci_status` for inventory). Container-only
+matches — see `get_ci_status` for inventory), and `gpu_count`
+(integer ≥ 1; pins that many local cards, fails closed on 0 or
+when fewer qualify — never a smaller pin). Container-only
 fields are rejected for `process` and vice versa. Output on
 completion: `code`, `stdout`, `stderr`, `elapsed_secs`,
 `timeout: false`. Output on timeout: `timeout: true`,

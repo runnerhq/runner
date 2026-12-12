@@ -216,6 +216,7 @@ async fn agent_exec_auto_pulls_through_mock_registry() {
             strict_devices: false,
             selection_policy: None,
             gpu_sku: None,
+            gpu_count: None,
         })
         .await
         .unwrap();

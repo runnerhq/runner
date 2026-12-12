@@ -31,6 +31,10 @@ pub struct AwsConfig {
     pub spot_max_price: String,
     #[serde(default)]
     pub hourly_rate_usd: Option<f64>,
+    /// GPU instance shapes (`[[cloud.aws.gpu_profiles]]`).
+    /// Empty (default) disables GPU bursting on AWS.
+    #[serde(default)]
+    pub gpu_profiles: Vec<super::CloudGpuProfile>,
 }
 
 fn default_region() -> String {
@@ -51,6 +55,7 @@ impl Default for AwsConfig {
             iam_instance_profile: String::new(),
             spot_max_price: String::new(),
             hourly_rate_usd: None,
+            gpu_profiles: Vec::new(),
         }
     }
 }
@@ -115,16 +120,30 @@ impl AwsClient {
         self.config.hourly_rate_usd
     }
 
+    /// Configured GPU instance shapes.
+    pub fn gpu_profiles(&self) -> &[super::CloudGpuProfile] {
+        &self.config.gpu_profiles
+    }
+
     pub async fn run_instances(&self, name: &str) -> Result<String, String> {
+        self.run_instances_with_type(name, &self.config.instance_type)
+            .await
+    }
+
+    /// [`Self::run_instances`] with an explicit instance type
+    /// (GPU profiles provision their own shape; the AMI,
+    /// subnet, security group, and spot options stay shared).
+    pub async fn run_instances_with_type(
+        &self,
+        name: &str,
+        instance_type: &str,
+    ) -> Result<String, String> {
         self.require_shape()?;
         let mut params = vec![
             ("Action".to_string(), "RunInstances".to_string()),
             ("Version".to_string(), EC2_VERSION.to_string()),
             ("ImageId".to_string(), self.config.ami_id.clone()),
-            (
-                "InstanceType".to_string(),
-                self.config.instance_type.clone(),
-            ),
+            ("InstanceType".to_string(), instance_type.to_string()),
             ("MinCount".to_string(), "1".to_string()),
             ("MaxCount".to_string(), "1".to_string()),
             ("SubnetId".to_string(), self.config.subnet_id.clone()),

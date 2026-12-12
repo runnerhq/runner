@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::{OciLinuxDevice, OciMount};
+use super::{OciHook, OciLinuxDevice, OciMount};
 
 /// Default CDI spec search roots (overridable per launch via
 /// [`CDI search dirs`](super::ContainerLaunch::cdi_dirs)).
@@ -46,8 +46,10 @@ pub struct CdiDevice {
 }
 
 /// Container edits attached to a device (or spec-wide): device
-/// nodes, bind mounts, and env. Hooks are parsed only to be
-/// refused — any hook fails the selection closed.
+/// nodes, bind mounts, env, and hooks. Hooks stay untyped
+/// (`serde_json::Value`) at parse so malformed entries fail
+/// closed at selection with the spec named (see
+/// [`validate_and_convert_hooks`]), never skipped silently.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CdiEdits {
@@ -59,6 +61,24 @@ pub struct CdiEdits {
     pub env: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<serde_json::Value>,
+}
+
+/// One CDI hook entry (the CDI-spec `containerEdits.hooks`
+/// shape: `hookName`, `path`, optional `args`/`env`/`timeout`).
+/// Converted per-hook from the untyped parse above, so a
+/// non-conforming entry reports the offending spec instead of
+/// failing the whole discovery load.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdiHook {
+    pub hook_name: String,
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub timeout: Option<i64>,
 }
 
 /// One CDI device node: container `path`, optional host override
@@ -90,13 +110,17 @@ pub struct CdiMount {
     pub options: Vec<String>,
 }
 
-/// Verified selection: OCI device entries plus the bind mounts
-/// and env the CDI specs contributed for exactly these devices.
+/// Verified selection: OCI device entries plus the bind mounts,
+/// env, and validated hooks the CDI specs contributed for
+/// exactly these devices.
 #[derive(Debug, Clone, Default)]
 pub struct CdiSelection {
     pub devices: Vec<OciLinuxDevice>,
     pub mounts: Vec<OciMount>,
     pub env: Vec<String>,
+    /// Validated `createContainer` hooks (empty unless the
+    /// selected specs carried allowlisted hooks).
+    pub hooks: Vec<OciHook>,
 }
 
 /// Load every `*.json` CDI spec under `dirs` (sorted for
@@ -156,9 +180,9 @@ pub fn parse_cdi_spec_bytes(path: &Path, bytes: &[u8]) -> Result<CdiSpec, String
 /// every device node against the live host. `"all"` selects every
 /// device in every matching-kind spec; anything else must name an
 /// existing device exactly. Unknown/other-vendor kinds skip;
-/// missing devices, hooks, symlinked nodes, identity mismatches,
-/// and sensitive bind mounts all fail closed with the offending
-/// spec path attached.
+/// missing devices, non-allowlisted hooks, symlinked nodes,
+/// identity mismatches, and sensitive bind mounts all fail
+/// closed with the offending spec path attached.
 pub fn select_cdi_devices(
     specs: &[CdiSpec],
     vendor: &str,
@@ -204,7 +228,6 @@ fn select_cdi_devices_filtered(
             if !take {
                 continue;
             }
-            reject_hooks(&spec.path, &device.container_edits)?;
             taken.push(device);
         }
         if taken.is_empty() {
@@ -212,11 +235,17 @@ fn select_cdi_devices_filtered(
         }
         // Base edits once per contributing spec. Per-device
         // application duplicated shared mounts and env for every
-        // GPU in the file.
-        reject_hooks(&spec.path, &spec.base_edits)?;
-        apply_edits(&spec.path, &spec.base_edits, &mut selection)?;
+        // GPU in the file. Hooks validate inside `apply_edits`
+        // (allowlisted `nvidia-cdi-hook` entries convert, anything
+        // else fails the selection closed).
+        apply_edits(&spec.path, &spec.kind, &spec.base_edits, &mut selection)?;
         for device in taken {
-            apply_edits(&spec.path, &device.container_edits, &mut selection)?;
+            apply_edits(
+                &spec.path,
+                &spec.kind,
+                &device.container_edits,
+                &mut selection,
+            )?;
         }
     }
     if !wanted.is_empty() {
@@ -248,6 +277,7 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
                 merged.devices.extend(one.devices);
                 merged.mounts.extend(one.mounts);
                 merged.env.extend(one.env);
+                merged.hooks.extend(one.hooks);
             }
             continue;
         }
@@ -273,6 +303,7 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
         merged.devices.extend(one.devices);
         merged.mounts.extend(one.mounts);
         merged.env.extend(one.env);
+        merged.hooks.extend(one.hooks);
     }
     // A repeated request (`0` and `nvidia.com/gpu=0`) must not
     // emit the device twice. Env stays as selected; `merge_env_once`
@@ -297,23 +328,341 @@ fn find_device_vendor(specs: &[CdiSpec], name: &str) -> Option<&'static str> {
     None
 }
 
-/// Refuse any CDI hook: hooks execute host binaries at container
-/// lifecycle points, and unexpected hooks are a privilege
-/// escalation vector. Fail closed, naming the spec.
-fn reject_hooks(spec_path: &Path, edits: &CdiEdits) -> Result<(), String> {
-    if edits.hooks.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "CDI spec '{}' declares hooks, refusing unsafe CDI edits",
-        spec_path.display()
-    ))
+/// CDI kinds whose hooks may validate: NVIDIA GPU + MIG.
+/// Every other kind (including `amd.com/gpu`) with hooks still
+/// fails closed.
+const HOOKED_KINDS: [&str; 2] = ["nvidia.com/gpu", "nvidia.com/mig"];
+
+/// The only OCI lifecycle stage hooks may attach to. NVIDIA's
+/// `create-symlinks`, `enable-cuda-compat`, and `update-ldcache`
+/// hooks all generate as `createContainer`; everything else
+/// (`createRuntime`, `startContainer`, `poststart`, `poststop`,
+/// `prestart`, customs) fails closed.
+const HOOK_NAME_CREATE_CONTAINER: &str = "createContainer";
+
+/// The only hook binary basename: NVIDIA's `nvidia-cdi-hook`
+/// (default `/usr/bin/nvidia-cdi-hook`).
+const HOOK_BINARY_NAME: &str = "nvidia-cdi-hook";
+
+/// Host directories the hook binary may live in.
+const HOOK_BINARY_DIRS: [&str; 2] = ["/usr/bin", "/usr/local/bin"];
+
+/// Audited `nvidia-cdi-hook` subcommands: the classic four. Newer
+/// subcommands (`disable-device-node-modification`,
+/// `update-application-profile`, `apply-cuda-memory-limits`)
+/// fail closed until audited.
+const HOOK_SUBCOMMANDS: [&str; 4] = [
+    "update-ldcache",
+    "create-symlinks",
+    "enable-cuda-compat",
+    "chmod",
+];
+
+/// Hook env names that are never allowed: loader honored, so a
+/// spec injecting them would hijack the hook process (and, via
+/// `PATH`, its child lookups).
+const HOOK_DENIED_ENV: [&str; 3] = ["LD_PRELOAD", "LD_LIBRARY_PATH", "PATH"];
+
+/// Verify one hook binary path: absolute, basename exactly
+/// `nvidia-cdi-hook`, an existing non-symlink regular file, and
+/// resolving (post-canonicalization, so `/usr/bin/../etc/...`
+/// tricks collapse first) directly inside `/usr/bin` or
+/// `/usr/local/bin`.
+pub fn verify_hook_binary_path(path: &Path) -> Result<PathBuf, String> {
+    verify_hook_binary_path_in(path, &HOOK_BINARY_DIRS)
 }
 
-/// Drop device nodes and mounts already present. Identity is
-/// path + type + major + minor for nodes, and destination +
-/// source + options for mounts. First occurrence wins. Env is
-/// left intact.
+/// [`verify_hook_binary_path`] against injectable directories
+/// (unit tests point this at a temp dir; production passes
+/// [`HOOK_BINARY_DIRS`]).
+fn verify_hook_binary_path_in(path: &Path, dirs: &[&str]) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("hook path '{}' is not absolute", path.display()));
+    }
+    if path.file_name().is_none_or(|name| name != HOOK_BINARY_NAME) {
+        return Err(format!(
+            "hook binary '{}' is not '{HOOK_BINARY_NAME}'",
+            path.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("hook binary '{}' unreadable: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "hook binary '{}' is a symlink, refusing",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "hook binary '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("hook binary '{}' does not resolve: {e}", path.display()))?;
+    // Allowed dirs canonicalize too (temp dirs on macOS live
+    // under symlinked `/var`), with a raw fallback when a dir
+    // is missing.
+    let canonical_dirs: Vec<PathBuf> = dirs
+        .iter()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)))
+        .collect();
+    let placed = canonical.parent().is_some_and(|parent| {
+        canonical_dirs.iter().any(|dir| parent == dir)
+            && canonical
+                .file_name()
+                .is_some_and(|name| name == HOOK_BINARY_NAME)
+    });
+    if !placed {
+        return Err(format!(
+            "hook binary '{}' is outside the allowed hook directories",
+            path.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Validate one edit set's hooks against the audited
+/// `nvidia-ctk` allowlist and convert the survivors to OCI
+/// hooks. Empty edits convert to nothing; anything else must
+/// pass every gate — NVIDIA GPU/MIG kind, `createContainer`
+/// stage, verified `nvidia-cdi-hook` binary, allowlisted
+/// subcommand with safe args, clean env, positive timeout — or
+/// the selection fails closed naming the spec. `verify_path`
+/// injects the binary check (production passes
+/// [`verify_hook_binary_path`]; tests pass a temp-dir verifier).
+pub fn validate_and_convert_hooks(
+    spec_path: &Path,
+    kind: &str,
+    edits: &CdiEdits,
+    verify_path: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<Vec<OciHook>, String> {
+    if edits.hooks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !HOOKED_KINDS.contains(&kind) {
+        return Err(format!(
+            "CDI spec '{}' (kind '{kind}') declares hooks: only nvidia.com/gpu and nvidia.com/mig hooks validate",
+            spec_path.display()
+        ));
+    }
+    edits
+        .hooks
+        .iter()
+        .map(|raw| {
+            let hook: CdiHook = serde_json::from_value(raw.clone()).map_err(|e| {
+                format!(
+                    "CDI spec '{}' declares an invalid hook entry: {e}",
+                    spec_path.display()
+                )
+            })?;
+            convert_hook(spec_path, &hook, &verify_path)
+        })
+        .collect()
+}
+
+/// Convert one typed hook entry: stage, binary, args, env, and
+/// timeout checks in order, each failing closed with the spec
+/// named and `hook` in the message.
+fn convert_hook(
+    spec_path: &Path,
+    hook: &CdiHook,
+    verify_path: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<OciHook, String> {
+    if hook.hook_name != HOOK_NAME_CREATE_CONTAINER {
+        return Err(format!(
+            "CDI spec '{}' declares hook '{}': only 'createContainer' hooks validate",
+            spec_path.display(),
+            hook.hook_name
+        ));
+    }
+    let binary = verify_path(Path::new(&hook.path)).map_err(|e| {
+        format!(
+            "CDI spec '{}' declares an unsafe hook: {e}",
+            spec_path.display()
+        )
+    })?;
+    validate_hook_args(spec_path, &hook.args)?;
+    validate_hook_env(spec_path, &hook.env)?;
+    if hook.timeout.is_some_and(|timeout| timeout <= 0) {
+        return Err(format!(
+            "CDI spec '{}' declares a hook with a non-positive timeout",
+            spec_path.display()
+        ));
+    }
+    let path = binary.into_os_string().into_string().map_err(|_| {
+        format!(
+            "CDI spec '{}' declares a hook with a non-UTF-8 path",
+            spec_path.display()
+        )
+    })?;
+    Ok(OciHook {
+        path,
+        args: hook.args.clone(),
+        env: hook.env.clone(),
+        timeout: hook.timeout,
+    })
+}
+
+/// Validate hook argv: argv0 is the `nvidia-cdi-hook` basename
+/// (what `nvidia-ctk` generates), argv1 is an allowlisted
+/// subcommand, and the rest follow that subcommand's generated
+/// shape with safe path tokens (no shell wrappers, no `..`).
+fn validate_hook_args(spec_path: &Path, args: &[String]) -> Result<(), String> {
+    let err = |why: &str| {
+        format!(
+            "CDI spec '{}' declares an unsafe hook ({why})",
+            spec_path.display()
+        )
+    };
+    let mut tokens = args.iter();
+    if !tokens.next().is_some_and(|argv0| argv0 == HOOK_BINARY_NAME) {
+        return Err(err("argv0 must be 'nvidia-cdi-hook'"));
+    }
+    let subcommand = tokens
+        .next()
+        .map(String::as_str)
+        .filter(|name| HOOK_SUBCOMMANDS.contains(name));
+    let Some(subcommand) = subcommand else {
+        return Err(err("unknown hook subcommand"));
+    };
+    let rest: Vec<&str> = tokens.map(String::as_str).collect();
+    match subcommand {
+        "update-ldcache" => validate_hook_flag_pairs(&rest, &["--folder", "--ldconfig-path"], &err),
+        "create-symlinks" => validate_hook_flag_pairs(&rest, &["--link"], &err),
+        "chmod" => {
+            // Optional `--mode <octal>`, then bare paths.
+            let mut rest = rest.as_slice();
+            if rest.first() == Some(&"--mode") {
+                let mode = rest.get(1).ok_or_else(|| err("chmod hook needs a mode"))?;
+                if mode.is_empty()
+                    || mode.len() > 4
+                    || !mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
+                {
+                    return Err(err("chmod hook mode must be octal digits"));
+                }
+                rest = &rest[2..];
+            }
+            for token in rest {
+                validate_hook_path_token(token).map_err(&err)?;
+            }
+            Ok(())
+        }
+        "enable-cuda-compat" => {
+            // Generated specs pass no further arguments.
+            if rest.is_empty() {
+                Ok(())
+            } else {
+                Err(err("enable-cuda-compat hook takes no arguments"))
+            }
+        }
+        _ => Err(err("unknown hook subcommand")),
+    }
+}
+
+/// Validate `--flag <value>` pairs: flags from the
+/// subcommand's generated set, values safe path tokens. A
+/// missing value, an unknown flag, or a value smuggling a
+/// leading dash fails closed.
+fn validate_hook_flag_pairs(
+    rest: &[&str],
+    flags: &[&str],
+    err: &dyn Fn(&str) -> String,
+) -> Result<(), String> {
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index];
+        if !flags.contains(&flag) {
+            return Err(err("unknown hook flag"));
+        }
+        let value = rest
+            .get(index + 1)
+            .ok_or_else(|| err("hook flag without a value"))?;
+        validate_hook_path_token(value).map_err(err)?;
+        index += 2;
+    }
+    Ok(())
+}
+
+/// One hook path-ish token (flag value, bare path, or `--link`
+/// spec): non-empty, never option-shaped (no flag smuggling),
+/// no `..` component, and no shell metacharacters, whitespace,
+/// or controls. Colons stay legal (`--link` specs join source
+/// and target with `::`).
+fn validate_hook_path_token(token: &str) -> Result<(), &'static str> {
+    if token.is_empty() {
+        return Err("empty hook path");
+    }
+    if token.starts_with('-') {
+        return Err("unexpected hook flag");
+    }
+    if token.split('/').any(|component| component == "..") {
+        return Err("'..' in hook path");
+    }
+    let hostile = token.bytes().any(|b| {
+        b.is_ascii_control()
+            || b == b' '
+            || matches!(
+                b,
+                b'"' | b'\''
+                    | b'`'
+                    | b';'
+                    | b'|'
+                    | b'&'
+                    | b'$'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'['
+                    | b']'
+                    | b'!'
+                    | b'*'
+                    | b'?'
+                    | b'~'
+                    | b'#'
+                    | b'%'
+                    | b'='
+                    | b'^'
+                    | b'\\'
+            )
+    });
+    if hostile {
+        return Err("unsafe characters in hook path");
+    }
+    Ok(())
+}
+
+/// Validate hook env: every entry is `NAME=value`, and loader-
+/// honored names (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`) are
+/// refused. Benign generated entries (`NVIDIA_CTK_DEBUG=...`)
+/// pass through.
+fn validate_hook_env(spec_path: &Path, env: &[String]) -> Result<(), String> {
+    for entry in env {
+        let name = entry.split('=').next().unwrap_or("");
+        if name.is_empty() || !entry.contains('=') {
+            return Err(format!(
+                "CDI spec '{}' declares a hook with malformed env",
+                spec_path.display()
+            ));
+        }
+        if HOOK_DENIED_ENV.contains(&name) {
+            return Err(format!(
+                "CDI spec '{}' declares a hook injecting '{name}'",
+                spec_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Drop device nodes, mounts, and hooks already present.
+/// Identity is path + type + major + minor for nodes,
+/// destination + source + options for mounts, and path + args +
+/// env for hooks. First occurrence wins. Env is left intact.
 fn dedup_selection(selection: &mut CdiSelection) {
     let mut devices = Vec::with_capacity(selection.devices.len());
     for device in selection.devices.drain(..) {
@@ -340,12 +689,24 @@ fn dedup_selection(selection: &mut CdiSelection) {
         }
     }
     selection.mounts = mounts;
+    let mut hooks = Vec::with_capacity(selection.hooks.len());
+    for hook in selection.hooks.drain(..) {
+        let seen = hooks.iter().any(|existing: &OciHook| {
+            existing.path == hook.path && existing.args == hook.args && existing.env == hook.env
+        });
+        if !seen {
+            hooks.push(hook);
+        }
+    }
+    selection.hooks = hooks;
 }
 
 /// Fold one edit set into the selection: verified device nodes,
-/// policy-checked bind mounts, and env passthrough.
+/// policy-checked bind mounts, env passthrough, and allowlisted
+/// hooks (anything else fails closed).
 fn apply_edits(
     spec_path: &Path,
+    kind: &str,
     edits: &CdiEdits,
     selection: &mut CdiSelection,
 ) -> Result<(), String> {
@@ -408,6 +769,8 @@ fn apply_edits(
         });
     }
     selection.env.extend(edits.env.iter().cloned());
+    let hooks = validate_and_convert_hooks(spec_path, kind, edits, verify_hook_binary_path)?;
+    selection.hooks.extend(hooks);
     Ok(())
 }
 
@@ -780,11 +1143,26 @@ mod tests {
                 },
             ],
             env: vec!["KEEP=1".to_string(), "KEEP=1".to_string()],
+            hooks: vec![
+                OciHook {
+                    path: "/usr/bin/nvidia-cdi-hook".to_string(),
+                    args: vec!["nvidia-cdi-hook".to_string(), "chmod".to_string()],
+                    env: Vec::new(),
+                    timeout: None,
+                },
+                OciHook {
+                    path: "/usr/bin/nvidia-cdi-hook".to_string(),
+                    args: vec!["nvidia-cdi-hook".to_string(), "chmod".to_string()],
+                    env: Vec::new(),
+                    timeout: None,
+                },
+            ],
         };
         dedup_selection(&mut synthetic);
         assert_eq!(synthetic.devices.len(), 2);
         assert_eq!(synthetic.mounts.len(), 1);
         assert_eq!(synthetic.env.len(), 2);
+        assert_eq!(synthetic.hooks.len(), 1);
     }
 
     #[test]
@@ -901,5 +1279,434 @@ mod tests {
             assert_eq!(node.device_type, "c");
             assert_eq!((node.major, node.minor), (10, 232));
         }
+    }
+
+    /// Temp hook-bindir with a planted `nvidia-cdi-hook` regular
+    /// file, plus a verifier closure pinned to that dir (the
+    /// injectable-verifier seam production fills with
+    /// [`verify_hook_binary_path`]).
+    fn hook_bindir() -> (runner_core::test_support::TempDir, PathBuf, String) {
+        let dir = runner_core::test_support::TempDir::new("cdi-hook").unwrap();
+        let bin = dir.path().join("nvidia-cdi-hook");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let bindir = dir.path().to_str().unwrap().to_string();
+        (dir, bin, bindir)
+    }
+
+    /// One hook entry as untyped spec JSON (what discovery
+    /// hands selection).
+    fn hook_json(path: &str, name: &str, args: &[&str], env: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "hookName": name,
+            "path": path,
+            "args": args,
+            "env": env,
+        })
+    }
+
+    fn edits_with_hooks(hooks: Vec<serde_json::Value>) -> CdiEdits {
+        CdiEdits {
+            hooks,
+            ..CdiEdits::default()
+        }
+    }
+
+    #[test]
+    fn hooks_validate_each_allowlisted_subcommand() {
+        let (_dir, bin, bindir) = hook_bindir();
+        let bin_str = bin.to_str().unwrap();
+        let verify = |p: &Path| verify_hook_binary_path_in(p, &[bindir.as_str()]);
+        let spec = Path::new("nvidia.json");
+        let cases: Vec<(Vec<&str>, Vec<&str>)> = vec![
+            // update-ldcache with folder + ldconfig roots.
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "update-ldcache",
+                    "--folder",
+                    "/usr/lib/x86_64-linux-gnu",
+                    "--ldconfig-path",
+                    "/sbin/ldconfig",
+                ],
+                vec!["NVIDIA_CTK_DEBUG=false"],
+            ),
+            // create-symlinks with a source::target link spec.
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "create-symlinks",
+                    "--link",
+                    "libcuda.so.1::/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                ],
+                vec!["NVIDIA_CTK_DEBUG=false"],
+            ),
+            // enable-cuda-compat takes no further arguments.
+            (
+                vec!["nvidia-cdi-hook", "enable-cuda-compat"],
+                vec!["NVIDIA_CTK_DEBUG=true"],
+            ),
+            // chmod with an octal mode and bare paths.
+            (
+                vec![
+                    "nvidia-cdi-hook",
+                    "chmod",
+                    "--mode",
+                    "0755",
+                    "/usr/lib/x86_64-linux-gnu",
+                ],
+                vec![],
+            ),
+        ];
+        for (args, env) in cases {
+            let edits = edits_with_hooks(vec![hook_json(bin_str, "createContainer", &args, &env)]);
+            let hooks = validate_and_convert_hooks(spec, "nvidia.com/gpu", &edits, verify).unwrap();
+            assert_eq!(hooks.len(), 1, "{args:?}");
+            assert_eq!(hooks[0].args, args);
+            assert_eq!(hooks[0].env, env);
+            // The converted path is the verified canonical binary.
+            assert_eq!(
+                Path::new(&hooks[0].path),
+                std::fs::canonicalize(&bin).unwrap()
+            );
+        }
+        // MIG kind validates identically.
+        let edits = edits_with_hooks(vec![hook_json(
+            bin_str,
+            "createContainer",
+            &["nvidia-cdi-hook", "enable-cuda-compat"],
+            &[],
+        )]);
+        let hooks = validate_and_convert_hooks(spec, "nvidia.com/mig", &edits, verify).unwrap();
+        assert_eq!(hooks.len(), 1);
+        // Empty edits convert to nothing (no hooks key downstream).
+        let empty =
+            validate_and_convert_hooks(spec, "nvidia.com/gpu", &CdiEdits::default(), verify)
+                .unwrap();
+        assert!(empty.is_empty());
+        // Positive timeouts pass through.
+        let mut timed = hook_json(
+            bin_str,
+            "createContainer",
+            &["nvidia-cdi-hook", "enable-cuda-compat"],
+            &[],
+        );
+        timed["timeout"] = serde_json::json!(30);
+        let edits = edits_with_hooks(vec![timed]);
+        let hooks = validate_and_convert_hooks(spec, "nvidia.com/gpu", &edits, verify).unwrap();
+        assert_eq!(hooks[0].timeout, Some(30));
+    }
+
+    #[test]
+    fn hooks_refuse_every_non_allowlisted_gate() {
+        let (_dir, bin, bindir) = hook_bindir();
+        let bin_str = bin.to_str().unwrap();
+        let verify = |p: &Path| verify_hook_binary_path_in(p, &[bindir.as_str()]);
+        let spec = Path::new("nvidia.json");
+        let good_args = ["nvidia-cdi-hook", "enable-cuda-compat"];
+        // (hook JSON, kind): every case must fail closed with
+        // "hook" in the error.
+        let bad: Vec<(serde_json::Value, &str)> = vec![
+            // Malformed entry (no hookName/path at all).
+            (serde_json::json!({"hook": "/bin/true"}), "nvidia.com/gpu"),
+            // Non-NVIDIA kind with hooks.
+            (
+                hook_json(bin_str, "createContainer", &good_args, &[]),
+                "amd.com/gpu",
+            ),
+            // Every non-createContainer stage.
+            (
+                hook_json(bin_str, "prestart", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "createRuntime", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "startContainer", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "poststart", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "poststop", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            // Arbitrary binary, relative path, missing file.
+            (
+                hook_json("/bin/true", "createContainer", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json("nvidia-cdi-hook", "createContainer", &good_args, &[]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    &format!("{bindir}/nodir/nvidia-cdi-hook"),
+                    "createContainer",
+                    &good_args,
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // Wrong argv0, unknown + newer-unaudited subcommands.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["sh", "enable-cuda-compat"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "exec"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "disable-device-node-modification"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // Flag abuse: unknown flag, missing value, `..`,
+            // shell metachars, flag smuggling via value.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "update-ldcache", "--evil", "/x"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "update-ldcache", "--folder"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &[
+                        "nvidia-cdi-hook",
+                        "update-ldcache",
+                        "--folder",
+                        "/x/../../etc",
+                    ],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "update-ldcache", "--folder", "/x;id"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "update-ldcache", "--folder", "--link"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // enable-cuda-compat takes no arguments; chmod needs
+            // an octal mode.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "enable-cuda-compat", "--folder", "/x"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--mode", "999", "/x"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &["nvidia-cdi-hook", "chmod", "--mode"],
+                    &[],
+                ),
+                "nvidia.com/gpu",
+            ),
+            // Loader-honored env injection + malformed env.
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &good_args,
+                    &["LD_PRELOAD=/x.so"],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(
+                    bin_str,
+                    "createContainer",
+                    &good_args,
+                    &["LD_LIBRARY_PATH=/x"],
+                ),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "createContainer", &good_args, &["PATH=/x"]),
+                "nvidia.com/gpu",
+            ),
+            (
+                hook_json(bin_str, "createContainer", &good_args, &["NOEQUALS"]),
+                "nvidia.com/gpu",
+            ),
+        ];
+        for (raw, kind) in bad {
+            let edits = edits_with_hooks(vec![raw]);
+            let err = validate_and_convert_hooks(spec, kind, &edits, verify).unwrap_err();
+            assert!(err.contains("hook"), "{err}");
+            assert!(err.contains("nvidia.json"), "{err}");
+        }
+        // Non-positive timeouts fail closed.
+        for timeout in [0, -5] {
+            let mut timed = hook_json(bin_str, "createContainer", &good_args, &[]);
+            timed["timeout"] = serde_json::json!(timeout);
+            let edits = edits_with_hooks(vec![timed]);
+            let err =
+                validate_and_convert_hooks(spec, "nvidia.com/gpu", &edits, verify).unwrap_err();
+            assert!(err.contains("hook"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hook_binary_verifier_rejects_symlinks_and_misplacement() {
+        let (dir, _bin, bindir) = hook_bindir();
+        let verify = |p: &Path| verify_hook_binary_path_in(p, &[bindir.as_str()]);
+        // A directory named like the binary is not a file.
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let shadow = subdir.join("nvidia-cdi-hook");
+        std::fs::create_dir(&shadow).unwrap();
+        assert!(verify(&shadow).is_err());
+        // Right name, wrong directory (nested under the bindir).
+        let nested = subdir.join("bin");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_bin = nested.join("nvidia-cdi-hook");
+        std::fs::write(&nested_bin, b"x").unwrap();
+        assert!(verify(&nested_bin).is_err());
+        // The planted binary itself verifies.
+        let bin = dir.path().join("nvidia-cdi-hook");
+        assert_eq!(verify(&bin).unwrap(), std::fs::canonicalize(&bin).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hook_binary_verifier_refuses_symlinks() {
+        let (dir, bin, bindir) = hook_bindir();
+        let verify = |p: &Path| verify_hook_binary_path_in(p, &[bindir.as_str()]);
+        // Symlink to the real binary: still refused (never follow).
+        let linkdir = dir.path().join("linkdir");
+        std::fs::create_dir(&linkdir).unwrap();
+        let link = linkdir.join("nvidia-cdi-hook");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let err = verify(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn select_refuses_non_create_container_hooks_end_to_end() {
+        // Host-independent refusal through the real selection
+        // path (wrong stage fails before any binary check, so
+        // this passes with or without a toolkit installed).
+        let dir = runner_core::test_support::TempDir::new("cdi-hook-sel").unwrap();
+        std::fs::write(
+            dir.path().join("hooked.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {
+                    "env": ["NVIDIA_VISIBLE_DEVICES=0"],
+                    "hooks": [{"hookName": "prestart",
+                               "path": "/usr/bin/nvidia-cdi-hook",
+                               "args": ["nvidia-cdi-hook", "chmod"]}]}}]}"#,
+        )
+        .unwrap();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        let err = select_requested(&specs, &["nvidia.com/gpu=0".to_string()]).unwrap_err();
+        assert!(err.contains("hook"), "{err}");
+    }
+
+    #[test]
+    fn select_accepts_audited_nvidia_toolkit_mounts() {
+        // The standard `nvidia-ctk cdi generate` bind set
+        // (driver libs + hook binary, no device nodes so this
+        // runs on toolkit-less CI): all host paths clear the
+        // sensitive-mount policy, while a sensitive sibling in
+        // the same spec still fails the whole selection closed.
+        let dir = runner_core::test_support::TempDir::new("cdi-mount-audit").unwrap();
+        std::fs::write(
+            dir.path().join("libs.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"mounts": [
+                    {"hostPath": "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                     "path": "/usr/lib/x86_64-linux-gnu/libcuda.so.1"},
+                    {"hostPath": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+                     "path": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
+                    {"hostPath": "/usr/bin/nvidia-cdi-hook",
+                     "path": "/usr/bin/nvidia-cdi-hook"}
+                ]}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tainted.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"mounts": [
+                    {"hostPath": "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                     "path": "/usr/lib/x86_64-linux-gnu/libcuda.so.1"},
+                    {"hostPath": "/etc/shadow", "path": "/shadow"}
+                ]}}]}"#,
+        )
+        .unwrap();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        let clean: Vec<_> = specs
+            .iter()
+            .filter(|s| s.path.file_name().is_some_and(|n| n == "libs.json"))
+            .cloned()
+            .collect();
+        let selection = select_requested(&clean, &["nvidia.com/gpu=0".to_string()]).unwrap();
+        assert_eq!(selection.mounts.len(), 3);
+        let tainted: Vec<_> = specs
+            .iter()
+            .filter(|s| s.path.file_name().is_some_and(|n| n == "tainted.json"))
+            .cloned()
+            .collect();
+        let err = select_requested(&tainted, &["nvidia.com/gpu=0".to_string()]).unwrap_err();
+        assert!(err.contains("/etc/shadow"), "{err}");
     }
 }

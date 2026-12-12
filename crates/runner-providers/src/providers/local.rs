@@ -99,12 +99,30 @@ pub fn resolve_device_env(
     policy: runner_core::mesh::peer::SelectionPolicy,
     gpu_sku: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
+    resolve_device_env_with_count(policy, gpu_sku, 1)
+}
+
+/// [`resolve_device_env`] pinning `count` cards (`--gpu-count` /
+/// MCP `gpu_count`): fewer than `count` qualifying local cards
+/// fails closed with the count named. `count == 0` is a caller
+/// bug (CLI/MCP validate `>= 1` first) and fails closed too.
+pub fn resolve_device_env_with_count(
+    policy: runner_core::mesh::peer::SelectionPolicy,
+    gpu_sku: Option<&str>,
+    count: u32,
+) -> Result<Vec<(String, String)>, String> {
+    if count == 0 {
+        return Err("gpu count must be at least 1".to_string());
+    }
     let host = runner_core::governor::vram::detect_host_capabilities();
     let tokens = vec!["gpu".to_string()];
-    let picks = host.pick_devices_with_policy(&tokens, 1, policy, gpu_sku);
+    let picks = host.pick_n_devices_with_policy(&tokens, 1, count, policy, gpu_sku);
     if picks.is_empty() {
         let want = gpu_sku.unwrap_or("any");
-        return Err(format!("no local GPU with sku '{want}' qualifies"));
+        if count == 1 {
+            return Err(format!("no local GPU with sku '{want}' qualifies"));
+        }
+        return Err(format!("no {count} local GPUs with sku '{want}' qualify"));
     }
     Ok(host.placement_env(&picks))
 }

@@ -291,6 +291,7 @@ impl PeerHandler for CoordinatorRole {
             };
             let record = PeerRecord {
                 gpu_skus: super::peer::skus_from_tokens(&announce.capabilities),
+                gpu_count: super::peer::gpu_count_from_tokens(&announce.capabilities),
                 node_id: announce.node_id.clone(),
                 public_key: announce.pubkey_b64.clone(),
                 endpoint: Some(endpoint.to_string()),
@@ -491,7 +492,8 @@ fn admission_prefilter(
     }
     // Committed donor quota binds before any probe, for offers that
     // fit the ceiling but not the currently free quota (CPU jobs,
-    // with zero need, always pass through; dual-vendor charges 2x).
+    // with zero need, always pass through; multi-card jobs charge
+    // Nx, dual-vendor 2Nx).
     let quota = req.donor_quota_vram_mb();
     if quota > 0 && triple.2.unwrap_or(0).saturating_sub(donor_reserved_vram_mb) < quota {
         return Some("no free slots");
@@ -650,13 +652,15 @@ impl PeerHandler for PeerRole {
                         // would pin the committed card and refuse
                         // instead of placing onto an idle sibling.
                         guard.apply_settled_holds(settled.as_deref());
-                        // Placement honors the job's policy and SKU
-                        // pin, mirroring admission (`satisfied_by`)
-                        // so the pinned card is the placed card.
-                        let (picks, gpu_env) = host.placed_picks_with_policy(
+                        // Placement honors the job's policy, SKU pin,
+                        // and card count, mirroring admission
+                        // (`satisfied_by`) so the pinned cards are
+                        // the placed cards.
+                        let (picks, gpu_env) = host.placed_picks_with_count(
                             &guard.device_liabilities(),
                             &req.capabilities,
                             needed,
+                            req.effective_gpu_count(),
                             req.selection_policy
                                 .unwrap_or(super::peer::SelectionPolicy::BestFit),
                             req.gpu_sku.as_deref(),
@@ -1368,6 +1372,7 @@ mod tests {
         role.verify_announce(&known).await.unwrap();
         state.write().await.add_peer(PeerRecord {
             gpu_skus: Vec::new(),
+            gpu_count: None,
             node_id: "peer-d".to_string(),
             public_key: keys_d.public_b64.clone(),
             endpoint: None,

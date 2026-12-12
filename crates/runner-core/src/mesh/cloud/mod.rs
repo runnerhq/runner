@@ -43,6 +43,61 @@ pub struct CloudNode {
     pub name: String,
 }
 
+/// One operator-declared GPU instance shape
+/// (`[[cloud.<provider>.gpu_profiles]]`): the instance SKU to
+/// provision, what it carries, and its hourly rate. Strict
+/// per-profile (a malformed profile fails config parsing
+/// loudly); the profile LIST is optional (absent = no GPU
+/// bursting on that provider, CPU bursting unaffected).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudGpuProfile {
+    /// Provider instance SKU (`g5.2xlarge`, `Standard_NC6s_v3`,
+    /// `n1-standard-8`, or a webhook-defined shape name).
+    pub instance_sku: String,
+    /// GPU SKU slug when the shape pins one (`h100`, `a100`,
+    /// ...); `None` matches any `gpu-<sku>` pin at the profile's
+    /// VRAM floor.
+    #[serde(default)]
+    pub gpu_sku: Option<String>,
+    /// GPUs on the instance (`>= 1`).
+    pub gpu_count: u32,
+    /// VRAM per GPU in MB.
+    pub vram_per_gpu_mb: u64,
+    /// vCPUs on the instance.
+    pub cores: f64,
+    /// RAM on the instance in MB.
+    pub ram_mb: u64,
+    /// Capability tokens the shape advertises (`cuda`, `rocm`,
+    /// ...); matched like peer capabilities.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Hourly rate in USD (finite, `> 0`).
+    pub hourly_rate_usd: f64,
+}
+
+/// One budget- and config-gated GPU offering: a profile that
+/// passed the pool gates (client configured, sane rate within
+/// the GPU cap, month spend + rate within the spend cap).
+/// Requirement matching (SKU/count/VRAM/cores/RAM/caps) and
+/// cost ranking happen in the pure router, which table-tests
+/// against these without a pool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudBurstCandidate {
+    pub provider: String,
+    pub instance_sku: String,
+    /// Normalized `gpu-<sku>` slug, or `None` when the profile
+    /// pins no SKU.
+    pub gpu_sku: Option<String>,
+    pub gpu_count: u32,
+    pub vram_per_gpu_mb: u64,
+    pub cores: f64,
+    pub ram_mb: u64,
+    pub capabilities: Vec<String>,
+    /// Hourly rate in millidollars (integer so routing keys
+    /// order totally; converted once, at the pool edge).
+    pub hourly_rate_millies: u64,
+}
+
 fn env_secret(primary: &str, fallback: Option<&str>) -> Option<String> {
     let read = |key: &str| {
         std::env::var(key)
@@ -105,6 +160,8 @@ pub struct CloudPool {
     ledger: Option<SpendLedger>,
     spend_cap: f64,
     rate_overrides: std::collections::HashMap<String, f64>,
+    allow_gpu_burst: bool,
+    max_gpu_hourly_rate_usd: Option<f64>,
 }
 
 impl CloudPool {
@@ -179,6 +236,8 @@ impl CloudPool {
             ledger: ledger::default_ledger_path().map(SpendLedger::new),
             spend_cap: config.cloud.max_monthly_spend,
             rate_overrides,
+            allow_gpu_burst: config.cloud.allow_gpu_burst,
+            max_gpu_hourly_rate_usd: config.cloud.max_gpu_hourly_rate_usd,
         }
     }
 
@@ -202,6 +261,10 @@ impl CloudPool {
             // applied by `from_config` and `with_spend_cap`.
             spend_cap: f64::MAX,
             rate_overrides: std::collections::HashMap::new(),
+            // GPU bursting is strictly opt-in: harness pools
+            // start with it off (tests enable it explicitly).
+            allow_gpu_burst: false,
+            max_gpu_hourly_rate_usd: None,
         }
     }
 
@@ -238,6 +301,20 @@ impl CloudPool {
     /// Attach a spend ledger (tests point this at a temp path).
     pub fn with_ledger(mut self, ledger: SpendLedger) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Opt in to GPU bursting (tests; production reads
+    /// `[cloud] allow_gpu_burst` via [`Self::from_config`]).
+    pub fn with_gpu_burst(mut self, allow: bool) -> Self {
+        self.allow_gpu_burst = allow;
+        self
+    }
+
+    /// Cap the hourly GPU rate (tests; production reads
+    /// `[cloud] max_gpu_hourly_rate_usd` via [`Self::from_config`]).
+    pub fn with_max_gpu_hourly_rate(mut self, max: Option<f64>) -> Self {
+        self.max_gpu_hourly_rate_usd = max;
         self
     }
 
@@ -413,6 +490,229 @@ impl CloudPool {
             name: name.to_string(),
         };
         self.record(&node, false);
+        node
+    }
+
+    /// GPU offerings that pass every pool gate: bursting is
+    /// opted in, the host is not air-gapped, spend is
+    /// pre-approved, the provider client is configured, and —
+    /// per profile — the shape is sane (non-empty SKU, `>= 1`
+    /// GPU, finite rate `> 0` within the GPU cap, month spend +
+    /// rate within the spend cap). Malformed profiles log loudly
+    /// and drop (one bad profile never kills the fleet's CPU
+    /// bursting). Requirement matching happens in the router.
+    pub fn qualifying_gpu_candidates(&self) -> Vec<CloudBurstCandidate> {
+        if self.air_gapped || !self.allow_gpu_burst || self.spend_cap <= 0.0 {
+            return Vec::new();
+        }
+        let spend = match self.month_spend() {
+            Ok(spend) => spend,
+            Err(e) => {
+                eprintln!("runner: gpu burst refused: cannot read spend ({e})");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for (provider, profiles) in self.gpu_profile_sets() {
+            for profile in profiles {
+                if let Some(candidate) = self.gated_candidate(provider, profile, spend) {
+                    out.push(candidate);
+                }
+            }
+        }
+        out
+    }
+
+    /// Configured GPU profile sets: only providers with a live
+    /// client contribute (a profile without credentials can
+    /// never provision).
+    fn gpu_profile_sets(&self) -> Vec<(&'static str, &[CloudGpuProfile])> {
+        let mut sets = Vec::new();
+        if let Some(client) = self.aws.as_ref() {
+            sets.push(("aws", client.gpu_profiles()));
+        }
+        if let Some(client) = self.gcp.as_ref() {
+            sets.push(("gcp", client.gpu_profiles()));
+        }
+        if let Some(client) = self.azure.as_ref() {
+            sets.push(("azure", client.gpu_profiles()));
+        }
+        if let Some(client) = self.webhook.as_ref() {
+            sets.push(("webhook", client.gpu_profiles()));
+        }
+        sets
+    }
+
+    /// Gate one profile into a candidate (`None` = skip with a
+    /// loud log; the operator misconfigured that profile).
+    fn gated_candidate(
+        &self,
+        provider: &str,
+        profile: &CloudGpuProfile,
+        spend: f64,
+    ) -> Option<CloudBurstCandidate> {
+        let reject = |why: &str| {
+            eprintln!(
+                "runner: skipping gpu profile '{}/{}': {why}",
+                provider, profile.instance_sku
+            );
+        };
+        if profile.instance_sku.trim().is_empty() {
+            reject("empty instance_sku");
+            return None;
+        }
+        if profile.gpu_count == 0 || profile.vram_per_gpu_mb == 0 {
+            reject("gpu_count and vram_per_gpu_mb must be >= 1");
+            return None;
+        }
+        if !profile.cores.is_finite() || profile.cores <= 0.0 || profile.ram_mb == 0 {
+            reject("cores and ram_mb must be positive");
+            return None;
+        }
+        let rate = profile.hourly_rate_usd;
+        if !rate.is_finite() || rate <= 0.0 {
+            reject("hourly_rate_usd must be finite and > 0");
+            return None;
+        }
+        if self.max_gpu_hourly_rate_usd.is_some_and(|max| rate > max) {
+            return None;
+        }
+        if spend + rate > self.spend_cap {
+            return None;
+        }
+        let gpu_sku = match profile.gpu_sku.as_deref() {
+            None => None,
+            Some(raw) => match crate::governor::vram::normalize_gpu_sku(raw) {
+                Some(slug) => Some(slug),
+                None => {
+                    reject("unrecognized gpu_sku");
+                    return None;
+                }
+            },
+        };
+        Some(CloudBurstCandidate {
+            provider: provider.to_string(),
+            instance_sku: profile.instance_sku.clone(),
+            gpu_sku,
+            gpu_count: profile.gpu_count,
+            vram_per_gpu_mb: profile.vram_per_gpu_mb,
+            cores: profile.cores,
+            ram_mb: profile.ram_mb,
+            capabilities: profile.capabilities.clone(),
+            hourly_rate_millies: (rate * 1000.0).round() as u64,
+        })
+    }
+
+    /// Provision one GPU worker of the named profile shape.
+    /// Re-checks every gate at provision time (routing decided
+    /// on a snapshot; spend and config may have moved since),
+    /// dispatches to the provider's typed helper, and records
+    /// the profile's ACTUAL rate in the ledger (never the CPU
+    /// override).
+    pub async fn provision_gpu(
+        &self,
+        provider: &str,
+        instance_sku: &str,
+        name: &str,
+    ) -> Result<CloudNode, String> {
+        if self.air_gapped {
+            return Err("air-gapped mode: cloud bursting is disabled".to_string());
+        }
+        if !self.allow_gpu_burst {
+            return Err(
+                "gpu bursting is not enabled: set [cloud] allow_gpu_burst = true".to_string(),
+            );
+        }
+        let profile = self
+            .gpu_profile_sets()
+            .into_iter()
+            .find(|(id, _)| *id == provider)
+            .and_then(|(_, profiles)| {
+                profiles
+                    .iter()
+                    .find(|profile| profile.instance_sku == instance_sku)
+                    .cloned()
+            })
+            .ok_or_else(|| format!("no gpu profile '{instance_sku}' on provider '{provider}'"))?;
+        let rate = profile.hourly_rate_usd;
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err(format!(
+                "gpu profile '{instance_sku}' has an invalid hourly rate"
+            ));
+        }
+        if self.max_gpu_hourly_rate_usd.is_some_and(|max| rate > max) {
+            return Err(format!(
+                "gpu profile '{instance_sku}' at ${rate:.2}/h exceeds the GPU rate cap"
+            ));
+        }
+        self.ensure_budget()?;
+        let spend = self.month_spend()?;
+        if spend + rate > self.spend_cap {
+            return Err(format!(
+                "monthly cloud spend ${spend:.2} + ${rate:.2}/h would exceed the ${:.2} cap",
+                self.spend_cap
+            ));
+        }
+        let id = match provider {
+            "aws" => {
+                let client = self
+                    .aws
+                    .as_ref()
+                    .ok_or_else(|| "aws credentials not configured".to_string())?;
+                client.run_instances_with_type(name, instance_sku).await?
+            }
+            "gcp" => {
+                let client = self
+                    .gcp
+                    .as_ref()
+                    .ok_or_else(|| "gcp access token not configured".to_string())?;
+                client.insert_instance_with_type(name, instance_sku).await?
+            }
+            "azure" => {
+                let client = self
+                    .azure
+                    .as_ref()
+                    .ok_or_else(|| "azure access token not configured".to_string())?;
+                client.put_vm_with_sku(name, instance_sku).await?
+            }
+            "webhook" => {
+                let client = self
+                    .webhook
+                    .as_ref()
+                    .ok_or_else(|| "webhook secret not configured".to_string())?;
+                client.provision_with_spec(name, &profile).await?
+            }
+            _ => return Err(format!("unknown provider: {provider}")),
+        };
+        Ok(self.launched_with_rate(provider, id, name, rate))
+    }
+
+    /// [`Self::launched`] recording an explicit hourly rate (GPU
+    /// profiles bill their own rate, not the CPU override).
+    fn launched_with_rate(
+        &self,
+        provider: &str,
+        id: String,
+        name: &str,
+        rate_usd: f64,
+    ) -> CloudNode {
+        let node = CloudNode {
+            id,
+            provider: provider.to_string(),
+            status: "provisioning".to_string(),
+            launched_at: now_epoch_secs(),
+            name: name.to_string(),
+        };
+        if let Some(ledger) = self.ledger.as_ref() {
+            if let Err(e) = ledger.record_launch_with_rate(
+                &node.id,
+                &node.provider,
+                node.launched_at,
+                Some(rate_usd),
+            ) {
+                eprintln!("runner: spend ledger write failed ({e})");
+            }
+        }
         node
     }
 

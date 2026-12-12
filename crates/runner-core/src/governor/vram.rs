@@ -229,38 +229,6 @@ fn sample_order(a: &VramSample, b: &VramSample) -> std::cmp::Ordering {
         .cmp(&(b.free_mb.unwrap_or(b.total_mb), b.total_mb))
 }
 
-/// Device pick under a [`SelectionPolicy`](crate::mesh::peer::SelectionPolicy): `BestFit` takes
-/// the lowest-qualifying device by `(effective_free, total)`
-/// ascending (a small job leaves the big cards free);
-/// `MaxHeadroom` takes the roomiest by the same key
-/// descending; `LocalFirst` has no local/remote axis on one
-/// host and matches `BestFit`. Input must already be filtered
-/// to fitting devices and sorted by id — selection never
-/// re-checks floors, and ties keep the earliest input (the
-/// lowest id after the caller's sort).
-fn select_device(
-    devices: &[VramSample],
-    policy: crate::mesh::peer::SelectionPolicy,
-) -> Option<&VramSample> {
-    use crate::mesh::peer::SelectionPolicy;
-    use std::cmp::Ordering;
-    let mut best: Option<&VramSample> = None;
-    for sample in devices {
-        let wins = match policy {
-            SelectionPolicy::MaxHeadroom => {
-                best.is_none_or(|b| sample_order(sample, b) == Ordering::Greater)
-            }
-            SelectionPolicy::BestFit | SelectionPolicy::LocalFirst => {
-                best.is_none_or(|b| sample_order(sample, b) == Ordering::Less)
-            }
-        };
-        if wins {
-            best = Some(sample);
-        }
-    }
-    best
-}
-
 /// Cross-vendor final between one CUDA and one ROCm pick: the
 /// policy winner by `(live_free, total, id)`, ties toward CUDA.
 fn pick_cross_vendor(
@@ -388,6 +356,31 @@ impl HostCapabilities {
         policy: crate::mesh::peer::SelectionPolicy,
         gpu_sku: Option<&str>,
     ) -> Vec<DevicePick> {
+        self.pick_n_devices_with_policy(tokens, need_mb, 1, policy, gpu_sku)
+    }
+
+    /// [`Self::pick_devices_with_policy`] generalized to `count`
+    /// cards for one distributed job (`gpu-count-N`): the same
+    /// eligibility filter (total AND effective-free floors plus
+    /// the SKU pin), then a deterministic policy rank, then an
+    /// atomic take of `count` cards from a single vendor — dual
+    /// `cuda`+`rocm` takes `count` from EACH side. `count == 0`
+    /// picks nothing. Fewer than `count` qualifying cards on the
+    /// chosen side fails closed (empty) — a `gpu-count-2` job
+    /// never silently degrades to one card — and the shared-UMA
+    /// fallback never satisfies `count > 1`.
+    pub fn pick_n_devices_with_policy(
+        &self,
+        tokens: &[String],
+        need_mb: u64,
+        count: u32,
+        policy: crate::mesh::peer::SelectionPolicy,
+        gpu_sku: Option<&str>,
+    ) -> Vec<DevicePick> {
+        use crate::mesh::peer::SelectionPolicy;
+        if count == 0 {
+            return Vec::new();
+        }
         let wants = |token: &str| tokens.iter().any(|have| have == token);
         // Eligibility needs total AND effective-free (free
         // proxies total where unsensed), plus the SKU pin when set.
@@ -401,40 +394,68 @@ impl HostCapabilities {
             total_mb: sample.total_mb,
             live_free_mb: sample.free_mb.unwrap_or(sample.total_mb),
         };
-        let select = |devices: &[VramSample]| {
-            // Sort by id before selecting: ties resolve to the
-            // lowest id under EVERY policy, independent of sensor
-            // entry order.
+        // Rank one vendor side and take `count`, atomically:
+        // fewer than `count` fitting cards yields nothing. Sort
+        // by id first, then STABLY by policy rank, so ties keep
+        // the lowest id under EVERY policy, independent of
+        // sensor entry order.
+        let select_n = |devices: &[VramSample], n: u32| -> Vec<DevicePick> {
             let mut candidates: Vec<VramSample> =
                 devices.iter().filter(|d| fits(d)).cloned().collect();
             candidates.sort_by(|a, b| device_sort_key(&a.id).cmp(&device_sort_key(&b.id)));
-            select_device(&candidates, policy).map(pick)
+            match policy {
+                SelectionPolicy::MaxHeadroom => candidates.sort_by(|a, b| sample_order(b, a)),
+                SelectionPolicy::BestFit | SelectionPolicy::LocalFirst => {
+                    candidates.sort_by(sample_order);
+                }
+            }
+            if (candidates.len() as u64) < u64::from(n) {
+                return Vec::new();
+            }
+            candidates.iter().take(n as usize).map(pick).collect()
         };
         match (wants("cuda"), wants("rocm")) {
-            // Dual-vendor: BOTH sides pin a fitting device, or the
-            // whole pick fails (atomic at the hold).
-            (true, true) => match (select(&self.cuda_devices), select(&self.rocm_devices)) {
-                (Some(cuda), Some(rocm)) => vec![cuda, rocm],
-                _ => Vec::new(),
-            },
-            (true, false) => select(&self.cuda_devices)
-                .map(|d| vec![d])
-                .unwrap_or_default(),
-            (false, true) => select(&self.rocm_devices)
-                .map(|d| vec![d])
-                .unwrap_or_default(),
-            (false, false) => {
-                // Cross-vendor ties break toward cuda (explicit
-                // compare — `max` keeps the LAST maximum).
-                let cuda_best = select(&self.cuda_devices);
-                let rocm_best = select(&self.rocm_devices);
-                match (cuda_best, rocm_best) {
-                    (Some(c), Some(r)) => {
-                        vec![pick_cross_vendor(&c, &r, policy)]
-                    }
-                    (Some(device), None) | (None, Some(device)) => vec![device],
-                    (None, None) => self.shared_fallback_pick(need_mb),
+            // Dual-vendor: BOTH sides pin `count` fitting
+            // devices, or the whole pick fails (atomic at the
+            // hold).
+            (true, true) => {
+                let cuda = select_n(&self.cuda_devices, count);
+                let rocm = select_n(&self.rocm_devices, count);
+                if cuda.is_empty() || rocm.is_empty() {
+                    Vec::new()
+                } else {
+                    cuda.into_iter().chain(rocm).collect()
                 }
+            }
+            (true, false) => select_n(&self.cuda_devices, count),
+            (false, true) => select_n(&self.rocm_devices, count),
+            (false, false) => {
+                if count == 1 {
+                    // Single-card cross-vendor final: the policy
+                    // winner of the two side-bests, ties toward
+                    // cuda (explicit compare — `max` keeps the
+                    // LAST maximum).
+                    let cuda_best = select_n(&self.cuda_devices, 1).into_iter().next();
+                    let rocm_best = select_n(&self.rocm_devices, 1).into_iter().next();
+                    return match (cuda_best, rocm_best) {
+                        (Some(c), Some(r)) => {
+                            vec![pick_cross_vendor(&c, &r, policy)]
+                        }
+                        (Some(device), None) | (None, Some(device)) => vec![device],
+                        (None, None) => self.shared_fallback_pick(need_mb),
+                    };
+                }
+                // Unspecified-vendor multi-card: one vendor must
+                // back all `count` cards alone. Cuda first (the
+                // single-card tie-break), rocm when cuda cannot
+                // satisfy the full count, else fail closed —
+                // never split across vendors, never the shared
+                // fallback.
+                let cuda = select_n(&self.cuda_devices, count);
+                if !cuda.is_empty() {
+                    return cuda;
+                }
+                select_n(&self.rocm_devices, count)
             }
         }
     }
@@ -547,10 +568,30 @@ impl HostCapabilities {
         policy: crate::mesh::peer::SelectionPolicy,
         gpu_sku: Option<&str>,
     ) -> (Vec<DevicePick>, Vec<(String, String)>) {
+        self.placed_picks_with_count(liabilities, capabilities, needed_mb, 1, policy, gpu_sku)
+    }
+
+    /// [`Self::placed_picks_with_policy`] generalized to `count`
+    /// cards for one distributed job (`gpu-count-N`): pick on
+    /// this host capped by live hold liabilities, re-anchor
+    /// budgets to raw telemetry for the reserve check, and
+    /// derive the child env from the picks (comma-separated
+    /// `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES`). Empty
+    /// picks means fail closed.
+    pub fn placed_picks_with_count(
+        &self,
+        liabilities: &std::collections::HashMap<DeviceId, u64>,
+        capabilities: &[String],
+        needed_mb: u64,
+        count: u32,
+        policy: crate::mesh::peer::SelectionPolicy,
+        gpu_sku: Option<&str>,
+    ) -> (Vec<DevicePick>, Vec<(String, String)>) {
         let routed = self.with_committed_vram_holds(liabilities);
-        let picks = self.reanchor_picks(&routed.pick_devices_with_policy(
+        let picks = self.reanchor_picks(&routed.pick_n_devices_with_policy(
             capabilities,
             needed_mb,
+            count,
             policy,
             gpu_sku,
         ));
@@ -609,6 +650,28 @@ impl HostCapabilities {
             .into_iter()
             .map(|sku| format!("gpu-sku:{sku}"))
             .collect()
+    }
+
+    /// Discrete GPU cards sensed on this host (CUDA + ROCm
+    /// samples). Shared-UMA aggregates (Metal) count zero: one
+    /// logical pool is not N pinnable cards, and `gpu-count-N`
+    /// routing must never treat it as such.
+    pub fn gpu_count(&self) -> u32 {
+        self.cuda_devices
+            .len()
+            .saturating_add(self.rocm_devices.len()) as u32
+    }
+
+    /// Announce-safe device-count token (`gpu-count:<N>`) for
+    /// `gpu-count-N` routing hints. Empty when no discrete card
+    /// was sensed (no claim, like [`Self::sku_tokens`]) so
+    /// v2.24.0 coordinators parse the announce unchanged.
+    pub fn gpu_count_tokens(&self) -> Vec<String> {
+        let count = self.gpu_count();
+        if count == 0 {
+            return Vec::new();
+        }
+        vec![format!("gpu-count:{count}")]
     }
 
     /// Scalar capacity for peer advertisement: the biggest
@@ -3324,5 +3387,283 @@ drm-memory-vram:\t2 GiB
             host.sku_tokens(),
             vec!["gpu-sku:h100".to_string(), "gpu-sku:t4".to_string()]
         );
+    }
+
+    /// Three-card CUDA host (H100 80/80, T4 16/16, RTX PRO
+    /// 6000 96/96) for multi-card ranking tests.
+    fn three_card_host() -> HostCapabilities {
+        HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(0), 81920, 81920, "h100"),
+                sku_sample(DeviceId::Cuda(1), 16384, 16384, "t4"),
+                sku_sample(DeviceId::Cuda(2), 98304, 98304, "rtx-pro-6000"),
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        }
+    }
+
+    #[test]
+    fn pick_n_takes_policy_ranked_cards() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = three_card_host();
+        let tokens = ["cuda".to_string()];
+        // Best-fit: the two smallest fitting cards, ascending.
+        let best =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, None);
+        assert_eq!(
+            best.iter().map(|p| &p.device_id).collect::<Vec<_>>(),
+            vec![&DeviceId::Cuda(1), &DeviceId::Cuda(0)]
+        );
+        // Max-headroom: the two roomiest, descending.
+        let roomy =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::MaxHeadroom, None);
+        assert_eq!(
+            roomy.iter().map(|p| &p.device_id).collect::<Vec<_>>(),
+            vec![&DeviceId::Cuda(2), &DeviceId::Cuda(0)]
+        );
+        // Local-first matches best-fit on one host.
+        let local =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::LocalFirst, None);
+        assert_eq!(local, best);
+    }
+
+    #[test]
+    fn pick_n_fails_closed_atomically() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = three_card_host();
+        let tokens = ["cuda".to_string()];
+        // Zero cards requested: nothing picked.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 8192, 0, SelectionPolicy::BestFit, None)
+            .is_empty());
+        // More cards than exist: empty, never a smaller set.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 8192, 4, SelectionPolicy::BestFit, None)
+            .is_empty());
+        // One card unfitting (16 GB card below a 32 GB floor):
+        // no silent downgrade from 3 to 2.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 32768, 3, SelectionPolicy::BestFit, None)
+            .is_empty());
+        // ...but the two fitting cards still satisfy count 2.
+        let pair =
+            host.pick_n_devices_with_policy(&tokens, 32768, 2, SelectionPolicy::BestFit, None);
+        assert_eq!(pair.len(), 2);
+    }
+
+    #[test]
+    fn pick_n_dual_vendor_takes_count_per_side() {
+        use crate::mesh::peer::SelectionPolicy;
+        let mut host = three_card_host();
+        host.rocm_devices = vec![
+            VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 65536,
+                free_mb: Some(65536),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            },
+            VramSample {
+                id: DeviceId::Rocm("card1".to_string()),
+                total_mb: 65536,
+                free_mb: Some(65536),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            },
+        ];
+        let tokens = ["cuda".to_string(), "rocm".to_string()];
+        // Count 2 pins two CUDA cards AND two ROCm cards.
+        let picks =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, None);
+        assert_eq!(picks.len(), 4);
+        assert_eq!(picks[0].device_id, DeviceId::Cuda(1));
+        assert_eq!(picks[1].device_id, DeviceId::Cuda(0));
+        assert_eq!(picks[2].device_id, DeviceId::Rocm("card0".to_string()));
+        assert_eq!(picks[3].device_id, DeviceId::Rocm("card1".to_string()));
+        // One short side fails the whole pick: ROCm has only 2.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 8192, 3, SelectionPolicy::BestFit, None)
+            .is_empty());
+    }
+
+    #[test]
+    fn pick_n_unspecified_vendor_stays_single_sided_cuda_first() {
+        use crate::mesh::peer::SelectionPolicy;
+        let mut host = three_card_host();
+        host.rocm_devices = vec![VramSample {
+            id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 65536,
+            free_mb: Some(65536),
+            product_name: None,
+            gpu_sku: Some("mi210".to_string()),
+            compute_cap: None,
+        }];
+        let tokens = ["gpu".to_string()];
+        // CUDA backs the full count: pure CUDA pair, no split.
+        let picks =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, None);
+        assert_eq!(
+            picks.iter().map(|p| &p.device_id).collect::<Vec<_>>(),
+            vec![&DeviceId::Cuda(1), &DeviceId::Cuda(0)]
+        );
+        // CUDA short (only the 96 GB card clears 90 GB), ROCm
+        // short too (one card): fail closed, never 1+1 split.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 92160, 2, SelectionPolicy::BestFit, None)
+            .is_empty());
+    }
+
+    #[test]
+    fn pick_n_unspecified_vendor_falls_back_to_rocm_side() {
+        use crate::mesh::peer::SelectionPolicy;
+        let mut host = three_card_host();
+        // CUDA cards all miss the floor; two ROCm cards clear it.
+        host.cuda_devices = vec![sku_sample(DeviceId::Cuda(0), 8192, 8192, "t4")];
+        host.rocm_devices = vec![
+            VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 65536,
+                free_mb: Some(65536),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            },
+            VramSample {
+                id: DeviceId::Rocm("card1".to_string()),
+                total_mb: 65536,
+                free_mb: Some(65536),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            },
+        ];
+        let tokens = ["gpu".to_string()];
+        let picks =
+            host.pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, None);
+        assert_eq!(picks.len(), 2);
+        assert!(picks
+            .iter()
+            .all(|p| matches!(p.device_id, DeviceId::Rocm(_))));
+    }
+
+    #[test]
+    fn pick_n_shared_fallback_never_satisfies_count_above_one() {
+        use crate::mesh::peer::SelectionPolicy;
+        // Device-less UMA host (Metal): aggregate only.
+        let host = HostCapabilities {
+            vram_mb: Some(32768),
+            vram_free_mb: Some(32768),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "metal".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        let one = host.pick_n_devices_with_policy(&tokens, 8192, 1, SelectionPolicy::BestFit, None);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].device_id, DeviceId::Shared);
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, None)
+            .is_empty());
+    }
+
+    #[test]
+    fn pick_n_respects_sku_pin_atomically() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = three_card_host();
+        let tokens = ["cuda".to_string()];
+        // One H100 only: count 2 pinned to h100 fails closed.
+        assert!(host
+            .pick_n_devices_with_policy(&tokens, 8192, 2, SelectionPolicy::BestFit, Some("h100"))
+            .is_empty());
+        // Two T4s would satisfy — prove the pin filters, not the
+        // count, by pinning the single T4 at count 1.
+        let one =
+            host.pick_n_devices_with_policy(&tokens, 8192, 1, SelectionPolicy::BestFit, Some("t4"));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].device_id, DeviceId::Cuda(1));
+    }
+
+    #[test]
+    fn pick_n_count_one_matches_single_card_picker() {
+        use crate::mesh::peer::SelectionPolicy;
+        // The delegation refactor must not move single-card
+        // behavior: every policy agrees on a mixed host.
+        let mut host = three_card_host();
+        host.rocm_devices = vec![VramSample {
+            id: DeviceId::Rocm("card0".to_string()),
+            total_mb: 65536,
+            free_mb: Some(32768),
+            product_name: None,
+            gpu_sku: Some("mi210".to_string()),
+            compute_cap: None,
+        }];
+        for tokens in [
+            vec!["gpu".to_string()],
+            vec!["cuda".to_string()],
+            vec!["rocm".to_string()],
+            vec!["cuda".to_string(), "rocm".to_string()],
+        ] {
+            for policy in [
+                SelectionPolicy::BestFit,
+                SelectionPolicy::MaxHeadroom,
+                SelectionPolicy::LocalFirst,
+            ] {
+                for need in [1u64, 8192, 32768, 90000] {
+                    let single = host.pick_devices_with_policy(&tokens, need, policy, None);
+                    let counted = host.pick_n_devices_with_policy(&tokens, need, 1, policy, None);
+                    assert_eq!(single, counted, "{tokens:?} {policy:?} need={need}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_count_and_tokens_cover_discrete_cards_only() {
+        let host = three_card_host();
+        assert_eq!(host.gpu_count(), 3);
+        assert_eq!(host.gpu_count_tokens(), vec!["gpu-count:3".to_string()]);
+        // Bare host: no claim at all.
+        let bare = HostCapabilities::default();
+        assert_eq!(bare.gpu_count(), 0);
+        assert!(bare.gpu_count_tokens().is_empty());
+        // UMA aggregate without discrete cards: still zero.
+        let uma = HostCapabilities {
+            vram_mb: Some(32768),
+            vram_free_mb: Some(32768),
+            capabilities: vec!["gpu".to_string(), "metal".to_string()],
+            ..HostCapabilities::default()
+        };
+        assert_eq!(uma.gpu_count(), 0);
+        assert!(uma.gpu_count_tokens().is_empty());
+    }
+
+    #[test]
+    fn placed_picks_with_count_emits_comma_separated_env() {
+        use crate::mesh::peer::SelectionPolicy;
+        use std::collections::HashMap;
+        let host = three_card_host();
+        let tokens = ["cuda".to_string()];
+        let (picks, env) = host.placed_picks_with_count(
+            &HashMap::new(),
+            &tokens,
+            8192,
+            2,
+            SelectionPolicy::BestFit,
+            None,
+        );
+        assert_eq!(picks.len(), 2);
+        let visible = env
+            .iter()
+            .find(|(k, _)| k == "CUDA_VISIBLE_DEVICES")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(visible, "1,0");
     }
 }

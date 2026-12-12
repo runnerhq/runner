@@ -20,7 +20,8 @@ local kernel read when the daemon is down.
   `cgroup_weight` (number or null), `temperature_c` (number or
   null), `discharging` (boolean), `gpu_devices` (array of `id`,
   `sku` when sensed, `total_mb`, `free_mb`, `compute_cap` when
-  sensed; empty where no sensor answers).
+  sensed; empty where no sensor answers; the array length is the
+  local card inventory behind `gpu-count-N` routing).
 - `concurrency`: `max_slots`, `active_slots`,
   `queued_github_jobs`, `afk_boost` (boolean), `afk_mode`
   (`"auto"`|`"always"`|`"never"`).
@@ -63,7 +64,8 @@ The spend surface (there is no separate `spend` command).
 Requires a running daemon.
 
 - `nodes`: array of `id`, `provider`, `status`, `uptime`
-  (human duration string, e.g. `"3m"`).
+  (human duration string, e.g. `"3m"`). GPU-burst workers share
+  this shape; their profile rate lands in `spend_usd` below.
 - `spend_usd`: ledgered month spend (0.0 when untracked).
 - `max_monthly_spend_usd`: Super Admin cap (0 disables bursting).
 - `spend_tracked`: boolean — false when no ledger backs the pool.

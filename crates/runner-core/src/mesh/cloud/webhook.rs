@@ -20,6 +20,10 @@ pub struct WebhookConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub hourly_rate_usd: Option<f64>,
+    /// GPU instance shapes (`[[cloud.webhook.gpu_profiles]]`).
+    /// Empty (default) disables GPU bursting on the webhook.
+    #[serde(default)]
+    pub gpu_profiles: Vec<super::CloudGpuProfile>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -32,6 +36,7 @@ impl Default for WebhookConfig {
             endpoint: String::new(),
             timeout_secs: default_timeout_secs(),
             hourly_rate_usd: None,
+            gpu_profiles: Vec::new(),
         }
     }
 }
@@ -72,6 +77,7 @@ pub struct WebhookClient {
     endpoint: String,
     timeout_secs: u64,
     hourly_rate_usd: Option<f64>,
+    gpu_profiles: Vec<super::CloudGpuProfile>,
 }
 
 impl WebhookClient {
@@ -87,6 +93,7 @@ impl WebhookClient {
             endpoint: config.endpoint,
             timeout_secs: config.timeout_secs.max(1),
             hourly_rate_usd: config.hourly_rate_usd,
+            gpu_profiles: config.gpu_profiles,
         })
     }
 
@@ -101,8 +108,30 @@ impl WebhookClient {
         self.hourly_rate_usd
     }
 
+    /// Configured GPU instance shapes.
+    pub fn gpu_profiles(&self) -> &[super::CloudGpuProfile] {
+        &self.gpu_profiles
+    }
+
     pub async fn provision(&self, name: &str) -> Result<String, String> {
         let body = json!({ "action": "provision", "name": name });
+        let value = self.post(&body).await?;
+        value
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "webhook provision response has no id".to_string())
+    }
+
+    /// [`Self::provision`] forwarding the GPU shape: the same
+    /// `provision` action plus the full `gpu` profile, so the
+    /// operator's endpoint picks the right instance type.
+    pub async fn provision_with_spec(
+        &self,
+        name: &str,
+        spec: &super::CloudGpuProfile,
+    ) -> Result<String, String> {
+        let body = json!({ "action": "provision", "name": name, "gpu": spec });
         let value = self.post(&body).await?;
         value
             .get("id")

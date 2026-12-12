@@ -504,8 +504,13 @@ async fn announce_loop(
         // for v2.24.0 coordinators); refreshed every round with the
         // rest of the sensing.
         let sku_tokens = host.sku_tokens();
+        // Device count rides as `gpu-count:<N>` for
+        // `gpu-count-N` routing hints (absent when no discrete
+        // card is sensed — no claim, old coordinators unaffected).
+        let count_tokens = host.gpu_count_tokens();
         me.capabilities = host.capabilities;
         me.capabilities.extend(sku_tokens);
+        me.capabilities.extend(count_tokens);
         let announce = JoinAnnounce {
             proto: runner_core::mesh::proto::PROTO_TAG.to_string(),
             node_id: me.node_id.clone(),

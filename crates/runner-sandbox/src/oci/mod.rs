@@ -160,6 +160,11 @@ pub struct OciBundleSpec {
     /// rootfs itself stays minimal until the engine flows land).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub annotations: HashMap<String, String>,
+    /// Audited CDI hooks (runtime-spec `hooks`): `None` (omitted
+    /// from `config.json`) unless [`Self::with_hooks`] attached
+    /// validated `createContainer` hooks from CDI selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<OciHooks>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,6 +264,36 @@ pub struct OciLinuxDeviceCgroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minor: Option<i64>,
     pub access: String,
+}
+
+/// OCI `hooks` section (runtime-spec subset): only the
+/// `createContainer` stage is ever populated — every other CDI
+/// `hookName` fails closed at selection, so no other stage can
+/// reach a bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciHooks {
+    #[serde(
+        rename = "createContainer",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub create_container: Vec<OciHook>,
+}
+
+/// One OCI hook entry (runtime-spec `hooks.createContainer[]`):
+/// an absolute host binary plus argv, env, and an optional
+/// positive timeout. Values arrive only from validated CDI
+/// hooks (see `cdi::validate_and_convert_hooks`) — never from
+/// raw spec JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciHook {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +421,7 @@ impl OciBundleSpec {
                 devices: Vec::new(),
                 resources: None,
             },
+            hooks: None,
         }
     }
 
@@ -618,6 +654,38 @@ impl OciBundleSpec {
             });
             self.linux.devices.push(device.clone());
         }
+        Ok(self)
+    }
+
+    /// Attach validated `createContainer` hooks from CDI
+    /// selection ([`CdiSelection`](cdi::CdiSelection)). Empty
+    /// input leaves the spec byte-identical (no `hooks` key at
+    /// all); repeated calls extend. Defense in depth: paths must
+    /// still be absolute and timeouts positive, so a future
+    /// caller can never smuggle an unvalidated hook through this
+    /// builder.
+    pub fn with_hooks(mut self, hooks: &[OciHook]) -> Result<Self, String> {
+        if hooks.is_empty() {
+            return Ok(self);
+        }
+        for hook in hooks {
+            if hook.path.trim().is_empty() || !hook.path.starts_with('/') {
+                return Err(format!(
+                    "container hook path must be absolute, got '{}'",
+                    hook.path
+                ));
+            }
+            if hook.timeout.is_some_and(|t| t <= 0) {
+                return Err(format!(
+                    "container hook timeout must be positive, got '{}'",
+                    hook.path
+                ));
+            }
+        }
+        let section = self.hooks.get_or_insert(OciHooks {
+            create_container: Vec::new(),
+        });
+        section.create_container.extend(hooks.iter().cloned());
         Ok(self)
     }
 
@@ -3123,11 +3191,13 @@ async fn validate_volumes_bounded(volumes: Vec<OciVolume>) -> Result<Vec<OciMoun
 }
 
 /// Verified devices for one launch (CDI GPUs plus optional
-/// KVM): OCI device entries, CDI bind mounts, and CDI env.
+/// KVM): OCI device entries, CDI bind mounts, audited CDI
+/// hooks, and CDI env.
 #[derive(Debug)]
 struct LaunchDevices {
     devices: Vec<OciLinuxDevice>,
     mounts: Vec<OciMount>,
+    hooks: Vec<OciHook>,
     env: Vec<String>,
 }
 
@@ -3139,6 +3209,7 @@ fn resolve_launch_devices(launch: &ContainerLaunch) -> Result<LaunchDevices, Str
     let mut out = LaunchDevices {
         devices: Vec::new(),
         mounts: Vec::new(),
+        hooks: Vec::new(),
         env: Vec::new(),
     };
     if !launch.gpus.is_empty() {
@@ -3154,6 +3225,7 @@ fn resolve_launch_devices(launch: &ContainerLaunch) -> Result<LaunchDevices, Str
             Ok(selection) => {
                 out.devices.extend(selection.devices);
                 out.mounts.extend(selection.mounts);
+                out.hooks.extend(selection.hooks);
                 out.env.extend(selection.env);
             }
             Err(e) => {
@@ -3247,6 +3319,9 @@ async fn launch_container(
         spec = spec.with_devices(&devices.devices, "rwm")?;
     }
     spec.mounts.extend(devices.mounts);
+    // Audited CDI hooks (empty unless the selected specs carried
+    // allowlisted `createContainer` hooks — see `with_hooks`).
+    spec = spec.with_hooks(&devices.hooks)?;
     merge_env_once(&mut spec.process.env, devices.env)?;
     spec = spec.with_offline_network(launch.no_network);
     spec.annotations
@@ -3766,6 +3841,63 @@ mod tests {
             .with_devices(&[test_device("/dev/a", "c", -1, 1)], "rwm")
             .is_err());
         assert!(base.with_devices(&[good], "rwm").is_ok());
+    }
+
+    #[test]
+    fn hooks_serialize_create_container_stage() {
+        let hook = OciHook {
+            path: "/usr/bin/nvidia-cdi-hook".to_string(),
+            args: vec![
+                "nvidia-cdi-hook".to_string(),
+                "update-ldcache".to_string(),
+                "--folder".to_string(),
+                "/usr/lib/x86_64-linux-gnu".to_string(),
+            ],
+            env: vec!["NVIDIA_CTK_DEBUG=false".to_string()],
+            timeout: Some(30),
+        };
+        let spec = OciBundleSpec::new(vec!["x".to_string()], vec![])
+            .with_hooks(std::slice::from_ref(&hook))
+            .unwrap();
+        let json = spec.to_json().unwrap();
+        let staged = &json["hooks"]["createContainer"];
+        assert_eq!(staged[0]["path"], "/usr/bin/nvidia-cdi-hook");
+        assert_eq!(staged[0]["args"][1], "update-ldcache");
+        assert_eq!(staged[0]["env"][0], "NVIDIA_CTK_DEBUG=false");
+        assert_eq!(staged[0]["timeout"], 30);
+        // Empty input: byte-identical serialization (no hooks
+        // key appears at all); repeated calls extend.
+        let base = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let before = base.clone().to_json().unwrap();
+        assert!(before.get("hooks").is_none());
+        let same = base.clone().with_hooks(&[]).unwrap();
+        assert_eq!(same.to_json().unwrap(), before);
+        let twice = base
+            .with_hooks(std::slice::from_ref(&hook))
+            .unwrap()
+            .with_hooks(std::slice::from_ref(&hook))
+            .unwrap();
+        assert_eq!(twice.hooks.as_ref().unwrap().create_container.len(), 2);
+    }
+
+    #[test]
+    fn hooks_reject_unvalidated_shapes() {
+        let base = OciBundleSpec::new(vec!["x".to_string()], vec![]);
+        let hook = |path: &str, timeout: Option<i64>| OciHook {
+            path: path.to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            timeout,
+        };
+        assert!(base.clone().with_hooks(&[hook("relative", None)]).is_err());
+        assert!(base.clone().with_hooks(&[hook("", None)]).is_err());
+        assert!(base
+            .clone()
+            .with_hooks(&[hook("/usr/bin/nvidia-cdi-hook", Some(0))])
+            .is_err());
+        assert!(base
+            .with_hooks(&[hook("/usr/bin/nvidia-cdi-hook", Some(10))])
+            .is_ok());
     }
 
     #[test]

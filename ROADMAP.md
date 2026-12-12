@@ -299,10 +299,10 @@ under CI nested-virt.
 
 ## Planned Horizon (v2.25.0): Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
 
-Not started. This is the next horizon after v2.24.0. This section
-only schedules the work.
+Implemented (Phases 1–4, unreleased — held on `main` past
+`v2.24.0` for audit; `install.sh` stays at `2.24.0`).
 
-### Phase 1 — GPU model/SKU matching and default best-fit
+### Phase 1 — GPU model/SKU matching and default best-fit (implemented)
 
 - Query the NVML device product name (`nvmlDeviceGetName`: H100, RTX
   PRO 6000, A100, RTX 5090, RTX 4090, L4, T4, and the rest) and
@@ -314,7 +314,7 @@ only schedules the work.
   or a large VM stays free when a smaller qualifying card or node
   meets the job's floor.
 
-### Phase 2 — Explicit overrides and default transparency
+### Phase 2 — Explicit overrides and default transparency (implemented)
 
 - Expose opt-out selection policies: `max-headroom`, `local-first`,
   explicit GPU SKU labels (`gpu-h100`, `gpu-4090`, `gpu-t4`), node
@@ -325,21 +325,30 @@ only schedules the work.
   person and an autonomous agent can both see the default and how to
   override it on purpose.
 
-### Phase 3 — Multi-GPU single-job pinning and CDI hook policy
+### Phase 3 — Multi-GPU single-job pinning and CDI hook policy (implemented)
 
 - Support `gpu-count-N` multi-card holds and
   `CUDA_VISIBLE_DEVICES=0,1,...` for one distributed job in
-  `HostCapabilities::pick_devices`.
+  `HostCapabilities::pick_devices` (via `pick_n_devices_with_policy`:
+  atomic per-vendor take-N, fail closed below N; `--gpu-count` /
+  MCP `gpu_count` for one-shot commands).
 - Add scoped, audited CDI mount and runtime rules that stay
   compatible with standard `nvidia-ctk` specs and keep fail-closed
-  security.
+  security (allowlisted `createContainer` hooks: verified
+  `nvidia-cdi-hook` binary, four audited subcommands, safe
+  args/env; standard driver/library mounts pass, sensitive host
+  paths stay blocked).
 
-### Phase 4 — Opt-in cloud GPU bursting
+### Phase 4 — Opt-in cloud GPU bursting (implemented)
 
 - Add GPU instance and machine SKUs, plus cost-guardrail billing
-  rates, on AWS, GCP, Azure, and webhook burst configs.
+  rates, on AWS, GCP, Azure, and webhook burst configs
+  (`[[cloud.<provider>.gpu_profiles]]`, `[cloud] allow_gpu_burst`
+  defaulting off, `max_gpu_hourly_rate_usd`).
 - Match the lowest-qualifying SKU. `route_job` may burst a GPU job
-  to cloud only after local and peer capacity is exhausted.
+  to cloud only after local and peer capacity is exhausted
+  (`RouteDecision::CloudGpu`; cheapest sufficient shape under
+  best-fit/local-first, KVM jobs still wait).
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 

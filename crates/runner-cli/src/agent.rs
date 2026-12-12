@@ -208,13 +208,17 @@ impl AgentTools for CliAgentTools {
         // Device overrides resolve to placement env; explicit agent
         // env wins key-by-key (stated intent beats selection).
         let mut env = request.env.clone();
-        if request.selection_policy.is_some() || request.gpu_sku.is_some() {
+        if request.selection_policy.is_some()
+            || request.gpu_sku.is_some()
+            || request.gpu_count.is_some()
+        {
             let policy = request
                 .selection_policy
                 .unwrap_or(runner_core::mesh::peer::SelectionPolicy::BestFit);
-            let placed = runner_providers::providers::local::resolve_device_env(
+            let placed = runner_providers::providers::local::resolve_device_env_with_count(
                 policy,
                 request.gpu_sku.as_deref(),
+                request.gpu_count.unwrap_or(1),
             )
             .map_err(ToolError::invalid_params)?;
             env = merge_placed_env(&env, placed);
@@ -470,6 +474,7 @@ mod tests {
             strict_devices: false,
             selection_policy: None,
             gpu_sku: None,
+            gpu_count: None,
         }
     }
 
