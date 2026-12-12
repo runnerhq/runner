@@ -11,6 +11,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Standard-base64 encode (AWS `UserData`, Azure `customData`).
+pub fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 /// Replace every non-empty secret with `[redacted]` before the text
 /// is logged, uploaded, or returned as `Err(String)`.
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
@@ -58,6 +64,12 @@ mod tests {
     #[test]
     fn hex_is_lowercase() {
         assert_eq!(hex_encode(&[0x0a, 0xff, 0x10]), "0aff10");
+    }
+
+    #[test]
+    fn base64_is_standard_padded() {
+        assert_eq!(base64_encode(b"#!/bin/sh"), "IyEvYmluL3No");
+        assert_eq!(base64_encode(b"f"), "Zg==");
     }
 
     #[test]

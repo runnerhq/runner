@@ -441,6 +441,19 @@ configured `gpu_profiles`): after local slots and WAN peers exhaust,
 the cheapest sufficient shape wins under best-fit/local-first, and
 KVM jobs still wait.
 
+GitLab job `tags` and Bitbucket step `labels` route through the
+same placement pipeline as GitHub `runs-on` (`gpu-<sku>`,
+`gpu-count-N`, `vram-N`, `policy-*`, `node-<id>`): GPU claims pin
+devices under an atomic hold with the pins exported to the job
+env, and claims that cannot place fail closed instead of running
+unconfined. Burst nodes auto-join the mesh when
+`[cloud.bootstrap]` is enabled: the pool renders a validated
+POSIX join script into provider user-data (AWS `UserData`, GCP
+`startup-script`, Azure `customData`, DigitalOcean/Hetzner/webhook
+`user_data`), with the join secret supplied via
+`RUNNER_CLOUD_JOIN_TOKEN` (never TOML) and redacted from every
+provision error.
+
 ---
 
 ## 6. Configuration Reference
@@ -468,6 +481,14 @@ max_monthly_spend = 0     # USD ceiling; 0 disables cloud bursting
 # ram_mb = 32768
 # capabilities = ["gpu", "cuda"]
 # hourly_rate_usd = 1.21
+
+# [cloud.bootstrap]            # opt-in auto-join for burst nodes (default: disabled)
+# enabled = false              # true = render cloud-init user-data on every provision
+# coordinator_url = "coord.example:8443"  # join-announce endpoint (host:port)
+# coordinator_pubkey = "..."   # coordinator WireGuard public key (base64)
+# # release_version = "2.25.0" # pinned release (unset = this version)
+# # idle_shutdown_mins = 5     # idle minutes before the worker exits
+# # extra_labels = []          # extra node labels (validated, recorded)
 
 [coordinator]
 # repo_owner = "octocat"  # queue polling repo (both required to poll)

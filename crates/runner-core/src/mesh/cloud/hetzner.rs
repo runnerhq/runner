@@ -78,7 +78,25 @@ impl HetznerClient {
     }
 
     pub async fn create_server(&self, name: &str) -> Result<String, String> {
-        let body = json!({
+        self.create_server_impl(name, None).await
+    }
+
+    /// [`Self::create_server`] carrying cloud-init bootstrap as
+    /// the `user_data` field.
+    pub async fn create_server_with_bootstrap(
+        &self,
+        name: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        self.create_server_impl(name, Some(bootstrap)).await
+    }
+
+    async fn create_server_impl(
+        &self,
+        name: &str,
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<String, String> {
+        let mut body = json!({
             "name": name,
             "server_type": self.config.server_type,
             "image": self.config.image,
@@ -86,6 +104,14 @@ impl HetznerClient {
             "ssh_keys": self.config.ssh_keys,
             "labels": { "runner": "true" },
         });
+        if let Some(boot) = bootstrap {
+            body["user_data"] = json!(boot.user_data);
+        }
+        let mut secrets = vec![self.token.as_str()];
+        if let Some(boot) = bootstrap {
+            secrets.push(boot.user_data.as_str());
+            secrets.push(boot.join_token.as_str());
+        }
         let url = format!("{}/servers", self.base_url);
         let response = self
             .http
@@ -94,18 +120,18 @@ impl HetznerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         if !status.is_success() {
             return Err(http_error(
                 "hetzner create",
                 status.as_u16(),
                 &text,
-                &[&self.token],
+                &secrets,
             ));
         }
         parse_server_id(&serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))

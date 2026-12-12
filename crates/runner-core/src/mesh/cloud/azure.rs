@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 
-use super::redact::{http_error, redact_secrets};
+use super::redact::{base64_encode, http_error, redact_secrets};
 
 pub const API_VERSION: &str = "2024-07-01";
 pub const API_BASE: &str = "https://management.azure.com";
@@ -202,6 +202,20 @@ impl AzureClient {
         })
     }
 
+    /// [`Self::vm_body_with_sku`] with cloud-init bootstrap
+    /// merged as base64 `properties.osProfile.customData`.
+    pub fn vm_body_with_sku_and_bootstrap(
+        &self,
+        name: &str,
+        vm_sku: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Value {
+        let mut body = self.vm_body_with_sku(name, vm_sku);
+        body["properties"]["osProfile"]["customData"] =
+            json!(base64_encode(bootstrap.user_data.as_bytes()));
+        body
+    }
+
     pub async fn put_vm(&self, name: &str) -> Result<String, String> {
         let vm_sku = self.config.vm_sku.clone();
         self.put_vm_with_sku(name, &vm_sku).await
@@ -210,23 +224,58 @@ impl AzureClient {
     /// [`Self::put_vm`] with an explicit VM size (GPU profiles
     /// provision their own shape).
     pub async fn put_vm_with_sku(&self, name: &str, vm_sku: &str) -> Result<String, String> {
+        self.put_vm_impl(name, vm_sku, None).await
+    }
+
+    /// [`Self::put_vm`] carrying cloud-init bootstrap as
+    /// base64 `osProfile.customData`.
+    pub async fn put_vm_with_bootstrap(
+        &self,
+        name: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        let vm_sku = self.config.vm_sku.clone();
+        self.put_vm_impl(name, &vm_sku, Some(bootstrap)).await
+    }
+
+    /// [`Self::put_vm_with_sku`] carrying cloud-init bootstrap
+    /// as base64 `osProfile.customData`.
+    pub async fn put_vm_with_sku_and_bootstrap(
+        &self,
+        name: &str,
+        vm_sku: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        self.put_vm_impl(name, vm_sku, Some(bootstrap)).await
+    }
+
+    async fn put_vm_impl(
+        &self,
+        name: &str,
+        vm_sku: &str,
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<String, String> {
+        let body = match bootstrap {
+            Some(boot) => self.vm_body_with_sku_and_bootstrap(name, vm_sku, boot),
+            None => self.vm_body_with_sku(name, vm_sku),
+        };
+        let mut secrets = vec![self.token.as_str()];
+        if let Some(boot) = bootstrap {
+            secrets.push(boot.user_data.as_str());
+            secrets.push(boot.join_token.as_str());
+        }
         let response = self
             .http
             .put(self.vm_url(name))
             .bearer_auth(&self.token)
-            .json(&self.vm_body_with_sku(name, vm_sku))
+            .json(&body)
             .send()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(http_error(
-                "azure put",
-                status.as_u16(),
-                &text,
-                &[&self.token],
-            ));
+            return Err(http_error("azure put", status.as_u16(), &text, &secrets));
         }
         Ok(name.to_string())
     }

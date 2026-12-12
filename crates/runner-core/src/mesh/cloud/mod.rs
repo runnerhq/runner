@@ -3,6 +3,7 @@
 pub mod autoscale;
 pub mod aws;
 pub mod azure;
+pub mod bootstrap;
 pub mod digitalocean;
 pub mod gcp;
 pub mod hetzner;
@@ -164,6 +165,11 @@ pub struct CloudPool {
     rate_overrides: std::collections::HashMap<String, f64>,
     allow_gpu_burst: bool,
     max_gpu_hourly_rate_usd: Option<f64>,
+    bootstrap: bootstrap::CloudBootstrapConfig,
+    /// Ephemeral mesh join secret (`RUNNER_CLOUD_JOIN_TOKEN`).
+    /// Never serialized: rendered into user-data at provision
+    /// time and redacted from every provision error.
+    join_token: Option<String>,
 }
 
 impl CloudPool {
@@ -240,6 +246,8 @@ impl CloudPool {
             rate_overrides,
             allow_gpu_burst: config.cloud.allow_gpu_burst,
             max_gpu_hourly_rate_usd: config.cloud.max_gpu_hourly_rate_usd,
+            bootstrap: config.cloud.bootstrap.clone(),
+            join_token: env_secret(bootstrap::JOIN_TOKEN_ENV, None),
         }
     }
 
@@ -267,6 +275,10 @@ impl CloudPool {
             // start with it off (tests enable it explicitly).
             allow_gpu_burst: false,
             max_gpu_hourly_rate_usd: None,
+            // Bootstrap likewise: disabled with no token until a
+            // test opts in via the builders below.
+            bootstrap: bootstrap::CloudBootstrapConfig::default(),
+            join_token: None,
         }
     }
 
@@ -318,6 +330,47 @@ impl CloudPool {
     pub fn with_max_gpu_hourly_rate(mut self, max: Option<f64>) -> Self {
         self.max_gpu_hourly_rate_usd = max;
         self
+    }
+
+    /// Attach a bootstrap config (tests; production reads
+    /// `[cloud.bootstrap]` via [`Self::from_config`]).
+    pub fn with_bootstrap_config(mut self, config: bootstrap::CloudBootstrapConfig) -> Self {
+        self.bootstrap = config;
+        self
+    }
+
+    /// Attach an ephemeral join token (tests; production reads
+    /// `RUNNER_CLOUD_JOIN_TOKEN` via [`Self::from_config`]).
+    pub fn with_join_token(mut self, token: impl Into<String>) -> Self {
+        self.join_token = Some(token.into());
+        self
+    }
+
+    /// Render this launch's bootstrap payload: `None` when
+    /// bootstrap is off (callers then use the legacy helpers,
+    /// byte-for-byte identical). Enabled without a token, or
+    /// with unrenderable inputs, fails the provision — no
+    /// unbootstrapped node is ever launched when bootstrap is on.
+    fn render_bootstrap(
+        &self,
+        worker_name: &str,
+        is_gpu: bool,
+    ) -> Result<Option<bootstrap::RenderedBootstrap>, String> {
+        if !self.bootstrap.enabled {
+            return Ok(None);
+        }
+        let token = self.join_token.as_deref().ok_or_else(|| {
+            format!(
+                "cloud bootstrap is enabled but {} is unset",
+                bootstrap::JOIN_TOKEN_ENV
+            )
+        })?;
+        let user_data =
+            bootstrap::render_cloud_init_script(&self.bootstrap, worker_name, token, is_gpu)?;
+        Ok(Some(bootstrap::RenderedBootstrap {
+            user_data,
+            join_token: token.to_string(),
+        }))
     }
 
     /// True when lifecycle events are being recorded.
@@ -418,9 +471,19 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "digitalocean token not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client
-                    .create_droplet(&digitalocean::CreateDroplet::ci_worker(name))
-                    .await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let mut spec = digitalocean::CreateDroplet::ci_worker(name);
+                if let Some(boot) = bootstrap.as_ref() {
+                    spec.user_data = Some(boot.user_data.clone());
+                }
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => {
+                        client
+                            .create_droplet_with_bootstrap(&spec, &boot.join_token)
+                            .await?
+                    }
+                    None => client.create_droplet(&spec).await?,
+                };
                 Ok(self.launched(provider, id.to_string(), name))
             }
             "render" => {
@@ -429,6 +492,15 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "render token/owner not configured".to_string())?;
                 self.ensure_budget()?;
+                // Render's worker API takes no user-data: enabling
+                // bootstrap refuses the launch rather than
+                // billing an orphan that can never join.
+                if self.bootstrap.enabled {
+                    return Err(
+                        "render does not support cloud-init bootstrap; disable [cloud.bootstrap] or burst to a supported provider"
+                            .to_string(),
+                    );
+                }
                 let id = client
                     .create_worker(&render::CreateWorker::ci_worker(name, owner))
                     .await?;
@@ -440,7 +512,11 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "hetzner token not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client.create_server(name).await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => client.create_server_with_bootstrap(name, boot).await?,
+                    None => client.create_server(name).await?,
+                };
                 Ok(self.launched(provider, id, name))
             }
             "aws" => {
@@ -449,7 +525,11 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "aws credentials not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client.run_instances(name).await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => client.run_instances_with_bootstrap(name, boot).await?,
+                    None => client.run_instances(name).await?,
+                };
                 Ok(self.launched(provider, id, name))
             }
             "gcp" => {
@@ -458,7 +538,11 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "gcp access token not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client.insert_instance(name).await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => client.insert_instance_with_bootstrap(name, boot).await?,
+                    None => client.insert_instance(name).await?,
+                };
                 Ok(self.launched(provider, id, name))
             }
             "azure" => {
@@ -467,7 +551,11 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "azure access token not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client.put_vm(name).await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => client.put_vm_with_bootstrap(name, boot).await?,
+                    None => client.put_vm(name).await?,
+                };
                 Ok(self.launched(provider, id, name))
             }
             "webhook" => {
@@ -476,7 +564,11 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "webhook secret not configured".to_string())?;
                 self.ensure_budget()?;
-                let id = client.provision(name).await?;
+                let bootstrap = self.render_bootstrap(name, false)?;
+                let id = match bootstrap.as_ref() {
+                    Some(boot) => client.provision_with_bootstrap(name, boot).await?,
+                    None => client.provision(name).await?,
+                };
                 Ok(self.launched(provider, id, name))
             }
             _ => Err(format!("unknown provider: {provider}")),
@@ -665,34 +757,63 @@ impl CloudPool {
                 self.spend_cap
             ));
         }
+        let bootstrap = self.render_bootstrap(name, true)?;
         let id = match provider {
             "aws" => {
                 let client = self
                     .aws
                     .as_ref()
                     .ok_or_else(|| "aws credentials not configured".to_string())?;
-                client.run_instances_with_type(name, instance_sku).await?
+                match bootstrap.as_ref() {
+                    Some(boot) => {
+                        client
+                            .run_instances_with_type_and_bootstrap(name, instance_sku, boot)
+                            .await?
+                    }
+                    None => client.run_instances_with_type(name, instance_sku).await?,
+                }
             }
             "gcp" => {
                 let client = self
                     .gcp
                     .as_ref()
                     .ok_or_else(|| "gcp access token not configured".to_string())?;
-                client.insert_instance_with_type(name, instance_sku).await?
+                match bootstrap.as_ref() {
+                    Some(boot) => {
+                        client
+                            .insert_instance_with_type_and_bootstrap(name, instance_sku, boot)
+                            .await?
+                    }
+                    None => client.insert_instance_with_type(name, instance_sku).await?,
+                }
             }
             "azure" => {
                 let client = self
                     .azure
                     .as_ref()
                     .ok_or_else(|| "azure access token not configured".to_string())?;
-                client.put_vm_with_sku(name, instance_sku).await?
+                match bootstrap.as_ref() {
+                    Some(boot) => {
+                        client
+                            .put_vm_with_sku_and_bootstrap(name, instance_sku, boot)
+                            .await?
+                    }
+                    None => client.put_vm_with_sku(name, instance_sku).await?,
+                }
             }
             "webhook" => {
                 let client = self
                     .webhook
                     .as_ref()
                     .ok_or_else(|| "webhook secret not configured".to_string())?;
-                client.provision_with_spec(name, &profile).await?
+                match bootstrap.as_ref() {
+                    Some(boot) => {
+                        client
+                            .provision_with_spec_and_bootstrap(name, &profile, boot)
+                            .await?
+                    }
+                    None => client.provision_with_spec(name, &profile).await?,
+                }
             }
             _ => return Err(format!("unknown provider: {provider}")),
         };

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{JobPayload, ProviderAdapter, ProviderJob};
+use super::{placement, JobPayload, ProviderAdapter, ProviderJob};
 
 /// OAuth token endpoint.
 pub const OAUTH_TOKEN_URL: &str = "https://bitbucket.org/site/oauth2/token";
@@ -48,6 +48,10 @@ pub struct BitbucketStep {
     pub script: Vec<String>,
     pub env: Vec<(String, String)>,
     pub work_dir: Option<String>,
+    /// Step labels from the claim (`runs-on` equivalent); empty
+    /// when the server omits them (older stubs route on runner
+    /// labels).
+    pub labels: Vec<String>,
 }
 
 /// Trim + drop empty script lines (pure; unit-tested).
@@ -74,6 +78,8 @@ struct StepValue {
     variables: serde_json::Value,
     #[serde(default)]
     working_directory: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
 }
 
 fn parse_variables(value: &serde_json::Value) -> Vec<(String, String)> {
@@ -118,6 +124,7 @@ pub fn parse_step_response(body: &serde_json::Value) -> Result<Option<BitbucketS
             script: normalize_script(step.script),
             env: parse_variables(&step.variables),
             work_dir: step.working_directory,
+            labels: step.labels,
         }))
 }
 
@@ -464,12 +471,20 @@ impl ProviderAdapter for BitbucketProvider {
         {
             Some(step) => {
                 let id = step.step_uuid.clone();
+                // The claim's own labels are the routing
+                // requirement; runner labels only fill in when
+                // the server omits them (older stubs).
+                let labels = if step.labels.is_empty() {
+                    self.labels.clone()
+                } else {
+                    step.labels.clone()
+                };
                 *self.pending.lock().await = Some(step);
                 Ok(vec![ProviderJob {
                     id: id.clone(),
                     provider: "bitbucket".to_string(),
                     name: format!("bitbucket-step-{id}"),
-                    labels: self.labels.clone(),
+                    labels,
                 }])
             }
             None => Ok(Vec::new()),
@@ -512,6 +527,55 @@ impl ProviderAdapter for BitbucketProvider {
             None => anyhow::bail!("bitbucket provider not configured"),
         }
     }
+}
+
+/// Fail-closed skip for a claimed step that cannot place:
+/// release the pre-poll reservation, upload a one-line
+/// diagnostic, and report the step failed server-side so the
+/// claim never hangs. Returns 0 dispatches.
+async fn fail_claimed_step(
+    provider: &Arc<BitbucketProvider>,
+    state: &runner_core::governor::supervisor::SharedState,
+    claimed: &BitbucketStep,
+    reason: &str,
+) -> usize {
+    eprintln!(
+        "runner: bitbucket step {} failing closed: {reason}",
+        claimed.step_uuid
+    );
+    if let Some(client) = provider.client.as_ref() {
+        let diagnostic = format!("runner: step refused: {reason}\n").into_bytes();
+        if let Err(e) = client
+            .append_log(
+                &provider.workspace,
+                &provider.repo_slug,
+                &claimed.step_uuid,
+                &diagnostic,
+            )
+            .await
+        {
+            eprintln!(
+                "runner: bitbucket step {} diagnostic upload failed: {e:#}",
+                claimed.step_uuid
+            );
+        }
+        if let Err(e) = client
+            .complete_step(
+                &provider.workspace,
+                &provider.repo_slug,
+                &claimed.step_uuid,
+                false,
+            )
+            .await
+        {
+            eprintln!(
+                "runner: bitbucket step {} completion report failed: {e:#}",
+                claimed.step_uuid
+            );
+        }
+    }
+    state.write().await.release_slot_reservation();
+    0
 }
 
 /// One daemon iteration: reserve → poll → dedup → dispatch.
@@ -575,7 +639,46 @@ pub async fn poll_bitbucket_once(
         state.write().await.release_slot_reservation();
         return 0;
     }
-    // The reservation converts into this step's slot (no second inc).
+    // Route with full GPU semantics before starting: GPU claims
+    // pin devices under a hold, and anything that cannot place
+    // fails closed (never unconfined on a CPU slot).
+    let req = match runner_core::mesh::peer::parse_job_requirements(&job.labels) {
+        Ok(req) => req,
+        Err(reason) => {
+            return fail_claimed_step(
+                provider,
+                state,
+                &claimed,
+                &format!("unparsable step labels: {reason}"),
+            )
+            .await;
+        }
+    };
+    let pool = state.read().await.cloud_pool();
+    let (held, gpu_env) = match placement::plan_forge_gpu(
+        state,
+        &pool,
+        &req,
+        "bitbucket",
+        &job.id,
+        &job.name,
+    )
+    .await
+    {
+        placement::ForgeGpuPlan::Cpu => (None, Vec::new()),
+        placement::ForgeGpuPlan::LocalGpu { hold_id, gpu_env } => (Some(hold_id), gpu_env),
+        placement::ForgeGpuPlan::NotLocal { reason, .. } => {
+            return fail_claimed_step(provider, state, &claimed, &reason).await;
+        }
+    };
+    // Placement pins ride the child env (pins win on key
+    // collision); the CPU plan merges nothing.
+    let mut claimed = claimed;
+    if !gpu_env.is_empty() {
+        claimed.env = placement::merge_placement_env(&claimed.env, &gpu_env);
+    }
+    // The reservation (or the GPU hold that replaced it)
+    // converts into this step's slot (no second inc).
     state
         .write()
         .await
@@ -589,7 +692,10 @@ pub async fn poll_bitbucket_once(
         let Some(client) = provider.client.as_ref() else {
             eprintln!("runner: bitbucket provider disabled mid-flight; dropping step {job_id}");
             let mut guard = state.write().await;
-            guard.in_flight_dec();
+            match held {
+                Some(hold) => guard.release_gpu_hold(hold),
+                None => guard.in_flight_dec(),
+            }
             guard.job_finished_with_outcome("bitbucket", &job_id, false);
             return;
         };
@@ -612,7 +718,10 @@ pub async fn poll_bitbucket_once(
             }
         };
         let mut guard = state.write().await;
-        guard.in_flight_dec();
+        match held {
+            Some(hold) => guard.release_gpu_hold(hold),
+            None => guard.in_flight_dec(),
+        }
         guard.job_finished_with_outcome("bitbucket", &job_id, succeeded);
     });
     1
@@ -784,6 +893,21 @@ mod tests {
 
         let empty = serde_json::json!({ "values": [] });
         assert!(parse_step_response(&empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_step_labels_and_defaults_them_absent() {
+        let body = serde_json::json!({
+            "values": [{
+                "uuid": "step-9",
+                "labels": ["vram-16gb", "policy-max-headroom"],
+            }],
+        });
+        let step = parse_step_response(&body).unwrap().expect("step");
+        assert_eq!(step.labels, vec!["vram-16gb", "policy-max-headroom"]);
+        let bare = serde_json::json!({ "values": [{ "uuid": "step-10" }] });
+        let step = parse_step_response(&bare).unwrap().expect("step");
+        assert!(step.labels.is_empty());
     }
 
     #[test]

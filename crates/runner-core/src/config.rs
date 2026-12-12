@@ -50,6 +50,10 @@ pub struct CloudPolicy {
     /// this rate never route.
     #[serde(default)]
     pub max_gpu_hourly_rate_usd: Option<f64>,
+    /// Opt-in cloud-init auto-join for burst nodes
+    /// (`[cloud.bootstrap]`, default disabled).
+    #[serde(default)]
+    pub bootstrap: crate::mesh::cloud::bootstrap::CloudBootstrapConfig,
 }
 
 fn default_max_spend() -> f64 {
@@ -70,6 +74,7 @@ impl Default for CloudPolicy {
             webhook: crate::mesh::cloud::webhook::WebhookConfig::default(),
             allow_gpu_burst: false,
             max_gpu_hourly_rate_usd: None,
+            bootstrap: crate::mesh::cloud::bootstrap::CloudBootstrapConfig::default(),
         }
     }
 }

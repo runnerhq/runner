@@ -28,6 +28,10 @@ pub struct CreateDroplet {
     pub ssh_keys: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tags: Vec<String>,
+    /// Cloud-init script (`None` omits the key: zero-bootstrap
+    /// bodies stay byte-for-byte identical).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_data: Option<String>,
 }
 
 impl CreateDroplet {
@@ -40,6 +44,7 @@ impl CreateDroplet {
             image: "ubuntu-24-04-x64".to_string(),
             ssh_keys: Vec::new(),
             tags: vec!["runner".to_string(), "ephemeral".to_string()],
+            user_data: None,
         }
     }
 
@@ -136,20 +141,48 @@ impl DoClient {
 
     /// Create a droplet; returns its id on `202 Accepted`.
     pub async fn create_droplet(&self, spec: &CreateDroplet) -> Result<u64, String> {
+        self.create_droplet_impl(spec, None).await
+    }
+
+    /// [`Self::create_droplet`] with cloud-init bootstrap on the
+    /// spec (`spec.user_data`) plus the join token for error
+    /// redaction: the script and the secret it embeds never
+    /// appear in logs even when the API echoes the request.
+    pub async fn create_droplet_with_bootstrap(
+        &self,
+        spec: &CreateDroplet,
+        join_token: &str,
+    ) -> Result<u64, String> {
+        self.create_droplet_impl(spec, Some(join_token)).await
+    }
+
+    async fn create_droplet_impl(
+        &self,
+        spec: &CreateDroplet,
+        join_token: Option<&str>,
+    ) -> Result<u64, String> {
+        let mut secrets: Vec<&str> = Vec::new();
+        if let Some(user_data) = spec.user_data.as_deref() {
+            secrets.push(user_data);
+        }
+        if let Some(token) = join_token {
+            secrets.push(token);
+        }
+        let scrub = |text: String| super::redact::redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.post(format!("{base}{DROPLETS_PATH}")))
             .json(&spec.body())
             .send()
             .await
-            .map_err(|e| format!("droplet create failed: {e}"))?;
+            .map_err(|e| scrub(format!("droplet create failed: {e}")))?;
         if res.status() != reqwest::StatusCode::ACCEPTED {
-            return Err(format!("droplet create: HTTP {}", res.status()));
+            return Err(scrub(format!("droplet create: HTTP {}", res.status())));
         }
         let body: serde_json::Value = res
             .json()
             .await
-            .map_err(|e| format!("droplet create body: {e}"))?;
+            .map_err(|e| scrub(format!("droplet create body: {e}")))?;
         parse_created_id(&body)
     }
 

@@ -7,8 +7,11 @@ use tokio::net::TcpListener;
 
 use super::aws::{AwsClient, AwsConfig, AwsCreds};
 use super::azure::{AzureClient, AzureConfig};
+use super::bootstrap::{render_cloud_init_script, CloudBootstrapConfig, RenderedBootstrap};
+use super::digitalocean::{CreateDroplet, DoClient};
 use super::gcp::{GcpClient, GcpConfig};
 use super::hetzner::{HetznerClient, HetznerConfig};
+use super::render::RenderClient;
 use super::webhook::{sign_body, WebhookClient, WebhookConfig};
 use super::{CloudGpuProfile, CloudPool, SpendLedger};
 
@@ -651,4 +654,395 @@ fn header_value(headers: &str, name: &str) -> String {
                 .then(|| value.trim().to_string())
         })
         .unwrap_or_default()
+}
+
+// --- Cloud-init bootstrap (Candidate T Phase 2) ---
+
+const BOOTSTRAP_PUBKEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+fn bootstrap_config() -> CloudBootstrapConfig {
+    CloudBootstrapConfig {
+        enabled: true,
+        coordinator_url: "coord.example:8443".to_string(),
+        coordinator_pubkey: BOOTSTRAP_PUBKEY.to_string(),
+        release_version: Some("2.25.0".to_string()),
+        idle_shutdown_mins: 5,
+        extra_labels: Vec::new(),
+    }
+}
+
+fn test_bootstrap() -> RenderedBootstrap {
+    let user_data =
+        render_cloud_init_script(&bootstrap_config(), "runner-ci-1", "join-secret-1", false)
+            .expect("test inputs render");
+    RenderedBootstrap {
+        user_data,
+        join_token: "join-secret-1".to_string(),
+    }
+}
+
+fn shaped_gcp_config() -> GcpConfig {
+    GcpConfig {
+        project: "proj".to_string(),
+        zone: "us-central1-a".to_string(),
+        ..GcpConfig::default()
+    }
+}
+
+fn shaped_azure_config() -> AzureConfig {
+    AzureConfig {
+        subscription_id: "sub".to_string(),
+        resource_group: "rg".to_string(),
+        ..AzureConfig::default()
+    }
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a query value (test-only inverse of the `%XX`
+/// escapes in the AWS canonical query string).
+fn percent_decode(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn base64_decode(text: &str) -> String {
+    use base64::Engine;
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .expect("valid base64"),
+    )
+    .expect("valid utf-8")
+}
+
+#[tokio::test]
+async fn aws_user_data_is_signed_base64() {
+    let (base, hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-1</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    let client = aws_test_client(vec![]).with_base_url(base);
+    let boot = test_bootstrap();
+    assert_eq!(
+        client
+            .run_instances_with_bootstrap("runner-ci-1", &boot)
+            .await
+            .unwrap(),
+        "i-1"
+    );
+    let hits = hits.lock().unwrap();
+    let encoded = hits[0]
+        .path
+        .split("UserData=")
+        .nth(1)
+        .expect("UserData param")
+        .split('&')
+        .next()
+        .unwrap();
+    let script = base64_decode(&percent_decode(encoded));
+    assert!(script.contains("runner join 'join-secret-1'"), "{script}");
+    assert!(script.contains("sha256sum -c"), "{script}");
+    // Still a signed Query call.
+    assert!(hits[0]
+        .headers
+        .to_ascii_lowercase()
+        .contains("authorization: aws4-hmac-sha256"));
+}
+
+#[tokio::test]
+async fn hetzner_user_data_field_and_redacted_errors() {
+    let (base, hits) = spawn(vec![(201, r#"{"server":{"id":42,"name":"runner-ci-1"}}"#)]).await;
+    let client = HetznerClient::new("hetzner-token", HetznerConfig::default())
+        .unwrap()
+        .with_base_url(base);
+    let boot = test_bootstrap();
+    assert_eq!(
+        client
+            .create_server_with_bootstrap("runner-ci-1", &boot)
+            .await
+            .unwrap(),
+        "42"
+    );
+    {
+        let hits = hits.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&hits[0].body).unwrap();
+        let user_data = body
+            .get("user_data")
+            .and_then(|value| value.as_str())
+            .unwrap();
+        assert!(
+            user_data.contains("runner join 'join-secret-1'"),
+            "{user_data}"
+        );
+    }
+    // ... but never in errors, even when the API echoes it back.
+    let (base, _hits) = spawn(vec![(500, "rejected token join-secret-1 for this project")]).await;
+    let client = HetznerClient::new("hetzner-token", HetznerConfig::default())
+        .unwrap()
+        .with_base_url(base);
+    let err = client
+        .create_server_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap_err();
+    assert!(!err.contains("join-secret-1"), "{err}");
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[tokio::test]
+async fn gcp_startup_script_metadata() {
+    let (base, hits) = spawn(vec![(200, r#"{"name":"runner-ci-1"}"#)]).await;
+    let client = GcpClient::new("gcp-token", shaped_gcp_config())
+        .unwrap()
+        .with_base_url(base);
+    let boot = test_bootstrap();
+    client
+        .insert_instance_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap();
+    let hits = hits.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&hits[0].body).unwrap();
+    let items = body
+        .pointer("/metadata/items")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].get("key").and_then(|value| value.as_str()),
+        Some("startup-script")
+    );
+    let script = items[0]
+        .get("value")
+        .and_then(|value| value.as_str())
+        .unwrap();
+    assert!(script.contains("runner join 'join-secret-1'"), "{script}");
+}
+
+#[tokio::test]
+async fn azure_custom_data_is_base64() {
+    let (base, hits) = spawn(vec![(200, "{}")]).await;
+    let client = AzureClient::new("azure-token", shaped_azure_config())
+        .unwrap()
+        .with_base_url(base);
+    let boot = test_bootstrap();
+    client
+        .put_vm_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap();
+    let hits = hits.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&hits[0].body).unwrap();
+    let custom = body
+        .pointer("/properties/osProfile/customData")
+        .and_then(|value| value.as_str())
+        .unwrap();
+    let script = base64_decode(custom);
+    assert!(script.contains("runner join 'join-secret-1'"), "{script}");
+}
+
+#[tokio::test]
+async fn digitalocean_user_data_flows_through_the_pool() {
+    let (base, hits) = spawn(vec![(202, r#"{"droplet":{"id":7}}"#)]).await;
+    let client = DoClient::new("do-token").unwrap().with_base_url(base);
+    let pool = CloudPool::from_clients(Some(client), None)
+        .with_bootstrap_config(bootstrap_config())
+        .with_join_token("join-secret-1");
+    let node = pool.provision("digitalocean", "runner-ci-1").await.unwrap();
+    assert_eq!(node.id, "7");
+    let hits = hits.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&hits[0].body).unwrap();
+    let user_data = body
+        .get("user_data")
+        .and_then(|value| value.as_str())
+        .unwrap();
+    assert!(
+        user_data.contains("runner join 'join-secret-1'"),
+        "{user_data}"
+    );
+}
+
+#[tokio::test]
+async fn webhook_user_data_field() {
+    let (base, hits) = spawn(vec![(200, r#"{"id":"w-1"}"#)]).await;
+    let client = WebhookClient::new(
+        "hook-secret",
+        WebhookConfig {
+            endpoint: "https://burst.example/hook".to_string(),
+            ..WebhookConfig::default()
+        },
+    )
+    .unwrap()
+    .with_endpoint(base);
+    let boot = test_bootstrap();
+    assert_eq!(
+        client
+            .provision_with_bootstrap("runner-ci-1", &boot)
+            .await
+            .unwrap(),
+        "w-1"
+    );
+    let hits = hits.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&hits[0].body).unwrap();
+    assert_eq!(
+        body.get("action").and_then(|value| value.as_str()),
+        Some("provision")
+    );
+    let user_data = body
+        .get("user_data")
+        .and_then(|value| value.as_str())
+        .unwrap();
+    assert!(
+        user_data.contains("runner join 'join-secret-1'"),
+        "{user_data}"
+    );
+}
+
+#[tokio::test]
+async fn disabled_bootstrap_leaves_requests_byte_identical() {
+    // AWS legacy call carries no UserData param.
+    let (base, hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-1</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    aws_test_client(vec![])
+        .with_base_url(base)
+        .run_instances("runner-ci-1")
+        .await
+        .unwrap();
+    assert!(
+        !hits.lock().unwrap()[0].path.contains("UserData"),
+        "{}",
+        hits.lock().unwrap()[0].path
+    );
+    // Hetzner legacy body has no user_data key.
+    let (base, hits) = spawn(vec![(201, r#"{"server":{"id":42,"name":"runner-ci-1"}}"#)]).await;
+    HetznerClient::new("hetzner-token", HetznerConfig::default())
+        .unwrap()
+        .with_base_url(base)
+        .create_server("runner-ci-1")
+        .await
+        .unwrap();
+    assert!(
+        !hits.lock().unwrap()[0].body.contains("user_data"),
+        "{}",
+        hits.lock().unwrap()[0].body
+    );
+    // GCP legacy body has no metadata key.
+    let (base, hits) = spawn(vec![(200, r#"{"name":"runner-ci-1"}"#)]).await;
+    GcpClient::new("gcp-token", shaped_gcp_config())
+        .unwrap()
+        .with_base_url(base)
+        .insert_instance("runner-ci-1")
+        .await
+        .unwrap();
+    assert!(
+        !hits.lock().unwrap()[0].body.contains("metadata"),
+        "{}",
+        hits.lock().unwrap()[0].body
+    );
+    // Webhook legacy body has no user_data key.
+    let (base, hits) = spawn(vec![(200, r#"{"id":"w-1"}"#)]).await;
+    WebhookClient::new(
+        "hook-secret",
+        WebhookConfig {
+            endpoint: "https://burst.example/hook".to_string(),
+            ..WebhookConfig::default()
+        },
+    )
+    .unwrap()
+    .with_endpoint(base)
+    .provision("runner-ci-1")
+    .await
+    .unwrap();
+    assert!(
+        !hits.lock().unwrap()[0].body.contains("user_data"),
+        "{}",
+        hits.lock().unwrap()[0].body
+    );
+    // Builder-level: DO omits user_data when None ...
+    let spec = CreateDroplet::ci_worker("runner-ci-1");
+    assert!(spec.body().get("user_data").is_none());
+    let mut bootstrapped = spec.clone();
+    bootstrapped.user_data = Some("#!/bin/sh".to_string());
+    assert_eq!(
+        bootstrapped
+            .body()
+            .get("user_data")
+            .and_then(|value| value.as_str()),
+        Some("#!/bin/sh")
+    );
+    // ... and Azure omits customData without bootstrap.
+    let azure = AzureClient::new("azure-token", shaped_azure_config()).unwrap();
+    assert!(azure
+        .vm_body_with_sku("runner-ci-1", "Standard_D2s_v3")
+        .pointer("/properties/osProfile/customData")
+        .is_none());
+    let custom = azure
+        .vm_body_with_sku_and_bootstrap("runner-ci-1", "Standard_D2s_v3", &test_bootstrap())
+        .pointer("/properties/osProfile/customData")
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap();
+    assert!(base64_decode(&custom).contains("runner join 'join-secret-1'"));
+}
+
+#[tokio::test]
+async fn pool_refuses_bootstrap_without_a_token_before_http() {
+    let client = HetznerClient::new("tok", HetznerConfig::default())
+        .unwrap()
+        .with_base_url("http://127.0.0.1:1");
+    let pool = CloudPool::from_clients(None, None)
+        .with_hetzner(client)
+        .with_bootstrap_config(bootstrap_config());
+    let err = pool.provision("hetzner", "runner-ci-1").await.unwrap_err();
+    assert!(err.contains("RUNNER_CLOUD_JOIN_TOKEN"), "{err}");
+    // GPU path too.
+    let pool = CloudPool::from_clients(None, None)
+        .with_aws(
+            aws_test_client(vec![gpu_profile("g5.2xlarge", 1.0)])
+                .with_base_url("http://127.0.0.1:1"),
+        )
+        .with_spend_cap(100.0)
+        .with_gpu_burst(true)
+        .with_bootstrap_config(bootstrap_config());
+    let err = pool
+        .provision_gpu("aws", "g5.2xlarge", "runner-ci-9")
+        .await
+        .unwrap_err();
+    assert!(err.contains("RUNNER_CLOUD_JOIN_TOKEN"), "{err}");
+}
+
+#[tokio::test]
+async fn render_refuses_bootstrap() {
+    let client = RenderClient::new("render-token")
+        .unwrap()
+        .with_base_url("http://127.0.0.1:1");
+    let pool = CloudPool::from_clients(None, Some((client, "owner-1".to_string())))
+        .with_bootstrap_config(bootstrap_config())
+        .with_join_token("join-secret-1");
+    let err = pool.provision("render", "runner-ci-1").await.unwrap_err();
+    assert!(
+        err.contains("does not support cloud-init bootstrap"),
+        "{err}"
+    );
 }

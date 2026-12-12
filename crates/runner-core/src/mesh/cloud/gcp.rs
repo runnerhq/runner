@@ -121,8 +121,41 @@ impl GcpClient {
         name: &str,
         machine_type: &str,
     ) -> Result<String, String> {
+        self.insert_instance_impl(name, machine_type, None).await
+    }
+
+    /// [`Self::insert_instance`] carrying cloud-init bootstrap
+    /// as a `startup-script` metadata item.
+    pub async fn insert_instance_with_bootstrap(
+        &self,
+        name: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        let machine_type = self.config.machine_type.clone();
+        self.insert_instance_impl(name, &machine_type, Some(bootstrap))
+            .await
+    }
+
+    /// [`Self::insert_instance_with_type`] carrying cloud-init
+    /// bootstrap as a `startup-script` metadata item.
+    pub async fn insert_instance_with_type_and_bootstrap(
+        &self,
+        name: &str,
+        machine_type: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        self.insert_instance_impl(name, machine_type, Some(bootstrap))
+            .await
+    }
+
+    async fn insert_instance_impl(
+        &self,
+        name: &str,
+        machine_type: &str,
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<String, String> {
         let machine = format!("zones/{}/machineTypes/{machine_type}", self.config.zone);
-        let body = json!({
+        let mut body = json!({
             "name": name,
             "machineType": machine,
             "labels": { "runner": "true" },
@@ -137,6 +170,16 @@ impl GcpClient {
             }],
             "networkInterfaces": [{ "network": self.config.network }],
         });
+        if let Some(boot) = bootstrap {
+            body["metadata"] = json!({
+                "items": [{ "key": "startup-script", "value": boot.user_data }],
+            });
+        }
+        let mut secrets = vec![self.token.as_str()];
+        if let Some(boot) = bootstrap {
+            secrets.push(boot.user_data.as_str());
+            secrets.push(boot.join_token.as_str());
+        }
         let response = self
             .http
             .post(self.collection())
@@ -144,19 +187,14 @@ impl GcpClient {
             .json(&body)
             .send()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         if !status.is_success() {
-            return Err(http_error(
-                "gcp insert",
-                status.as_u16(),
-                &text,
-                &[&self.token],
-            ));
+            return Err(http_error("gcp insert", status.as_u16(), &text, &secrets));
         }
         Ok(name.to_string())
     }

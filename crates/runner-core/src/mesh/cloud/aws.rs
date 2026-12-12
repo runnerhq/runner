@@ -6,7 +6,7 @@
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use super::redact::{hex_encode, http_error, redact_secrets};
+use super::redact::{base64_encode, hex_encode, http_error, redact_secrets};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -138,6 +138,40 @@ impl AwsClient {
         name: &str,
         instance_type: &str,
     ) -> Result<String, String> {
+        self.run_instances_impl(name, instance_type, None).await
+    }
+
+    /// [`Self::run_instances`] carrying cloud-init bootstrap as
+    /// base64 `UserData` (one more signed Query API parameter —
+    /// covered by the SigV4 signature like every other field).
+    pub async fn run_instances_with_bootstrap(
+        &self,
+        name: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        let instance_type = self.config.instance_type.clone();
+        self.run_instances_impl(name, &instance_type, Some(bootstrap))
+            .await
+    }
+
+    /// [`Self::run_instances_with_type`] carrying cloud-init
+    /// bootstrap as base64 `UserData`.
+    pub async fn run_instances_with_type_and_bootstrap(
+        &self,
+        name: &str,
+        instance_type: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        self.run_instances_impl(name, instance_type, Some(bootstrap))
+            .await
+    }
+
+    async fn run_instances_impl(
+        &self,
+        name: &str,
+        instance_type: &str,
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<String, String> {
         self.require_shape()?;
         let mut params = vec![
             ("Action".to_string(), "RunInstances".to_string()),
@@ -176,6 +210,12 @@ impl AwsClient {
                 name.to_string(),
             ),
         ];
+        if let Some(boot) = bootstrap {
+            params.push((
+                "UserData".to_string(),
+                base64_encode(boot.user_data.as_bytes()),
+            ));
+        }
         if !self.config.iam_instance_profile.is_empty() {
             params.push((
                 "IamInstanceProfile.Name".to_string(),
@@ -188,7 +228,7 @@ impl AwsClient {
                 self.config.spot_max_price.clone(),
             ));
         }
-        let xml = self.query(&params).await?;
+        let xml = self.query_with_bootstrap(&params, bootstrap).await?;
         xml_text(&xml, "instanceId")
             .map(str::to_string)
             .ok_or_else(|| "aws RunInstances response has no instanceId".to_string())
@@ -216,6 +256,17 @@ impl AwsClient {
     }
 
     async fn query(&self, params: &[(String, String)]) -> Result<String, String> {
+        self.query_with_bootstrap(params, None).await
+    }
+
+    /// [`Self::query`] redacting a bootstrap payload from every
+    /// error: the script and the join secret it embeds never
+    /// appear in logs even when AWS echoes the request.
+    async fn query_with_bootstrap(
+        &self,
+        params: &[(String, String)],
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<String, String> {
         let query = canonical_query(params);
         let amz_date = super::ledger::format_amz_date(super::now_epoch_secs());
         let host = host_of(&self.base_url);
@@ -243,7 +294,11 @@ impl AwsClient {
         if let Some(token) = &self.creds.session_token {
             request = request.header("x-amz-security-token", token);
         }
-        let secrets = secret_list(&self.creds, &signed.signature);
+        let mut secrets = secret_list(&self.creds, &signed.signature);
+        if let Some(boot) = bootstrap {
+            secrets.push(boot.user_data.as_str());
+            secrets.push(boot.join_token.as_str());
+        }
         let response = request
             .send()
             .await

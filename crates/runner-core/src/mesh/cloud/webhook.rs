@@ -140,6 +140,48 @@ impl WebhookClient {
             .ok_or_else(|| "webhook provision response has no id".to_string())
     }
 
+    /// [`Self::provision`] carrying cloud-init bootstrap as an
+    /// optional `user_data` field.
+    pub async fn provision_with_bootstrap(
+        &self,
+        name: &str,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        let body = json!({
+            "action": "provision",
+            "name": name,
+            "user_data": bootstrap.user_data,
+        });
+        let value = self.post_with_bootstrap(&body, Some(bootstrap)).await?;
+        value
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "webhook provision response has no id".to_string())
+    }
+
+    /// [`Self::provision_with_spec`] carrying cloud-init
+    /// bootstrap as an optional `user_data` field.
+    pub async fn provision_with_spec_and_bootstrap(
+        &self,
+        name: &str,
+        spec: &super::CloudGpuProfile,
+        bootstrap: &super::bootstrap::RenderedBootstrap,
+    ) -> Result<String, String> {
+        let body = json!({
+            "action": "provision",
+            "name": name,
+            "gpu": spec,
+            "user_data": bootstrap.user_data,
+        });
+        let value = self.post_with_bootstrap(&body, Some(bootstrap)).await?;
+        value
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "webhook provision response has no id".to_string())
+    }
+
     pub async fn list(&self) -> Result<Vec<WebhookNode>, String> {
         let value = self.post(&json!({ "action": "list" })).await?;
         Ok(parse_nodes(&value))
@@ -153,9 +195,25 @@ impl WebhookClient {
     }
 
     async fn post(&self, body: &Value) -> Result<Value, String> {
+        self.post_with_bootstrap(body, None).await
+    }
+
+    /// [`Self::post`] redacting a bootstrap payload from every
+    /// error: the script and the join secret it embeds never
+    /// appear in logs even when the endpoint echoes the request.
+    async fn post_with_bootstrap(
+        &self,
+        body: &Value,
+        bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
+    ) -> Result<Value, String> {
         let bytes = serde_json::to_vec(body).map_err(|err| format!("webhook body: {err}"))?;
         let signature = sign_body(&self.secret, &bytes)?;
         let timestamp = super::now_epoch_secs().to_string();
+        let mut secrets = vec![self.secret.as_str(), signature.as_str()];
+        if let Some(boot) = bootstrap {
+            secrets.push(boot.user_data.as_str());
+            secrets.push(boot.join_token.as_str());
+        }
         let response = self
             .http
             .post(&self.endpoint)
@@ -166,23 +224,14 @@ impl WebhookClient {
             .body(bytes)
             .send()
             .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.secret, &signature]))?;
+            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(http_error(
-                "webhook",
-                status.as_u16(),
-                &text,
-                &[&self.secret, &signature],
-            ));
+            return Err(http_error("webhook", status.as_u16(), &text, &secrets));
         }
-        serde_json::from_str(&text).map_err(|err| {
-            redact_secrets(
-                &format!("webhook response: {err}"),
-                &[&self.secret, &signature],
-            )
-        })
+        serde_json::from_str(&text)
+            .map_err(|err| redact_secrets(&format!("webhook response: {err}"), &secrets))
     }
 }
 

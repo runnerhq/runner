@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{JobPayload, ProviderAdapter, ProviderJob};
+use super::{placement, JobPayload, ProviderAdapter, ProviderJob};
 
 /// Runner system description sent with each job request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +48,9 @@ pub struct GitlabJob {
     pub variables: Vec<(String, String)>,
     pub repo_url: Option<String>,
     pub git_ref: Option<String>,
+    /// Job tags from the claim (`runs-on` equivalent); empty when
+    /// the server omits them (older stubs route on runner tags).
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +63,8 @@ struct JobResponse {
     variables: Vec<VarRef>,
     #[serde(default)]
     git_info: Option<GitInfoRef>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +105,7 @@ impl GitlabJob {
                 .collect(),
             repo_url: res.git_info.as_ref().and_then(|g| g.repo_url.clone()),
             git_ref: res.git_info.as_ref().and_then(|g| g.git_ref.clone()),
+            tags: res.tags,
         })
     }
 }
@@ -339,12 +345,20 @@ impl ProviderAdapter for GitlabProvider {
             Some(job) => {
                 let id = job.id.to_string();
                 let name = format!("gitlab-job-{id}");
+                // The claim's own tags are the routing
+                // requirement; runner tags only fill in when the
+                // server omits them (older stubs).
+                let labels = if job.tags.is_empty() {
+                    self.tags.clone()
+                } else {
+                    job.tags.clone()
+                };
                 *self.pending.lock().await = Some(job);
                 Ok(vec![ProviderJob {
                     id,
                     provider: "gitlab".to_string(),
                     name,
-                    labels: self.tags.clone(),
+                    labels,
                 }])
             }
             None => Ok(Vec::new()),
@@ -391,6 +405,42 @@ impl ProviderAdapter for GitlabProvider {
             None => anyhow::bail!("gitlab provider not configured"),
         }
     }
+}
+
+/// Fail-closed skip for a claimed job that cannot place: release
+/// the pre-poll reservation, upload a one-line diagnostic, and
+/// report the job failed server-side so the claim never hangs.
+/// Returns 0 dispatches.
+async fn fail_claimed_job(
+    provider: &Arc<GitlabProvider>,
+    state: &runner_core::governor::supervisor::SharedState,
+    claimed: &GitlabJob,
+    reason: &str,
+) -> usize {
+    eprintln!("runner: gitlab job {} failing closed: {reason}", claimed.id);
+    if let Some(client) = provider.client.as_ref() {
+        let diagnostic = format!("runner: job refused: {reason}\n").into_bytes();
+        if let Err(e) = client
+            .append_trace(claimed.id, &claimed.token, &diagnostic, 0)
+            .await
+        {
+            eprintln!(
+                "runner: gitlab job {} diagnostic upload failed: {e:#}",
+                claimed.id
+            );
+        }
+        if let Err(e) = client
+            .update_job(claimed.id, &claimed.token, "failed")
+            .await
+        {
+            eprintln!(
+                "runner: gitlab job {} completion report failed: {e:#}",
+                claimed.id
+            );
+        }
+    }
+    state.write().await.release_slot_reservation();
+    0
 }
 
 /// One daemon iteration: reserve → poll → dedup → dispatch.
@@ -452,7 +502,38 @@ pub async fn poll_gitlab_once(
         state.write().await.release_slot_reservation();
         return 0;
     }
-    // The reservation converts into this job's slot (no second inc).
+    // Route with full GPU semantics before starting: GPU claims
+    // pin devices under a hold, and anything that cannot place
+    // fails closed (never unconfined on a CPU slot).
+    let req = match runner_core::mesh::peer::parse_job_requirements(&job.labels) {
+        Ok(req) => req,
+        Err(reason) => {
+            return fail_claimed_job(
+                provider,
+                state,
+                &claimed,
+                &format!("unparsable job labels: {reason}"),
+            )
+            .await;
+        }
+    };
+    let pool = state.read().await.cloud_pool();
+    let (held, gpu_env) =
+        match placement::plan_forge_gpu(state, &pool, &req, "gitlab", &job.id, &job.name).await {
+            placement::ForgeGpuPlan::Cpu => (None, Vec::new()),
+            placement::ForgeGpuPlan::LocalGpu { hold_id, gpu_env } => (Some(hold_id), gpu_env),
+            placement::ForgeGpuPlan::NotLocal { reason, .. } => {
+                return fail_claimed_job(provider, state, &claimed, &reason).await;
+            }
+        };
+    // Placement pins ride the child env (pins win on key
+    // collision); the CPU plan merges nothing.
+    let mut claimed = claimed;
+    if !gpu_env.is_empty() {
+        claimed.variables = placement::merge_placement_env(&claimed.variables, &gpu_env);
+    }
+    // The reservation (or the GPU hold that replaced it)
+    // converts into this job's slot (no second inc).
     state
         .write()
         .await
@@ -464,7 +545,10 @@ pub async fn poll_gitlab_once(
         let Some(client) = provider.client.as_ref() else {
             eprintln!("runner: gitlab provider disabled mid-flight; dropping job {job_id}");
             let mut guard = state.write().await;
-            guard.in_flight_dec();
+            match held {
+                Some(hold) => guard.release_gpu_hold(hold),
+                None => guard.in_flight_dec(),
+            }
             guard.job_finished_with_outcome("gitlab", &job_id, false);
             return;
         };
@@ -492,7 +576,10 @@ pub async fn poll_gitlab_once(
             }
         };
         let mut guard = state.write().await;
-        guard.in_flight_dec();
+        match held {
+            Some(hold) => guard.release_gpu_hold(hold),
+            None => guard.in_flight_dec(),
+        }
         guard.job_finished_with_outcome("gitlab", &job_id, succeeded);
     });
     1
@@ -612,6 +699,18 @@ mod tests {
         assert_eq!(job.git_ref.as_deref(), Some("main"));
     }
 
+    #[test]
+    fn parses_201_job_tags_and_defaults_them_absent() {
+        let body = serde_json::json!({
+            "id": 9, "token": "JT",
+            "tags": ["gpu-h100", "gpu-count-2"],
+        });
+        let job = GitlabJob::from_response(&body).unwrap();
+        assert_eq!(job.tags, vec!["gpu-h100", "gpu-count-2"]);
+        let bare = serde_json::json!({ "id": 10, "token": "JT" });
+        assert!(GitlabJob::from_response(&bare).unwrap().tags.is_empty());
+    }
+
     #[tokio::test]
     async fn disabled_provider_polls_empty() {
         let provider = GitlabProvider::disabled();
@@ -636,6 +735,7 @@ mod tests {
                 "https://oauthuser:{url_secret}@gitlab.example/group/proj.git"
             )),
             git_ref: Some("main".to_string()),
+            tags: Vec::new(),
         };
         let mut stdout = format!("job echoed {token} and {runner}\n").into_bytes();
         stdout.extend_from_slice(

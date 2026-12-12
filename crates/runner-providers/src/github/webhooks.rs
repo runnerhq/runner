@@ -12,6 +12,8 @@ use serde::Deserialize;
 
 use super::client::GithubClient;
 use super::jit::{generate_org_jit, generate_repo_jit, JitRequest};
+pub use crate::providers::placement::resolve_selection_policy;
+use crate::providers::placement::{filtered_route_peers, resettle_and_reprobe};
 
 /// A queued job demanding capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,21 +208,6 @@ pub enum RouteDecision {
     Wait,
 }
 
-/// Peers minus tried/failed exclusions: the single choke
-/// point for initial routes and lost-race re-routes, so a
-/// timed-out silent prefix is never replayed while untried
-/// capacity remains. Pure for table tests.
-fn filtered_route_peers(
-    peers: &[runner_core::config::PeerRecord],
-    exclusions: &[String],
-) -> Vec<runner_core::config::PeerRecord> {
-    peers
-        .iter()
-        .filter(|p| !exclusions.iter().any(|id| id == &p.node_id))
-        .cloned()
-        .collect()
-}
-
 /// Local-node capacity snapshot for best-fit comparison: free
 /// slots gate eligibility, while total cores/RAM feed the excess
 /// key. Totals mirror peer donor caps (both static capacity —
@@ -231,15 +218,6 @@ pub struct LocalCapacity {
     pub slots_free: u32,
     pub total_cores: f64,
     pub total_ram_mb: u64,
-}
-
-/// Effective routing policy: the per-job `policy-*` label wins,
-/// else the fleet default (config/CLI), else best-fit.
-pub fn resolve_selection_policy(
-    req: &runner_core::mesh::peer::JobRequirements,
-    fleet_default: Option<runner_core::mesh::peer::SelectionPolicy>,
-) -> runner_core::mesh::peer::SelectionPolicy {
-    req.selection_policy.or(fleet_default).unwrap_or_default()
 }
 
 /// True when one peer may take this job: handshake `active`
@@ -1379,51 +1357,6 @@ async fn sweep_stale_workspaces(dispatch: Option<&DispatchContext>) {
 
 /// Idle-workspace sweep cadence inside the coordinator loop.
 const WORKSPACE_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
-
-/// Settle GPU holds once per coordinator poll cycle and return
-/// refreshed per-device liabilities plus the settlement
-/// generation they were read at: snapshot under a read lock, one
-/// bounded detached scan off-lock, then a pure in-memory apply
-/// plus a fresh seq-guarded liability read under one write lock.
-/// The host_cache arm calls this BEFORE probing, so routing nets
-/// current (not stale) liabilities against fresh telemetry.
-async fn settle_cycle_holds(
-    state: &runner_core::governor::supervisor::SharedState,
-) -> (
-    std::collections::HashMap<runner_core::governor::vram::DeviceId, u64>,
-    u64,
-) {
-    let snapshot = state.read().await.hold_measure_snapshot();
-    let settled = runner_core::governor::vram::measure_holds_bounded(
-        runner_core::governor::vram::probe_semaphore(),
-        snapshot,
-    )
-    .await;
-    let mut guard = state.write().await;
-    guard.apply_settled_holds(settled.as_deref());
-    guard.seq_guarded_liabilities()
-}
-
-/// Settle + probe refresh for drifted views: settle the cycle for
-/// fresh liabilities, then re-probe hardware for fresh telemetry,
-/// returning `(liabilities, host, seq)` with the attested
-/// generation. Used by the host_cache drift arm and the reserve
-/// seq-retry so neither ever pairs fresh liabilities with a stale
-/// probe.
-async fn resettle_and_reprobe(
-    state: &runner_core::governor::supervisor::SharedState,
-) -> (
-    std::collections::HashMap<runner_core::governor::vram::DeviceId, u64>,
-    runner_core::governor::vram::HostCapabilities,
-    u64,
-) {
-    let (liabilities, seq) = settle_cycle_holds(state).await;
-    let host = runner_core::governor::vram::detect_host_capabilities_bounded(
-        runner_core::governor::vram::probe_semaphore(),
-    )
-    .await;
-    (liabilities, host, seq)
-}
 
 /// Round-robin poll start: rotate the queued jobs so dispatch
 /// begins at the cursor job (head-of-line fairness across
@@ -2664,6 +2597,7 @@ async fn burst_cloud_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::placement::settle_cycle_holds;
 
     #[test]
     fn mirror_grace_is_two_seconds_unless_the_job_is_shorter() {

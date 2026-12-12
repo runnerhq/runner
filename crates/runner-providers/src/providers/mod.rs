@@ -10,6 +10,7 @@ pub mod bitbucket;
 pub mod github;
 pub mod gitlab;
 pub mod local;
+pub mod placement;
 
 pub use bitbucket::BitbucketProvider;
 pub use gitlab::GitlabProvider;

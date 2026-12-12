@@ -24,6 +24,7 @@ Milestone progression (Candidates L through S shipped through v2.25.0):
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
   -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
+  -> v2.26.0 (Candidate T, planned)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -349,6 +350,24 @@ Shipped (Phases 1–4) in the v2.25.0 tag.
   to cloud only after local and peer capacity is exhausted
   (`RouteDecision::CloudGpu`; cheapest sufficient shape under
   best-fit/local-first, KVM jobs still wait).
+
+## Planned Horizon (v2.26.0): Candidate T — Multi-Forge GPU Parity & Cloud Auto-Join
+
+In progress (Phases 1–2 implemented on `main`, unreleased;
+Phases 3–4 scoped with Part 2).
+
+- **Phase 1**: GitLab `tags` / Bitbucket `labels` route through
+  the shared forge placement helper (`parse_job_requirements`,
+  best-fit/WAN/cloud routing, atomic GPU holds with device
+  pins); unplaceable claims fail closed instead of running
+  unconfined.
+- **Phase 2**: opt-in `[cloud.bootstrap]` renders a validated
+  POSIX cloud-init join script into AWS `UserData`, GCP
+  `startup-script`, Azure `customData`, and DigitalOcean /
+  Hetzner / webhook `user_data` (join secret via
+  `RUNNER_CLOUD_JOIN_TOKEN`, redacted from every error path).
+- **Phases 3–4**: planned (scope lands with the Part 2
+  directive).
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
