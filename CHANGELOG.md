@@ -8,6 +8,31 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.24.0] - 2026-12-12
+
+Candidate R, Waves 1–3, plus the supply-chain lock refresh and the
+Windows loopback stub fix.
+
+- Wave 1: fail-closed `config.toml` and `fleet-policy.toml`, UTF-8
+  redaction on char boundaries, GitLab and Bitbucket secret scrubbing,
+  shared `StoreLock` ledgers, Linux `--user --uninstall`, and
+  `can_sandbox()`.
+- Wave 2: automated Active/Standby HA lease renewal and serving
+  fencing, `[sandbox] untrusted_strict = true` with
+  fork/`pull_request_target` attestation, worker archive SHA-256
+  verification, SHA-pinned GitHub Actions and SLSA Build L2 provenance,
+  `LicenseClaims.max_nodes`, persistent invite nonces, and relay rate
+  limiting.
+- Wave 3: live Prometheus histograms and `/metrics`, a shared OTLP
+  client and dispatch spans, CAS read and snapshot-manifest SHA-256
+  checks with `trust_scoped`, MicroVM `RNDRESEEDCRNG` and ephemeral
+  hostnames, cgroup `memory.max`/`cpu.max` with slice PSI fallback,
+  `docs/operations.md`, `docs/BENCHMARKS.md`, and `runner bench`.
+- `Cargo.lock` moves `serde` 1.0.230, `serde_json` 1.0.157, and
+  `pin-project-lite` 0.2.19 off yanked and advisory-failing versions.
+- The GitHub webhook loopback stub is a blocking multi-request server
+  so native Windows no longer races a non-blocking `TcpListener`.
+
 ## [2.23.0] - 2026-12-05
 
 Candidates L through Q, plus the Windows CI fixes, shipped in this tag.

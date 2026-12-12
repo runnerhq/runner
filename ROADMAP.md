@@ -16,9 +16,9 @@ work must not require new runtime services or heavyweight frameworks.
 | 2 | Zero-Freeze Compute Governance | CPU, RAM, Disk governed without host starvation; Linux OCI CDI GPU isolation + read-only VRAM telemetry |
 | 3 | Zero-Trust Cross-Platform Isolation | Firecracker KVM, rootless OCI, Seatbelt, Windows AppContainer/Restricted Token process trees, eBPF + nftables + WFP egress |
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
-| 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. Automated lease renewal, standby replication, and serving-path fencing are Candidate R Wave 2 |
+| 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through Q shipped in v2.23.0):
+Milestone progression (Candidates L through R shipped through v2.24.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -131,11 +131,11 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Shipped (v2.23.0 and prior)
+## Shipped (v2.24.0 and prior)
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
-v2.23.0 tag. Historical notes through v2.16.1 stay in the section
-above.
+v2.23.0 tag. Candidate R (`v2.24.0`) shipped in Waves 1–3 below.
+Historical notes through v2.16.1 stay in the section above.
 
 ### Candidate L — Fortress Runner (v2.17.0 work)
 
@@ -236,57 +236,7 @@ above.
 - macOS `Virtualization.framework` guests stay in the Parked
   nested-virt section below.
 
-## Flagship Horizon — shipped in v2.23.0
-
-Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
-v2.23.0 tag. macOS `Virtualization.framework` guests stay parked
-under CI nested-virt.
-
-## Planned Horizon (v2.25.0): Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
-
-Not started. Candidate R stays the active horizon. This section only
-schedules the work.
-
-### Phase 1 — GPU model/SKU matching and default best-fit
-
-- Query the NVML device product name (`nvmlDeviceGetName`: H100, RTX
-  PRO 6000, A100, RTX 5090, RTX 4090, L4, T4, and the rest) and
-  architecture or compute metadata in `vram.rs`.
-- Apply lowest-qualifying ("best-fit") scheduling by default across
-  every resource dimension: GPU/VRAM, vCPU, RAM, and cloud SKUs.
-- Use that policy both when `vram.rs` picks a device on one host and
-  when `route_job` picks a fleet peer, so an H100, a high-core node,
-  or a large VM stays free when a smaller qualifying card or node
-  meets the job's floor.
-
-### Phase 2 — Explicit overrides and default transparency
-
-- Expose opt-out selection policies: `max-headroom`, `local-first`,
-  explicit GPU SKU labels (`gpu-h100`, `gpu-4090`, `gpu-t4`), node
-  pins, and CLI, config, and MCP overrides.
-- State the `best-fit` default and the manual choices in CLI
-  `--help`, `config.toml` / `runner.toml`, native MCP tool
-  descriptions and JSON output, `AGENTS.md`, and `README.md`, so a
-  person and an autonomous agent can both see the default and how to
-  override it on purpose.
-
-### Phase 3 — Multi-GPU single-job pinning and CDI hook policy
-
-- Support `gpu-count-N` multi-card holds and
-  `CUDA_VISIBLE_DEVICES=0,1,...` for one distributed job in
-  `HostCapabilities::pick_devices`.
-- Add scoped, audited CDI mount and runtime rules that stay
-  compatible with standard `nvidia-ctk` specs and keep fail-closed
-  security.
-
-### Phase 4 — Opt-in cloud GPU bursting
-
-- Add GPU instance and machine SKUs, plus cost-guardrail billing
-  rates, on AWS, GCP, Azure, and webhook burst configs.
-- Match the lowest-qualifying SKU. `route_job` may burst a GPU job
-  to cloud only after local and peer capacity is exhausted.
-
-## Active Horizon (v2.24.0): Candidate R — Production, Security, Infrastructure & Performance Hardening
+### Candidate R — Production, Security, Infrastructure & Performance Hardening (v2.24.0)
 
 ### Wave 1 (P0 Bugs, Panics & Fail-Closed Guards)
 
@@ -339,6 +289,57 @@ schedules the work.
 - `docs/operations.md` runbooks, a stderr alert on audit write
   failure, and published `runner bench` baselines
   (`docs/BENCHMARKS.md`).
+
+## Flagship Horizon — shipped through v2.24.0
+
+Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
+v2.23.0 tag. Candidate R (`v2.24.0`, Waves 1–3) shipped on top of
+that tag. macOS `Virtualization.framework` guests stay parked
+under CI nested-virt.
+
+## Planned Horizon (v2.25.0): Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
+
+Not started. This is the next horizon after v2.24.0. This section
+only schedules the work.
+
+### Phase 1 — GPU model/SKU matching and default best-fit
+
+- Query the NVML device product name (`nvmlDeviceGetName`: H100, RTX
+  PRO 6000, A100, RTX 5090, RTX 4090, L4, T4, and the rest) and
+  architecture or compute metadata in `vram.rs`.
+- Apply lowest-qualifying ("best-fit") scheduling by default across
+  every resource dimension: GPU/VRAM, vCPU, RAM, and cloud SKUs.
+- Use that policy both when `vram.rs` picks a device on one host and
+  when `route_job` picks a fleet peer, so an H100, a high-core node,
+  or a large VM stays free when a smaller qualifying card or node
+  meets the job's floor.
+
+### Phase 2 — Explicit overrides and default transparency
+
+- Expose opt-out selection policies: `max-headroom`, `local-first`,
+  explicit GPU SKU labels (`gpu-h100`, `gpu-4090`, `gpu-t4`), node
+  pins, and CLI, config, and MCP overrides.
+- State the `best-fit` default and the manual choices in CLI
+  `--help`, `config.toml` / `runner.toml`, native MCP tool
+  descriptions and JSON output, `AGENTS.md`, and `README.md`, so a
+  person and an autonomous agent can both see the default and how to
+  override it on purpose.
+
+### Phase 3 — Multi-GPU single-job pinning and CDI hook policy
+
+- Support `gpu-count-N` multi-card holds and
+  `CUDA_VISIBLE_DEVICES=0,1,...` for one distributed job in
+  `HostCapabilities::pick_devices`.
+- Add scoped, audited CDI mount and runtime rules that stay
+  compatible with standard `nvidia-ctk` specs and keep fail-closed
+  security.
+
+### Phase 4 — Opt-in cloud GPU bursting
+
+- Add GPU instance and machine SKUs, plus cost-guardrail billing
+  rates, on AWS, GCP, Azure, and webhook burst configs.
+- Match the lowest-qualifying SKU. `route_job` may burst a GPU job
+  to cloud only after local and peer capacity is exhausted.
 
 ## Shipped in v2.9.0: LAN Mesh Cache Federation & Peer Streaming
 
