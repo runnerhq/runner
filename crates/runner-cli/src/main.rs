@@ -55,6 +55,12 @@ enum Commands {
         /// Refuse to start when Tier-2 sandboxing is unavailable
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// Fleet selection default: best-fit (lowest-qualifying node/device
+        /// first), max-headroom (roomiest first), or local-first (local when
+        /// it qualifies). Overrides [coordinator] selection_policy; per-job
+        /// policy-* labels override this. Unset means best-fit.
+        #[arg(long)]
+        selection_policy: Option<String>,
     },
     /// Stop the daemon (SIGTERM, graceful; --force for SIGKILL)
     Stop {
@@ -276,6 +282,17 @@ enum Commands {
         /// Container tier: expose /dev/kvm (char 10:232, verified)
         #[arg(long, default_value_t = false)]
         kvm: bool,
+        /// Device selection among qualifying local GPUs: best-fit (default,
+        /// smallest fitting card), max-headroom (roomiest card), or
+        /// local-first (same as best-fit on one host). Process tier only.
+        #[arg(long)]
+        selection_policy: Option<String>,
+        /// Constrain the command to one GPU SKU (h100, rtx-4090, t4, ...;
+        /// see status --format json for local inventory). Fails closed when
+        /// no local card with that SKU qualifies. Process tier only
+        /// (container tier uses --gpu CDI requests).
+        #[arg(long)]
+        gpu_sku: Option<String>,
     },
 }
 
@@ -715,6 +732,7 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
     // stays operator-owned (`None` until configured).
     let caps = runner_core::governor::vram::detect_host_capabilities();
     let record = PeerRecord {
+        gpu_skus: caps.sku_inventory(),
         node_id: node_id.clone(),
         public_key: keys.public_b64.clone(),
         endpoint: None,
@@ -2158,6 +2176,31 @@ fn container_flags_for_driver(
     }
 }
 
+/// Resolve `exec --selection-policy`/`--gpu-sku` into child
+/// GPU-visibility env: parse both flags fail-closed, then share
+/// the provider device resolver (pure selection on the sensed
+/// host; the daemon is not consulted).
+fn exec_device_env(
+    selection_policy: Option<String>,
+    gpu_sku: Option<String>,
+) -> Result<Vec<(String, String)>, String> {
+    use runner_core::mesh::peer::SelectionPolicy;
+    let policy = selection_policy
+        .map(|name| SelectionPolicy::parse(&name))
+        .transpose()?;
+    let sku = gpu_sku
+        .map(|raw| {
+            runner_core::governor::vram::normalize_gpu_sku(&raw)
+                .ok_or_else(|| format!("unknown gpu sku: '{raw}'"))
+        })
+        .transpose()?;
+    runner_providers::providers::local::resolve_device_env(
+        policy.unwrap_or_default(),
+        sku.as_deref(),
+    )
+    .map_err(|e| format!("{e} for this exec"))
+}
+
 /// Container-tier arguments for [`cmd_exec_container`].
 struct ContainerExecArgs {
     image: Option<String>,
@@ -2282,7 +2325,23 @@ async fn main() -> Result<()> {
         Commands::Init { org, repo, token } => {
             cmd_init(&config, org, repo, token)?;
         }
-        Commands::Start { daemon, strict } => {
+        Commands::Start {
+            daemon,
+            strict,
+            selection_policy,
+        } => {
+            // CLI selection override wins over config; unknown names
+            // fail the boot (fail closed, never a silent default).
+            let mut config = config;
+            if let Some(name) = selection_policy.as_deref() {
+                match runner_core::mesh::peer::SelectionPolicy::parse(name) {
+                    Ok(policy) => config.coordinator.selection_policy = policy,
+                    Err(e) => {
+                        eprintln!("runner start failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             // Double-start prevention first: never hijack a live
             // daemon's socket and pidfile.
             match check_double_start(&resolve_pid_path()) {
@@ -2943,6 +3002,8 @@ async fn main() -> Result<()> {
             volume,
             gpu,
             kvm,
+            selection_policy,
+            gpu_sku,
         } => {
             let timeout = std::time::Duration::from_secs(timeout_mins.max(1) * 60);
             let strict = runner_core::config::is_strict(strict, &config);
@@ -2964,6 +3025,28 @@ async fn main() -> Result<()> {
                 eprintln!("runner exec failed: {e}");
                 std::process::exit(1);
             }
+            // Device selection is process-tier only: the container
+            // tier maps GPUs through --gpu CDI requests and the
+            // microvm tier has no GPU passthrough. Fail closed
+            // rather than silently ignoring the flags.
+            let wants_device_pick = selection_policy.is_some() || gpu_sku.is_some();
+            if wants_device_pick && tier != runner_sandbox::driver::SandboxDriver::Process {
+                eprintln!(
+                    "runner exec failed: --selection-policy/--gpu-sku require the process tier"
+                );
+                std::process::exit(1);
+            }
+            let device_env = if wants_device_pick {
+                match exec_device_env(selection_policy, gpu_sku) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        eprintln!("runner exec failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             if tier == runner_sandbox::driver::SandboxDriver::MicroVm {
                 cmd_exec_microvm(&config, &command, timeout, strict).await;
                 return Ok(());
@@ -2985,8 +3068,12 @@ async fn main() -> Result<()> {
                 .await;
                 return Ok(());
             }
-            match runner_providers::providers::local::execute_local_sandboxed(
-                &command, no_sandbox, timeout, strict,
+            match runner_providers::providers::local::execute_local_sandboxed_with_env(
+                &command,
+                &device_env,
+                no_sandbox,
+                timeout,
+                strict,
             )
             .await
             {
@@ -3166,6 +3253,61 @@ mod tests {
             } => assert_eq!(operation, "get"),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn selection_flags_parse_on_start_and_exec() {
+        use clap::Parser;
+        let cli =
+            Cli::try_parse_from(["runner", "start", "--selection-policy", "max-headroom"]).unwrap();
+        match cli.command {
+            Commands::Start {
+                selection_policy, ..
+            } => assert_eq!(selection_policy.as_deref(), Some("max-headroom")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["runner", "start"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Start {
+                selection_policy: None,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "runner",
+            "exec",
+            "--selection-policy",
+            "local-first",
+            "--gpu-sku",
+            "h100",
+            "--",
+            "nvidia-smi",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Exec {
+                selection_policy,
+                gpu_sku,
+                command,
+                ..
+            } => {
+                assert_eq!(selection_policy.as_deref(), Some("local-first"));
+                assert_eq!(gpu_sku.as_deref(), Some("h100"));
+                assert_eq!(command, vec!["nvidia-smi".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exec_device_env_rejects_bad_flags_before_sensing() {
+        // Unknown policy and SKU names fail without touching
+        // hardware (parse errors precede the NVML/sysfs probe).
+        let err = exec_device_env(Some("round-robin".to_string()), None).unwrap_err();
+        assert!(err.contains("unknown selection policy"), "{err}");
+        let err = exec_device_env(None, Some("tpu-v4".to_string())).unwrap_err();
+        assert!(err.contains("unknown gpu sku"), "{err}");
     }
 
     #[test]

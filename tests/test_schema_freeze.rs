@@ -149,7 +149,9 @@ async fn mcp_tools_list_pins_tool_names_and_schemas() {
                 "volumes": { "type": "array", "items": { "type": "string" } },
                 "gpus": { "type": "array", "items": { "type": "string" } },
                 "kvm": { "type": "boolean" },
-                "strict_devices": { "type": "boolean" }},
+                "strict_devices": { "type": "boolean" },
+                "selection_policy": { "type": "string", "enum": ["best-fit", "max-headroom", "local-first"] },
+                "gpu_sku": { "type": "string" }},
             "required": ["command"]}),
     );
     expected.insert(
@@ -220,6 +222,7 @@ fn status_json_pins_key_sets() {
             "version",
             "host",
             "concurrency",
+            "scheduling",
             "active_jobs",
             "mesh_nodes",
         ],
@@ -237,9 +240,18 @@ fn status_json_pins_key_sets() {
             "cgroup_weight",
             "temperature_c",
             "discharging",
+            "gpu_devices",
         ],
         &[],
     );
+    assert!(value["host"]["gpu_devices"].is_array());
+    for device in value["host"]["gpu_devices"].as_array().unwrap() {
+        assert_key_set(
+            device,
+            &["id", "total_mb", "free_mb"],
+            &["sku", "compute_cap"],
+        );
+    }
     assert_key_set(
         &value["host"]["psi_pressure"],
         &[
@@ -261,6 +273,8 @@ fn status_json_pins_key_sets() {
         ],
         &[],
     );
+    assert_key_set(&value["scheduling"], &["default_selection_policy"], &[]);
+    assert_eq!(value["scheduling"]["default_selection_policy"], "best-fit");
 }
 
 #[test]

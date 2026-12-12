@@ -45,8 +45,8 @@ The server speaks newline-delimited JSON-RPC on stdio
 
 | Tool | Purpose |
 |---|---|
-| `get_ci_status` | Host health, PSI pressure, slots, queues, reservations |
-| `get_fleet_topology` | Local / trusted-peer / cloud compute split |
+| `get_ci_status` | Host health, PSI pressure, slots, queues, reservations, GPU SKUs, best-fit default |
+| `get_fleet_topology` | Local / trusted-peer / cloud compute split, per-node SKUs, selection default |
 | `reserve_host_resources` | Hold CPU/RAM headroom for local agent work |
 | `release_host_resources` | Release a reservation |
 | `throttle_runner` | Force weights down (`warning`/`critical`) for a duration — never freezes |
@@ -54,7 +54,7 @@ The server speaks newline-delimited JSON-RPC on stdio
 | `drain_node` | Stop dispatching new jobs to a node |
 | `diagnose_system` | Host diagnostics (kernel, cgroups, KVM, eBPF, daemon, egress) as JSON |
 | `test_provider` | Verify CI provider credentials and connectivity |
-| `exec_command` | Run a command under zero-freeze governance; capture output |
+| `exec_command` | Run a command under zero-freeze governance; capture output; process-tier GPU overrides |
 | `manage_cloud_capacity` | List, terminate, or purge daemon cloud burst workers |
 | `get_cache_stats` | LAN cache entries, size, hits, misses, bandwidth saved |
 | `register_swarm_agent` | Join an agent swarm; draw a headroom slice under a lease |
@@ -93,15 +93,18 @@ JSON into the text content block. Errors use JSON-RPC codes:
 changes must update this doc and that test together.
 
 `get_ci_status` — input `{}`. Output: `status`, `version`, `host`
-(same shape as `runner status`), `concurrency`, `governor`
-(`last_weight`, `last_slots`, `afk_boost`, `afk_mode`),
-`reservations` (`id`, `cores`, `ram_mb`, `reason`), `drained_nodes`,
-`forges` (per-forge poll health).
+(same shape as `runner status`, including `gpu_devices`),
+`scheduling` (`default_selection_policy`: `best-fit` unless the
+fleet overrides it; per-job `policy-*` labels override),
+`concurrency`, `governor` (`last_weight`, `last_slots`,
+`afk_boost`, `afk_mode`), `reservations` (`id`, `cores`, `ram_mb`,
+`reason`), `drained_nodes`, `forges` (per-forge poll health).
 
 `get_fleet_topology` — input `{}`. Output: `local`
 (`total_cores`, `physical_cores`, `available_memory_bytes`,
-`max_slots`, `cpu_level`), `wan_peers`, `cloud_nodes`,
-`drained_nodes`.
+`max_slots`, `cpu_level`, `gpu_devices`), `scheduling`
+(`default_selection_policy`), `wan_peers` (each with
+`gpu_skus` when advertised), `cloud_nodes`, `drained_nodes`.
 
 `reserve_host_resources` — input: `cores` (number, required, finite
 \> 0), `reason` (string, optional), plus memory from `memory_mb`
@@ -159,10 +162,14 @@ non-empty), `timeout_secs` (integer, optional, default 60, ≥ 1),
 `host:container[:ro]`), `gpus` (string array of CDI requests:
 `all`, `kind=name`, or a bare device name), `kvm` (boolean),
 `strict_devices` (boolean; fail closed when GPU or KVM
-verification fails). Container-only fields are rejected for
-`process`. Output on completion: `code`, `stdout`,
-`stderr`, `elapsed_secs`, `timeout: false`. Output on timeout:
-`timeout: true`, `elapsed_secs` (data, not an RPC error).
+verification fails), plus process-only `selection_policy`
+(`best-fit`|`max-headroom`|`local-first`) and `gpu_sku` (e.g.
+`h100`, `rtx-4090`, `t4`; fails closed when no local card
+matches — see `get_ci_status` for inventory). Container-only
+fields are rejected for `process` and vice versa. Output on
+completion: `code`, `stdout`, `stderr`, `elapsed_secs`,
+`timeout: false`. Output on timeout: `timeout: true`,
+`elapsed_secs` (data, not an RPC error).
 
 `manage_cloud_capacity` — input: `action` (required,
 `list`|`terminate`|`purge`), `instance_id` (string, required for

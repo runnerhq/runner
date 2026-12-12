@@ -127,6 +127,11 @@ pub struct PeerRecord {
     pub max_vram_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Peer-claimed GPU SKU slugs (parsed from `gpu-sku:<slug>`
+    /// announce tokens): routing hints for `gpu-<sku>` pins,
+    /// re-verified live at admission. Absent on pre-S records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_skus: Vec<String>,
     #[serde(default = "default_peer_status")]
     pub status: String,
 }
@@ -166,6 +171,12 @@ pub struct CoordinatorConfig {
     /// Maximum execution duration for a single job before supervisor kill.
     #[serde(default = "default_job_timeout_mins")]
     pub job_timeout_mins: u64,
+    /// Fleet-wide job selection default: `best-fit` (lowest-qualifying
+    /// node/device first), `max-headroom` (roomiest first), or
+    /// `local-first` (local when it qualifies). Per-job `policy-*`
+    /// labels override this; unset means `best-fit`.
+    #[serde(default)]
+    pub selection_policy: crate::mesh::peer::SelectionPolicy,
 }
 
 fn default_poll_secs() -> u64 {
@@ -196,6 +207,7 @@ impl Default for CoordinatorConfig {
             worker_sha256: None,
             allow_unverified_worker: false,
             job_timeout_mins: default_job_timeout_mins(),
+            selection_policy: crate::mesh::peer::SelectionPolicy::default(),
         }
     }
 }
@@ -527,6 +539,18 @@ pub struct RunnerProfile {
     pub sandbox: Option<SandboxProfile>,
     #[serde(default)]
     pub security: Option<SecurityProfile>,
+    #[serde(default)]
+    pub coordinator: Option<CoordinatorProfile>,
+}
+
+/// Intuitive scheduling knobs (`[coordinator]` in runner.toml).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoordinatorProfile {
+    /// Fleet selection default (`best-fit`, `max-headroom`, or
+    /// `local-first`); unknown values warn and keep the current
+    /// config value.
+    #[serde(default)]
+    pub selection_policy: Option<String>,
 }
 
 /// Default profile path (`~/.config/runner/runner.toml`).
@@ -666,6 +690,16 @@ impl RunnerProfile {
             }
             if let Some(filtering) = security.network_egress_filtering {
                 config.security.network_egress_filtering = filtering;
+            }
+        }
+        if let Some(coordinator) = &self.coordinator {
+            if let Some(policy) = &coordinator.selection_policy {
+                match crate::mesh::peer::SelectionPolicy::parse(policy) {
+                    Ok(parsed) => config.coordinator.selection_policy = parsed,
+                    Err(_) => warnings.push(format!(
+                        "runner.toml: ignoring unknown coordinator selection_policy '{policy}'"
+                    )),
+                }
             }
         }
         warnings
@@ -2077,6 +2111,97 @@ mod tests {
             config.sandbox.container.cdi_dirs,
             Some(vec![PathBuf::from("/srv/cdi")])
         );
+    }
+
+    #[test]
+    fn selection_policy_defaults_parses_and_layers() {
+        use crate::mesh::peer::SelectionPolicy;
+        // Unset means best-fit everywhere.
+        assert_eq!(
+            CoordinatorConfig::default().selection_policy,
+            SelectionPolicy::BestFit
+        );
+        let config: RunnerConfig = toml::from_str("[coordinator]\n").unwrap();
+        assert_eq!(
+            config.coordinator.selection_policy,
+            SelectionPolicy::BestFit
+        );
+        // Each spelling parses from config.
+        for (text, want) in [
+            ("best-fit", SelectionPolicy::BestFit),
+            ("max-headroom", SelectionPolicy::MaxHeadroom),
+            ("local-first", SelectionPolicy::LocalFirst),
+        ] {
+            let config: RunnerConfig =
+                toml::from_str(&format!("[coordinator]\nselection_policy = \"{text}\"\n")).unwrap();
+            assert_eq!(config.coordinator.selection_policy, want, "{text}");
+        }
+        // Unknown config values fail the parse (fail closed).
+        assert!(toml::from_str::<RunnerConfig>(
+            "[coordinator]\nselection_policy = \"round-robin\"\n"
+        )
+        .is_err());
+        // runner.toml profile layering: valid applies silently.
+        let mut config = RunnerConfig::default();
+        let profile = RunnerProfile {
+            coordinator: Some(CoordinatorProfile {
+                selection_policy: Some("max-headroom".to_string()),
+            }),
+            ..RunnerProfile::default()
+        };
+        let warnings = profile.apply_to(&mut config);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            config.coordinator.selection_policy,
+            SelectionPolicy::MaxHeadroom
+        );
+        // Unknown profile values warn and keep the current value.
+        let mut config = RunnerConfig::default();
+        let profile = RunnerProfile {
+            coordinator: Some(CoordinatorProfile {
+                selection_policy: Some("round-robin".to_string()),
+            }),
+            ..RunnerProfile::default()
+        };
+        let warnings = profile.apply_to(&mut config);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("selection_policy"), "{warnings:?}");
+        assert_eq!(
+            config.coordinator.selection_policy,
+            SelectionPolicy::BestFit
+        );
+    }
+
+    #[test]
+    fn peer_record_deserializes_pre_sku_files() {
+        // Pre-S persisted records carry no gpu_skus key: they parse
+        // with an empty inventory instead of failing the load.
+        let record: PeerRecord = toml::from_str(
+            "node_id = \"n1\"\npublic_key = \"k\"\nmax_cores = 4\nmax_ram_mb = 8192\nstatus = \"active\"\n",
+        )
+        .unwrap();
+        assert!(record.gpu_skus.is_empty());
+        assert!(record.capabilities.is_empty());
+        // Records with SKU claims round-trip.
+        let record: PeerRecord = toml::from_str(
+            "node_id = \"n1\"\npublic_key = \"k\"\nmax_cores = 4\nmax_ram_mb = 8192\nstatus = \"active\"\ngpu_skus = [\"h100\", \"t4\"]\n",
+        )
+        .unwrap();
+        assert_eq!(record.gpu_skus, vec!["h100".to_string(), "t4".to_string()]);
+        // Empty inventories skip serialization (old readers stay clean).
+        let bare = PeerRecord {
+            node_id: "n1".to_string(),
+            public_key: "k".to_string(),
+            endpoint: None,
+            max_cores: 4,
+            max_ram_mb: 8192,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            gpu_skus: Vec::new(),
+            status: "active".to_string(),
+        };
+        let text = toml::to_string(&bare).unwrap();
+        assert!(!text.contains("gpu_skus"), "{text}");
     }
 
     #[test]

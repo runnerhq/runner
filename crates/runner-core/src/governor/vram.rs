@@ -35,16 +35,119 @@ impl DeviceId {
     }
 }
 
+/// Deterministic device order for best-fit tiebreaks: CUDA
+/// indices first, then ROCm cards by name, then Shared.
+fn device_sort_key(id: &DeviceId) -> (u8, u32, &str) {
+    match id {
+        DeviceId::Cuda(index) => (0, *index, ""),
+        DeviceId::Rocm(card) => (1, 0, card.as_str()),
+        DeviceId::Shared => (2, 0, ""),
+    }
+}
+
+/// Normalize a GPU product name (NVML `nvmlDeviceGetName`, e.g.
+/// "NVIDIA H100 80GB HBM3", "NVIDIA GeForce RTX 4090", "Tesla
+/// T4") to a stable lowercase SKU slug (`h100`, `rtx-4090`,
+/// `t4`). Matching is token-exact (`a100` never matches the
+/// `a1000` token) after lowercasing and vendor-prefix stripping.
+/// Returns `None` for empty or unrecognized names — fail open:
+/// the device still routes by VRAM, it just never matches a
+/// `gpu-<sku>` pin. Shared by the NVML sensor and the
+/// `gpu-<sku>` label parser so both spell SKUs identically.
+pub fn normalize_gpu_sku(product_name: &str) -> Option<String> {
+    const VENDOR_FILLER: [&str; 8] = [
+        "nvidia",
+        "tesla",
+        "geforce",
+        "quadro",
+        "titan",
+        "datacenter",
+        "amd",
+        "intel",
+    ];
+    const EXACT_SKUS: [&str; 26] = [
+        "h100", "h200", "b100", "b200", "a100", "a40", "a30", "a16", "a10", "a2", "l40s", "l40",
+        "l4", "t4", "v100", "p100", "p40", "p4", "k80", "m60", "mi100", "mi210", "mi250", "mi300x",
+        "mi300a", "radeon",
+    ];
+    let tokens: Vec<String> = product_name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty() && !VENDOR_FILLER.contains(token))
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    // RTX compounds first (`rtx 4090` -> `rtx-4090`, `rtx pro
+    // 6000` -> `rtx-pro-6000`, `rtx a6000` -> `rtx-a6000`).
+    for window in tokens.windows(3) {
+        if window[0] == "rtx" && window[1] == "pro" && window[2].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("rtx-pro-{}", window[2]));
+        }
+    }
+    for window in tokens.windows(2) {
+        if window[0] == "rtx" {
+            if window[1].chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("rtx-{}", window[1]));
+            }
+            if let Some(model) = window[1].strip_prefix('a') {
+                if model.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(format!("rtx-a{model}"));
+                }
+            }
+        }
+        if window[0] == "gtx" && window[1].chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("gtx-{}", window[1]));
+        }
+        if window[0] == "rx" && window[1].chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("rx-{}", window[1]));
+        }
+        if window[0] == "arc" {
+            return Some(format!("arc-{}", window[1]));
+        }
+    }
+    // Bare 4-digit GeForce numbers (`gpu-4090` label form).
+    if tokens.len() == 1 && tokens[0].len() == 4 && tokens[0].chars().all(|c| c.is_ascii_digit()) {
+        return Some(format!("rtx-{}", tokens[0]));
+    }
+    tokens
+        .iter()
+        .find(|token| EXACT_SKUS.contains(&token.as_str()))
+        .cloned()
+}
+
 /// One VRAM reading in megabytes (a single device, or a
 /// host-aggregate sum tagged [`DeviceId::Shared`]). `free_mb` is
 /// `None` where only totals are known (macOS Metal reports
 /// per-process allocation, never host-wide free — callers must
-/// not mistake it for headroom).
+/// not mistake it for headroom). Identity legs (`product_name`,
+/// `gpu_sku`, `compute_cap`) are `None` wherever the sensor
+/// cannot report them — SKU-less devices still route by VRAM,
+/// they just never match a `gpu-<sku>` pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VramSample {
     pub id: DeviceId,
     pub total_mb: u64,
     pub free_mb: Option<u64>,
+    /// Raw product name (NVML `nvmlDeviceGetName`, e.g.
+    /// "NVIDIA H100 80GB HBM3").
+    pub product_name: Option<String>,
+    /// Normalized SKU slug from [`normalize_gpu_sku`] (e.g.
+    /// `h100`, `rtx-4090`, `t4`).
+    pub gpu_sku: Option<String>,
+    /// CUDA compute capability `(major, minor)` (NVML only).
+    pub compute_cap: Option<(u32, u32)>,
+}
+
+impl VramSample {
+    /// Display tag for the compute capability (`sm-90`), or
+    /// `None` where the sensor reports none.
+    pub fn compute_cap_tag(&self) -> Option<String> {
+        self.compute_cap
+            .map(|(major, minor)| format!("sm-{major}{minor}"))
+    }
 }
 
 /// A device picked to back one job: its identity plus the live
@@ -116,18 +219,74 @@ pub struct HostCapabilities {
     pub capabilities: Vec<String>,
 }
 
-/// Highest-headroom device in a vendor list, if any (ties break
-/// toward the bigger total, then the earlier entry —
-/// deterministic across polls).
-fn best_device(devices: &[VramSample]) -> Option<&VramSample> {
+/// Order two samples by `(effective_free, total)` for
+/// selection (ascending wins best-fit, descending wins
+/// max-headroom). Id is deliberately NOT a leg: ties keep the
+/// earliest input, and callers pre-sort by id so ties resolve
+/// to the lowest id under every policy.
+fn sample_order(a: &VramSample, b: &VramSample) -> std::cmp::Ordering {
+    (a.free_mb.unwrap_or(a.total_mb), a.total_mb)
+        .cmp(&(b.free_mb.unwrap_or(b.total_mb), b.total_mb))
+}
+
+/// Device pick under a [`SelectionPolicy`](crate::mesh::peer::SelectionPolicy): `BestFit` takes
+/// the lowest-qualifying device by `(effective_free, total)`
+/// ascending (a small job leaves the big cards free);
+/// `MaxHeadroom` takes the roomiest by the same key
+/// descending; `LocalFirst` has no local/remote axis on one
+/// host and matches `BestFit`. Input must already be filtered
+/// to fitting devices and sorted by id — selection never
+/// re-checks floors, and ties keep the earliest input (the
+/// lowest id after the caller's sort).
+fn select_device(
+    devices: &[VramSample],
+    policy: crate::mesh::peer::SelectionPolicy,
+) -> Option<&VramSample> {
+    use crate::mesh::peer::SelectionPolicy;
+    use std::cmp::Ordering;
     let mut best: Option<&VramSample> = None;
     for sample in devices {
-        let key = |d: &VramSample| (d.free_mb.unwrap_or(d.total_mb), d.total_mb);
-        if best.is_none_or(|b| key(sample) > key(b)) {
+        let wins = match policy {
+            SelectionPolicy::MaxHeadroom => {
+                best.is_none_or(|b| sample_order(sample, b) == Ordering::Greater)
+            }
+            SelectionPolicy::BestFit | SelectionPolicy::LocalFirst => {
+                best.is_none_or(|b| sample_order(sample, b) == Ordering::Less)
+            }
+        };
+        if wins {
             best = Some(sample);
         }
     }
     best
+}
+
+/// Cross-vendor final between one CUDA and one ROCm pick: the
+/// policy winner by `(live_free, total, id)`, ties toward CUDA.
+fn pick_cross_vendor(
+    cuda: &DevicePick,
+    rocm: &DevicePick,
+    policy: crate::mesh::peer::SelectionPolicy,
+) -> DevicePick {
+    use crate::mesh::peer::SelectionPolicy;
+    use std::cmp::Ordering;
+    let order = (rocm.live_free_mb, rocm.total_mb).cmp(&(cuda.live_free_mb, cuda.total_mb));
+    match policy {
+        SelectionPolicy::MaxHeadroom => {
+            if order == Ordering::Greater {
+                rocm.clone()
+            } else {
+                cuda.clone()
+            }
+        }
+        SelectionPolicy::BestFit | SelectionPolicy::LocalFirst => {
+            if order == Ordering::Less {
+                rocm.clone()
+            } else {
+                cuda.clone()
+            }
+        }
+    }
 }
 
 /// Sum per-device samples into one aggregate reading (`None`
@@ -150,6 +309,9 @@ fn sum_device_samples(devices: &[VramSample]) -> Option<VramSample> {
                 .map(|d| d.free_mb.unwrap_or(d.total_mb))
                 .fold(0u64, u64::saturating_add),
         ),
+        product_name: None,
+        gpu_sku: None,
+        compute_cap: None,
     })
 }
 
@@ -193,55 +355,84 @@ impl HostCapabilities {
     }
 
     /// Pick the device(s) backing a job with these tokens at
-    /// this floor: the highest-headroom fitting device per
-    /// required vendor (total AND effective-free each cover the
-    /// floor), both vendors for dual jobs, or the Shared
+    /// this floor under the default [`SelectionPolicy`](crate::mesh::peer::SelectionPolicy) (best
+    /// fit, no SKU pin): the lowest-qualifying fitting device
+    /// per required vendor (total AND effective-free each cover
+    /// the floor), both vendors for dual jobs, or the Shared
     /// aggregate pseudo-device on device-less hosts (Metal).
     /// Empty means fail closed. Routing and reservation share
     /// this picker, so placement can never disagree between
     /// them. (Callers skip matching entirely for zero floors —
     /// CPU/KVM jobs never need a device.)
     pub fn pick_devices(&self, tokens: &[String], need_mb: u64) -> Vec<DevicePick> {
+        self.pick_devices_with_policy(
+            tokens,
+            need_mb,
+            crate::mesh::peer::SelectionPolicy::default(),
+            None,
+        )
+    }
+
+    /// [`Self::pick_devices`] with an explicit policy and an
+    /// optional `gpu-<sku>` pin. A pin restricts candidates to
+    /// devices whose sensed [`VramSample::gpu_sku`] matches
+    /// (SKU-less devices never match — pinned jobs fail closed
+    /// on unsensed hardware). Candidates filter to fitting
+    /// devices first, then policy selection chooses among them,
+    /// so a small fitting card always beats an unfitting big one
+    /// no matter the policy.
+    pub fn pick_devices_with_policy(
+        &self,
+        tokens: &[String],
+        need_mb: u64,
+        policy: crate::mesh::peer::SelectionPolicy,
+        gpu_sku: Option<&str>,
+    ) -> Vec<DevicePick> {
         let wants = |token: &str| tokens.iter().any(|have| have == token);
         // Eligibility needs total AND effective-free (free
-        // proxies total where unsensed).
+        // proxies total where unsensed), plus the SKU pin when set.
         let fits = |sample: &VramSample| {
-            sample.total_mb >= need_mb && sample.free_mb.unwrap_or(sample.total_mb) >= need_mb
+            sample.total_mb >= need_mb
+                && sample.free_mb.unwrap_or(sample.total_mb) >= need_mb
+                && gpu_sku.is_none_or(|sku| sample.gpu_sku.as_deref() == Some(sku))
         };
         let pick = |sample: &VramSample| DevicePick {
             device_id: sample.id.clone(),
             total_mb: sample.total_mb,
             live_free_mb: sample.free_mb.unwrap_or(sample.total_mb),
         };
+        let select = |devices: &[VramSample]| {
+            // Sort by id before selecting: ties resolve to the
+            // lowest id under EVERY policy, independent of sensor
+            // entry order.
+            let mut candidates: Vec<VramSample> =
+                devices.iter().filter(|d| fits(d)).cloned().collect();
+            candidates.sort_by(|a, b| device_sort_key(&a.id).cmp(&device_sort_key(&b.id)));
+            select_device(&candidates, policy).map(pick)
+        };
         match (wants("cuda"), wants("rocm")) {
             // Dual-vendor: BOTH sides pin a fitting device, or the
             // whole pick fails (atomic at the hold).
-            (true, true) => match (
-                best_device(&self.cuda_devices).filter(|d| fits(d)),
-                best_device(&self.rocm_devices).filter(|d| fits(d)),
-            ) {
-                (Some(cuda), Some(rocm)) => vec![pick(cuda), pick(rocm)],
+            (true, true) => match (select(&self.cuda_devices), select(&self.rocm_devices)) {
+                (Some(cuda), Some(rocm)) => vec![cuda, rocm],
                 _ => Vec::new(),
             },
-            (true, false) => best_device(&self.cuda_devices)
-                .filter(|d| fits(d))
-                .map(|d| vec![pick(d)])
+            (true, false) => select(&self.cuda_devices)
+                .map(|d| vec![d])
                 .unwrap_or_default(),
-            (false, true) => best_device(&self.rocm_devices)
-                .filter(|d| fits(d))
-                .map(|d| vec![pick(d)])
+            (false, true) => select(&self.rocm_devices)
+                .map(|d| vec![d])
                 .unwrap_or_default(),
             (false, false) => {
                 // Cross-vendor ties break toward cuda (explicit
                 // compare — `max` keeps the LAST maximum).
-                let cuda_best = best_device(&self.cuda_devices).filter(|d| fits(d));
-                let rocm_best = best_device(&self.rocm_devices).filter(|d| fits(d));
+                let cuda_best = select(&self.cuda_devices);
+                let rocm_best = select(&self.rocm_devices);
                 match (cuda_best, rocm_best) {
                     (Some(c), Some(r)) => {
-                        let key = |d: &VramSample| (d.free_mb.unwrap_or(d.total_mb), d.total_mb);
-                        vec![pick(if key(r) > key(c) { r } else { c })]
+                        vec![pick_cross_vendor(&c, &r, policy)]
                     }
-                    (Some(device), None) | (None, Some(device)) => vec![pick(device)],
+                    (Some(device), None) | (None, Some(device)) => vec![device],
                     (None, None) => self.shared_fallback_pick(need_mb),
                 }
             }
@@ -336,8 +527,33 @@ impl HostCapabilities {
         capabilities: &[String],
         needed_mb: u64,
     ) -> (Vec<DevicePick>, Vec<(String, String)>) {
+        self.placed_picks_with_policy(
+            liabilities,
+            capabilities,
+            needed_mb,
+            crate::mesh::peer::SelectionPolicy::default(),
+            None,
+        )
+    }
+
+    /// [`Self::placed_picks`] with an explicit selection policy
+    /// and an optional `gpu-<sku>` pin (see
+    /// [`Self::pick_devices_with_policy`]).
+    pub fn placed_picks_with_policy(
+        &self,
+        liabilities: &std::collections::HashMap<DeviceId, u64>,
+        capabilities: &[String],
+        needed_mb: u64,
+        policy: crate::mesh::peer::SelectionPolicy,
+        gpu_sku: Option<&str>,
+    ) -> (Vec<DevicePick>, Vec<(String, String)>) {
         let routed = self.with_committed_vram_holds(liabilities);
-        let picks = self.reanchor_picks(&routed.pick_devices(capabilities, needed_mb));
+        let picks = self.reanchor_picks(&routed.pick_devices_with_policy(
+            capabilities,
+            needed_mb,
+            policy,
+            gpu_sku,
+        ));
         let env = self.placement_env(&picks);
         (picks, env)
     }
@@ -367,6 +583,31 @@ impl HostCapabilities {
                     live_free_mb: live.unwrap_or(pick.live_free_mb),
                 }
             })
+            .collect()
+    }
+
+    /// Deduped, sorted GPU SKU slugs sensed on this host
+    /// (empty where no sensor reports product names).
+    pub fn sku_inventory(&self) -> Vec<String> {
+        let mut skus: Vec<String> = self
+            .cuda_devices
+            .iter()
+            .chain(&self.rocm_devices)
+            .filter_map(|sample| sample.gpu_sku.clone())
+            .collect();
+        skus.sort();
+        skus.dedup();
+        skus
+    }
+
+    /// Announce-safe capability tokens for this host's SKU
+    /// inventory (`gpu-sku:<slug>`, sorted, deduped). Tokens —
+    /// not new wire fields — carry SKUs so v2.24.0 coordinators
+    /// (which deny unknown announce fields) still parse.
+    pub fn sku_tokens(&self) -> Vec<String> {
+        self.sku_inventory()
+            .into_iter()
+            .map(|sku| format!("gpu-sku:{sku}"))
             .collect()
     }
 
@@ -691,6 +932,9 @@ fn probe_linux_drm(root: &Path) -> (DrmSamples, Vec<String>) {
                         id: DeviceId::Rocm(name.clone()),
                         total_mb: total_b / 1024 / 1024,
                         free_mb: Some(total_b.saturating_sub(used_b) / 1024 / 1024),
+                        product_name: None,
+                        gpu_sku: None,
+                        compute_cap: None,
                     });
                 }
             }
@@ -718,6 +962,9 @@ fn probe_linux_drm(root: &Path) -> (DrmSamples, Vec<String>) {
         id: DeviceId::Shared,
         total_mb: total / 1024 / 1024,
         free_mb: Some(total.saturating_sub(used) / 1024 / 1024),
+        product_name: None,
+        gpu_sku: None,
+        compute_cap: None,
     });
     (
         DrmSamples {
@@ -808,6 +1055,9 @@ fn sum_samples(a: Option<VramSample>, b: Option<VramSample>) -> Option<VramSampl
                     .unwrap_or(x.total_mb)
                     .saturating_add(y.free_mb.unwrap_or(y.total_mb)),
             ),
+            product_name: None,
+            gpu_sku: None,
+            compute_cap: None,
         }),
     }
 }
@@ -828,6 +1078,20 @@ struct Nvml {
     device_get_handle: unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32,
     memory_info: unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32,
     shutdown: unsafe extern "C" fn() -> i32,
+    /// Optional product-name query (`nvmlDeviceGetName_v2`,
+    /// else `nvmlDeviceGetName`; `None` on older drivers — SKU
+    /// sensing degrades, VRAM sensing never breaks).
+    device_get_name:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_char, u32) -> i32>,
+    /// Optional compute-capability query (`None` on older
+    /// drivers, same fail-open rule).
+    device_get_compute_capability: Option<
+        unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_int,
+            *mut std::ffi::c_int,
+        ) -> i32,
+    >,
     handle: *mut std::ffi::c_void,
 }
 
@@ -915,7 +1179,8 @@ fn nvml_symbol(lib: *mut std::ffi::c_void, name: &[u8]) -> Option<*mut std::ffi:
 
 #[cfg(any(target_os = "linux", windows))]
 impl Nvml {
-    /// Load the vendor library and resolve the four entry points
+    /// Load the vendor library and resolve the four required
+    /// entry points plus the two optional identity queries
     /// (`None` when absent — the common fail-open path).
     fn load() -> Option<Self> {
         #[cfg(target_os = "linux")]
@@ -933,13 +1198,33 @@ impl Nvml {
         #[cfg(windows)]
         let handle = nvml_handle()?;
         // SAFETY: each symbol is null-checked before transmuting to
-        // its exact C signature; a short table fails the load.
+        // its exact C signature; a short required table fails the
+        // load, while missing optional identity symbols degrade to
+        // `None` (VRAM sensing proceeds without SKU data).
         unsafe {
             let sym = |name: &[u8]| nvml_symbol(handle, name);
             let init = sym(b"nvmlInit")?;
             let device_get_handle = sym(b"nvmlDeviceGetHandleByIndex")?;
             let memory_info = sym(b"nvmlDeviceGetMemoryInfo")?;
             let shutdown = sym(b"nvmlShutdown")?;
+            let name_ptr = sym(b"nvmlDeviceGetName_v2").or_else(|| sym(b"nvmlDeviceGetName"));
+            let device_get_name = name_ptr.map(|ptr| {
+                std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_char, u32) -> i32,
+                >(ptr)
+            });
+            let device_get_compute_capability =
+                sym(b"nvmlDeviceGetCudaComputeCapability").map(|ptr| {
+                    std::mem::transmute::<
+                        *mut std::ffi::c_void,
+                        unsafe extern "C" fn(
+                            *mut std::ffi::c_void,
+                            *mut std::ffi::c_int,
+                            *mut std::ffi::c_int,
+                        ) -> i32,
+                    >(ptr)
+                });
             Some(Self {
                 init: std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn() -> i32>(
                     init,
@@ -955,6 +1240,8 @@ impl Nvml {
                 shutdown: std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn() -> i32>(
                     shutdown,
                 ),
+                device_get_name,
+                device_get_compute_capability,
                 handle,
             })
         }
@@ -1427,6 +1714,49 @@ pub async fn measure_holds_bounded_with_timeout(
     .await
 }
 
+/// NVML product name for one device handle (`None` when the
+/// symbol is absent or the call fails — SKU sensing degrades,
+/// VRAM sensing proceeds).
+#[cfg(any(target_os = "linux", windows))]
+fn nvml_device_product_name(nvml: &Nvml, device: *mut std::ffi::c_void) -> Option<String> {
+    let query = nvml.device_get_name?;
+    // 128 bytes covers the v1 64-byte and v2 96-byte name
+    // buffers with room to spare.
+    let mut buf = [0 as std::ffi::c_char; 128];
+    // SAFETY: live NVML handle, valid out-buffer with its exact
+    // length; non-zero return fails open.
+    if unsafe { query(device, buf.as_mut_ptr(), buf.len() as u32) } != 0 {
+        return None;
+    }
+    // SAFETY: the driver NUL-terminates on success; the buffer
+    // is stack-owned and outlives the read.
+    let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// CUDA compute capability `(major, minor)` for one device
+/// handle (`None` when the symbol is absent, the call fails, or
+/// the driver reports negative values).
+#[cfg(any(target_os = "linux", windows))]
+fn nvml_device_compute_capability(
+    nvml: &Nvml,
+    device: *mut std::ffi::c_void,
+) -> Option<(u32, u32)> {
+    let query = nvml.device_get_compute_capability?;
+    let mut major: std::ffi::c_int = 0;
+    let mut minor: std::ffi::c_int = 0;
+    // SAFETY: live NVML handle, valid out-pointers; non-zero
+    // return fails open.
+    if unsafe { query(device, &mut major, &mut minor) } != 0 {
+        return None;
+    }
+    Some((u32::try_from(major).ok()?, u32::try_from(minor).ok()?))
+}
+
 /// One sample per NVML device 0..64 in index order (first
 /// failure ends the walk — indices are dense from zero on real
 /// drivers). Zero-total entries are bogus readings and skip.
@@ -1452,10 +1782,15 @@ fn sense_nvml_devices() -> Vec<VramSample> {
             if total_mb == 0 {
                 continue;
             }
+            let product_name = nvml_device_product_name(nvml, handle);
+            let gpu_sku = product_name.as_deref().and_then(normalize_gpu_sku);
             devices.push(VramSample {
                 id: DeviceId::Cuda(index),
                 total_mb,
                 free_mb: Some(info.free / 1024 / 1024),
+                product_name,
+                gpu_sku,
+                compute_cap: nvml_device_compute_capability(nvml, handle),
             });
         }
         if devices.is_empty() {
@@ -1541,6 +1876,9 @@ fn sense_vram_metal() -> Option<VramSample> {
         id: DeviceId::Shared,
         total_mb: total / 1024 / 1024,
         free_mb: None,
+        product_name: None,
+        gpu_sku: None,
+        compute_cap: None,
     })
 }
 
@@ -1593,6 +1931,9 @@ mod tests {
                 id: DeviceId::Shared,
                 total_mb: 12288,
                 free_mb: Some(9216),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             })
         );
         assert_eq!(
@@ -1608,6 +1949,9 @@ mod tests {
                 id: DeviceId::Rocm("card1".to_string()),
                 total_mb: 4096,
                 free_mb: Some(3072),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }]
         );
     }
@@ -1660,6 +2004,9 @@ mod tests {
             id: DeviceId::Rocm("card0".to_string()),
             total_mb: 24576,
             free_mb: Some(20480),
+            product_name: None,
+            gpu_sku: None,
+            compute_cap: None,
         };
         assert_eq!(
             drm.aggregate,
@@ -1667,6 +2014,9 @@ mod tests {
                 id: DeviceId::Shared,
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             })
         );
         assert_eq!(drm.rocm_devices, vec![amd]);
@@ -1678,6 +2028,9 @@ mod tests {
             id: DeviceId::Cuda(0),
             total_mb: 8192,
             free_mb: Some(8192),
+            product_name: None,
+            gpu_sku: None,
+            compute_cap: None,
         }];
         let (aggregate, cuda_devices, tokens) =
             apply_nvml_fallback(drm.aggregate, tokens, nvml.clone());
@@ -1714,6 +2067,9 @@ mod tests {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }]
         };
         let cuda_tokens = vec!["gpu".to_string(), "cuda".to_string()];
@@ -1752,6 +2108,9 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 8192,
                 free_mb: Some(8000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }]
         };
         let sysfs = || {
@@ -1759,6 +2118,9 @@ mod tests {
                 id: DeviceId::Shared,
                 total_mb: 4096,
                 free_mb: Some(4000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             })
         };
         let summed = || {
@@ -1766,6 +2128,9 @@ mod tests {
                 id: DeviceId::Shared,
                 total_mb: 12288,
                 free_mb: Some(12000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             })
         };
         // Empty sysfs + NVML: aggregate is NVML alone, cuda keeps
@@ -1775,6 +2140,9 @@ mod tests {
                 id: DeviceId::Shared,
                 total_mb: 8192,
                 free_mb: Some(8000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             })
         };
         assert_eq!(
@@ -1869,11 +2237,17 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 8192,
                 free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_ordinals: vec!["card0".to_string()],
             capabilities: vec!["gpu".to_string(), "cuda".to_string(), "rocm".to_string()],
@@ -1966,11 +2340,17 @@ mod tests {
                     id: DeviceId::Cuda(0),
                     total_mb: 8192,
                     free_mb: Some(8192),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Cuda(1),
                     total_mb: 8192,
                     free_mb: Some(8192),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_devices: Vec::new(),
@@ -2005,11 +2385,17 @@ mod tests {
                     id: DeviceId::Cuda(0),
                     total_mb: 16384,
                     free_mb: Some(1024),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Cuda(1),
                     total_mb: 16384,
                     free_mb: Some(15360),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_devices: Vec::new(),
@@ -2030,6 +2416,9 @@ mod tests {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 16384,
                 free_mb: Some(15360),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             ..caps.clone()
         };
@@ -2052,11 +2441,17 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 8192,
                 free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_ordinals: vec!["card0".to_string()],
             capabilities: Vec::new(),
@@ -2091,6 +2486,9 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 16384,
                 free_mb: Some(4096),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: Vec::new(),
             rocm_ordinals: Vec::new(),
@@ -2109,6 +2507,9 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 16384,
                 free_mb: Some(16384),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             ..steady.clone()
         };
@@ -2126,11 +2527,17 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 8192,
                 free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_ordinals: vec!["card0".to_string()],
             capabilities: Vec::new(),
@@ -2494,11 +2901,17 @@ drm-memory-vram:\t2 GiB
                     id: DeviceId::Cuda(0),
                     total_mb: 8192,
                     free_mb: Some(8192),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Cuda(2),
                     total_mb: 16384,
                     free_mb: Some(16384),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_devices: vec![
@@ -2506,11 +2919,17 @@ drm-memory-vram:\t2 GiB
                     id: DeviceId::Rocm("card2".to_string()),
                     total_mb: 24576,
                     free_mb: Some(24576),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Rocm("card5".to_string()),
                     total_mb: 24576,
                     free_mb: Some(24576),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_ordinals: vec![
@@ -2585,11 +3004,17 @@ drm-memory-vram:\t2 GiB
                     id: DeviceId::Cuda(0),
                     total_mb: 16384,
                     free_mb: Some(16384),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Cuda(1),
                     total_mb: 16384,
                     free_mb: Some(16384),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_devices: Vec::new(),
@@ -2617,5 +3042,287 @@ drm-memory-vram:\t2 GiB
         let (picks, env) = host.placed_picks(&full, &caps, 12288);
         assert!(picks.is_empty());
         assert!(env.is_empty());
+    }
+
+    /// One fake NVML card with a SKU slug.
+    fn sku_sample(id: DeviceId, total_mb: u64, free_mb: u64, sku: &str) -> VramSample {
+        VramSample {
+            id,
+            total_mb,
+            free_mb: Some(free_mb),
+            product_name: None,
+            gpu_sku: Some(sku.to_string()),
+            compute_cap: None,
+        }
+    }
+
+    #[test]
+    fn normalize_gpu_sku_covers_standard_cards() {
+        let cases = [
+            ("NVIDIA H100 80GB HBM3", "h100"),
+            ("NVIDIA H200", "h200"),
+            ("NVIDIA A100-SXM4-80GB", "a100"),
+            ("NVIDIA A40", "a40"),
+            ("NVIDIA L40S", "l40s"),
+            ("NVIDIA L4", "l4"),
+            ("Tesla T4", "t4"),
+            ("NVIDIA GeForce RTX 4090", "rtx-4090"),
+            ("NVIDIA GeForce RTX 5090", "rtx-5090"),
+            ("NVIDIA RTX PRO 6000 Blackwell", "rtx-pro-6000"),
+            ("NVIDIA RTX A6000", "rtx-a6000"),
+            ("NVIDIA RTX 6000 Ada Generation", "rtx-6000"),
+            ("Tesla V100-SXM2-16GB", "v100"),
+            ("Tesla P100-PCIE-16GB", "p100"),
+            ("Tesla K80", "k80"),
+            ("NVIDIA GeForce GTX 1080", "gtx-1080"),
+            ("AMD Instinct MI210", "mi210"),
+            ("AMD Radeon RX 7900 XTX", "rx-7900"),
+            ("Intel Arc A770 Graphics", "arc-a770"),
+        ];
+        for (name, want) in cases {
+            assert_eq!(normalize_gpu_sku(name).as_deref(), Some(want), "{name}");
+        }
+        // Unknown, empty, and near-miss names fail open to None
+        // (VRAM routing still works; `gpu-<sku>` pins never match).
+        for name in ["", "   ", "TPU v4", "Apple M4 Pro", "Some Future Card X1"] {
+            assert_eq!(normalize_gpu_sku(name), None, "{name}");
+        }
+        // Token-exact: `a100` never matches the `a1000` token.
+        assert_eq!(
+            normalize_gpu_sku("RTX A1000"),
+            Some("rtx-a1000".to_string())
+        );
+        assert_eq!(normalize_gpu_sku("a1000"), None);
+    }
+
+    #[test]
+    fn normalize_gpu_sku_accepts_label_forms() {
+        for (label, want) in [
+            ("h100", "h100"),
+            ("rtx-pro-6000", "rtx-pro-6000"),
+            ("5090", "rtx-5090"),
+            ("4090", "rtx-4090"),
+            ("l4", "l4"),
+            ("t4", "t4"),
+        ] {
+            assert_eq!(normalize_gpu_sku(label).as_deref(), Some(want), "{label}");
+        }
+    }
+
+    #[test]
+    fn compute_cap_tag_formats_sm() {
+        let tagged = VramSample {
+            id: DeviceId::Cuda(0),
+            total_mb: 81920,
+            free_mb: Some(81920),
+            product_name: None,
+            gpu_sku: Some("h100".to_string()),
+            compute_cap: Some((9, 0)),
+        };
+        assert_eq!(tagged.compute_cap_tag().as_deref(), Some("sm-90"));
+        let bare = VramSample {
+            compute_cap: None,
+            ..tagged.clone()
+        };
+        assert_eq!(bare.compute_cap_tag(), None);
+    }
+
+    #[test]
+    fn best_fit_picks_smallest_qualifying_card() {
+        use crate::mesh::peer::SelectionPolicy;
+        // Idle T4 16 GB, H100 80 GB, RTX PRO 6000 96 GB.
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(0), 81920, 81920, "h100"),
+                sku_sample(DeviceId::Cuda(1), 16384, 16384, "t4"),
+                sku_sample(DeviceId::Cuda(2), 98304, 98304, "rtx-pro-6000"),
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        let best = host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::BestFit, None);
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].device_id, DeviceId::Cuda(1));
+        // The default `pick_devices` is best-fit too.
+        assert_eq!(host.pick_devices(&tokens, 8192), best);
+        // Max-headroom takes the roomiest card instead.
+        let roomy =
+            host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::MaxHeadroom, None);
+        assert_eq!(roomy.len(), 1);
+        assert_eq!(roomy[0].device_id, DeviceId::Cuda(2));
+        // Local-first matches best-fit on one host.
+        let local = host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::LocalFirst, None);
+        assert_eq!(local, best);
+    }
+
+    #[test]
+    fn best_fit_skips_unfitting_small_card() {
+        use crate::mesh::peer::SelectionPolicy;
+        // T4 nearly full (4 GB free of 16), H100 wide open.
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(0), 16384, 4096, "t4"),
+                sku_sample(DeviceId::Cuda(1), 81920, 71680, "h100"),
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        // Candidates filter to fitting cards BEFORE selection, so
+        // the unfitting T4 never shadows the fitting H100.
+        let picks = host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::BestFit, None);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].device_id, DeviceId::Cuda(1));
+    }
+
+    #[test]
+    fn sku_pin_restricts_to_matching_cards() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(0), 16384, 16384, "t4"),
+                sku_sample(DeviceId::Cuda(1), 81920, 81920, "h100"),
+                // SKU-less card: routes by VRAM, never by pin.
+                VramSample {
+                    id: DeviceId::Cuda(2),
+                    total_mb: 24576,
+                    free_mb: Some(24576),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
+                },
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        let pinned =
+            host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::BestFit, Some("h100"));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].device_id, DeviceId::Cuda(1));
+        // Unknown SKU: nothing matches (fail closed).
+        let missing =
+            host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::BestFit, Some("a100"));
+        assert!(missing.is_empty());
+        // Unpinned: the SKU-less card still routes by VRAM.
+        let open = host.pick_devices_with_policy(&tokens, 24576, SelectionPolicy::BestFit, None);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].device_id, DeviceId::Cuda(2));
+    }
+
+    #[test]
+    fn pick_ties_break_by_id_deterministically() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(1), 16384, 16384, "t4"),
+                sku_sample(DeviceId::Cuda(0), 16384, 16384, "t4"),
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        // Entry order must not matter: identical cards resolve to
+        // the lower index under every policy.
+        for policy in [
+            SelectionPolicy::BestFit,
+            SelectionPolicy::MaxHeadroom,
+            SelectionPolicy::LocalFirst,
+        ] {
+            let picks = host.pick_devices_with_policy(&tokens, 8192, policy, None);
+            assert_eq!(picks.len(), 1, "{policy:?}");
+            assert_eq!(picks[0].device_id, DeviceId::Cuda(0), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn cross_vendor_final_honors_policy_with_cuda_tiebreak() {
+        use crate::mesh::peer::SelectionPolicy;
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![sku_sample(DeviceId::Cuda(0), 81920, 81920, "h100")],
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card1".to_string()),
+                total_mb: 16384,
+                free_mb: Some(16384),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            }],
+            rocm_ordinals: vec!["card1".to_string()],
+            capabilities: vec!["gpu".to_string()],
+        };
+        let tokens = ["gpu".to_string()];
+        let best = host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::BestFit, None);
+        assert_eq!(best[0].device_id, DeviceId::Rocm("card1".to_string()));
+        let roomy =
+            host.pick_devices_with_policy(&tokens, 8192, SelectionPolicy::MaxHeadroom, None);
+        assert_eq!(roomy[0].device_id, DeviceId::Cuda(0));
+        // Exact tie: CUDA wins under every policy.
+        let tied = HostCapabilities {
+            cuda_devices: vec![sku_sample(DeviceId::Cuda(0), 16384, 16384, "t4")],
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 16384,
+                free_mb: Some(16384),
+                product_name: None,
+                gpu_sku: Some("mi210".to_string()),
+                compute_cap: None,
+            }],
+            ..host.clone()
+        };
+        for policy in [
+            SelectionPolicy::BestFit,
+            SelectionPolicy::MaxHeadroom,
+            SelectionPolicy::LocalFirst,
+        ] {
+            let picks = tied.pick_devices_with_policy(&tokens, 8192, policy, None);
+            assert_eq!(picks[0].device_id, DeviceId::Cuda(0), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn sku_inventory_dedupes_sorts_and_tokenizes() {
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![
+                sku_sample(DeviceId::Cuda(0), 81920, 81920, "h100"),
+                sku_sample(DeviceId::Cuda(1), 81920, 40960, "h100"),
+                sku_sample(DeviceId::Cuda(2), 16384, 16384, "t4"),
+            ],
+            rocm_devices: vec![VramSample {
+                id: DeviceId::Rocm("card0".to_string()),
+                total_mb: 65536,
+                free_mb: Some(65536),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
+            }],
+            rocm_ordinals: vec!["card0".to_string()],
+            capabilities: vec!["gpu".to_string()],
+        };
+        assert_eq!(
+            host.sku_inventory(),
+            vec!["h100".to_string(), "t4".to_string()]
+        );
+        assert_eq!(
+            host.sku_tokens(),
+            vec!["gpu-sku:h100".to_string(), "gpu-sku:t4".to_string()]
+        );
     }
 }

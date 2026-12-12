@@ -271,6 +271,7 @@ fn check_gpu() -> Check {
 /// Pure GPU verdict over sensed capabilities: known totals show
 /// free/total, totals without host-free (macOS) say so plainly
 /// instead of echoing total/total, and bare tokens show alone.
+/// Sensed SKU slugs append so `gpu-<sku>` pins are auditable.
 fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
     use runner_core::governor::vram::HostCapabilities;
     let tokens = |caps: &HostCapabilities| {
@@ -280,17 +281,25 @@ fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
             caps.capabilities.join(",")
         }
     };
+    let skus = caps.sku_inventory().join(",");
+    let with_skus = |detail: String| {
+        if skus.is_empty() {
+            detail
+        } else {
+            format!("{detail}; skus: {skus}")
+        }
+    };
     match (caps.vram_mb, caps.vram_free_mb) {
         (Some(total), Some(free)) => Check::pass(
             "gpu",
-            format!("VRAM {free}/{total} MB free ({})", tokens(caps)),
+            with_skus(format!("VRAM {free}/{total} MB free ({})", tokens(caps))),
         ),
         (Some(total), None) => Check::pass(
             "gpu",
-            format!(
+            with_skus(format!(
                 "VRAM {total} MB total, host free unknown ({})",
                 tokens(caps)
-            ),
+            )),
         ),
         (None, _) if caps.capabilities.is_empty() => Check::warn(
             "gpu",
@@ -298,9 +307,23 @@ fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
         ),
         (None, _) => Check::pass(
             "gpu",
-            format!("no VRAM reading ({})", caps.capabilities.join(",")),
+            with_skus(format!("no VRAM reading ({})", caps.capabilities.join(","))),
         ),
     }
+}
+
+/// Pure scheduling verdict: the fleet selection default jobs use
+/// unless a `policy-*` label overrides them. Informational —
+/// always passes, since every policy is a valid default.
+fn scheduling_verdict(policy: &str) -> Check {
+    Check::pass(
+        "scheduling",
+        format!("default selection policy {policy}; per-job policy-* labels override"),
+    )
+}
+
+fn check_scheduling(config: &runner_core::config::RunnerConfig) -> Check {
+    scheduling_verdict(config.coordinator.selection_policy.name())
 }
 
 fn check_ebpf() -> Check {
@@ -1201,6 +1224,7 @@ pub async fn run_all(
         check_kvm(),
         check_tool_cache(),
         check_gpu(),
+        check_scheduling(config),
         check_ebpf(),
         check_container_runtime(&runner_sandbox::oci::probe_oci_runtime(
             config.sandbox.container.runtime_path.as_deref(),
@@ -1396,6 +1420,60 @@ mod tests {
         // Nothing at all: warn.
         let check = gpu_verdict(&HostCapabilities::default());
         assert!(matches!(check.status, Status::Warn));
+    }
+
+    #[test]
+    fn gpu_verdict_appends_sensed_skus() {
+        use runner_core::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let caps = HostCapabilities {
+            vram_mb: Some(98304),
+            vram_free_mb: Some(98304),
+            cuda_devices: vec![
+                VramSample {
+                    id: DeviceId::Cuda(0),
+                    total_mb: 81920,
+                    free_mb: Some(81920),
+                    product_name: Some("NVIDIA H100 80GB HBM3".to_string()),
+                    gpu_sku: Some("h100".to_string()),
+                    compute_cap: Some((9, 0)),
+                },
+                VramSample {
+                    id: DeviceId::Cuda(1),
+                    total_mb: 16384,
+                    free_mb: Some(16384),
+                    product_name: Some("Tesla T4".to_string()),
+                    gpu_sku: Some("t4".to_string()),
+                    compute_cap: Some((7, 5)),
+                },
+            ],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let check = gpu_verdict(&caps);
+        assert!(matches!(check.status, Status::Pass));
+        assert!(check.detail.contains("skus: h100,t4"), "{}", check.detail);
+        // No inventory: no suffix (detail shape unchanged).
+        let bare = gpu_verdict(&HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20000),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        });
+        assert!(!bare.detail.contains("skus:"), "{}", bare.detail);
+    }
+
+    #[test]
+    fn scheduling_verdict_names_the_default() {
+        let check = scheduling_verdict("best-fit");
+        assert_eq!(check.name, "scheduling");
+        assert!(matches!(check.status, Status::Pass));
+        assert!(check.detail.contains("best-fit"), "{}", check.detail);
+        assert!(check.detail.contains("policy-*"), "{}", check.detail);
+        let check = check_scheduling(&runner_core::config::RunnerConfig::default());
+        assert!(check.detail.contains("best-fit"), "{}", check.detail);
     }
 
     #[test]

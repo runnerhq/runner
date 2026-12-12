@@ -160,6 +160,15 @@ pub struct ExecCommandArgs {
     /// Container tier: fail closed when GPU or KVM verification fails.
     #[serde(default)]
     pub strict_devices: Option<bool>,
+    /// Process tier: device selection among qualifying local GPUs
+    /// (`best-fit`, `max-headroom`, `local-first`; default best-fit).
+    #[serde(default)]
+    pub selection_policy: Option<String>,
+    /// Process tier: constrain the command to one GPU SKU slug
+    /// (`h100`, `rtx-4090`, `t4`, ...). Fails closed when no local
+    /// card with that SKU qualifies.
+    #[serde(default)]
+    pub gpu_sku: Option<String>,
 }
 
 /// Normalized exec request: validated driver plus container options.
@@ -181,6 +190,10 @@ pub struct ExecRequest {
     pub kvm: bool,
     /// Fail closed on GPU/KVM verification failure.
     pub strict_devices: bool,
+    /// Process tier: validated device-selection override.
+    pub selection_policy: Option<crate::mesh::peer::SelectionPolicy>,
+    /// Process tier: normalized GPU SKU slug pin.
+    pub gpu_sku: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -667,6 +680,9 @@ pub(crate) async fn ci_status_value(state: &SharedState) -> serde_json::Value {
         "version": report.version,
         "host": report.host,
         "concurrency": report.concurrency,
+        "scheduling": {
+            "default_selection_policy": guard.selection_policy.name(),
+        },
         "governor": {
             "last_weight": guard.last_weight,
             "last_slots": guard.last_slots,
@@ -692,6 +708,10 @@ pub(crate) async fn fleet_topology_value(state: &SharedState) -> serde_json::Val
             "available_memory_bytes": report.host.available_memory_bytes,
             "max_slots": report.concurrency.max_slots,
             "cpu_level": report.host.psi_pressure.cpu_level,
+            "gpu_devices": report.host.gpu_devices,
+        },
+        "scheduling": {
+            "default_selection_policy": guard.selection_policy.name(),
         },
         "wan_peers": guard.peers(),
         "cloud_nodes": guard.cloud_nodes(),
@@ -884,6 +904,26 @@ pub async fn execute_tool(
                     "image/no_network/volumes/gpus/kvm/strict_devices require driver \"container\"",
                 ));
             }
+            // Process-tier device overrides validate here (fail
+            // closed on unknown names) and apply at execution.
+            let selection_policy = args
+                .selection_policy
+                .map(|name| crate::mesh::peer::SelectionPolicy::parse(&name))
+                .transpose()
+                .map_err(ToolError::invalid_params)?;
+            let gpu_sku = args
+                .gpu_sku
+                .map(|raw| {
+                    crate::governor::vram::normalize_gpu_sku(&raw)
+                        .ok_or_else(|| format!("unknown gpu sku: '{raw}'"))
+                })
+                .transpose()
+                .map_err(ToolError::invalid_params)?;
+            if driver != "process" && (selection_policy.is_some() || gpu_sku.is_some()) {
+                return Err(ToolError::invalid_params(
+                    "selection_policy/gpu_sku require driver \"process\" (container tier maps GPUs through gpus CDI requests)",
+                ));
+            }
             let env: Vec<(String, String)> = args.env.unwrap_or_default().into_iter().collect();
             ctx.agent
                 .exec(ExecRequest {
@@ -897,6 +937,8 @@ pub async fn execute_tool(
                     gpus,
                     kvm,
                     strict_devices,
+                    selection_policy,
+                    gpu_sku,
                 })
                 .await
         }
@@ -1364,6 +1406,8 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
                 "gpus": { "type": "array", "items": { "type": "string" } },
                 "kvm": { "type": "boolean" },
                 "strict_devices": { "type": "boolean" },
+                "selection_policy": { "type": "string", "enum": ["best-fit", "max-headroom", "local-first"] },
+                "gpu_sku": { "type": "string" },
             }),
             vec!["command"],
         ),
@@ -1415,8 +1459,8 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
 /// One-line description per tool for `tools/list`.
 pub fn tool_description(name: &str) -> &'static str {
     match name {
-        TOOL_GET_CI_STATUS => "Host health, PSI pressure, slots, queue counts, reservations.",
-        TOOL_GET_FLEET_TOPOLOGY => "Compute split across local, WAN peers, and cloud nodes.",
+        TOOL_GET_CI_STATUS => "Host health, PSI pressure, slots, queue counts, reservations, GPU SKUs, and the best-fit selection default.",
+        TOOL_GET_FLEET_TOPOLOGY => "Compute split across local, WAN peers, and cloud nodes, with per-node GPU SKUs and the selection default.",
         TOOL_RESERVE_HOST_RESOURCES => "Hold CPU/RAM headroom for local agent work. v2 fields (memory_mb, duration_secs, priority) take precedence over ram_gb/duration_minutes.",
         TOOL_RELEASE_HOST_RESOURCES => "Release a host resource reservation.",
         TOOL_THROTTLE_RUNNER => "Force runner weights down for a duration (never freezes).",
@@ -1424,7 +1468,7 @@ pub fn tool_description(name: &str) -> &'static str {
         TOOL_DRAIN_NODE => "Stop dispatching new jobs to a node.",
         TOOL_DIAGNOSE_SYSTEM => "Host diagnostics: kernel, cgroups, KVM, eBPF, daemon, egress.",
         TOOL_TEST_PROVIDER => "Verify CI provider credentials and connectivity.",
-        TOOL_EXEC_COMMAND => "Run a command under zero-freeze governance; capture output.",
+        TOOL_EXEC_COMMAND => "Run a command under zero-freeze governance; capture output. Process tier accepts selection_policy/gpu_sku GPU overrides (default best-fit).",
         TOOL_MANAGE_CLOUD_CAPACITY => "List, terminate, or purge daemon cloud burst workers.",
         TOOL_GET_CACHE_STATS => "LAN cache entries, size, hits, misses, and bandwidth saved.",
         TOOL_REGISTER_SWARM_AGENT => "Join an agent swarm; draw a headroom slice under a lease.",
@@ -2216,6 +2260,55 @@ mod tests {
             assert_eq!(err.code, -32602, "{bad}");
         }
         assert_eq!(agent.execs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exec_device_overrides_validate_and_gate_on_driver() {
+        use crate::mesh::peer::SelectionPolicy;
+        let (ctx, agent) = agent_ctx();
+        // Valid overrides normalize into the request.
+        let args = serde_json::json!({
+            "command": ["nvidia-smi"],
+            "selection_policy": "max-headroom",
+            "gpu_sku": "H100",
+        });
+        execute_tool(TOOL_EXEC_COMMAND, Some(&args), &ctx)
+            .await
+            .unwrap();
+        {
+            let calls = agent.execs.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].driver, "process");
+            assert_eq!(
+                calls[0].selection_policy,
+                Some(SelectionPolicy::MaxHeadroom)
+            );
+            // SKU normalizes (case-insensitive product slug).
+            assert_eq!(calls[0].gpu_sku.as_deref(), Some("h100"));
+        }
+        // Defaults stay empty when unset.
+        let args = serde_json::json!({ "command": ["true"] });
+        execute_tool(TOOL_EXEC_COMMAND, Some(&args), &ctx)
+            .await
+            .unwrap();
+        {
+            let calls = agent.execs.lock().unwrap();
+            assert_eq!(calls[1].selection_policy, None);
+            assert_eq!(calls[1].gpu_sku, None);
+        }
+        // Unknown names and wrong-driver overrides fail closed.
+        for bad in [
+            serde_json::json!({ "command": ["true"], "selection_policy": "round-robin" }),
+            serde_json::json!({ "command": ["true"], "gpu_sku": "tpu-v4" }),
+            serde_json::json!({ "command": ["true"], "driver": "container", "selection_policy": "best-fit" }),
+            serde_json::json!({ "command": ["true"], "driver": "container", "gpu_sku": "h100" }),
+        ] {
+            let err = execute_tool(TOOL_EXEC_COMMAND, Some(&bad), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, -32602, "{bad}");
+        }
+        assert_eq!(agent.execs.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

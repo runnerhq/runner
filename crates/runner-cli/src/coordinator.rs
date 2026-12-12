@@ -500,7 +500,12 @@ async fn announce_loop(
             me.donor_vram_cap,
             host.advertisable_vram_mb(),
         );
+        // SKU inventory rides as `gpu-sku:<slug>` tokens (wire-safe
+        // for v2.24.0 coordinators); refreshed every round with the
+        // rest of the sensing.
+        let sku_tokens = host.sku_tokens();
         me.capabilities = host.capabilities;
+        me.capabilities.extend(sku_tokens);
         let announce = JoinAnnounce {
             proto: runner_core::mesh::proto::PROTO_TAG.to_string(),
             node_id: me.node_id.clone(),
@@ -611,6 +616,13 @@ pub async fn spawn_coordinator_with_gate(
             .set_cloud_pool(pool.clone(), config.cloud.max_monthly_spend);
         tokio::spawn(spawn_cloud_watchdog(pool, state.clone()));
     }
+    // Seed the fleet selection default for every forge loop
+    // (`start --selection-policy` already overrode the config
+    // value when set).
+    state
+        .write()
+        .await
+        .set_selection_policy(config.coordinator.selection_policy);
     if forges.is_empty() {
         eprintln!("runner: no CI providers enabled; governor-only mode");
         return;

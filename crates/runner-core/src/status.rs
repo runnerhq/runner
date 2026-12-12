@@ -18,6 +18,7 @@ pub struct StatusReport {
     pub version: &'static str,
     pub host: HostStatus,
     pub concurrency: ConcurrencyStatus,
+    pub scheduling: SchedulingStatus,
     pub active_jobs: Vec<serde_json::Value>,
     pub mesh_nodes: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +39,28 @@ pub struct HostStatus {
     pub cgroup_weight: Option<u32>,
     pub temperature_c: Option<f64>,
     pub discharging: bool,
+    /// Sensed local GPUs (empty where no sensor answers).
+    pub gpu_devices: Vec<GpuDeviceStatus>,
+}
+
+/// One sensed GPU for status output: stable id, SKU slug where
+/// the sensor reports a product name, capacity, and compute tag.
+#[derive(Debug, Serialize)]
+pub struct GpuDeviceStatus {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sku: Option<String>,
+    pub total_mb: u64,
+    pub free_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_cap: Option<String>,
+}
+
+/// Scheduler defaults for humans and agents: which policy jobs
+/// use unless a `policy-*` label overrides them.
+#[derive(Debug, Serialize)]
+pub struct SchedulingStatus {
+    pub default_selection_policy: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,6 +88,7 @@ pub fn status_report_with_state(state: &SupervisorState) -> StatusReport {
     report.forges = Some(state.forge_health());
     report.concurrency.afk_boost = state.afk.boosted();
     report.concurrency.afk_mode = state.afk_mode.name().to_string();
+    report.scheduling.default_selection_policy = state.selection_policy.name().to_string();
     report
 }
 
@@ -98,6 +122,21 @@ pub fn status_report() -> StatusReport {
     let temperature_c = crate::governor::thermal::package_temp_c();
     let discharging = crate::governor::thermal::power_state()
         == crate::governor::thermal::PowerState::Discharging;
+    // Local GPU inventory for `gpu-<sku>` pins (fail-open: no
+    // sensor means an empty list, never an error).
+    let caps = crate::governor::vram::detect_host_capabilities();
+    let gpu_devices: Vec<GpuDeviceStatus> = caps
+        .cuda_devices
+        .iter()
+        .chain(caps.rocm_devices.iter())
+        .map(|sample| GpuDeviceStatus {
+            id: sample.id.key(),
+            sku: sample.gpu_sku.clone(),
+            total_mb: sample.total_mb,
+            free_mb: sample.free_mb,
+            compute_cap: sample.compute_cap_tag(),
+        })
+        .collect();
 
     StatusReport {
         status: "healthy",
@@ -117,6 +156,7 @@ pub fn status_report() -> StatusReport {
             cgroup_weight,
             temperature_c,
             discharging,
+            gpu_devices,
         },
         concurrency: ConcurrencyStatus {
             max_slots,
@@ -125,9 +165,37 @@ pub fn status_report() -> StatusReport {
             afk_boost: false,
             afk_mode: "auto".to_string(),
         },
+        scheduling: SchedulingStatus {
+            // Stateless reads (no daemon) report the compiled
+            // default; the daemon enriches this with its live
+            // fleet default via `status_report_with_state`.
+            default_selection_policy: crate::mesh::peer::SelectionPolicy::BestFit
+                .name()
+                .to_string(),
+        },
         active_jobs: Vec::new(),
         mesh_nodes: Vec::new(),
         governor_error,
         forges: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::governor::supervisor::SupervisorState;
+
+    #[test]
+    fn scheduling_default_reports_best_fit_stateless_and_live_with_state() {
+        // No daemon: the compiled default.
+        let report = status_report();
+        assert_eq!(report.scheduling.default_selection_policy, "best-fit");
+        assert!(report.forges.is_none());
+        // Daemon-enriched: the live fleet default.
+        let mut state = SupervisorState::new();
+        state.set_selection_policy(crate::mesh::peer::SelectionPolicy::MaxHeadroom);
+        let report = status_report_with_state(&state);
+        assert_eq!(report.scheduling.default_selection_policy, "max-headroom");
+        assert!(report.forges.is_some());
     }
 }

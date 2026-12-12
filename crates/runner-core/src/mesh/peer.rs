@@ -12,6 +12,7 @@
 use std::net::IpAddr;
 
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 
 use boringtun::noise::{Tunn, TunnResult};
 
@@ -247,6 +248,48 @@ pub fn parse_job_minimums(labels: &[String]) -> (f64, u64) {
     (cores, ram_mb)
 }
 
+/// How the scheduler chooses among qualifying candidates
+/// (devices on one host, nodes across the fleet). Serializes as
+/// kebab-case (`best-fit`, `max-headroom`, `local-first`) for
+/// config files, CLI flags, and JSON output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionPolicy {
+    /// Lowest-qualifying candidate first: small jobs leave big
+    /// cards and big nodes free. The default everywhere.
+    #[default]
+    BestFit,
+    /// Roomiest candidate first: pack onto the largest headroom.
+    MaxHeadroom,
+    /// Prefer the local node whenever it qualifies, else fall
+    /// back to best-fit across peers. (On a single host there is
+    /// no local/remote axis, so device picks match `BestFit`.)
+    LocalFirst,
+}
+
+impl SelectionPolicy {
+    /// Parse a policy name (`best-fit`, `max-headroom`,
+    /// `local-first`, case-insensitive); anything else errors for
+    /// fail-closed CLI/config handling.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "best-fit" | "bestfit" | "best_fit" => Ok(Self::BestFit),
+            "max-headroom" | "maxheadroom" | "max_headroom" => Ok(Self::MaxHeadroom),
+            "local-first" | "localfirst" | "local_first" => Ok(Self::LocalFirst),
+            other => Err(format!("unknown selection policy: '{other}'")),
+        }
+    }
+
+    /// Canonical kebab-case name for help text and JSON output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BestFit => "best-fit",
+            Self::MaxHeadroom => "max-headroom",
+            Self::LocalFirst => "local-first",
+        }
+    }
+}
+
 /// Structured job hardware requirements: numeric floors plus
 /// must-have capability tokens.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -257,6 +300,15 @@ pub struct JobRequirements {
     pub min_vram_mb: u64,
     /// Required tokens, subset of `gpu/cuda/metal/rocm/kvm`.
     pub capabilities: Vec<String>,
+    /// Normalized `gpu-<sku>` pin (`None` = any qualifying
+    /// device). Hosts and peers without a matching sensed SKU
+    /// refuse the job.
+    pub gpu_sku: Option<String>,
+    /// Per-job policy override (`None` = fleet default).
+    pub selection_policy: Option<SelectionPolicy>,
+    /// Pinned node id from a `node-<id>` label (`None` = any
+    /// qualifying node). Empty ids never parse.
+    pub preferred_node: Option<String>,
 }
 
 impl JobRequirements {
@@ -264,11 +316,13 @@ impl JobRequirements {
     /// present and VRAM at or above the floor (`None` host VRAM
     /// only satisfies a zero floor — GPU jobs fail closed on
     /// unknown VRAM, CPU jobs never notice it).
-    /// True when the job needs an accelerator: a VRAM floor or
-    /// any non-`kvm` capability token. CPU-only and KVM-only jobs
-    /// are exempt from all VRAM gating.
+    /// True when the job needs an accelerator: a VRAM floor, a
+    /// `gpu-<sku>` pin, or any non-`kvm` capability token.
+    /// CPU-only and KVM-only jobs are exempt from all VRAM gating.
     pub fn requires_accelerator(&self) -> bool {
-        self.min_vram_mb > 0 || self.capabilities.iter().any(|t| t != "kvm")
+        self.min_vram_mb > 0
+            || self.gpu_sku.is_some()
+            || self.capabilities.iter().any(|t| t != "kvm")
     }
 
     /// VRAM floor for authorization: the declared minimum, or 1MB
@@ -306,21 +360,32 @@ impl JobRequirements {
         }
         let need = self.effective_min_vram_mb();
         // Zero floors (CPU/KVM-only) never need a device; anything
-        // else must pin at least one eligible card.
+        // else must pin at least one eligible card (SKU pins
+        // restrict to matching sensed devices).
         if need == 0 {
             return true;
         }
-        !host.pick_devices(&self.capabilities, need).is_empty()
+        !host
+            .pick_devices_with_policy(
+                &self.capabilities,
+                need,
+                SelectionPolicy::default(),
+                self.gpu_sku.as_deref(),
+            )
+            .is_empty()
     }
 }
 
 /// Parse labels into [`JobRequirements`]: `cpu-N`, `ram-Ngb`,
 /// `gpu`, `cuda`, `metal`, `rocm`, `kvm`, bare `vram` (any VRAM),
-/// and `vram-Ngb`/`vram-Nmb`. Standard scheduling labels
-/// (`self-hosted`, `linux`, `macos`, `windows`, `x64`, `arm64`,
-/// `runner`, anything unrecognized) never block; malformed
-/// resource tokens (`vram-0`, `vram-bad`, unknown `gpu-*`
-/// suffixes) fail closed.
+/// `vram-Ngb`/`vram-Nmb`, `gpu-<sku>` pins (`gpu-h100`,
+/// `gpu-rtx-pro-6000`, `gpu-4090`, ...), `policy-best-fit` /
+/// `policy-max-headroom` / `policy-local-first` overrides, and
+/// `node-<id>` pins. Standard scheduling labels (`self-hosted`,
+/// `linux`, `macos`, `windows`, `x64`, `arm64`, `runner`,
+/// anything unrecognized) never block; malformed resource tokens
+/// (`vram-0`, `vram-bad`, unknown `gpu-*` suffixes, unknown
+/// `policy-*` suffixes, bare `node-`) fail closed.
 pub fn parse_job_requirements(labels: &[String]) -> Result<JobRequirements, String> {
     const KNOWN_GPU_SUFFIXES: [&str; 4] = ["gpu", "cuda", "metal", "rocm"];
     let mut req = JobRequirements::default();
@@ -371,8 +436,26 @@ pub fn parse_job_requirements(labels: &[String]) -> Result<JobRequirements, Stri
             require_token(&mut req.capabilities, text.as_str());
             continue;
         }
-        if text.starts_with("gpu-") {
-            return Err(format!("unknown gpu capability: '{label}'"));
+        if let Some(sku) = text.strip_prefix("gpu-") {
+            let slug = crate::governor::vram::normalize_gpu_sku(sku)
+                .ok_or_else(|| format!("unknown gpu capability: '{label}'"))?;
+            req.gpu_sku = Some(slug);
+            require_token(&mut req.capabilities, "gpu");
+            continue;
+        }
+        if let Some(policy) = text.strip_prefix("policy-") {
+            req.selection_policy = Some(
+                SelectionPolicy::parse(policy)
+                    .map_err(|_| format!("unknown selection policy: '{label}'"))?,
+            );
+            continue;
+        }
+        if let Some(node) = text.strip_prefix("node-") {
+            if node.is_empty() {
+                return Err(format!("malformed node pin: '{label}'"));
+            }
+            req.preferred_node = Some(node.to_string());
+            continue;
         }
         // Anything else (standard scheduling labels, team tags,
         // unknown spellings) never blocks routing.
@@ -385,6 +468,22 @@ fn require_token(tokens: &mut Vec<String>, token: &str) {
     if !tokens.iter().any(|t| t == token) {
         tokens.push(token.to_string());
     }
+}
+
+/// Parse announced `gpu-sku:<slug>` tokens back into slugs
+/// (lowercased, non-empty, deduped, sorted). Lenient by design:
+/// malformed tokens drop, since these are peer-claimed routing
+/// hints re-verified live at admission.
+pub fn skus_from_tokens(capabilities: &[String]) -> Vec<String> {
+    let mut skus: Vec<String> = capabilities
+        .iter()
+        .filter_map(|token| token.strip_prefix("gpu-sku:"))
+        .map(|slug| slug.trim().to_ascii_lowercase())
+        .filter(|slug| !slug.is_empty())
+        .collect();
+    skus.sort();
+    skus.dedup();
+    skus
 }
 
 #[cfg(test)]
@@ -449,6 +548,9 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 24576,
                 free_mb: Some(20000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }]
         };
         let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -565,11 +667,17 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 8192,
                 free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_ordinals: vec!["card0".to_string()],
             capabilities: vec!["gpu".to_string(), "cuda".to_string(), "rocm".to_string()],
@@ -588,6 +696,9 @@ mod tests {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 24576,
                 free_mb: Some(20480),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_ordinals: vec!["card0".to_string()],
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
@@ -600,6 +711,9 @@ mod tests {
                 id: DeviceId::Cuda(0),
                 total_mb: 24576,
                 free_mb: Some(1024),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             ..mixed.clone()
         };
@@ -637,11 +751,17 @@ mod tests {
                     id: DeviceId::Cuda(0),
                     total_mb: 8192,
                     free_mb: Some(8192),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
                 VramSample {
                     id: DeviceId::Cuda(1),
                     total_mb: 8192,
                     free_mb: Some(8192),
+                    product_name: None,
+                    gpu_sku: None,
+                    compute_cap: None,
                 },
             ],
             rocm_devices: Vec::new(),
@@ -775,5 +895,147 @@ mod tests {
 
         config.mesh.node_key = Some("definitely-not-base64!!!".to_string());
         assert!(ensure_node_keypair(&mut config).is_err());
+    }
+
+    fn sku_labels(labels: &[&str]) -> Vec<String> {
+        labels.iter().map(|label| label.to_string()).collect()
+    }
+
+    #[test]
+    fn selection_policy_parses_names_and_names_round_trip() {
+        assert_eq!(SelectionPolicy::default(), SelectionPolicy::BestFit);
+        for (name, want) in [
+            ("best-fit", SelectionPolicy::BestFit),
+            ("Best-Fit", SelectionPolicy::BestFit),
+            ("max-headroom", SelectionPolicy::MaxHeadroom),
+            ("MAX-HEADROOM", SelectionPolicy::MaxHeadroom),
+            ("local-first", SelectionPolicy::LocalFirst),
+            ("Local-First", SelectionPolicy::LocalFirst),
+        ] {
+            let parsed = SelectionPolicy::parse(name).unwrap();
+            assert_eq!(parsed, want, "{name}");
+            assert_eq!(SelectionPolicy::parse(parsed.name()).unwrap(), want);
+        }
+        assert!(SelectionPolicy::parse("round-robin").is_err());
+        assert!(SelectionPolicy::parse("").is_err());
+        // Serde spells kebab-case for config and JSON.
+        assert_eq!(
+            serde_json::to_value(SelectionPolicy::MaxHeadroom).unwrap(),
+            serde_json::json!("max-headroom")
+        );
+        assert_eq!(
+            serde_json::from_value::<SelectionPolicy>(serde_json::json!("local-first")).unwrap(),
+            SelectionPolicy::LocalFirst
+        );
+    }
+
+    #[test]
+    fn gpu_sku_labels_pin_and_imply_gpu() {
+        for (label, want) in [
+            ("gpu-h100", "h100"),
+            ("gpu-rtx-pro-6000", "rtx-pro-6000"),
+            ("gpu-a100", "a100"),
+            ("gpu-5090", "rtx-5090"),
+            ("gpu-rtx-5090", "rtx-5090"),
+            ("gpu-4090", "rtx-4090"),
+            ("gpu-l4", "l4"),
+            ("gpu-t4", "t4"),
+        ] {
+            let req = parse_job_requirements(&sku_labels(&["self-hosted", label])).unwrap();
+            assert_eq!(req.gpu_sku.as_deref(), Some(want), "{label}");
+            assert!(req.capabilities.contains(&"gpu".to_string()), "{label}");
+            assert!(req.requires_accelerator(), "{label}");
+            // A bare pin still floors at 1 MB (any VRAM), never 0.
+            assert_eq!(req.effective_min_vram_mb(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn unknown_gpu_policy_and_node_tokens_fail_closed() {
+        for label in ["gpu-tpu", "gpu-", "policy-round-robin", "policy-", "node-"] {
+            let err = parse_job_requirements(&sku_labels(&[label])).unwrap_err();
+            assert!(!err.is_empty(), "{label}");
+        }
+        // The pre-S unknown-suffix arm still reports gpu capabilities.
+        let err = parse_job_requirements(&sku_labels(&["gpu-tpu"])).unwrap_err();
+        assert!(err.contains("unknown gpu capability"), "{err}");
+    }
+
+    #[test]
+    fn policy_and_node_labels_parse() {
+        let req = parse_job_requirements(&sku_labels(&["policy-max-headroom"])).unwrap();
+        assert_eq!(req.selection_policy, Some(SelectionPolicy::MaxHeadroom));
+        let req = parse_job_requirements(&sku_labels(&["policy-local-first"])).unwrap();
+        assert_eq!(req.selection_policy, Some(SelectionPolicy::LocalFirst));
+        let req = parse_job_requirements(&sku_labels(&["policy-best-fit"])).unwrap();
+        assert_eq!(req.selection_policy, Some(SelectionPolicy::BestFit));
+        // Policy labels alone never imply an accelerator.
+        assert!(!req.requires_accelerator());
+        let req = parse_job_requirements(&sku_labels(&["node-gpu-rack-3"])).unwrap();
+        assert_eq!(req.preferred_node.as_deref(), Some("gpu-rack-3"));
+        assert!(!req.requires_accelerator());
+        // Combined: a pinned GPU job with an explicit policy.
+        let req = parse_job_requirements(&sku_labels(&[
+            "gpu-h100",
+            "vram-40gb",
+            "policy-local-first",
+        ]))
+        .unwrap();
+        assert_eq!(req.gpu_sku.as_deref(), Some("h100"));
+        assert_eq!(req.min_vram_mb, 40960);
+        assert_eq!(req.selection_policy, Some(SelectionPolicy::LocalFirst));
+    }
+
+    #[test]
+    fn skus_from_tokens_parses_leniently() {
+        assert_eq!(
+            skus_from_tokens(&sku_labels(&["gpu", "gpu-sku:h100", "gpu-sku:t4", "cuda"])),
+            vec!["h100".to_string(), "t4".to_string()]
+        );
+        // Malformed tokens drop; casing normalizes; dupes collapse.
+        assert_eq!(
+            skus_from_tokens(&sku_labels(&[
+                "gpu-sku:",
+                "gpu-sku:H100",
+                "gpu-sku:h100",
+                "gpu"
+            ])),
+            vec!["h100".to_string()]
+        );
+        assert!(skus_from_tokens(&sku_labels(&["gpu", "cuda"])).is_empty());
+    }
+
+    #[test]
+    fn satisfied_by_enforces_sku_pins() {
+        use crate::governor::vram::{DeviceId, HostCapabilities, VramSample};
+        let card = |id: u32, total: u64, sku: Option<&str>| VramSample {
+            id: DeviceId::Cuda(id),
+            total_mb: total,
+            free_mb: Some(total),
+            product_name: None,
+            gpu_sku: sku.map(str::to_string),
+            compute_cap: None,
+        };
+        let host = HostCapabilities {
+            vram_mb: None,
+            vram_free_mb: None,
+            cuda_devices: vec![card(0, 16384, Some("t4")), card(1, 81920, Some("h100"))],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let pinned = parse_job_requirements(&sku_labels(&["gpu-h100", "vram-8gb"])).unwrap();
+        assert!(pinned.satisfied_by(&host));
+        let missing = parse_job_requirements(&sku_labels(&["gpu-a100", "vram-8gb"])).unwrap();
+        assert!(!missing.satisfied_by(&host));
+        // SKU-less hosts refuse pinned jobs (fail closed) but still
+        // take unpinned ones at the same floor.
+        let bare = HostCapabilities {
+            cuda_devices: vec![card(0, 81920, None)],
+            ..host.clone()
+        };
+        assert!(!pinned.satisfied_by(&bare));
+        let open = parse_job_requirements(&sku_labels(&["vram-8gb"])).unwrap();
+        assert!(open.satisfied_by(&bare));
     }
 }

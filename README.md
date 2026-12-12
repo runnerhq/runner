@@ -461,6 +461,11 @@ auto_dispatch = false     # true = launch sandboxes for routed jobs
 runner_group_id = 1       # JIT runner group (1 = Default)
 worker_version = "2.338.2"
 job_timeout_mins = 60     # supervisor kill ceiling per job
+# selection_policy = "best-fit"  # fleet selection default:
+#   best-fit (lowest-qualifying node/device first),
+#   max-headroom (roomiest first), local-first (local when it
+#   qualifies). `start --selection-policy` overrides this;
+#   per-job policy-* labels override both. Unset = best-fit.
 
 [gitlab]                  # native GitLab CI runner (REST v4)
 enabled = false           # true = poll jobs/request on poll_secs cadence
@@ -621,8 +626,8 @@ Muse CLI, Goose) mount it as a stdio server. Twelve tools:
 
 | Tool | Purpose |
 | :--- | :--- |
-| `get_ci_status` | Host health, PSI pressure, slots, reservations |
-| `get_fleet_topology` | Local / WAN peers / cloud nodes split |
+| `get_ci_status` | Host health, PSI pressure, slots, reservations, GPU SKUs, selection default |
+| `get_fleet_topology` | Local / WAN peers / cloud nodes split, per-node SKUs, selection default |
 | `reserve_host_resources` | Hold cores + RAM for local agent work |
 | `release_host_resources` | Release a reservation |
 | `throttle_runner` | Force `warning` (25) / `critical` (1) weights |
@@ -630,7 +635,7 @@ Muse CLI, Goose) mount it as a stdio server. Twelve tools:
 | `drain_node` | Stop dispatching to a node |
 | `diagnose_system` | Host diagnostics as JSON |
 | `test_provider` | Verify CI provider credentials |
-| `exec_command` | Run a governed command; capture output |
+| `exec_command` | Run a governed command; capture output; process-tier GPU overrides |
 | `manage_cloud_capacity` | List / terminate / purge cloud workers |
 | `get_cache_stats` | Cache entries, hits, misses, bandwidth saved |
 
@@ -704,6 +709,27 @@ One governor, one sandbox, one fleet — four providers behind the common
 
 Providers register in `ProviderRegistry` and poll independently: one
 provider's outage never stalls the others.
+
+### Job Scheduling & GPU Selection
+
+Placement is **best-fit by default** across every resource
+dimension (GPU/VRAM, vCPU, RAM): each job lands on the
+lowest-qualifying node, and on the smallest fitting local card,
+so small jobs never occupy a 96 GB RTX PRO 6000, an 80 GB H100,
+or a high-core host while a smaller fit exists. Jobs declare
+needs with labels — `cpu-N`, `ram-Ngb`, `vram-Ngb`, `cuda`,
+`rocm`, plus `gpu-<sku>` pins (`gpu-h100`, `gpu-rtx-pro-6000`,
+`gpu-4090`, `gpu-l4`, `gpu-t4`, ...). Manual overrides, in
+precedence order: per-job `policy-best-fit` / `policy-max-headroom` /
+`policy-local-first` and `node-<id>` labels → `runner start
+--selection-policy` → `[coordinator] selection_policy` → the
+`best-fit` default. `runner exec --selection-policy --gpu-sku`
+constrains one local command to a chosen card (process tier),
+and the MCP `exec_command` args do the same for agents.
+Inspect inventory and the live default with `runner status
+--format json` (`host.gpu_devices`, `scheduling`), `runner doctor`
+(`gpu`, `scheduling` checks), `get_ci_status`, and
+`get_fleet_topology` (per-peer `gpu_skus`).
 
 ---
 

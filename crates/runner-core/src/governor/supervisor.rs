@@ -193,6 +193,10 @@ pub struct SupervisorState {
     pub afk: AfkBoost,
     /// AFK probing policy seeded from `[governor] afk_mode`.
     pub afk_mode: AfkMode,
+    /// Fleet-wide job selection default seeded from
+    /// `[coordinator] selection_policy` (CLI `--selection-policy`
+    /// overrides). Per-job `policy-*` labels override this.
+    pub selection_policy: crate::mesh::peer::SelectionPolicy,
     /// Idle seconds before boost engages in Auto mode.
     pub afk_idle_secs: u64,
     /// Wall time of the last desktop-idle probe (5s throttle).
@@ -283,6 +287,7 @@ impl SupervisorState {
         Self {
             afk: AfkBoost::new(),
             afk_mode: AfkMode::default(),
+            selection_policy: crate::mesh::peer::SelectionPolicy::default(),
             afk_idle_secs: 300,
             afk_last_probe: None,
             reservations: HashMap::new(),
@@ -675,6 +680,11 @@ impl SupervisorState {
     pub fn set_cloud_pool(&mut self, pool: CloudPool, spend_cap: f64) {
         self.cloud_pool = Some(pool);
         self.cloud_spend_cap = spend_cap;
+    }
+
+    /// Seed the fleet selection default at daemon boot.
+    pub fn set_selection_policy(&mut self, policy: crate::mesh::peer::SelectionPolicy) {
+        self.selection_policy = policy;
     }
 
     pub fn cloud_pool(&self) -> Option<CloudPool> {

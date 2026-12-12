@@ -18,10 +18,17 @@ local kernel read when the daemon is down.
   `available_memory_bytes`, `psi_pressure` (`cpu_some_avg10`,
   `memory_some_avg10`, `io_full_avg10`, `cpu_level`),
   `cgroup_weight` (number or null), `temperature_c` (number or
-  null), `discharging` (boolean).
+  null), `discharging` (boolean), `gpu_devices` (array of `id`,
+  `sku` when sensed, `total_mb`, `free_mb`, `compute_cap` when
+  sensed; empty where no sensor answers).
 - `concurrency`: `max_slots`, `active_slots`,
   `queued_github_jobs`, `afk_boost` (boolean), `afk_mode`
   (`"auto"`|`"always"`|`"never"`).
+- `scheduling`: `default_selection_policy`
+  (`"best-fit"`|`"max-headroom"`|`"local-first"`) — the fleet
+  default jobs use unless a `policy-*` label overrides them.
+  Daemon-enriched reports carry the live fleet default;
+  local reads report the compiled default.
 - `active_jobs`: array, currently always empty (reserved).
 - `mesh_nodes`: array, currently always empty (reserved).
 - `governor_error`: optional string, present only when a kernel
@@ -35,10 +42,12 @@ local kernel read when the daemon is down.
   (warnings keep `ok: true`; exit code mirrors it).
 - `checks`: array of `name` (e.g. `kernel`, `cgroupsv2`, `userns`,
   `kvm`, `ebpf`, `daemon`, `mcp`, `cache`, `guards`, `afk`, `nat`, `wsl`,
-  plus `policy`/`audit` with `--enterprise` and `egress:*` with
-  `--egress`), `status` (`"pass"`|`"warn"`|`"fail"`), `detail`
-  (human-readable string; the `nat` detail carries the reflexive
-  address and class).
+  `scheduling`, plus `policy`/`audit` with `--enterprise` and
+  `egress:*` with `--egress`), `status`
+  (`"pass"`|`"warn"`|`"fail"`), `detail` (human-readable string;
+  the `nat` detail carries the reflexive address and class, the
+  `gpu` detail appends sensed `skus:`, and the `scheduling` detail
+  names the fleet selection default).
 
 ## `runner cache stats --format json`
 

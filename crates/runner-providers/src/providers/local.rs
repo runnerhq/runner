@@ -86,6 +86,39 @@ pub async fn execute_local_sandboxed(
     timeout: Duration,
     strict: bool,
 ) -> Result<i32> {
+    execute_local_sandboxed_with_env(command, &[], no_sandbox, timeout, strict).await
+}
+
+/// Resolve normalized device-selection overrides into child
+/// GPU-visibility env: sense local caps, pick qualifying cards at
+/// a 1 MB floor (any VRAM — callers state no requirement), and
+/// export the placement env. Empty picks fail closed (no silent
+/// full-GPU fallback). Shared by `runner exec` flags and the MCP
+/// `exec_command` args so both spell selection identically.
+pub fn resolve_device_env(
+    policy: runner_core::mesh::peer::SelectionPolicy,
+    gpu_sku: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let host = runner_core::governor::vram::detect_host_capabilities();
+    let tokens = vec!["gpu".to_string()];
+    let picks = host.pick_devices_with_policy(&tokens, 1, policy, gpu_sku);
+    if picks.is_empty() {
+        let want = gpu_sku.unwrap_or("any");
+        return Err(format!("no local GPU with sku '{want}' qualifies"));
+    }
+    Ok(host.placement_env(&picks))
+}
+
+/// [`execute_local_sandboxed`] with extra child env (e.g. GPU
+/// visibility from device placement). Same sandboxing,
+/// governance, inherited-stdio, and timeout-kill contract.
+pub async fn execute_local_sandboxed_with_env(
+    command: &[String],
+    env: &[(String, String)],
+    no_sandbox: bool,
+    timeout: Duration,
+    strict: bool,
+) -> Result<i32> {
     if command.is_empty() {
         anyhow::bail!("no command to execute");
     }
@@ -116,6 +149,7 @@ pub async fn execute_local_sandboxed(
 
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

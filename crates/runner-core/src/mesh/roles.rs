@@ -290,6 +290,7 @@ impl PeerHandler for CoordinatorRole {
                 }
             };
             let record = PeerRecord {
+                gpu_skus: super::peer::skus_from_tokens(&announce.capabilities),
                 node_id: announce.node_id.clone(),
                 public_key: announce.pubkey_b64.clone(),
                 endpoint: Some(endpoint.to_string()),
@@ -649,10 +650,16 @@ impl PeerHandler for PeerRole {
                         // would pin the committed card and refuse
                         // instead of placing onto an idle sibling.
                         guard.apply_settled_holds(settled.as_deref());
-                        let (picks, gpu_env) = host.placed_picks(
+                        // Placement honors the job's policy and SKU
+                        // pin, mirroring admission (`satisfied_by`)
+                        // so the pinned card is the placed card.
+                        let (picks, gpu_env) = host.placed_picks_with_policy(
                             &guard.device_liabilities(),
                             &req.capabilities,
                             needed,
+                            req.selection_policy
+                                .unwrap_or(super::peer::SelectionPolicy::BestFit),
+                            req.gpu_sku.as_deref(),
                         );
                         let sinks = crate::governor::vram::SpawnPidSinks::new();
                         match guard.try_reserve_gpu_donor_slot(&picks, needed, cap, &sinks) {
@@ -780,6 +787,9 @@ mod tests {
                 id: crate::governor::vram::DeviceId::Cuda(0),
                 total_mb: 24576,
                 free_mb: Some(20000),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: Vec::new(),
             rocm_ordinals: Vec::new(),
@@ -824,6 +834,9 @@ mod tests {
                 id: crate::governor::vram::DeviceId::Cuda(0),
                 total_mb: 24576,
                 free_mb: Some(1024),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
             }],
             rocm_devices: Vec::new(),
             rocm_ordinals: Vec::new(),
@@ -844,6 +857,66 @@ mod tests {
             ..gpu_host()
         };
         assert!(!offer_fits_capacity(donor, &cuda_only, &rocm_big));
+    }
+
+    #[test]
+    fn admission_enforces_sku_pins_live() {
+        use crate::governor::vram::{DeviceId, VramSample};
+        let donor = (16u32, 65536u64, Some(81920u64));
+        let card = |id: u32, total: u64, sku: &str| VramSample {
+            id: DeviceId::Cuda(id),
+            total_mb: total,
+            free_mb: Some(total),
+            product_name: None,
+            gpu_sku: Some(sku.to_string()),
+            compute_cap: None,
+        };
+        let h100_host = HostCapabilities {
+            vram_mb: Some(81920),
+            vram_free_mb: Some(81920),
+            cuda_devices: vec![card(0, 81920, "h100")],
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        // Matching pin admits; mismatched pin refuses even with
+        // ample VRAM (the coordinator's claim re-verifies here).
+        let pinned = parse_job_requirements(&labels(&["gpu", "vram-8gb", "gpu-h100"])).unwrap();
+        assert!(offer_fits_capacity(donor, &h100_host, &pinned));
+        let wrong = parse_job_requirements(&labels(&["gpu", "vram-8gb", "gpu-t4"])).unwrap();
+        assert!(!offer_fits_capacity(donor, &h100_host, &wrong));
+        // Policy and node labels never gate admission (routing-only).
+        let routed = parse_job_requirements(&labels(&[
+            "gpu",
+            "vram-8gb",
+            "policy-max-headroom",
+            "node-h100",
+        ]))
+        .unwrap();
+        assert!(offer_fits_capacity(donor, &h100_host, &routed));
+        // Placement mirrors admission: the pinned card is the
+        // placed card, and a miss places nothing.
+        use crate::mesh::peer::SelectionPolicy;
+        let liabilities = std::collections::HashMap::new();
+        let (picks, env) = h100_host.placed_picks_with_policy(
+            &liabilities,
+            &pinned.capabilities,
+            8192,
+            SelectionPolicy::BestFit,
+            pinned.gpu_sku.as_deref(),
+        );
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].device_id, DeviceId::Cuda(0));
+        assert!(!env.is_empty());
+        let (picks, env) = h100_host.placed_picks_with_policy(
+            &liabilities,
+            &wrong.capabilities,
+            8192,
+            SelectionPolicy::BestFit,
+            wrong.gpu_sku.as_deref(),
+        );
+        assert!(picks.is_empty());
+        assert!(env.is_empty());
     }
 
     #[test]
@@ -1294,6 +1367,7 @@ mod tests {
         let known = announce("peer-d", &token_d, &keys_d.public_b64);
         role.verify_announce(&known).await.unwrap();
         state.write().await.add_peer(PeerRecord {
+            gpu_skus: Vec::new(),
             node_id: "peer-d".to_string(),
             public_key: keys_d.public_b64.clone(),
             endpoint: None,

@@ -157,6 +157,21 @@ impl CliAgentTools {
     }
 }
 
+/// Merge resolved placement env under explicit agent env:
+/// stated keys win, selection fills the rest.
+fn merge_placed_env(
+    explicit: &[(String, String)],
+    placed: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = explicit.to_vec();
+    for (key, value) in placed {
+        if !env.iter().any(|(have, _)| have == &key) {
+            env.push((key, value));
+        }
+    }
+    env
+}
+
 #[async_trait::async_trait]
 impl AgentTools for CliAgentTools {
     async fn diagnose(
@@ -190,11 +205,25 @@ impl AgentTools for CliAgentTools {
             return self.exec_container(request).await;
         }
         let start = Instant::now();
+        // Device overrides resolve to placement env; explicit agent
+        // env wins key-by-key (stated intent beats selection).
+        let mut env = request.env.clone();
+        if request.selection_policy.is_some() || request.gpu_sku.is_some() {
+            let policy = request
+                .selection_policy
+                .unwrap_or(runner_core::mesh::peer::SelectionPolicy::BestFit);
+            let placed = runner_providers::providers::local::resolve_device_env(
+                policy,
+                request.gpu_sku.as_deref(),
+            )
+            .map_err(ToolError::invalid_params)?;
+            env = merge_placed_env(&env, placed);
+        }
         // Sandbox when the kernel allows it, governed-direct otherwise —
         // the same default as `runner exec`.
         match runner_providers::providers::local::execute_captured(
             &request.command,
-            &request.env,
+            &env,
             false,
             Duration::from_secs(request.timeout_secs),
         )
@@ -405,6 +434,28 @@ mod tests {
     use super::*;
     use runner_core::mcp::tools::{AgentTools, ExecRequest};
 
+    #[test]
+    fn placed_env_merges_under_explicit_keys() {
+        let explicit = vec![("CUDA_VISIBLE_DEVICES".to_string(), "3".to_string())];
+        let placed = vec![
+            ("CUDA_VISIBLE_DEVICES".to_string(), "0".to_string()),
+            ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+        ];
+        let merged = merge_placed_env(&explicit, placed);
+        // Stated key wins; selection fills the rest.
+        assert_eq!(
+            merged,
+            vec![
+                ("CUDA_VISIBLE_DEVICES".to_string(), "3".to_string()),
+                ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+            ]
+        );
+        assert_eq!(
+            merge_placed_env(&[], vec![("A".to_string(), "b".to_string())]),
+            vec![("A".to_string(), "b".to_string())]
+        );
+    }
+
     fn container_request() -> ExecRequest {
         ExecRequest {
             command: vec!["true".to_string()],
@@ -417,6 +468,8 @@ mod tests {
             gpus: vec![],
             kvm: false,
             strict_devices: false,
+            selection_policy: None,
+            gpu_sku: None,
         }
     }
 

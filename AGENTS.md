@@ -93,3 +93,31 @@ cargo clippy --workspace --all-targets -- -D warnings
 2. **Error Handling**: Use `anyhow` or `thiserror`. Return descriptive errors with structured context.
 3. **No Unsafe Code**: Avoid `unsafe` blocks unless directly interfacing with libc / nix syscalls for cgroups and namespaces, and encapsulate them with clear invariants.
 4. **Zero Residual State**: Ephemeral workspaces and cloud instances MUST have deterministic teardown logic (`tmpfs` unmount, `DELETE /v2/droplets/{id}`).
+
+---
+
+## 6. Job Scheduling & GPU Selection (for Agents)
+
+Placement is **best-fit by default** across GPU/VRAM, vCPU, and
+RAM: every job lands on the lowest-qualifying node and the
+smallest fitting local card. Assume this default; override only
+with explicit human intent.
+
+- **Inspect first**: read `get_ci_status` (`host.gpu_devices`,
+  `scheduling.default_selection_policy`) and
+  `get_fleet_topology` (per-peer `gpu_skus`) before pinning
+  anything. `runner status --format json` and `runner doctor`
+  carry the same shapes for terminal use.
+- **Pin by labels**: `gpu-<sku>` (`gpu-h100`,
+  `gpu-rtx-pro-6000`, `gpu-4090`, `gpu-l4`, `gpu-t4`, ...),
+  `policy-max-headroom` / `policy-local-first`,
+  `node-<id>`. Unknown `gpu-*` / `policy-*` tokens fail the
+  job closed — never guess a slug; copy it from inventory.
+- **One-shot commands**: `exec_command` accepts process-tier
+  `selection_policy` / `gpu_sku` args (container tier uses
+  `gpus` CDI requests instead). Explicit `env` wins over
+  resolved placement key-by-key.
+- **Fleet default**: `[coordinator] selection_policy` or
+  `runner start --selection-policy`; per-job labels always win.
+  Never change the fleet default to satisfy one job — use a
+  label.
