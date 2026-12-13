@@ -177,6 +177,8 @@ async fn live_fork_sequence_pauses_snapshots_copies_and_resumes() {
         std::fs::read_to_string(&rootfs).unwrap(),
         "source-rootfs-bytes"
     );
+    // The capture originals are dropped, not committed.
+    assert!(!staging.join("capture").exists());
 
     // Ordered wire sequence with exact state payloads.
     let seen = seen.lock().await;
@@ -261,6 +263,64 @@ async fn fork_load_uses_distinct_vsock_uds_override() {
     assert_ne!(fork_a_uds, fork_b_uds);
 }
 
+/// A traversal fork_name fails in preflight: zero staging dirs
+/// created or deleted anywhere, zero workspace hydration, and zero
+/// Firecracker API calls (not even pause).
+#[cfg(unix)]
+#[tokio::test]
+async fn traversal_fork_name_fails_before_any_side_effect() {
+    use runner::sandbox::machine_runtime::MachineRuntime;
+    use runner_core::config::SandboxMachinesConfig;
+    use runner_core::fs::machine::NewMachineSpec;
+
+    let dir = TempDir::new("fork-traversal").unwrap();
+    let config = SandboxMachinesConfig {
+        dir: Some(dir.path().join("machines")),
+        ..SandboxMachinesConfig::default()
+    };
+    let runtime = MachineRuntime::open(&config).unwrap();
+
+    runtime
+        .create_machine(&NewMachineSpec::named(
+            "prod",
+            MachineBackend::Microvm,
+            WorkloadProfile::AgentWorkspace,
+        ))
+        .unwrap();
+    runtime
+        .store()
+        .update_state("prod", MachineState::Running)
+        .unwrap();
+
+    let slot = dir.path().join("machines").join("prod");
+    let sock = slot.join("run").join("fc.sock");
+    let seen = fresh_seen();
+    tokio::spawn(serve_mock_fc(sock.clone(), seen.clone(), false));
+    wait_for_socket(&sock).await;
+
+    fn listing(path: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    let root_before = listing(dir.path().join("machines").as_path());
+    let parent_before = listing(dir.path());
+
+    let err = runtime
+        .fork_machine("prod", "x/../../outside")
+        .await
+        .unwrap_err();
+    assert!(err.contains("x/../../outside"), "{err}");
+
+    assert!(seen.lock().await.is_empty(), "VM was touched");
+    assert_eq!(listing(dir.path().join("machines").as_path()), root_before);
+    assert_eq!(listing(dir.path()), parent_before);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_forks_running_microvm_end_to_end() {
@@ -306,6 +366,7 @@ async fn runtime_forks_running_microvm_end_to_end() {
     let child_slot = dir.path().join("machines").join("prod-fork");
     assert!(child_slot.join("snapshot.json").is_file());
     assert!(child_slot.join("vm.mem").is_file());
+    assert!(!child_slot.join("capture").exists());
     assert_eq!(
         std::fs::read_to_string(child_slot.join("rootfs.ext4")).unwrap(),
         "prod-rootfs"

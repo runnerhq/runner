@@ -285,12 +285,13 @@ impl FirecrackerClient {
 
     /// Snapshot a running VM for a live fork: pause, capture a full
     /// snapshot into `<staging_dir>/capture/`, CoW-clone the state,
-    /// memory, and optional rootfs files into `staging_dir`, then
-    /// resume the source. The resume is attempted on both the
-    /// success and snapshot-error paths so the source VM is never
-    /// left stranded paused; only a failed pause itself returns
-    /// without a resume (the VM was never confirmed paused, and a
-    /// blind resume would mask the real error).
+    /// memory, and optional rootfs files into `staging_dir`, drop
+    /// the `capture/` originals, then resume the source. The resume
+    /// is attempted on both the success and snapshot-error paths so
+    /// the source VM is never left stranded paused; only a failed
+    /// pause itself returns without a resume (the VM was never
+    /// confirmed paused, and a blind resume would mask the real
+    /// error).
     pub async fn live_fork_snapshot(
         &self,
         staging_dir: &Path,
@@ -307,6 +308,10 @@ impl FirecrackerClient {
             .await
             .map_err(|e| format!("fork snapshot: {e}"));
         if let Err(snapshot_err) = snapshot_result {
+            // Best-effort: the runtime rolls back staging anyway,
+            // but a failed snapshot must not leave capture debris
+            // for a retry to trip over. Resume still attempted.
+            let _ = std::fs::remove_dir_all(&capture);
             return Err(self.with_resume_note(snapshot_err).await);
         }
         let artifacts = ForkSnapshotArtifacts {
@@ -323,8 +328,12 @@ impl FirecrackerClient {
             Ok(())
         })();
         if let Err(copy_err) = copy_result {
+            let _ = std::fs::remove_dir_all(&capture);
             return Err(self.with_resume_note(copy_err).await);
         }
+        // The capture originals served their purpose: only the
+        // staging clones commit into the fork slot.
+        let _ = std::fs::remove_dir_all(&capture);
         self.resume()
             .await
             .map_err(|e| format!("fork resume source: {e}"))?;

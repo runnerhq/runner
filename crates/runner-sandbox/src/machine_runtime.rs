@@ -98,7 +98,10 @@ impl MachineRuntime {
         parent: &str,
         fork_name: &str,
     ) -> Result<MachineRecord, String> {
-        let parent_record = self.store.load_machine(parent)?;
+        // Preflight before touching the filesystem or the source VM:
+        // a bad plan (notably a traversal fork_name) must fail with
+        // zero staging dirs, zero hydration, and zero pause calls.
+        let parent_record = self.store.validate_fork_plan(parent, fork_name)?;
         let staging = self.staging_dir(fork_name);
         if staging.exists() {
             // Our own pid-namespaced leftover from a killed fork; a

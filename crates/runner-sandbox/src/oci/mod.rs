@@ -692,10 +692,11 @@ impl OciBundleSpec {
     /// Opt in to user-namespace root for persisted sandboxes: map
     /// container `0..count` onto the validated subordinate range
     /// (`uid_start..`, `gid_start..`). Every range must be
-    /// unprivileged (`start >= 1000`), non-empty, overflow-safe,
-    /// never cover host `0`, and the uid/gid ranges must not
-    /// overlap; anything else fails closed with the 1:1 caller
-    /// mapping untouched.
+    /// unprivileged (`start >= 1000`), non-empty, and
+    /// overflow-safe; anything else fails closed with the 1:1
+    /// caller mapping untouched. UID and GID are independent ID
+    /// spaces, so equal ranges (standard `/etc/subuid` +
+    /// `/etc/subgid` share `100000:65536`) are accepted.
     pub fn with_userns_root_mapping(
         mut self,
         uid_start: u32,
@@ -714,14 +715,6 @@ impl OciBundleSpec {
             start
                 .checked_add(count)
                 .ok_or_else(|| format!("userns root mapping {label} range overflows u32"))?;
-        }
-        // The >= 1000 floor above already excludes host 0 from
-        // both ranges; the overlap check below uses saturating
-        // ends (overflow was refused, so these are exact).
-        let uid_end = uid_start.saturating_add(count);
-        let gid_end = gid_start.saturating_add(count);
-        if uid_start < gid_end && gid_start < uid_end {
-            return Err("userns root mapping uid and gid ranges must not overlap".to_string());
         }
         self.linux.uid_mappings = vec![OciIdMapping {
             container_id: 0,
@@ -9629,6 +9622,19 @@ mod tests {
     }
 
     #[test]
+    fn userns_root_mapping_accepts_equal_subuid_subgid_ranges() {
+        // UID and GID are independent ID spaces: standard Linux
+        // /etc/subuid + /etc/subgid share 100000:65536.
+        for (uid_start, gid_start) in [(100000, 100000), (100000, 100050), (200000, 100000)] {
+            let spec = machine_spec()
+                .with_userns_root_mapping(uid_start, gid_start, 65536)
+                .unwrap();
+            assert_eq!(spec.linux.uid_mappings[0].host_id, uid_start);
+            assert_eq!(spec.linux.gid_mappings[0].host_id, gid_start);
+        }
+    }
+
+    #[test]
     fn userns_root_mapping_refuses_privileged_and_bad_ranges() {
         // Host 0 and unprivileged-looking starts.
         assert!(machine_spec()
@@ -9650,14 +9656,9 @@ mod tests {
         assert!(machine_spec()
             .with_userns_root_mapping(u32::MAX - 10, 200000, 100)
             .is_err());
-        // Overlapping uid/gid ranges.
         assert!(machine_spec()
-            .with_userns_root_mapping(100000, 100050, 100)
+            .with_userns_root_mapping(100000, u32::MAX - 10, 100)
             .is_err());
-        // Adjacent ranges are fine.
-        assert!(machine_spec()
-            .with_userns_root_mapping(100000, 100100, 100)
-            .is_ok());
     }
 
     #[test]

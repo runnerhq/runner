@@ -28,8 +28,10 @@ pub const MAX_MACHINE_NAME_LEN: usize = 63;
 pub const META_FILE: &str = "meta.json";
 /// File holding the persisted `vsock_cid` allocator state.
 pub const ALLOCATOR_FILE: &str = "allocator.json";
-/// Lock file serializing `vsock_cid` allocation.
-pub const ALLOCATOR_LOCK_FILE: &str = "allocator.lock";
+/// Lock file serializing every store mutation (slots, records,
+/// and `vsock_cid` allocation share this one lock, so lock
+/// ordering can never deadlock).
+pub const STORE_LOCK_FILE: &str = "store.lock";
 /// Workspace entries never carried into a fork (re-cloned instead).
 pub const FORK_EXCLUDED_ENTRIES: [&str; 2] = [".git", ".runner"];
 
@@ -285,12 +287,17 @@ impl MachineStore {
         Ok(count)
     }
 
-    /// Allocate the next monotonic `vsock_cid` under an exclusive
-    /// cross-process lock. Gaps are fine (a failed fork may consume
-    /// one); collisions are impossible.
-    fn allocate_vsock_cid(&self) -> Result<u32, String> {
-        let _lock = StoreLock::acquire(&self.root.join(ALLOCATOR_LOCK_FILE))
-            .map_err(|e| format!("vsock_cid allocator lock: {e}"))?;
+    /// Hold the store-wide mutation lock.
+    fn lock_store(&self) -> Result<StoreLock, String> {
+        StoreLock::acquire(&self.root.join(STORE_LOCK_FILE))
+            .map_err(|e| format!("machine store lock: {e}"))
+    }
+
+    /// Allocate the next monotonic `vsock_cid`. Callers must hold
+    /// the store lock (no inner lock: a single lock means no lock
+    /// ordering to deadlock). Gaps are fine (a failed fork may
+    /// consume one); collisions are impossible.
+    fn allocate_vsock_cid_locked(&self) -> Result<u32, String> {
         let path = self.root.join(ALLOCATOR_FILE);
         let mut state = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<AllocatorState>(&bytes)
@@ -318,6 +325,7 @@ impl MachineStore {
     /// Create a root (`fork_generation: 0`) machine slot with a fresh
     /// `vsock_cid`, empty workspace, and `Created` state.
     pub fn create_machine(&self, spec: &NewMachineSpec) -> Result<MachineRecord, String> {
+        let _lock = self.lock_store()?;
         let slot = self.slot_path(&spec.name)?;
         refuse_symlink(&slot, "machine slot")?;
         if slot.exists() {
@@ -329,7 +337,7 @@ impl MachineStore {
                 self.max_machines
             ));
         }
-        let cid = self.allocate_vsock_cid()?;
+        let cid = self.allocate_vsock_cid_locked()?;
         let now = now_secs();
         let record = MachineRecord {
             name: spec.name.clone(),
@@ -410,6 +418,7 @@ impl MachineStore {
 
     /// Transition one machine's state (bumps `updated_secs`).
     pub fn update_state(&self, name: &str, state: MachineState) -> Result<MachineRecord, String> {
+        let _lock = self.lock_store()?;
         let slot = self.slot_path(name)?;
         refuse_symlink(&slot, "machine slot")?;
         let mut record = self.load_machine(name)?;
@@ -422,6 +431,7 @@ impl MachineStore {
     /// Delete one machine slot recursively. Forks hold independent
     /// workspace copies, so removing a parent never breaks children.
     pub fn remove_machine(&self, name: &str) -> Result<(), String> {
+        let _lock = self.lock_store()?;
         let slot = self.slot_path(name)?;
         refuse_symlink(&slot, "machine slot")?;
         if !slot.join(META_FILE).is_file() {
@@ -452,14 +462,20 @@ impl MachineStore {
     /// timestamps, `Created` state) and renames it into place.
     /// Refuses duplicates, self-forks, depth overflow, and capacity
     /// overflow; the staging dir is left untouched on refusal.
-    pub fn commit_fork(
+    /// Preflight a fork plan before any staging, hydration, or VM
+    /// pause: validates both names, refuses self-forks, refused or
+    /// occupied slots, depth overflow, and capacity overflow.
+    /// Returns the loaded parent record. This is fail-fast only;
+    /// [`Self::commit_fork`] re-validates authoritatively under the
+    /// store lock, since slots can change between preflight and
+    /// commit.
+    pub fn validate_fork_plan(
         &self,
-        staging: &Path,
-        fork_name: &str,
         parent: &str,
+        fork_name: &str,
     ) -> Result<MachineRecord, String> {
-        validate_machine_name(fork_name)?;
         validate_machine_name(parent)?;
+        validate_machine_name(fork_name)?;
         if fork_name == parent {
             return Err(format!("machine cannot fork itself: {fork_name:?}"));
         }
@@ -485,6 +501,22 @@ impl MachineStore {
                 self.max_machines
             ));
         }
+        Ok(parent_record)
+    }
+
+    pub fn commit_fork(
+        &self,
+        staging: &Path,
+        fork_name: &str,
+        parent: &str,
+    ) -> Result<MachineRecord, String> {
+        // Authoritative under the store lock: the preflight in
+        // `fork_machine` is fail-fast only.
+        let _lock = self.lock_store()?;
+        let parent_record = self.validate_fork_plan(parent, fork_name)?;
+        // Validated above: the increment cannot overflow.
+        let generation = parent_record.fork_generation + 1;
+        let slot = self.root.join(fork_name);
         refuse_symlink(staging, "fork staging dir")?;
         if !staging.is_dir() {
             return Err(format!(
@@ -492,7 +524,7 @@ impl MachineStore {
                 staging.display()
             ));
         }
-        let cid = self.allocate_vsock_cid()?;
+        let cid = self.allocate_vsock_cid_locked()?;
         let now = now_secs();
         let mut record = parent_record.clone();
         record.name = fork_name.to_string();
@@ -599,6 +631,71 @@ mod tests {
         assert!(err.contains("already exists"), "{err}");
     }
 
+    /// Create with retries on lock contention only: lock
+    /// starvation under load is environmental, while the terminal
+    /// verdict (`Ok` vs the expected refusal) is what the test pins.
+    fn create_settling(store: &MachineStore, name: &str) -> Result<MachineRecord, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let result = store.create_machine(&NewMachineSpec::named(
+                name,
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ));
+            match &result {
+                Err(err) if err.contains("machine store lock") => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "store lock never settled: {err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                _ => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_same_name_create_yields_exactly_one_winner() {
+        let (_dir, store) = store("machine-race-name");
+        let shared = &store;
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                handles.push(scope.spawn(move || create_settling(shared, "contended")));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wins = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "{results:?}");
+        for err in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(err.contains("already exists"), "{err}");
+        }
+        assert_eq!(store.list_machines().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_creates_near_capacity_never_exceed_max() {
+        let dir = TempDir::new("machine-race-cap").unwrap();
+        let store = MachineStore::open(dir.path().join("m"), 4, 8).unwrap();
+        let shared = &store;
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for thread in 0..8 {
+                handles
+                    .push(scope.spawn(move || create_settling(shared, &format!("racer-{thread}"))));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wins = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 4, "{results:?}");
+        for err in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(err.contains("capacity reached"), "{err}");
+        }
+        assert_eq!(store.list_machines().unwrap().len(), 4);
+    }
+
     #[test]
     fn capacity_is_enforced() {
         let dir = TempDir::new("machine-cap").unwrap();
@@ -651,12 +748,7 @@ mod tests {
                 scope.spawn(move || {
                     for index in 0..4 {
                         let name = format!("t{thread}-{index}");
-                        let spec = NewMachineSpec::named(
-                            &name,
-                            MachineBackend::Process,
-                            WorkloadProfile::AgentWorkspace,
-                        );
-                        shared.create_machine(&spec).unwrap();
+                        create_settling(shared, &name).unwrap();
                     }
                 });
             }
@@ -717,6 +809,36 @@ mod tests {
             .join("workspace")
             .join("app.txt")
             .is_file());
+    }
+
+    #[test]
+    fn validate_fork_plan_covers_every_refusal() {
+        let dir = TempDir::new("machine-preflight").unwrap();
+        let store = MachineStore::open(dir.path().join("m"), 2, 1).unwrap();
+        store
+            .create_machine(&NewMachineSpec::named(
+                "root",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        // Happy path returns the parent record.
+        let parent = store.validate_fork_plan("root", "child").unwrap();
+        assert_eq!(parent.name, "root");
+        // Bad names on either side.
+        assert!(store.validate_fork_plan("ro/ot", "child").is_err());
+        assert!(store.validate_fork_plan("root", "x/../../outside").is_err());
+        // Self-fork, missing parent, duplicate slot.
+        assert!(store.validate_fork_plan("root", "root").is_err());
+        assert!(store.validate_fork_plan("ghost", "child").is_err());
+        let staging = store.root().join(".staging-dup");
+        std::fs::create_dir_all(&staging).unwrap();
+        store.commit_fork(&staging, "taken", "root").unwrap();
+        assert!(store.validate_fork_plan("root", "taken").is_err());
+        // Depth overflow (max 1): root -> taken ok, taken -> x refused.
+        assert!(store.validate_fork_plan("taken", "x").is_err());
+        // Capacity overflow (max 2, store full).
+        assert!(store.validate_fork_plan("root", "other").is_err());
     }
 
     #[test]
