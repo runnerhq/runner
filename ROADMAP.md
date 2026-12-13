@@ -27,6 +27,29 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.26.0 (Candidate T) -> v2.27.0 (Candidate U)
 ```
 
+## Next — Candidate V (planned v2.28.0, unreleased)
+
+Candidate V (Phases 1–4) is implemented on `main` and unreleased;
+`v2.27.0` stays the latest release. Persistent named sandbox
+machines for agents, end to end:
+
+- Phase 1 (Part 1): guest PTY + service introspection, persistent
+  vsock sessions, `exec_in_machine` across backends, PID-liveness
+  reconcile, Windows `GetExitCodeProcess` liveness check.
+- Part 1 follow-ups: PTY-timeout process-group kill (no pump hang
+  on backgrounded grandchildren), `RUNNER_MACHINE_WORKSPACE` /
+  `RUNNER_MACHINE_CWD` injection, `exec_in_microvm_session` over
+  kept-alive guest streams, container `Start` through the
+  persistent OCI starter with a metadata-only fallback.
+- Phase 3: multi-backend `machine exec` / `attach` / `control`
+  CLI (endpoint or interactive-shell attach on Unix TTYs) with
+  MCP `machine_exec` / `machine_control` parity; all 20 tool
+  input schemas frozen.
+- Phase 4: enterprise `POST /api/v1/machines/:name/exec`
+  (409/400/502 mapping, timeouts as data), runtime-backed
+  control route, liveness sweeps on list/quota/SSE legs, and an
+  operator-gated dashboard exec action.
+
 ## Shipped (v2.16.1 and prior)
 
 - Audit-log patch release: `ENV_MUTEX` serialization of audit test

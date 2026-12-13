@@ -758,6 +758,14 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
                 break status.code().unwrap_or(1);
             }
             if Instant::now() >= deadline {
+                // The child is a session/process-group leader
+                // (`spawn_pty` calls `setsid`), so reap the whole
+                // group: backgrounded grandchildren holding the
+                // slave open would otherwise keep the pump alive
+                // forever. The direct kill stays as a fallback.
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
                 child.kill().ok();
                 let _ = child.wait();
                 break EXIT_TIMEOUT;
@@ -1705,8 +1713,10 @@ mod tests {
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
     }
 
-    // Invalid dims and piped-stdin + pty mixes fail closed without
-    // spawning, before output frames exist.
+    // Invalid dims and undecodable stdin payloads fail closed
+    // without spawning, before output frames exist. A pty request
+    // carrying a *valid* stdin payload is legitimate (the payload
+    // lands on the PTY master — see the roundtrip test below).
     #[cfg(unix)]
     #[test]
     fn pty_exec_rejects_bad_dims_and_stdin_mix() {
@@ -1719,7 +1729,11 @@ mod tests {
             },
             ExecRequest {
                 pty: Some(PtySpec { cols: 80, rows: 24 }),
-                stdin_b64: Some("aGk=".to_string()),
+                stdin_b64: Some("@@@not-base64@@@".to_string()),
+                ..sample_request()
+            },
+            ExecRequest {
+                stdin_b64: Some("@@@not-base64@@@".to_string()),
                 ..sample_request()
             },
         ] {
@@ -1734,6 +1748,99 @@ mod tests {
             let outcome = agent.join().unwrap();
             assert!(outcome.is_err(), "bad pty request must fail: {outcome:?}");
         }
+    }
+
+    // Kept-open pty + stdin roundtrip: the payload reaches the
+    // shell through the master and its output streams back.
+    #[cfg(unix)]
+    #[test]
+    fn pty_exec_accepts_stdin_payload_roundtrip() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        use base64::Engine as _;
+        let request = ExecRequest {
+            pty: Some(PtySpec { cols: 80, rows: 24 }),
+            stdin_b64: Some(
+                base64::engine::general_purpose::STANDARD.encode("echo roundtrip-ok\nexit\n"),
+            ),
+            argv: vec!["/bin/sh".to_string()],
+            timeout_secs: 10,
+            ..sample_request()
+        };
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        drop(host_write);
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut saw_output = false;
+        let mut exit_code = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                exit_code = Some(result.exit_code);
+                break;
+            }
+            let chunk = decode_line::<ExecChunk>(&line).unwrap();
+            assert_eq!(chunk.stream, STREAM_STDOUT);
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data_b64)
+                .unwrap();
+            if String::from_utf8_lossy(&raw).contains("roundtrip-ok") {
+                saw_output = true;
+            }
+        }
+        assert!(saw_output, "expected pty roundtrip output");
+        assert_eq!(exit_code, Some(0));
+        assert!(lines.next().is_none(), "expected EOF after result");
+        assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    // Timeout with a backgrounded grandchild (`sleep 30 & wait`):
+    // the whole process group dies, the slave closes, the pump
+    // joins, and the result carries the timeout code instead of
+    // hanging. The host read timeout bounds the test itself, so a
+    // regression fails instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn pty_exec_timeout_kills_process_group() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        let request = ExecRequest {
+            pty: Some(PtySpec { cols: 80, rows: 24 }),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "sleep 30 & wait".to_string(),
+            ],
+            timeout_secs: 2,
+            ..sample_request()
+        };
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        drop(host_write);
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut exit_code = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                exit_code = Some(result.exit_code);
+                break;
+            }
+            // Chunks (if any) drain; only the result matters.
+            let _ = decode_line::<ExecChunk>(&line).unwrap();
+        }
+        assert_eq!(exit_code, Some(EXIT_TIMEOUT));
+        assert!(lines.next().is_none(), "expected EOF after result");
+        assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
     }
 
     // statuses() tracks the lifecycle: a live sleeper reports

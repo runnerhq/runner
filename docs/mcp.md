@@ -63,7 +63,7 @@ The server speaks newline-delimited JSON-RPC on stdio
 | `get_flake_bisect` | Flake score, pass/fail timeline, and bisect revision hints |
 | `machine_create` | Create a persistent named sandbox machine for agents |
 | `machine_fork` | Fork a parent machine into an independent child slot |
-| `machine_exec` | Execute a command for a process-backend machine; capture output |
+| `machine_exec` | Execute a command in a machine (any backend); capture output |
 | `machine_control` | List, inspect, or lifecycle-control machines |
 
 Example — check status, then throttle a noisy neighbor during a demo:
@@ -274,14 +274,16 @@ behind.
 `machine_exec` — input: `name` (string, required), `command`
 (string array, required, non-empty with a non-blank head),
 `timeout_secs` (integer, default 300, ≥ 1), `cwd` (string,
-workspace-relative, confined). Process-backend machines only:
-microvm/container machines fail closed (`-32602`, exec needs a
-live supervisor session). Output mirrors `exec_command`:
-`code`, `stdout`, `stderr`, `elapsed_secs`, `timeout`
-(timeouts are data, not RPC errors). The validated cwd is
-exported as `RUNNER_MACHINE_CWD` (plus
-`RUNNER_MACHINE_WORKSPACE`); the provider owns the actual
-process cwd. Cwd escapes → `-32602` before any spawn.
+workspace-relative, confined). All backends: process runs
+cwd-confined, container rides the persistent container,
+microvm dispatches over vsock to the guest agent. Unrunning
+slots and offline supervisors fail closed (`-32602`).
+Output mirrors `exec_command`: `code`, `stdout`, `stderr`,
+`elapsed_secs`, `timeout` (timeouts are data, not RPC
+errors). The validated cwd is exported as
+`RUNNER_MACHINE_CWD` (plus `RUNNER_MACHINE_WORKSPACE`); the
+runtime owns the actual process cwd. Cwd escapes → `-32602`
+before any spawn.
 
 `machine_control` — input: `action`
 (`list`|`inspect`|`start`|`pause`|`resume`|`stop`|`rm`,

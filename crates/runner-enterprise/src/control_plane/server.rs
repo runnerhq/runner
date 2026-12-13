@@ -721,7 +721,10 @@ async fn fleet_additives(snapshot: &Option<serde_json::Value>, state: &AppState)
     // unreachable; tenant counts degrade to zero when the
     // machine store (but not the tenant file) is unreadable.
     let machine_records = control_machine_store(state)
-        .and_then(|store| store.list_machines())
+        .and_then(|store| {
+            reconcile_machine_liveness(&store);
+            store.list_machines()
+        })
         .ok();
     let machines = machine_records
         .as_ref()
@@ -1893,6 +1896,18 @@ fn control_machine_runtime(
     runner_sandbox::machine_runtime::MachineRuntime::open(&control_machines_config(state))
 }
 
+/// Best-effort PID-liveness sweep over every machine slot: dead
+/// supervisor PIDs stop reading `Running` and stop holding tenant
+/// quota. Never fails the caller (read paths stay total).
+fn reconcile_machine_liveness(store: &runner_core::fs::machine::MachineStore) {
+    let Ok(records) = store.list_machines() else {
+        return;
+    };
+    for record in records {
+        let _ = store.reconcile_pid_liveness(&record.name);
+    }
+}
+
 /// Machine-route caller: a session grant (global roles) or a
 /// tenant API key (scoped operator inside its own tenant).
 enum MachineCaller {
@@ -2029,6 +2044,15 @@ struct ForkMachineBody {
 #[derive(Debug, Deserialize)]
 struct ControlMachineBody {
     action: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecMachineBody {
+    command: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// `GET /api/v1/tenants` (Viewer): sanitized tenant summaries
@@ -2201,6 +2225,7 @@ async fn list_machines(
         Ok(store) => store,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    reconcile_machine_liveness(&store);
     match store.list_machines() {
         Ok(records) => {
             let scoped: Vec<_> = match caller.tenant_scope() {
@@ -2274,6 +2299,8 @@ async fn create_machine_route(
             Ok(record) => record,
             Err(e) => return api_error(StatusCode::FORBIDDEN, e),
         };
+        // Dead PIDs release their quota before the count.
+        reconcile_machine_liveness(runtime.store());
         let current = runtime
             .store()
             .count_for_tenant(tenant)
@@ -2355,6 +2382,8 @@ async fn fork_machine_route(
             Ok(record) => record,
             Err(e) => return api_error(StatusCode::FORBIDDEN, e),
         };
+        // Dead PIDs release their quota before the count.
+        reconcile_machine_liveness(runtime.store());
         let current = runtime
             .store()
             .count_for_tenant(tenant)
@@ -2418,11 +2447,11 @@ async fn control_machine_route(
         Ok(action) => action,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
     };
-    let store = match control_machine_store(&state) {
-        Ok(store) => store,
+    let runtime = match control_machine_runtime(&state) {
+        Ok(runtime) => runtime,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let record = match store.load_machine(&name) {
+    let record = match runtime.store().load_machine(&name) {
         Ok(record) => record,
         Err(_) => {
             return api_error(StatusCode::NOT_FOUND, format!("unknown machine {name:?}"));
@@ -2431,9 +2460,16 @@ async fn control_machine_route(
     if let Some(response) = check_tenant_ownership(&caller, &record) {
         return response;
     }
-    if action == MachineControlAction::Remove {
-        return match store.remove_machine(&name) {
-            Ok(()) => {
+    // Pre-check keeps illegal transitions on 409; the runtime
+    // re-validates before driving the real effect.
+    if action != MachineControlAction::Remove {
+        if let Err(e) = check_control_transition(record.state, action) {
+            return api_error(StatusCode::CONFLICT, e);
+        }
+    }
+    match runtime.control_persistent_machine(&name, action).await {
+        Ok(updated) => {
+            if action == MachineControlAction::Remove {
                 audit_mutation(
                     state.audit_log.as_ref(),
                     crate::audit::LogLevel::Info,
@@ -2441,29 +2477,127 @@ async fn control_machine_route(
                 )
                 .await;
                 Json(serde_json::json!({ "removed": name })).into_response()
+            } else {
+                audit_mutation(
+                    state.audit_log.as_ref(),
+                    crate::audit::LogLevel::Info,
+                    format!(
+                        "{} machine '{name}' control '{}'",
+                        caller.actor(),
+                        body.action.trim().to_ascii_lowercase(),
+                    ),
+                )
+                .await;
+                Json(serde_json::json!({ "machine": updated })).into_response()
             }
-            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+        }
+        Err(e) if e.contains("cannot ") && e.contains(" from state ") => {
+            api_error(StatusCode::CONFLICT, e)
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    let target = match check_control_transition(record.state, action) {
-        Ok(target) => target,
-        Err(e) => return api_error(StatusCode::CONFLICT, e),
+}
+
+/// `POST /api/v1/machines/:name/exec` (Operator, or tenant key
+/// owning the machine): run one command and capture the result.
+/// Timeouts return as data (`timeout: true`, code 124), never as
+/// transport errors.
+async fn exec_machine_route(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<ExecMachineBody>,
+) -> axum::response::Response {
+    use runner_core::fs::machine::{validate_machine_exec, validate_machine_name};
+
+    let caller = match machine_caller(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
     };
-    match store.update_state(&name, target) {
-        Ok(updated) => {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    if let Err(e) = validate_machine_name(&name) {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    let requested_timeout = body.timeout_secs.unwrap_or(300);
+    if let Err(e) = validate_machine_exec(requested_timeout, &body.command) {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    // Validated timeouts still cap at one hour per call.
+    let timeout = std::time::Duration::from_secs(requested_timeout.min(3600));
+    let runtime = match control_machine_runtime(&state) {
+        Ok(runtime) => runtime,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let record = match runtime.store().load_machine(&name) {
+        Ok(record) => record,
+        Err(_) => {
+            return api_error(StatusCode::NOT_FOUND, format!("unknown machine {name:?}"));
+        }
+    };
+    if let Some(response) = check_tenant_ownership(&caller, &record) {
+        return response;
+    }
+    let start = std::time::Instant::now();
+    match runtime
+        .exec_in_machine(
+            &name,
+            &runner_sandbox::machine_runtime::MachineExecOptions {
+                argv: body.command.clone(),
+                cwd: body.cwd.clone(),
+                env: Vec::new(),
+                timeout,
+                pty: None,
+            },
+        )
+        .await
+    {
+        Ok(out) => {
             audit_mutation(
                 state.audit_log.as_ref(),
                 crate::audit::LogLevel::Info,
                 format!(
-                    "{} machine '{name}' control '{}'",
+                    "{} executed on machine '{name}' (code {}, timeout {})",
                     caller.actor(),
-                    body.action.trim().to_ascii_lowercase(),
+                    out.code,
+                    out.timed_out,
                 ),
             )
             .await;
-            Json(serde_json::json!({ "machine": updated })).into_response()
+            Json(serde_json::json!({
+                "code": out.code,
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+                "elapsed_secs": start.elapsed().as_secs_f64(),
+                "timeout": out.timed_out,
+            }))
+            .into_response()
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            let status = if e.contains("need running") {
+                StatusCode::CONFLICT
+            } else if e.contains("offline") {
+                StatusCode::BAD_GATEWAY
+            } else if e.contains("cwd")
+                || e.contains("workspace-relative")
+                || e.contains("must not be blank")
+                || e.contains("timeout_secs")
+                || e.contains("needs a command")
+                || e.contains("pty")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("{} exec on machine '{name}' refused: {e}", caller.actor()),
+            )
+            .await;
+            api_error(status, e)
+        }
     }
 }
 
@@ -2510,6 +2644,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/v1/machines/:name/control",
             post(control_machine_route),
         )
+        .route("/api/v1/machines/:name/exec", post(exec_machine_route))
         .with_state(state)
 }
 
@@ -3021,6 +3156,250 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_machine_route_delegates_removal_and_container_start() {
+        use super::ControlMachineBody;
+        use super::CreateMachineBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-mach-control").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let operator = session_token(&state, &["ops"]).await;
+        let create_body = |name: &str, backend: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some(backend.to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        let control = |name: &str, action: &str| {
+            (
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::extract::Path(name.to_string()),
+                axum::Json(ControlMachineBody {
+                    action: action.to_string(),
+                }),
+            )
+        };
+        let (status, _) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::Json(create_body("ctr", "container")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        // No slot rootfs in the test env: Start stays metadata-only
+        // through the runtime instead of faking a container.
+        let (state_, headers, path, body) = control("ctr", "start");
+        let (status, body) =
+            response_json(super::control_machine_route(state_, headers, path, body).await).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["machine"]["state"], "running");
+        // Removal through the runtime keeps the `{removed}` shape.
+        let (state_, headers, path, body) = control("ctr", "rm");
+        let (status, body) =
+            response_json(super::control_machine_route(state_, headers, path, body).await).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], "ctr");
+        let (status, body) = response_json(
+            super::list_machines(axum::extract::State(state.clone()), bearer(&operator)).await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body.as_array().unwrap().is_empty(), "{body}");
+    }
+
+    // Linux-only: the process tier executes real host commands
+    // (`echo`/`sleep` resolve via PATH on Unix).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exec_machine_route_captures_output_and_maps_errors() {
+        use super::ControlMachineBody;
+        use super::CreateMachineBody;
+        use super::ExecMachineBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-mach-exec").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let operator = session_token(&state, &["ops"]).await;
+        let mut tenants =
+            super::super::tenants::TenantStore::open(dir.path().join("tenants.json")).unwrap();
+        let (_, tenant_key) = tenants
+            .create_tenant("acme", "Acme", 8, vec!["agent_workspace".to_string()])
+            .unwrap();
+        let create_body = |name: &str, backend: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some(backend.to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        let exec_body =
+            |command: Vec<&str>, timeout_secs: Option<u64>, cwd: Option<&str>| ExecMachineBody {
+                command: command.into_iter().map(str::to_string).collect(),
+                timeout_secs,
+                cwd: cwd.map(str::to_string),
+            };
+        for (name, backend) in [
+            ("box", "process"),
+            ("ctrbox", "container"),
+            ("vmbox", "microvm"),
+        ] {
+            let (status, body) = response_json(
+                super::create_machine_route(
+                    axum::extract::State(state.clone()),
+                    bearer(&tenant_key),
+                    axum::Json(create_body(name, backend)),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        }
+        let (status, _) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::Json(create_body("opsbox", "process")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        let exec = |headers: axum::http::HeaderMap, name: &str, body: ExecMachineBody| {
+            super::exec_machine_route(
+                axum::extract::State(state.clone()),
+                headers,
+                axum::extract::Path(name.to_string()),
+                axum::Json(body),
+            )
+        };
+        // Happy path: captured output with the full shape.
+        let (status, body) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "box",
+                exec_body(vec!["echo", "hi"], None, None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["code"], 0);
+        assert_eq!(body["stdout"], "hi\n");
+        assert_eq!(body["timeout"], false);
+        assert!(body["elapsed_secs"].as_f64().unwrap() >= 0.0);
+        // Timeout returns as data, not a transport error.
+        let (status, body) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "box",
+                exec_body(vec!["sleep", "30"], Some(1), None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["code"], 124);
+        assert_eq!(body["timeout"], true);
+        // Invalid timeout, empty command, and cwd escape: 400.
+        for body in [
+            exec_body(vec!["echo"], Some(0), None),
+            exec_body(Vec::new(), None, None),
+            exec_body(vec!["echo"], None, Some("../../..")),
+        ] {
+            let (status, _) = response_json(exec(bearer(&tenant_key), "box", body).await).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        }
+        // Unknown machine: 404. Foreign machine: 403.
+        let (status, _) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "ghost",
+                exec_body(vec!["echo"], None, None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        let (status, _) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "opsbox",
+                exec_body(vec!["echo"], None, None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // Unrunning container: 409. Offline microvm: 502.
+        let (status, _) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "ctrbox",
+                exec_body(vec!["echo"], None, None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        let (status, _) = response_json(
+            super::control_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("vmbox".to_string()),
+                axum::Json(ControlMachineBody {
+                    action: "start".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, body) = response_json(
+            exec(
+                bearer(&tenant_key),
+                "vmbox",
+                exec_body(vec!["echo"], None, None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{body}");
+        // Standby coordinators reject exec with 409.
+        let standby = test_state(
+            dir.path(),
+            crate::ha::HaCoordinator::memory("standby-1", 30_000),
+        );
+        let standby_admin = session_token(&standby, &["admin"]).await;
+        let (status, _) = response_json(
+            super::exec_machine_route(
+                axum::extract::State(standby.clone()),
+                bearer(&standby_admin),
+                axum::extract::Path("box".to_string()),
+                axum::Json(exec_body(vec!["echo"], None, None)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        // Audit trail records the exec.
+        let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        assert!(audit.contains("executed on machine 'box'"), "{audit}");
+    }
+
+    #[tokio::test]
     async fn machines_config_propagates_allowlists_and_caps() {
         use super::CreateMachineBody;
 
@@ -3294,10 +3673,13 @@ mod tests {
             "id=\"machines\"",
             "id=\"tenants\"",
             "id=\"machine-status\"",
+            "id=\"machine-exec-out\"",
             "renderMachines(evt.machines)",
             "renderTenants(evt.tenants)",
             "doMachineControl",
+            "doMachineExec",
             "/api/v1/machines/\" + encodeURIComponent(id) + \"/control",
+            "/api/v1/machines/\" + encodeURIComponent(id) + \"/exec",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }

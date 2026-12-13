@@ -397,6 +397,7 @@ try {
     </table></div>
     <div class="card" style="margin-top:12px">
       <div class="actions"><span id="machine-status"></span></div>
+      <pre id="machine-exec-out" class="mono"></pre>
     </div>
   </section>
   <section>
@@ -623,6 +624,29 @@ async function doMachineControl(id, action, destructive) {
     if (res.ok) machineStatus(action + " " + id + " ok", false);
     else machineStatus(action + " " + id + " failed (" + res.status + ")", true);
   } catch (e) { machineStatus(action + " " + id + " failed: unreachable", true); }
+}
+async function doMachineExec(id) {
+  var cmd = prompt("Command to run on machine " + id + "? (space-separated)");
+  if (cmd == null) return;
+  var argv = cmd.trim().split(/\s+/).filter(function (t) { return t !== ""; });
+  if (!argv.length) { machineStatus("exec " + id + ": empty command", true); return; }
+  machineStatus("exec " + id + "…", false);
+  try {
+    var res = await fetch("/api/v1/machines/" + encodeURIComponent(id) + "/exec", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + streamState.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ command: argv })
+    });
+    var out = await res.json();
+    var el = document.getElementById("machine-exec-out");
+    if (!res.ok) {
+      machineStatus("exec " + id + " failed (" + res.status + ")", true);
+      el.innerHTML = esc((out && out.error) ? String(out.error) : "");
+      return;
+    }
+    machineStatus("exec " + id + " exit " + out.code + (out.timeout ? " (timeout)" : ""), false);
+    el.innerHTML = "stdout:\n" + esc(out.stdout || "") + "\n\nstderr:\n" + esc(out.stderr || "");
+  } catch (e) { machineStatus("exec " + id + " failed: unreachable", true); }
 }
 function isStale(token, myId) {
   if (myId !== streamState.activeId) return true;
@@ -853,6 +877,7 @@ function renderMachines(machines) {
       esc(tenant) + "</td><td>" +
       "<button data-action=\"machine-start\" data-id=\"" + esc(name) + "\"" + off + ">Start</button> " +
       "<button data-action=\"machine-stop\" data-id=\"" + esc(name) + "\"" + off + ">Stop</button> " +
+      "<button data-action=\"machine-exec\" data-id=\"" + esc(name) + "\"" + off + ">Exec</button> " +
       "<button class=\"btn-danger\" data-action=\"machine-rm\" data-id=\"" + esc(name) + "\"" + off + ">Rm</button>" +
       "</td></tr>";
   }).join("");
@@ -1110,6 +1135,7 @@ document.addEventListener("click", function (e) {
   else if (action === "purge-cloud") doPurgeCloud();
   else if (action === "machine-start") doMachineControl(el.dataset.id, "start", false);
   else if (action === "machine-stop") doMachineControl(el.dataset.id, "stop", false);
+  else if (action === "machine-exec") doMachineExec(el.dataset.id);
   else if (action === "machine-rm") doMachineControl(el.dataset.id, "rm", true);
 });
 document.getElementById("policy-select").addEventListener("change", function (e) {

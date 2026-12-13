@@ -217,9 +217,9 @@ pub fn render_remove_text(name: &str) -> String {
 }
 
 /// Human-readable attach endpoints. Reports where the live
-/// session lives (vsock CID, supervisor pid, workspace); there
-/// is no PTY layer in this release, so attach prints endpoints
-/// instead of faking an interactive session.
+/// session lives (vsock CID, supervisor pid, workspace). Used for
+/// `--endpoints`, the process backend, and non-TTY stdio; live
+/// TTYs on Unix take the interactive shell path instead.
 pub fn render_attach_text(name: &str, record: &MachineRecord, workspace: &Path) -> String {
     format!(
         "machine '{name}' endpoints ({}):\n  vsock_cid: {}\n  pid: {}\n  workspace: {}\n",
@@ -234,6 +234,22 @@ pub fn render_attach_text(name: &str, record: &MachineRecord, workspace: &Path) 
 /// `machine_control` vocabulary minus the reads).
 pub fn control_action_from_name(action: &str) -> Result<MachineControlAction, String> {
     parse_control_action(action)
+}
+
+/// True when `machine attach` prints endpoints instead of driving
+/// an interactive shell: `--endpoints`, the process backend
+/// (no backend PTY), or stdio that is not a live TTY without a
+/// `--shell` override.
+pub fn should_print_attach_endpoints(
+    backend: MachineBackend,
+    endpoints_flag: bool,
+    shell_override: bool,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> bool {
+    endpoints_flag
+        || backend == MachineBackend::Process
+        || ((!stdin_tty || !stdout_tty) && !shell_override)
 }
 
 #[cfg(test)]
@@ -396,5 +412,47 @@ mod tests {
             control_action_from_name("pause"),
             Ok(MachineControlAction::Pause)
         );
+    }
+
+    #[test]
+    fn attach_endpoints_gate_covers_backends_flags_and_ttys() {
+        use runner_core::fs::machine::MachineBackend;
+        // --endpoints always prints, even on a live TTY.
+        for backend in [
+            MachineBackend::Process,
+            MachineBackend::Container,
+            MachineBackend::Microvm,
+        ] {
+            assert!(should_print_attach_endpoints(
+                backend, true, false, true, true
+            ));
+            assert!(should_print_attach_endpoints(
+                backend, true, true, false, false
+            ));
+        }
+        // Process backend always prints (no backend PTY).
+        assert!(should_print_attach_endpoints(
+            MachineBackend::Process,
+            false,
+            true,
+            true,
+            true
+        ));
+        // Non-TTY stdio prints unless --shell overrides.
+        for backend in [MachineBackend::Container, MachineBackend::Microvm] {
+            assert!(should_print_attach_endpoints(
+                backend, false, false, false, true
+            ));
+            assert!(should_print_attach_endpoints(
+                backend, false, false, true, false
+            ));
+            assert!(!should_print_attach_endpoints(
+                backend, false, true, false, false
+            ));
+            // Live TTY on container/microvm goes interactive.
+            assert!(!should_print_attach_endpoints(
+                backend, false, false, true, true
+            ));
+        }
     }
 }

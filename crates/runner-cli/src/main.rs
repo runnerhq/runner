@@ -590,7 +590,7 @@ enum MachineCommands {
         /// Fork (child) machine name
         fork_name: String,
     },
-    /// Execute a command in a process-backend machine workspace
+    /// Execute a command in a machine workspace (all backends)
     Exec {
         /// Machine name
         name: String,
@@ -629,10 +629,16 @@ enum MachineCommands {
         /// Machine name
         name: String,
     },
-    /// Print a running machine's attach endpoints
+    /// Attach to a running machine (endpoints or interactive shell)
     Attach {
         /// Machine name
         name: String,
+        /// Print attach endpoints instead of driving a shell
+        #[arg(long)]
+        endpoints: bool,
+        /// Shell for interactive attach (Unix TTY only)
+        #[arg(long)]
+        shell: Option<String>,
     },
     /// List machines
     Ls {
@@ -2169,81 +2175,66 @@ async fn cmd_machine_exec(
     timeout_secs: u64,
     command: &[String],
 ) -> Result<()> {
-    use runner_cli::commands::machine::{
-        open_machine_runtime, resolve_machine_cwd, validate_exec_request,
-    };
-    use runner_core::fs::machine::MachineBackend;
+    use runner_cli::commands::machine::{open_machine_runtime, validate_exec_request};
+    use runner_sandbox::machine_runtime::MachineExecOptions;
+    use std::io::Write;
 
     validate_exec_request(name, timeout_secs, command).map_err(|e| anyhow::anyhow!(e))?;
     let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
-    let record = runtime
-        .store()
-        .load_machine(name)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    if record.backend != MachineBackend::Process {
-        anyhow::bail!(
-            "machine '{name}' uses the {:?} backend: exec needs a live supervisor session (process-backend machines only)",
-            record.backend
-        );
-    }
-    let workspace = runtime
-        .store()
-        .root()
-        .join(name)
-        .join(runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR);
-    let resolved_cwd = resolve_machine_cwd(&workspace, cwd).map_err(|e| anyhow::anyhow!(e))?;
-    let strict = runner_core::config::is_strict(false, config);
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-    let env = vec![
-        (
-            "RUNNER_MACHINE_WORKSPACE".to_string(),
-            workspace.display().to_string(),
-        ),
-        (
-            "RUNNER_MACHINE_CWD".to_string(),
-            resolved_cwd.display().to_string(),
-        ),
-    ];
-    match runner_providers::providers::local::execute_local_sandboxed_with_env(
-        command, &env, false, timeout, strict,
-    )
-    .await
+    let output = match runtime
+        .exec_in_machine(
+            name,
+            &MachineExecOptions {
+                argv: command.to_vec(),
+                cwd: cwd.map(str::to_string),
+                env: Vec::new(),
+                timeout: std::time::Duration::from_secs(timeout_secs),
+                pty: None,
+            },
+        )
+        .await
     {
-        Ok(code) => std::process::exit(code),
+        Ok(output) => output,
         Err(e) => {
-            eprintln!("machine exec failed: {e:#}");
+            eprintln!("machine exec failed: {e}");
             std::process::exit(1);
         }
-    }
+    };
+    std::io::stdout()
+        .write_all(&output.stdout)
+        .map_err(|e| anyhow::anyhow!("machine exec stdout write failed: {e}"))?;
+    std::io::stderr()
+        .write_all(&output.stderr)
+        .map_err(|e| anyhow::anyhow!("machine exec stderr write failed: {e}"))?;
+    std::process::exit(output.code);
 }
 
 /// `runner machine start|pause|resume|stop|rm`: lifecycle control.
-fn cmd_machine_control(config: &RunnerConfig, name: &str, action: &str) -> Result<()> {
+async fn cmd_machine_control(config: &RunnerConfig, name: &str, action: &str) -> Result<()> {
     use runner_cli::commands::machine::{
-        apply_control_action, control_action_from_name, open_machine_runtime, render_control_text,
-        render_remove_text,
+        control_action_from_name, open_machine_runtime, render_control_text, render_remove_text,
     };
     use runner_core::fs::machine::{validate_machine_name, MachineControlAction};
 
     validate_machine_name(name).map_err(|e| anyhow::anyhow!(e))?;
     let action = control_action_from_name(action).map_err(|e| anyhow::anyhow!(e))?;
     let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
-    if action == MachineControlAction::Remove {
-        runtime
-            .store()
-            .remove_machine(name)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        print!("{}", render_remove_text(name));
-        return Ok(());
-    }
-    let record = runtime
+    // Load first for the `from` state in the report; the runtime
+    // re-validates the transition before acting.
+    let from = runtime
         .store()
         .load_machine(name)
+        .map_err(|e| anyhow::anyhow!(e))?
+        .state;
+    let updated = runtime
+        .control_persistent_machine(name, action)
+        .await
         .map_err(|e| anyhow::anyhow!(e))?;
-    let from = record.state;
-    let updated =
-        apply_control_action(&runtime, &record, action).map_err(|e| anyhow::anyhow!(e))?;
-    print!("{}", render_control_text(name, from, updated.state));
+    if action == MachineControlAction::Remove {
+        print!("{}", render_remove_text(name));
+    } else {
+        print!("{}", render_control_text(name, from, updated.state));
+    }
     Ok(())
 }
 
@@ -2285,10 +2276,18 @@ fn cmd_machine_inspect(config: &RunnerConfig, name: &str, format: &str) -> Resul
     Ok(())
 }
 
-/// `runner machine attach`: print a running machine's endpoints.
-fn cmd_machine_attach(config: &RunnerConfig, name: &str) -> Result<()> {
-    use runner_cli::commands::machine::{format_state, open_machine_runtime, render_attach_text};
+/// `runner machine attach`: endpoints or an interactive shell.
+async fn cmd_machine_attach(
+    config: &RunnerConfig,
+    name: &str,
+    endpoints: bool,
+    shell: Option<&str>,
+) -> Result<()> {
+    use runner_cli::commands::machine::{
+        format_state, open_machine_runtime, render_attach_text, should_print_attach_endpoints,
+    };
     use runner_core::fs::machine::{validate_machine_name, MachineState};
+    use std::io::IsTerminal;
 
     validate_machine_name(name).map_err(|e| anyhow::anyhow!(e))?;
     let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
@@ -2307,8 +2306,69 @@ fn cmd_machine_attach(config: &RunnerConfig, name: &str) -> Result<()> {
         .root()
         .join(name)
         .join(runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR);
-    print!("{}", render_attach_text(name, &record, &workspace));
+    if should_print_attach_endpoints(
+        record.backend,
+        endpoints,
+        shell.is_some(),
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        print!("{}", render_attach_text(name, &record, &workspace));
+        return Ok(());
+    }
+    let shell = shell.unwrap_or("/bin/sh");
+    cmd_machine_attach_interactive(&runtime, name, shell).await
+}
+
+/// Interactive attach (Unix): host terminal raw under a RAII guard
+/// while the shell runs under a backend PTY sized from the host
+/// winsize; termios restores unconditionally on drop.
+#[cfg(unix)]
+async fn cmd_machine_attach_interactive(
+    runtime: &runner_sandbox::machine_runtime::MachineRuntime,
+    name: &str,
+    shell: &str,
+) -> Result<()> {
+    use runner_sandbox::machine_runtime::{
+        host_winsize_pty_spec, MachineExecOptions, PtyTermiosGuard,
+    };
+    use std::io::Write;
+
+    let guard = PtyTermiosGuard::new(libc::STDIN_FILENO).map_err(|e| anyhow::anyhow!(e))?;
+    guard.make_raw().map_err(|e| anyhow::anyhow!(e))?;
+    let output = runtime
+        .exec_in_machine(
+            name,
+            &MachineExecOptions {
+                argv: vec![shell.to_string()],
+                cwd: None,
+                env: Vec::new(),
+                timeout: std::time::Duration::from_secs(3600),
+                pty: Some(host_winsize_pty_spec()),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("machine attach failed: {e}"))?;
+    // Restore the host terminal before printing captured output.
+    drop(guard);
+    std::io::stdout()
+        .write_all(&output.stdout)
+        .map_err(|e| anyhow::anyhow!("machine attach stdout write failed: {e}"))?;
+    std::io::stderr()
+        .write_all(&output.stderr)
+        .map_err(|e| anyhow::anyhow!("machine attach stderr write failed: {e}"))?;
     Ok(())
+}
+
+/// Interactive attach has no PTY stack on Windows: fail closed
+/// with a pointer at `--endpoints`.
+#[cfg(windows)]
+async fn cmd_machine_attach_interactive(
+    _runtime: &runner_sandbox::machine_runtime::MachineRuntime,
+    _name: &str,
+    _shell: &str,
+) -> Result<()> {
+    anyhow::bail!("interactive machine attach needs a Unix TTY; re-run with --endpoints");
 }
 
 /// `runner image prune`: drop unreferenced blobs and stale staging files.
@@ -3480,22 +3540,26 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                             .await?;
                     }
                     MachineCommands::Start { name } => {
-                        cmd_machine_control(&config, &name, "start")?;
+                        cmd_machine_control(&config, &name, "start").await?;
                     }
                     MachineCommands::Pause { name } => {
-                        cmd_machine_control(&config, &name, "pause")?;
+                        cmd_machine_control(&config, &name, "pause").await?;
                     }
                     MachineCommands::Resume { name } => {
-                        cmd_machine_control(&config, &name, "resume")?;
+                        cmd_machine_control(&config, &name, "resume").await?;
                     }
                     MachineCommands::Stop { name } => {
-                        cmd_machine_control(&config, &name, "stop")?;
+                        cmd_machine_control(&config, &name, "stop").await?;
                     }
                     MachineCommands::Rm { name } => {
-                        cmd_machine_control(&config, &name, "rm")?;
+                        cmd_machine_control(&config, &name, "rm").await?;
                     }
-                    MachineCommands::Attach { name } => {
-                        cmd_machine_attach(&config, &name)?;
+                    MachineCommands::Attach {
+                        name,
+                        endpoints,
+                        shell,
+                    } => {
+                        cmd_machine_attach(&config, &name, endpoints, shell.as_deref()).await?;
                     }
                     MachineCommands::Ls { format } => {
                         cmd_machine_ls(&config, &format)?;

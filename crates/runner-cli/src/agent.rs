@@ -483,70 +483,38 @@ impl AgentTools for CliAgentTools {
         &self,
         args: &runner_core::mcp::tools::MachineExecArgs,
     ) -> Result<serde_json::Value, ToolError> {
-        use crate::commands::machine::{open_machine_runtime, resolve_machine_cwd};
-        use runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR;
+        use crate::commands::machine::open_machine_runtime;
+        use runner_sandbox::machine_runtime::MachineExecOptions;
 
         let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
-        let record = runtime
-            .store()
-            .load_machine(&args.name)
-            .map_err(ToolError::internal)?;
-        if record.backend != runner_core::fs::machine::MachineBackend::Process {
-            return Err(ToolError::invalid_params(format!(
-                "machine '{}' uses the {:?} backend: exec needs a live supervisor session (process-backend machines only)",
-                args.name, record.backend
-            )));
-        }
-        let workspace = runtime
-            .store()
-            .root()
-            .join(&args.name)
-            .join(MACHINE_WORKSPACE_SUBDIR);
-        let resolved_cwd = resolve_machine_cwd(&workspace, args.cwd.as_deref())
-            .map_err(ToolError::invalid_params)?;
         let timeout_secs = args
             .timeout_secs
             .unwrap_or(runner_core::mcp::tools::DEFAULT_MACHINE_EXEC_TIMEOUT_SECS);
         let start = Instant::now();
-        let env = vec![
-            (
-                "RUNNER_MACHINE_WORKSPACE".to_string(),
-                workspace.display().to_string(),
-            ),
-            (
-                "RUNNER_MACHINE_CWD".to_string(),
-                resolved_cwd.display().to_string(),
-            ),
-        ];
-        // Same capture contract as `exec_command`: captured stdio
-        // (never inherited — that would corrupt the MCP stream),
-        // timeouts reported as data.
-        match runner_providers::providers::local::execute_captured(
-            &args.command,
-            &env,
-            false,
-            Duration::from_secs(timeout_secs),
-        )
-        .await
+        // All backends through the runtime: captured stdio (never
+        // inherited — that would corrupt the MCP stream), timeouts
+        // reported as data with the full shape.
+        match runtime
+            .exec_in_machine(
+                &args.name,
+                &MachineExecOptions {
+                    argv: args.command.clone(),
+                    cwd: args.cwd.clone(),
+                    env: Vec::new(),
+                    timeout: Duration::from_secs(timeout_secs),
+                    pty: None,
+                },
+            )
+            .await
         {
             Ok(out) => Ok(serde_json::json!({
                 "code": out.code,
                 "stdout": String::from_utf8_lossy(&out.stdout),
                 "stderr": String::from_utf8_lossy(&out.stderr),
                 "elapsed_secs": start.elapsed().as_secs_f64(),
-                "timeout": false,
+                "timeout": out.timed_out,
             })),
-            Err(e) => {
-                let message = format!("{e:#}");
-                if message.contains("timed out") {
-                    Ok(serde_json::json!({
-                        "timeout": true,
-                        "elapsed_secs": start.elapsed().as_secs_f64(),
-                    }))
-                } else {
-                    Err(ToolError::internal(message))
-                }
-            }
+            Err(message) => Err(classify_machine_exec_error(&message)),
         }
     }
 
@@ -554,7 +522,7 @@ impl AgentTools for CliAgentTools {
         &self,
         args: &runner_core::mcp::tools::MachineControlArgs,
     ) -> Result<serde_json::Value, ToolError> {
-        use crate::commands::machine::{apply_control_action, open_machine_runtime};
+        use crate::commands::machine::open_machine_runtime;
 
         let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
         match args.action.trim().to_ascii_lowercase().as_str() {
@@ -574,28 +542,58 @@ impl AgentTools for CliAgentTools {
                     .map_err(ToolError::internal)?;
                 serde_json::to_value(&record).map_err(|e| ToolError::internal(e.to_string()))
             }
-            "rm" => {
-                let name = args.name.as_deref().unwrap_or("");
-                runtime
-                    .store()
-                    .remove_machine(name)
-                    .map_err(ToolError::internal)?;
-                Ok(serde_json::json!({ "removed": name }))
-            }
             action => {
                 let name = args.name.as_deref().unwrap_or("");
                 let parsed = runner_core::fs::machine::parse_control_action(action)
                     .map_err(ToolError::invalid_params)?;
+                // Load first so unknown slots stay `-32603`, and
+                // pre-validate the transition so illegal moves stay
+                // `-32602`; the runtime then drives the real effect.
                 let record = runtime
                     .store()
                     .load_machine(name)
                     .map_err(ToolError::internal)?;
-                let updated = apply_control_action(&runtime, &record, parsed)
-                    .map_err(ToolError::invalid_params)?;
-                serde_json::to_value(&updated).map_err(|e| ToolError::internal(e.to_string()))
+                if parsed != runner_core::fs::machine::MachineControlAction::Remove {
+                    runner_core::fs::machine::check_control_transition(record.state, parsed)
+                        .map_err(ToolError::invalid_params)?;
+                }
+                let updated = runtime
+                    .control_persistent_machine(name, parsed)
+                    .await
+                    .map_err(|e| {
+                        if e.contains("cannot ") && e.contains(" from state ") {
+                            ToolError::invalid_params(e)
+                        } else {
+                            ToolError::internal(e)
+                        }
+                    })?;
+                if parsed == runner_core::fs::machine::MachineControlAction::Remove {
+                    Ok(serde_json::json!({ "removed": name }))
+                } else {
+                    serde_json::to_value(&updated).map_err(|e| ToolError::internal(e.to_string()))
+                }
             }
         }
     }
+}
+
+/// Map a machine-exec failure onto MCP codes: invalid input,
+/// unrunning slots, offline supervisors, and cwd escapes are
+/// invalid params (`-32602`); unknown slots, store failures, and
+/// runtime failures are internal (`-32603`).
+fn classify_machine_exec_error(message: &str) -> ToolError {
+    if message.contains("need running")
+        || message.contains("offline")
+        || message.contains("cwd")
+        || message.contains("timeout_secs")
+        || message.contains("needs a command")
+        || message.contains("must not be blank")
+        || message.contains("workspace-relative")
+        || message.contains("pty")
+    {
+        return ToolError::invalid_params(message.to_string());
+    }
+    ToolError::internal(message.to_string())
 }
 
 #[cfg(test)]
@@ -820,13 +818,41 @@ mod tests {
                 cwd,
             }
         };
-        // MicroVM backend has no live supervisor: fail closed.
+        let control =
+            |action: &str, name: Option<&str>| runner_core::mcp::tools::MachineControlArgs {
+                action: action.to_string(),
+                name: name.map(str::to_string),
+            };
+        // Created microvm is unrunning: fail closed.
         let err = agent
             .machine_exec(&exec("vm", vec!["echo".to_string()], None))
             .await
             .unwrap_err();
         assert_eq!(err.code, -32602);
-        assert!(err.message.contains("live supervisor"), "{}", err.message);
+        assert!(err.message.contains("need running"), "{}", err.message);
+        // Running microvm without a supervisor socket: actionable
+        // offline diagnostic, never a faked success.
+        agent
+            .machine_control(&control("start", Some("vm")))
+            .await
+            .unwrap();
+        let err = agent
+            .machine_exec(&exec("vm", vec!["echo".to_string()], None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("offline"), "{}", err.message);
+        // Stopped microvm is unrunning again.
+        agent
+            .machine_control(&control("stop", Some("vm")))
+            .await
+            .unwrap();
+        let err = agent
+            .machine_exec(&exec("vm", vec!["echo".to_string()], None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("need running"), "{}", err.message);
         // Cwd escape fails closed before any spawn.
         let err = agent
             .machine_exec(&exec(

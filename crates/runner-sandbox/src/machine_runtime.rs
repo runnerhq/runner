@@ -15,7 +15,7 @@ use runner_core::config::SandboxMachinesConfig;
 use runner_core::fs::cow::cow_clone_tree;
 use runner_core::fs::machine::{
     check_control_transition, resolve_machine_dir, validate_machine_exec, MachineBackend,
-    MachineControlAction, MachineRecord, MachineState, MachineStore, NewMachineSpec,
+    MachineControlAction, MachineRecord, MachineState, MachineStore, NewMachineSpec, RootMode,
     MACHINE_BUNDLE_SUBDIR, MACHINE_WORKSPACE_SUBDIR,
 };
 use runner_guest_agent::PtySpec;
@@ -431,7 +431,18 @@ impl MachineRuntime {
         }
         let workspace = self.slot_path(&record.name).join(MACHINE_WORKSPACE_SUBDIR);
         let cwd = resolve_confined_cwd(&workspace, opts.cwd.as_deref())?;
-        let env = sanitize_exec_env(&record.env, &opts.env)?;
+        // Workspace/cwd record for the child, on by default: the
+        // computed pairs go first so an explicit caller override
+        // (appended last) wins over them.
+        let mut extra = vec![
+            (
+                "RUNNER_MACHINE_WORKSPACE".to_string(),
+                workspace.display().to_string(),
+            ),
+            ("RUNNER_MACHINE_CWD".to_string(), cwd.display().to_string()),
+        ];
+        extra.extend(opts.env.iter().cloned());
+        let env = sanitize_exec_env(&record.env, &extra)?;
         let mut cmd = tokio::process::Command::new(&opts.argv[0]);
         cmd.args(&opts.argv[1..])
             .current_dir(&cwd)
@@ -591,6 +602,79 @@ impl MachineRuntime {
         }
     }
 
+    /// Run one command over an already-connected persistent guest
+    /// stream. Same confinement contract as the single-shot microvm
+    /// path (running microvm slot, no host-relative cwd, validated
+    /// `pty`, record env merged under caller env, profile services);
+    /// the caller owns the [`VsockSession`](crate::vsock::VsockSession)
+    /// lifecycle. Unknown machines, non-microvm backends, unrunning
+    /// slots, and host-relative cwds fail closed without touching
+    /// the session.
+    pub async fn exec_in_microvm_session(
+        &self,
+        session: &mut crate::vsock::VsockSession,
+        name: &str,
+        opts: &MachineExecOptions,
+    ) -> Result<MachineExecOutput, String> {
+        validate_machine_exec(opts.timeout.as_secs(), &opts.argv)?;
+        let record = self.store.load_machine(name)?;
+        if record.backend != MachineBackend::Microvm {
+            return Err(format!(
+                "machine {:?} uses the {:?} backend: session exec needs a microvm",
+                record.name, record.backend
+            ));
+        }
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for exec",
+                record.name, record.state
+            ));
+        }
+        if opts.cwd.is_some() {
+            // Same host-relative refusal as the single-shot path:
+            // the guest has no workspace mount contract.
+            return Err("microvm exec does not take a host-relative cwd".to_string());
+        }
+        if let Some(pty) = &opts.pty {
+            runner_guest_agent::validate_pty_spec(pty)?;
+        }
+        let env = sanitize_exec_env(&record.env, &opts.env)?;
+        let services = self.profile_service_units(&record)?;
+        let request = runner_guest_agent::ExecRequest {
+            pty: opts.pty,
+            stdin_b64: None,
+            argv: opts.argv.clone(),
+            cwd: "/".to_string(),
+            env,
+            timeout_secs: opts.timeout.as_secs().max(1),
+            entropy_seed_b64: None,
+            instance_hostname: None,
+            keep_alive: None,
+            services,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        match session
+            .exec(&request, opts.timeout, &mut stdout, &mut stderr)
+            .await
+        {
+            Ok(code) => Ok(MachineExecOutput {
+                code,
+                stdout,
+                stderr,
+                timed_out: false,
+            }),
+            // Same timeout text the single-shot path keys on.
+            Err(error) if error.contains("timed out") => Ok(MachineExecOutput {
+                code: EXEC_TIMEOUT_CODE,
+                stdout,
+                stderr,
+                timed_out: true,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Profile service units for a microvm exec request: only when
     /// the record enables services AND the operator config allows
     /// them; anything else (including a profile that resolves to no
@@ -622,11 +706,12 @@ impl MachineRuntime {
     }
 
     /// Drive a lifecycle transition, bridging the store state with
-    /// the real container runtime for pause/resume/stop. Process
-    /// and MicroVM backends, `Start` (no Part 1 starter), and
-    /// containers without a discoverable runtime (unit tests)
-    /// update metadata only; a discovered runtime whose control
-    /// call fails propagates the error with no state change.
+    /// the real container runtime for start/pause/resume/stop.
+    /// Process and MicroVM backends, and containers without a
+    /// discoverable runtime or a provisioned slot rootfs (unit
+    /// tests), update metadata only; a discovered runtime whose
+    /// control call fails propagates the error with no state
+    /// change.
     pub async fn control_persistent_machine(
         &self,
         name: &str,
@@ -642,7 +727,7 @@ impl MachineRuntime {
         &self,
         name: &str,
         action: MachineControlAction,
-        probe_runtime: &dyn Fn() -> Result<PathBuf, String>,
+        probe_runtime: &(dyn Fn() -> Result<PathBuf, String> + Send + Sync),
     ) -> Result<MachineRecord, String> {
         let record = self.store.load_machine(name)?;
         if action == MachineControlAction::Remove {
@@ -663,6 +748,24 @@ impl MachineRuntime {
             return Ok(record);
         }
         let target = check_control_transition(record.state, action)?;
+        if record.backend == MachineBackend::Container && action == MachineControlAction::Start {
+            // Real boot when a runtime is discovered AND the slot
+            // carries a provisioned rootfs; metadata-only otherwise
+            // (unit tests without OCI fixtures stay green). A start
+            // that runs and fails propagates fail-closed with no
+            // state change.
+            if let (Ok(runtime), Some(rootfs)) =
+                (probe_runtime(), slot_rootfs_dir(&self.slot_path(name)))
+            {
+                let spec = self.persistent_start_spec(&record, &rootfs)?;
+                crate::oci::start_persistent_container(
+                    &runtime,
+                    &crate::oci::machine_container_id(&record.name)?,
+                    &spec,
+                )
+                .await?;
+            }
+        }
         if record.backend == MachineBackend::Container
             && !matches!(action, MachineControlAction::Start)
         {
@@ -684,6 +787,94 @@ impl MachineRuntime {
         }
         self.store.update_state(name, target)
     }
+
+    /// Build the persistent-container spec for a container `Start`:
+    /// slot workspace bind (mounted at `OCI_WORKDIR` by the
+    /// starter), idle entrypoint, validated record env, cgroup
+    /// limits, CDI GPU requests, and the service gate. A
+    /// userns-root record without configured subordinate ids fails
+    /// closed rather than booting a weaker mapping.
+    fn persistent_start_spec(
+        &self,
+        record: &MachineRecord,
+        rootfs: &Path,
+    ) -> Result<crate::oci::PersistentContainerSpec, String> {
+        let userns_root = match record.root_access {
+            RootMode::UserNsRoot => {
+                if !self.config.allow_userns_subids {
+                    return Err(format!(
+                        "machine {:?} needs userns-root but \
+                         sandbox.machines.allow_userns_subids is off",
+                        record.name
+                    ));
+                }
+                match (self.config.subuid_start, self.config.subgid_start) {
+                    (Some(uid), Some(gid)) => Some((uid, gid, self.config.subid_count)),
+                    _ => {
+                        return Err(format!(
+                            "machine {:?} needs userns-root subordinate ids \
+                             (subuid_start/subgid_start)",
+                            record.name
+                        ));
+                    }
+                }
+            }
+            RootMode::Unprivileged | RootMode::GuestRoot => None,
+        };
+        // Re-validate the record env through the exec merger so a
+        // hand-edited `=`/NUL key can never corrupt the bundle env.
+        let merged = sanitize_exec_env(&record.env, &[])?;
+        let slot = self.slot_path(&record.name);
+        Ok(crate::oci::PersistentContainerSpec {
+            bundle_dir: slot.join("bundle"),
+            rootfs_dir: rootfs.to_path_buf(),
+            workspace_host: slot.join(MACHINE_WORKSPACE_SUBDIR),
+            env: merged
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect(),
+            entrypoint: vec!["sleep".to_string(), "infinity".to_string()],
+            userns_root,
+            services_enabled: record.services_enabled && self.config.allow_services,
+            gpus: container_start_gpus(record),
+            strict_devices: false,
+            cdi_dirs: None,
+            limits: Some(container_start_limits(record)),
+            no_network: false,
+        })
+    }
+}
+
+/// Provisioned slot rootfs for a container `Start`
+/// (`slot/rootfs/`): `None` keeps `Start` metadata-only.
+fn slot_rootfs_dir(slot: &Path) -> Option<PathBuf> {
+    let rootfs = slot.join(MACHINE_BUNDLE_SUBDIR);
+    rootfs.is_dir().then_some(rootfs)
+}
+
+/// cgroup v2 limits for a container `Start`: CPU weight scales with
+/// the record vcpus (100 per vcpu, the cgroup default per core),
+/// memory is the record reservation in bytes. Clamped into the
+/// bundle-accepted ranges so hand-edited records fail safe.
+fn container_start_limits(record: &MachineRecord) -> (u64, u64) {
+    let cpu_weight = (record.vcpu_count as u64)
+        .saturating_mul(100)
+        .clamp(1, 10000);
+    let memory_max = record
+        .mem_size_mib
+        .saturating_mul(1024 * 1024)
+        .clamp(1, i64::MAX as u64);
+    (cpu_weight, memory_max)
+}
+
+/// CDI GPU requests for a container `Start`: bare device indices,
+/// resolved vendor-agnostically by the CDI selector (a `kind=name`
+/// pin needs a vendor the record never carries). Empty when the
+/// record wants no GPUs, skipping device resolution entirely.
+fn container_start_gpus(record: &MachineRecord) -> Vec<String> {
+    (0..record.gpu_count)
+        .map(|index| index.to_string())
+        .collect()
 }
 
 /// Exit code for a timed-out machine exec (the `timeout(1)`
@@ -818,6 +1009,33 @@ pub fn clamp_pty_size(cols: u16, rows: u16) -> PtySpec {
         cols: cols.clamp(1, 512),
         rows: rows.clamp(1, 512),
     }
+}
+
+/// Host terminal size as a PTY spec for `machine attach`: reads
+/// `TIOCGWINSZ` from stdout, falling back to 80x24 when stdout is
+/// not a terminal (pipes, CI) or the ioctl fails. Always clamped
+/// into the guest-accepted range via [`clamp_pty_size`].
+#[cfg(unix)]
+pub fn host_winsize_pty_spec() -> PtySpec {
+    let (mut cols, mut rows) = (80u16, 24u16);
+    let mut winsize: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `winsize` is a plain repr(C) struct; `TIOCGWINSZ`
+    // only writes it on success.
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut winsize) } == 0 {
+        if winsize.ws_col > 0 {
+            cols = winsize.ws_col;
+        }
+        if winsize.ws_row > 0 {
+            rows = winsize.ws_row;
+        }
+    }
+    clamp_pty_size(cols, rows)
+}
+
+/// Platforms without POSIX winsize always size attach at 80x24.
+#[cfg(windows)]
+pub fn host_winsize_pty_spec() -> PtySpec {
+    PtySpec { cols: 80, rows: 24 }
 }
 
 /// RAII host terminal guard: saves the termios of `fd` on creation
@@ -1232,6 +1450,222 @@ mod tests {
         assert_eq!(out.code, 124);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_process_injects_workspace_env_by_default() {
+        let (_dir, runtime) = runtime("rt-exec-env");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let workspace = runtime.slot_path("proc").join("workspace");
+        let expected = workspace.canonicalize().unwrap();
+        // Empty caller env: both records land with computed values.
+        let out = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    argv: vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "echo $RUNNER_MACHINE_WORKSPACE; echo $RUNNER_MACHINE_CWD".to_string(),
+                    ],
+                    ..exec_opts(Vec::new())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap(), expected.display().to_string());
+        assert_eq!(lines.next().unwrap(), expected.display().to_string());
+        // Explicit caller override wins over the default.
+        let out = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    argv: vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "echo $RUNNER_MACHINE_CWD".to_string(),
+                    ],
+                    env: vec![(
+                        "RUNNER_MACHINE_CWD".to_string(),
+                        "/tmp/caller-wins".to_string(),
+                    )],
+                    ..exec_opts(Vec::new())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.trim(), "/tmp/caller-wins");
+    }
+
+    // Session exec against a connected stream: every refusal fires
+    // before the session is touched (the fake guest never sees a
+    // request line).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn microvm_session_exec_refusals_without_touching_session() {
+        let (dir, runtime) = runtime("rt-session-refuse");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let uds = dir.path().join("v.sock");
+        let listen_path = crate::vsock::guest_listen_path(&uds);
+        let dialed = tokio::spawn({
+            let uds = uds.clone();
+            async move { crate::vsock::VsockSession::connect(&uds, Duration::from_secs(10)).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !listen_path.exists() {
+            assert!(std::time::Instant::now() < deadline, "listener never bound");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let guest = tokio::net::UnixStream::connect(&listen_path).await.unwrap();
+        let mut session = dialed.await.unwrap().unwrap();
+
+        // Unknown machine, empty argv, wrong backend, unrunning
+        // slot, host-relative cwd, bad pty: all fail closed.
+        let err = runtime
+            .exec_in_microvm_session(&mut session, "ghost", &exec_opts(vec!["true"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+        let err = runtime
+            .exec_in_microvm_session(&mut session, "vm", &exec_opts(Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("needs a command"), "{err}");
+        let err = runtime
+            .exec_in_microvm_session(&mut session, "proc", &exec_opts(vec!["true"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("needs a microvm"), "{err}");
+        let err = runtime
+            .exec_in_microvm_session(&mut session, "vm", &exec_opts(vec!["true"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("need running"), "{err}");
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        let err = runtime
+            .exec_in_microvm_session(
+                &mut session,
+                "vm",
+                &MachineExecOptions {
+                    cwd: Some("sub".to_string()),
+                    ..exec_opts(vec!["true"])
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("host-relative cwd"), "{err}");
+        let err = runtime
+            .exec_in_microvm_session(
+                &mut session,
+                "vm",
+                &MachineExecOptions {
+                    pty: Some(PtySpec { cols: 0, rows: 24 }),
+                    ..exec_opts(vec!["true"])
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        session.close().await.unwrap();
+        drop(guest);
+    }
+
+    // Session exec success path: one command over the kept-alive
+    // stream streams chunks and the exit code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn microvm_session_exec_serves_fake_guest() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (dir, runtime) = runtime("rt-session-ok");
+        let mut spec = NewMachineSpec::named(
+            "vm",
+            MachineBackend::Microvm,
+            WorkloadProfile::AgentWorkspace,
+        );
+        spec.env.insert("KEEP".to_string(), "record".to_string());
+        runtime.create_machine(&spec).unwrap();
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        let uds = dir.path().join("v.sock");
+        let listen_path = crate::vsock::guest_listen_path(&uds);
+        let dialed = tokio::spawn({
+            let uds = uds.clone();
+            async move { crate::vsock::VsockSession::connect(&uds, Duration::from_secs(10)).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !listen_path.exists() {
+            assert!(std::time::Instant::now() < deadline, "listener never bound");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let guest = tokio::net::UnixStream::connect(&listen_path).await.unwrap();
+        let (guest_reader, mut guest_writer) = guest.into_split();
+        let mut guest_lines = tokio::io::BufReader::new(guest_reader).lines();
+        let mut session = dialed.await.unwrap().unwrap();
+        let guest_task = tokio::spawn(async move {
+            use base64::Engine;
+            let line = guest_lines.next_line().await.unwrap().unwrap();
+            let request: runner_guest_agent::ExecRequest =
+                serde_json::from_str(line.trim()).unwrap();
+            let chunk = runner_guest_agent::ExecChunk {
+                stream: runner_guest_agent::STREAM_STDOUT,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(b"guest-out"),
+            };
+            guest_writer
+                .write_all(runner_guest_agent::encode_line(&chunk).unwrap().as_bytes())
+                .await
+                .unwrap();
+            let result = runner_guest_agent::ExecResult { exit_code: 7 };
+            guest_writer
+                .write_all(runner_guest_agent::encode_line(&result).unwrap().as_bytes())
+                .await
+                .unwrap();
+            request
+        });
+        let out = runtime
+            .exec_in_microvm_session(&mut session, "vm", &exec_opts(vec!["id"]))
+            .await
+            .unwrap();
+        assert_eq!(out.code, 7);
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout, b"guest-out");
+        assert!(out.stderr.is_empty());
+        let request = guest_task.await.unwrap();
+        assert_eq!(request.argv, vec!["id".to_string()]);
+        assert!(request
+            .env
+            .contains(&("KEEP".to_string(), "record".to_string())));
+        session.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn exec_refuses_offline_machines_fail_closed() {
         let (_dir, runtime) = runtime("rt-exec-refuse");
@@ -1422,5 +1856,165 @@ mod tests {
             runtime.store().load_machine("ctr").unwrap().state,
             MachineState::Paused
         );
+    }
+
+    // Container Start with a discovered runtime but no slot rootfs
+    // stays metadata-only (no OCI fixtures on disk).
+    #[tokio::test]
+    async fn control_start_without_rootfs_stays_metadata_only() {
+        use runner_core::fs::machine::MachineControlAction;
+        let (_dir, runtime) = runtime("rt-start-norootfs");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "ctr",
+                MachineBackend::Container,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let probe = || Ok::<PathBuf, String>(PathBuf::from("runc"));
+        let record = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Start, &probe)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        // No bundle was staged: the starter never ran.
+        assert!(!runtime.slot_path("ctr").join("bundle").exists());
+    }
+
+    // Container Start with runtime + rootfs boots through the
+    // starter: success transitions, failure propagates with state
+    // untouched and the slot bundle left for inspection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_start_boots_persistent_container() {
+        use runner_core::fs::machine::MachineControlAction;
+        let dir = runner_core::test_support::TempDir::new("rt-start-live").unwrap();
+        let shim = dir.path().join("runc");
+        let calls_path = dir.path().join("calls");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                calls_path.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = SandboxMachinesConfig {
+            dir: Some(dir.path().join("machines")),
+            ..SandboxMachinesConfig::default()
+        };
+        let runtime = MachineRuntime::open(&config).unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "ctr",
+                MachineBackend::Container,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        std::fs::create_dir_all(runtime.slot_path("ctr").join("rootfs")).unwrap();
+        let probe = || Ok::<PathBuf, String>(shim.clone());
+        let record = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Start, &probe)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        assert!(runtime
+            .slot_path("ctr")
+            .join("bundle")
+            .join("config.json")
+            .is_file());
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("run --detach"), "{calls}");
+        assert!(calls.contains("runner-mach-ctr"), "{calls}");
+        // Failing starter: error propagates, state untouched.
+        std::fs::write(&shim, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "ctr2",
+                MachineBackend::Container,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        std::fs::create_dir_all(runtime.slot_path("ctr2").join("rootfs")).unwrap();
+        let err = runtime
+            .control_persistent_machine_with_probe("ctr2", MachineControlAction::Start, &probe)
+            .await
+            .unwrap_err();
+        assert!(err.contains("start failed"), "{err}");
+        assert_eq!(
+            runtime.store().load_machine("ctr2").unwrap().state,
+            MachineState::Created
+        );
+    }
+
+    #[test]
+    fn start_spec_helpers_map_record_fields() {
+        let (_dir, runtime) = runtime("rt-start-spec");
+        let mut spec = NewMachineSpec::named(
+            "ctr",
+            MachineBackend::Container,
+            WorkloadProfile::AgentWorkspace,
+        );
+        spec.gpu_count = 3;
+        spec.vcpu_count = 4;
+        spec.mem_size_mib = 8192;
+        spec.services_enabled = true;
+        runtime.create_machine(&spec).unwrap();
+        let record = runtime.store().load_machine("ctr").unwrap();
+        assert_eq!(container_start_limits(&record), (400, 8192 * 1024 * 1024));
+        assert_eq!(
+            container_start_gpus(&record),
+            vec!["0".to_string(), "1".to_string(), "2".to_string()]
+        );
+        // Zero resources clamp into the accepted ranges.
+        let mut bare = record.clone();
+        bare.vcpu_count = 0;
+        bare.mem_size_mib = 0;
+        bare.gpu_count = 0;
+        assert_eq!(container_start_limits(&bare), (1, 1));
+        assert!(container_start_gpus(&bare).is_empty());
+        // Rootfs gate + spec shape.
+        let slot = runtime.slot_path("ctr");
+        assert!(slot_rootfs_dir(&slot).is_none());
+        std::fs::create_dir_all(slot.join("rootfs")).unwrap();
+        let rootfs = slot_rootfs_dir(&slot).unwrap();
+        let built = runtime.persistent_start_spec(&record, &rootfs).unwrap();
+        assert_eq!(
+            built.entrypoint,
+            vec!["sleep".to_string(), "infinity".to_string()]
+        );
+        assert_eq!(built.rootfs_dir, rootfs);
+        assert!(built.workspace_host.ends_with("workspace"));
+        assert_eq!(built.limits, Some((400, 8192 * 1024 * 1024)));
+        assert_eq!(
+            built.gpus,
+            vec!["0".to_string(), "1".to_string(), "2".to_string()]
+        );
+        // Record wants services but the operator config forbids them.
+        assert!(!built.services_enabled);
+        // Userns-root without subordinate ids fails closed.
+        let mut userns_spec = NewMachineSpec::named(
+            "ctruser",
+            MachineBackend::Container,
+            WorkloadProfile::AgentWorkspace,
+        );
+        userns_spec.root_access = RootMode::UserNsRoot;
+        runtime.create_machine(&userns_spec).unwrap();
+        let userns_record = runtime.store().load_machine("ctruser").unwrap();
+        let err = runtime
+            .persistent_start_spec(&userns_record, &rootfs)
+            .unwrap_err();
+        assert!(err.contains("allow_userns_subids"), "{err}");
+    }
+
+    #[test]
+    fn host_winsize_pty_spec_stays_in_range() {
+        let spec = host_winsize_pty_spec();
+        assert!((1..=512).contains(&spec.cols));
+        assert!((1..=512).contains(&spec.rows));
     }
 }

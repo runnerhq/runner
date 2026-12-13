@@ -425,7 +425,7 @@ pub trait AgentTools: Send + Sync + std::fmt::Debug {
     /// Fork a parent machine into an independent child slot (both
     /// names arrive validated).
     async fn machine_fork(&self, args: &MachineForkArgs) -> Result<serde_json::Value, ToolError>;
-    /// Execute a command for a process-backend machine (name,
+    /// Execute a command in a machine (any backend; name,
     /// positive timeout, and non-empty argv arrive validated).
     async fn machine_exec(&self, args: &MachineExecArgs) -> Result<serde_json::Value, ToolError>;
     /// List, inspect, or lifecycle-control machines (`action`
@@ -1703,7 +1703,7 @@ pub fn tool_description(name: &str) -> &'static str {
         TOOL_MACHINE_CREATE => "Create a persistent named sandbox machine for agents.",
         TOOL_MACHINE_FORK => "Fork a parent machine into an independent child slot.",
         TOOL_MACHINE_EXEC => {
-            "Execute a command for a process-backend machine (cwd-confined, timeout-bounded)."
+            "Execute a command in a machine (any backend; cwd-confined, timeout-bounded)."
         }
         TOOL_MACHINE_CONTROL => {
             "List, inspect, or lifecycle-control machines (start|pause|resume|stop|rm)."
