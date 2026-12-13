@@ -300,6 +300,7 @@ async fn dispatch_command(
         instance_hostname,
         keep_alive: None,
         services: Vec::new(),
+        stream_stdin: None,
     };
     crate::vsock::dispatch(
         vsock,

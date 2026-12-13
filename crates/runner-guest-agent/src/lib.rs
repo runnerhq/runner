@@ -201,6 +201,15 @@ pub struct ExecRequest {
     /// interactive commands. `None` keeps stdin empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_b64: Option<String>,
+    /// Opt in to mid-session PTY input frames ([`PtyInput`]):
+    /// only `Some(true)` spawns the guest stdin pump (which then
+    /// waits for the end marker or EOF before the serve
+    /// completes). `None`/`Some(false)` keeps the historical
+    /// one-shot behavior — initial `stdin_b64`, output chunks,
+    /// result — with no host-input wait. Skipped on the wire
+    /// unless set, so default frames stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_stdin: Option<bool>,
 }
 
 /// Pseudo-terminal dimensions (columns × rows) for PTY execution.
@@ -434,7 +443,7 @@ pub fn run_agent<S: Read + Write + ShutdownWrite + CloneStream + Send + 'static>
     let mut reader = BufReader::new(&mut stream);
     let request = read_request(&mut reader)?
         .ok_or_else(|| "host closed the stream before sending a request".to_string())?;
-    let pending = drain_pty_pending(&mut reader, request.pty.is_some());
+    let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
     serve_request(reader.into_inner(), request, true, pending)
 }
 
@@ -454,14 +463,15 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<ExecRequest>, Strin
     decode_line(&line).map(Some)
 }
 
-/// Drain bytes the request fill already pulled past a PTY
-/// request line: pipelined input frames belong to the PTY
-/// stdin thread, not the next `read_request` (dropping the
-/// buffer here would swallow them and deadlock the session).
-/// Non-PTY requests leave the buffer untouched — a pipelined
-/// request N+1 stays for the loop, exactly as before.
-fn drain_pty_pending<R: Read>(reader: &mut BufReader<R>, is_pty: bool) -> Vec<u8> {
-    if !is_pty {
+/// Drain bytes the request fill already pulled past a
+/// streaming-PTY request line: pipelined input frames belong
+/// to the PTY stdin thread, not the next `read_request`
+/// (dropping the buffer here would swallow them and deadlock
+/// the session). Non-streaming requests leave the buffer
+/// untouched — a pipelined request N+1 stays for the loop,
+/// exactly as before.
+fn drain_pty_pending<R: Read>(reader: &mut BufReader<R>, streaming: bool) -> Vec<u8> {
+    if !streaming {
         return Vec::new();
     }
     let pending = reader.buffer().to_vec();
@@ -779,6 +789,12 @@ fn serve_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
     if request.argv.is_empty() {
         return Err("empty argv in exec request".to_string());
     }
+    // Sole dispatch point: streaming stdin without a PTY is a
+    // contradiction (piped stdin arrives up front via
+    // `stdin_b64`), so refuse before warmup, spawn, or serve.
+    if request.stream_stdin == Some(true) && request.pty.is_none() {
+        return Err("stream_stdin needs a pty spec".to_string());
+    }
     if is_snapshot_warmup(&request.argv) {
         let line = encode_line(&ExecResult { exit_code: 0 })?;
         stream
@@ -930,25 +946,35 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
         .master
         .try_clone()
         .map_err(|e| format!("clone pty master: {e}"))?;
-    let master_in = pty_child
-        .master
-        .try_clone()
-        .map_err(|e| format!("clone pty master: {e}"))?;
     let mut child = pty_child.child;
-    // Mid-session stdin frames ride the outer scope's thread: it
-    // must outlive the output pump and join only after the result
-    // frame is out — the host sends the end marker (or EOF) after
-    // reading the result, so joining earlier would deadlock.
+    // Mid-session stdin frames ride the outer scope's thread, but
+    // ONLY when the request opts in (`stream_stdin: Some(true)`):
+    // the pump waits for the end marker, so spawning it for
+    // one-shot callers would deadlock historical clients. Without
+    // the opt-in there is no clone, no thread, and no join below.
+    let streaming = request.stream_stdin == Some(true);
     let child_pid = child.id();
-    let input_stream = stream
-        .clone_stream()
-        .map_err(|e| format!("clone pty input stream: {e}"))?;
-    // Frames the request fill already swallowed ride ahead of the
-    // live stream; the pump reads both byte-wise (no over-read).
-    let chained = std::io::Cursor::new(pending).chain(input_stream);
+    let stdin_ends = if streaming {
+        let master_in = pty_child
+            .master
+            .try_clone()
+            .map_err(|e| format!("clone pty master: {e}"))?;
+        let input_stream = stream
+            .clone_stream()
+            .map_err(|e| format!("clone pty input stream: {e}"))?;
+        Some((master_in, input_stream))
+    } else {
+        None
+    };
     let writer = std::sync::Mutex::new(&mut *stream);
     std::thread::scope(|outer| -> Result<(), String> {
-        let stdin_handle = outer.spawn(|| pty::pump_stdin_frames(chained, master_in, child_pid));
+        let stdin_handle = stdin_ends.map(|(master_in, input_stream)| {
+            // Frames the request fill already swallowed ride ahead
+            // of the live stream; the pump reads both byte-wise
+            // (no over-read past the end marker).
+            let chained = std::io::Cursor::new(pending).chain(input_stream);
+            outer.spawn(|| pty::pump_stdin_frames(chained, master_in, child_pid))
+        });
         let exit_code = std::thread::scope(|inner| -> Result<i32, String> {
             let pump = inner.spawn(|| pty::pump_pty_master(master, &writer));
             let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
@@ -983,13 +1009,16 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
                 .map_err(|_| "result writer lock poisoned".to_string())?;
             write_result_frame(&mut *guard, exit_code)?;
         }
-        // Join only now: the host answers the result with the end
-        // marker (or EOF on teardown), which is what releases this
-        // thread. A garbage frame errors here, after the result the
-        // host already holds — fail-closed, no silent swallow.
-        stdin_handle
-            .join()
-            .map_err(|_| "pty stdin pump panicked".to_string())??;
+        // Join only now, and only when streaming: the host
+        // answers the result with the end marker (or EOF on
+        // teardown), which is what releases this thread. A garbage
+        // frame errors here, after the result the host already
+        // holds — fail-closed, no silent swallow.
+        if let Some(stdin_handle) = stdin_handle {
+            stdin_handle
+                .join()
+                .map_err(|_| "pty stdin pump panicked".to_string())??;
+        }
         Ok(())
     })?;
     if shutdown_at_end {
@@ -1408,7 +1437,7 @@ pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + CloneStream +
             }
             continue;
         }
-        let pending = drain_pty_pending(&mut reader, request.pty.is_some());
+        let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
         serve_request(&mut **reader.get_mut(), request, false, pending)?;
         reap_orphaned_children();
         if !keep_alive {
@@ -1449,6 +1478,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         }
     }
 
@@ -1543,6 +1573,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         };
         let mut host_write = host.try_clone().unwrap();
         std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
@@ -1602,6 +1633,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&warmup).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();
@@ -1621,6 +1653,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&request).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();
@@ -1693,6 +1726,7 @@ mod tests {
                 instance_hostname: None,
                 keep_alive: Some(keep),
                 services: Vec::new(),
+                stream_stdin: None,
             };
             std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
                 .unwrap();
@@ -1922,19 +1956,16 @@ mod tests {
         }
         assert!(saw_output, "expected pty output chunk");
         assert_eq!(exit_code, Some(0));
-        // PTY completion needs input-end: the guest joins its
-        // stdin thread before shutting down. Dropping our write
-        // clone is NOT enough (the read half holds the socket
-        // open, so no EOF arrives) — send the end marker like a
-        // real host; only then does shutdown EOF arrive.
-        send_pty_end(&mut host_write);
+        // Non-streaming PTY completes with a plain drop: no stdin
+        // pump exists to wait on, so shutdown EOF arrives with no
+        // end marker (backward-compatible one-shot behavior).
         drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
     }
 
     /// Test driver for the input-end marker (mirrors what
-    /// `VsockSession` sends after a PTY result).
+    /// `VsockSession` sends after a streaming PTY result).
     #[cfg(unix)]
     fn send_pty_end(host_write: &mut std::os::unix::net::UnixStream) {
         let end = PtyInput {
@@ -2025,10 +2056,8 @@ mod tests {
         }
         assert!(saw_output, "expected pty roundtrip output");
         assert_eq!(exit_code, Some(0));
-        // Input-end marker (the write handle must stay alive past
-        // the result; dropping the clone alone never EOFs the
-        // guest while our read half is open).
-        send_pty_end(&mut host_write);
+        // Plain drop suffices: non-streaming PTY spawns no stdin
+        // pump, so no end marker is needed for shutdown EOF.
         drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
@@ -2038,7 +2067,7 @@ mod tests {
     // streams back; a resize frame applies cleanly mid-exec.
     #[cfg(unix)]
     #[test]
-    fn pty_mid_session_stdin_roundtrip() {
+    fn pty_exec_supports_mid_session_stdin_resize_and_end() {
         use std::os::unix::net::UnixStream;
 
         let _guard = CHILD_TEST_MUTEX.lock().unwrap();
@@ -2050,6 +2079,7 @@ mod tests {
             pty: Some(PtySpec { cols: 80, rows: 24 }),
             argv: vec!["/bin/sh".to_string()],
             timeout_secs: 10,
+            stream_stdin: Some(true),
             ..sample_request()
         };
         let mut host_write = host.try_clone().unwrap();
@@ -2115,6 +2145,31 @@ mod tests {
         drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    // Streaming stdin without a PTY is a contradiction: refuse
+    // before spawning anything (piped stdin arrives up front via
+    // `stdin_b64`, so no pump could ever consume frames).
+    #[cfg(unix)]
+    #[test]
+    fn stream_stdin_without_pty_fails_closed() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        let request = ExecRequest {
+            stream_stdin: Some(true),
+            ..sample_request()
+        };
+        assert!(request.pty.is_none());
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        drop(host_write);
+        drop(host);
+        let err = agent.join().unwrap().unwrap_err();
+        assert!(err.contains("stream_stdin"), "{err}");
     }
 
     #[test]
@@ -2239,9 +2294,8 @@ mod tests {
             let _ = decode_line::<ExecChunk>(&line).unwrap();
         }
         assert_eq!(exit_code, Some(EXIT_TIMEOUT));
-        // Input-end marker releases the guest stdin join (a dropped
-        // write clone alone never EOFs while we still read).
-        send_pty_end(&mut host_write);
+        // Plain drop suffices: non-streaming PTY spawns no stdin
+        // pump, so no end marker is needed for shutdown EOF.
         drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);

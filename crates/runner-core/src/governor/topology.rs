@@ -135,6 +135,10 @@ pub struct ExtendedCpuTopology {
     pub physical: u32,
     /// Class per CPU id, sorted by id.
     pub class_by_cpu: Vec<(u32, CoreClass)>,
+    /// Sibling-set size per CPU id (from
+    /// `thread_siblings_list`), sorted by id: an SMT thread on a
+    /// 2-way core records 2, a lone E-core records 1.
+    pub sibling_count_by_cpu: Vec<(u32, u32)>,
     /// Capacity (`cpu_capacity`) per CPU id, sorted by id.
     pub capacity_by_cpu: Vec<(u32, u32)>,
     /// Shared L3 / CCD clusters (sorted CPU lists, sorted).
@@ -186,6 +190,7 @@ pub fn detect_extended_topology_from(sysfs_root: &Path) -> io::Result<ExtendedCp
     let mut logical = 0u32;
     let mut physical_sets: HashSet<Vec<u32>> = HashSet::new();
     let mut class_by_cpu = Vec::new();
+    let mut sibling_count_by_cpu = Vec::new();
     let mut capacity_by_cpu = Vec::new();
     let mut cluster_sets: HashSet<Vec<u32>> = HashSet::new();
     let mut index = 0u32;
@@ -197,6 +202,7 @@ pub fn detect_extended_topology_from(sysfs_root: &Path) -> io::Result<ExtendedCp
         }
         let text = fs::read_to_string(&siblings)?;
         let set = parse_sibling_list(&text).map_err(invalid)?;
+        sibling_count_by_cpu.push((index, set.len() as u32));
         physical_sets.insert(set);
         class_by_cpu.push((index, classify_cpu(index, &p_cpus, &e_cpus, &lp_cpus)));
         if let Ok(raw) = fs::read_to_string(cpu_path.join("cpu_capacity")) {
@@ -239,6 +245,7 @@ pub fn detect_extended_topology_from(sysfs_root: &Path) -> io::Result<ExtendedCp
         logical,
         physical: physical_sets.len() as u32,
         class_by_cpu,
+        sibling_count_by_cpu,
         capacity_by_cpu,
         l3_clusters,
         numa_nodes,
@@ -246,12 +253,104 @@ pub fn detect_extended_topology_from(sysfs_root: &Path) -> io::Result<ExtendedCp
     })
 }
 
+/// Detect live extended host CPU topology (Linux sysfs).
+#[cfg(target_os = "linux")]
+pub fn detect_extended_topology() -> io::Result<ExtendedCpuTopology> {
+    detect_extended_topology_from(Path::new("/sys"))
+}
+
+/// Detect live extended host CPU topology (Windows processor
+/// groups; per-CPU classes are unknown, so only counts and
+/// group sizes populate).
+#[cfg(windows)]
+pub fn detect_extended_topology() -> io::Result<ExtendedCpuTopology> {
+    let groups = super::windows::processor_group_counts().map_err(io::Error::other)?;
+    let logical: u32 = groups.iter().sum();
+    // `detect_topology` reads sysfs (absent here): take physical
+    // when available, else assume no SMT.
+    let physical = detect_topology()
+        .map(|base| base.physical)
+        .unwrap_or(logical);
+    Ok(ExtendedCpuTopology {
+        logical,
+        physical,
+        processor_groups: groups,
+        ..Default::default()
+    })
+}
+
+/// Detect live extended host CPU topology (macOS sysctls for
+/// P/E counts plus logical/physical CPUs; sysctl failures fall
+/// back to [`detect_topology`]).
+#[cfg(target_os = "macos")]
+pub fn detect_extended_topology() -> io::Result<ExtendedCpuTopology> {
+    match detect_extended_topology_macos() {
+        Ok(topo) => Ok(topo),
+        Err(_) => Ok(extended_from_base(&detect_topology()?)),
+    }
+}
+
+/// macOS builder behind [`detect_extended_topology`]: perflevel
+/// P/E split plus `hw.logicalcpu`/`hw.physicalcpu`. CPU ids
+/// 0..P read Performance, P..P+E Efficiency (id-order
+/// convention; unit math only sums weights, so order is
+/// immaterial), anything beyond reads Standard.
+#[cfg(target_os = "macos")]
+fn detect_extended_topology_macos() -> Result<ExtendedCpuTopology, String> {
+    let (p, e) = read_macos_perflevels()?;
+    let logical = macos_sysctl_u32(c"hw.logicalcpu")?;
+    let physical = macos_sysctl_u32(c"hw.physicalcpu")?;
+    let per_cpu = (logical.max(1) / physical.max(1)).max(1);
+    let mut class_by_cpu = Vec::new();
+    let mut sibling_count_by_cpu = Vec::new();
+    for cpu in 0..logical {
+        let class = if cpu < p {
+            CoreClass::Performance
+        } else if cpu < p.saturating_add(e) {
+            CoreClass::Efficiency
+        } else {
+            CoreClass::Standard
+        };
+        class_by_cpu.push((cpu, class));
+        sibling_count_by_cpu.push((cpu, per_cpu));
+    }
+    Ok(ExtendedCpuTopology {
+        logical,
+        physical,
+        class_by_cpu,
+        sibling_count_by_cpu,
+        ..Default::default()
+    })
+}
+
+/// Detect live extended host CPU topology (fallback platforms:
+/// baseline counts, unknown classes).
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+pub fn detect_extended_topology() -> io::Result<ExtendedCpuTopology> {
+    Ok(extended_from_base(&detect_topology()?))
+}
+
+/// Baseline extended topology from base counts (classes,
+/// siblings, and clusters unknown).
+#[cfg(not(target_os = "linux"))]
+#[cfg(not(windows))]
+fn extended_from_base(base: &CpuTopology) -> ExtendedCpuTopology {
+    ExtendedCpuTopology {
+        logical: base.logical,
+        physical: base.physical,
+        ..Default::default()
+    }
+}
+
 /// Normalized compute units for heterogeneous placement:
 /// each CPU contributes its class weight (P = 1.0, Standard =
-/// 1.0, E = 0.5, LP-E = 0.25) divided by the uniform
-/// threads-per-core, plus 0.3 per logical CPU beyond the
-/// physical count (SMT bonus). Deterministic pure arithmetic
-/// over the detected topology.
+/// 1.0, E = 0.5, LP-E = 0.25) divided by that CPU's own
+/// sibling count (an SMT thread shares its core; a lone E-core
+/// keeps its full half unit), plus 0.3 per logical CPU beyond
+/// the physical count (SMT bonus). Synthetic topologies that
+/// omit a CPU's sibling count fall back to the floating-point
+/// logical/physical ratio (never integer division).
+/// Deterministic pure arithmetic over the detected topology.
 pub fn compute_units(topo: &ExtendedCpuTopology) -> f64 {
     fn weight(class: CoreClass) -> f64 {
         match class {
@@ -260,10 +359,16 @@ pub fn compute_units(topo: &ExtendedCpuTopology) -> f64 {
             CoreClass::LowPowerEfficiency => 0.25,
         }
     }
-    let threads = (topo.logical / topo.physical.max(1)).max(1) as f64;
+    let fallback = (topo.logical as f64 / topo.physical.max(1) as f64).max(1.0);
     let mut units = 0.0;
-    for (_, class) in &topo.class_by_cpu {
-        units += weight(*class) / threads;
+    for (cpu, class) in &topo.class_by_cpu {
+        let siblings = topo
+            .sibling_count_by_cpu
+            .iter()
+            .find(|(id, _)| id == cpu)
+            .map(|(_, n)| (*n as f64).max(1.0))
+            .unwrap_or(fallback);
+        units += weight(*class) / siblings;
     }
     units += 0.3 * topo.logical.saturating_sub(topo.physical) as f64;
     units
@@ -298,36 +403,40 @@ pub fn parse_macos_perflevels(
     Ok((p, e))
 }
 
+/// Read one `u32` sysctl by name (macOS live reader shared by
+/// the perflevel and CPU-count probes).
+#[cfg(target_os = "macos")]
+fn macos_sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
+    let mut value: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as libc::size_t;
+    // SAFETY: sysctlbyname writes at most `len` bytes of a
+    // u32 sysctl into a live u32.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut u32 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "sysctlbyname {}: {}",
+            name.to_string_lossy(),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(value)
+}
+
 /// Read live macOS perflevel core counts via `sysctlbyname`.
 #[cfg(target_os = "macos")]
 pub fn read_macos_perflevels() -> Result<(u32, u32), String> {
-    fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
-        let mut value: u32 = 0;
-        let mut len = std::mem::size_of::<u32>() as libc::size_t;
-        // SAFETY: sysctlbyname writes at most `len` bytes of a
-        // u32 sysctl into a live u32.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                &mut value as *mut u32 as *mut libc::c_void,
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "sysctlbyname {}: {}",
-                name.to_string_lossy(),
-                io::Error::last_os_error()
-            ));
-        }
-        Ok(value)
-    }
-    let levels = sysctl_u32(c"hw.nperflevels")?;
-    let p = sysctl_u32(c"hw.perflevel0.physicalcpu")?;
+    let levels = macos_sysctl_u32(c"hw.nperflevels")?;
+    let p = macos_sysctl_u32(c"hw.perflevel0.physicalcpu")?;
     let e = if levels > 1 {
-        sysctl_u32(c"hw.perflevel1.physicalcpu")?
+        macos_sysctl_u32(c"hw.perflevel1.physicalcpu")?
     } else {
         0
     };
@@ -780,8 +889,78 @@ mod tests {
         );
         assert_eq!(topo.l3_clusters, vec![vec![0, 1], vec![2, 3]]);
         assert_eq!(topo.numa_nodes, vec![(0, vec![0, 1, 2, 3])]);
-        // (1+1+0.5+0.5)/1 + 0.3⋅1 SMT thread.
-        assert!((compute_units(&topo) - 3.3).abs() < 1e-9);
+        assert_eq!(
+            topo.sibling_count_by_cpu,
+            vec![(0, 2), (1, 2), (2, 1), (3, 1)]
+        );
+        // (1.0/2 + 1.0/2 + 0.5/1 + 0.5/1) + 0.3 * 1 == 2.3.
+        assert!((compute_units(&topo) - 2.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_units_handles_asymmetric_p_and_e_layout() {
+        use super::{compute_units, CoreClass, ExtendedCpuTopology};
+        // 8 P-cores with SMT (16 threads) + 16 lone E-cores:
+        // 16 * (1.0/2) + 16 * (0.5/1) + 0.3 * (32 - 24) == 18.4.
+        let mut class_by_cpu = Vec::new();
+        let mut sibling_count_by_cpu = Vec::new();
+        for cpu in 0..16u32 {
+            class_by_cpu.push((cpu, CoreClass::Performance));
+            sibling_count_by_cpu.push((cpu, 2));
+        }
+        for cpu in 16..32u32 {
+            class_by_cpu.push((cpu, CoreClass::Efficiency));
+            sibling_count_by_cpu.push((cpu, 1));
+        }
+        let topo = ExtendedCpuTopology {
+            logical: 32,
+            physical: 24,
+            class_by_cpu,
+            sibling_count_by_cpu,
+            ..Default::default()
+        };
+        assert!((compute_units(&topo) - 18.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_units_handles_homogeneous_smt_layout() {
+        use super::{compute_units, CoreClass, ExtendedCpuTopology};
+        // 4 cores / 8 threads, all standard class:
+        // 8 * (1.0/2) + 0.3 * (8 - 4) == 5.2.
+        let mut class_by_cpu = Vec::new();
+        let mut sibling_count_by_cpu = Vec::new();
+        for cpu in 0..8u32 {
+            class_by_cpu.push((cpu, CoreClass::Standard));
+            sibling_count_by_cpu.push((cpu, 2));
+        }
+        let topo = ExtendedCpuTopology {
+            logical: 8,
+            physical: 4,
+            class_by_cpu,
+            sibling_count_by_cpu,
+            ..Default::default()
+        };
+        assert!((compute_units(&topo) - 5.2).abs() < 1e-9);
+        // Synthetic topologies omitting sibling counts fall back
+        // to the float logical/physical ratio (8/4 = 2.0 here, so
+        // the same 5.2 — never integer division).
+        let bare = ExtendedCpuTopology {
+            logical: 8,
+            physical: 4,
+            class_by_cpu: topo.class_by_cpu.clone(),
+            ..Default::default()
+        };
+        assert!(bare.sibling_count_by_cpu.is_empty());
+        assert!((compute_units(&bare) - 5.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn live_extended_topology_reports_cpus() {
+        // Smoke only (values are host-shaped): every CI platform
+        // must return a positive logical count.
+        let topo = super::detect_extended_topology().unwrap();
+        assert!(topo.logical > 0, "{topo:?}");
+        assert!(topo.physical > 0, "{topo:?}");
     }
 
     #[test]

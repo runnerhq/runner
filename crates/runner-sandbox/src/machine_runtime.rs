@@ -577,6 +577,7 @@ impl MachineRuntime {
             instance_hostname: None,
             keep_alive: None,
             services,
+            stream_stdin: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -651,6 +652,7 @@ impl MachineRuntime {
             instance_hostname: None,
             keep_alive: None,
             services,
+            stream_stdin: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();

@@ -229,6 +229,20 @@ fn host_cpu_count() -> usize {
         .unwrap_or(0)
 }
 
+/// Pre-spawn gate: vCPU pins (and, for fresh boots, the whole
+/// machine-config payload — template token, nonzero vCPU/RAM)
+/// validate before any process exists, so bad configs refuse
+/// with zero side effects: no spawn, no socket, no reap needed.
+/// Runs before the KVM probe — pure config errors beat
+/// environment errors, and stay testable on KVM-less hosts.
+fn validate_pre_spawn(config: &MicroVmConfig, with_machine_config: bool) -> Result<(), String> {
+    validate_vcpu_pins(&config.vcpu_pin_cpus, config.vcpu_count, host_cpu_count())?;
+    if with_machine_config {
+        machine_config_payload(config).map(|_| ())?;
+    }
+    Ok(())
+}
+
 /// `PUT /boot-source` payload (pure; unit-tested).
 pub fn boot_source_payload(kernel_path: &Path, boot_args: &str) -> serde_json::Value {
     serde_json::json!({
@@ -886,13 +900,20 @@ impl MicroVmSupervisor {
     /// machine/boot/rootfs/vsock. Fails gracefully (Err, never panic) without KVM
     /// or when the binary is missing.
     pub async fn launch(&mut self, firecracker_bin: &Path) -> Result<(), String> {
+        validate_pre_spawn(&self.config, true)?;
         if !probe_kvm() {
             return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
         }
         self.config.kernel_path = absolute_kernel_path(&self.config.kernel_path)?;
         let _ = std::fs::remove_file(&self.config.socket_path);
         let mut child = self.spawn_firecracker(firecracker_bin)?;
-        self.apply_vcpu_pins(&child)?;
+        if let Err(e) = self.pin_spawned_child(&child) {
+            // Pinning failed after spawn: reap explicitly so no
+            // orphaned child or zombie lingers past this error.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
+        }
         // Fail fast if the process exits during socket wait.
         let socket_path = self.config.socket_path.clone();
         let ready =
@@ -928,12 +949,19 @@ impl MicroVmSupervisor {
         mem_file_path: &Path,
         vsock_uds_path: &Path,
     ) -> Result<(), String> {
+        validate_pre_spawn(&self.config, false)?;
         if !probe_kvm() {
             return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
         let mut child = self.spawn_firecracker(firecracker_bin)?;
-        self.apply_vcpu_pins(&child)?;
+        if let Err(e) = self.pin_spawned_child(&child) {
+            // Pinning failed after spawn: reap explicitly so no
+            // orphaned child or zombie lingers past this error.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
+        }
         let socket_path = self.config.socket_path.clone();
         let ready =
             async { wait_for_socket(&socket_path, std::time::Duration::from_secs(10)).await };
@@ -953,16 +981,11 @@ impl MicroVmSupervisor {
         Ok(())
     }
 
-    /// Validate configured vCPU pins against this host and pin
-    /// the freshly spawned Firecracker child (vCPU threads
-    /// inherit the mask). Runs before any API traffic so a bad
-    /// pin list refuses with no VM and no side effects.
-    fn apply_vcpu_pins(&self, child: &tokio::process::Child) -> Result<(), String> {
-        validate_vcpu_pins(
-            &self.config.vcpu_pin_cpus,
-            self.config.vcpu_count,
-            host_cpu_count(),
-        )?;
+    /// Pin the freshly spawned Firecracker child to the
+    /// configured vCPUs (threads inherit the process mask).
+    /// Validation ran pre-spawn; this is pid lookup plus the
+    /// affinity call. Callers reap the child on error.
+    fn pin_spawned_child(&self, child: &tokio::process::Child) -> Result<(), String> {
         if self.config.vcpu_pin_cpus.is_empty() {
             return Ok(());
         }
@@ -1287,6 +1310,7 @@ async fn capture_into(
         instance_hostname: None,
         keep_alive: None,
         services: Vec::new(),
+        stream_stdin: None,
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -1613,6 +1637,57 @@ mod tests {
         assert!(err.contains("beyond 8"), "{err}");
         let err = validate_vcpu_pins(&[3, 3], 2, 8).unwrap_err();
         assert!(err.contains("more than one vCPU"), "{err}");
+    }
+
+    #[test]
+    fn pre_spawn_gate_refuses_bad_configs() {
+        let good = MicroVmConfig::new("a".into(), "k".into(), "r".into(), "v".into());
+        assert!(validate_pre_spawn(&good, true).is_ok());
+        assert!(validate_pre_spawn(&good, false).is_ok());
+        // Bad pins refuse on both paths (pure check: no process).
+        let bad_pins = good.clone().with_vcpu_pins(vec![0]);
+        assert!(validate_pre_spawn(&bad_pins, true).is_err());
+        assert!(validate_pre_spawn(&bad_pins, false).is_err());
+        // Bad template and zero counts refuse on fresh boots, where
+        // the gate checks the whole machine-config payload.
+        let bad_template = good.clone().with_cpu_template("T2;evil");
+        assert!(validate_pre_spawn(&bad_template, true).is_err());
+        let mut zero_vcpu = good.clone();
+        zero_vcpu.vcpu_count = 0;
+        assert!(validate_pre_spawn(&zero_vcpu, true).is_err());
+        let mut zero_mem = good.clone();
+        zero_mem.mem_size_mib = 0;
+        assert!(validate_pre_spawn(&zero_mem, true).is_err());
+        // Restores skip machine-config (the snapshot owns vCPU/RAM
+        // and template) but still gate pins.
+        assert!(validate_pre_spawn(&bad_template, false).is_ok());
+    }
+
+    // Both launch paths refuse invalid pins before spawning: the
+    // binary path is bogus, so a spawn attempt would fail with a
+    // spawn error instead — the pins error proves the gate runs
+    // first, with no process created.
+    #[tokio::test]
+    async fn launch_paths_refuse_invalid_pins_before_spawning() {
+        let config = MicroVmConfig::new("a".into(), "k".into(), "r".into(), "v".into())
+            .with_vcpu_pins(vec![0]);
+        let mut supervisor = MicroVmSupervisor::new(config.clone());
+        let err = supervisor
+            .launch(Path::new("/nonexistent/firecracker"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("pins"), "{err}");
+        let mut restored = MicroVmSupervisor::new(config);
+        let err = restored
+            .launch_restored(
+                Path::new("/nonexistent/firecracker"),
+                Path::new("/nonexistent/snap"),
+                Path::new("/nonexistent/mem"),
+                Path::new("/nonexistent/vsock"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("pins"), "{err}");
     }
 
     #[test]

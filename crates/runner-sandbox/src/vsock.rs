@@ -90,6 +90,11 @@ where
     if request.argv.is_empty() {
         return Err("no command to execute".to_string());
     }
+    if request.stream_stdin == Some(true) {
+        return Err(
+            "streaming stdin needs VsockSession::open_pty_stream, not dispatch".to_string(),
+        );
+    }
     let _ = std::fs::remove_file(uds_path);
     let listener = tokio::net::UnixListener::bind(uds_path)
         .map_err(|e| format!("bind {}: {e}", uds_path.display()))?;
@@ -241,19 +246,17 @@ impl VsockSession {
         if request.argv.is_empty() {
             return Err("no command to execute".to_string());
         }
+        if request.stream_stdin == Some(true) {
+            return Err(
+                "streaming stdin needs VsockSession::open_pty_stream, not exec".to_string(),
+            );
+        }
         let (reader, writer) = self.halves()?;
         let mut live = request.clone();
         live.keep_alive = Some(true);
-        let outcome = run_session(reader, writer, &live, timeout, stdout, stderr).await;
-        // PTY execs park a guest stdin reader: release it with the
-        // end marker (best-effort; the outcome stands either way)
-        // so the next request on this stream is not eaten.
-        if request.pty.is_some() {
-            if let Ok((_, writer)) = self.halves() {
-                let _ = send_pty_end(writer).await;
-            }
-        }
-        outcome
+        // Non-streaming execs never park a guest stdin pump, so no
+        // end marker is needed: the stream stays reusable as-is.
+        run_session(reader, writer, &live, timeout, stdout, stderr).await
     }
 
     /// Open an interactive PTY stream: the request (which must
@@ -277,6 +280,9 @@ impl VsockSession {
         let (reader, writer) = self.halves()?;
         let mut live = request.clone();
         live.keep_alive = Some(true);
+        // Opt the guest into its stdin pump: mid-session frames,
+        // resizes, and the end marker all key off this flag.
+        live.stream_stdin = Some(true);
         writer
             .write_all(encode_line(&live)?.as_bytes())
             .await
@@ -310,6 +316,7 @@ impl VsockSession {
             instance_hostname: None,
             keep_alive: Some(true),
             services: Vec::new(),
+            stream_stdin: None,
         };
         let mut payload = Vec::new();
         let mut discarded = Vec::new();
@@ -592,6 +599,15 @@ impl PtyStream<'_> {
 mod tests {
     use super::*;
 
+    /// Serializes the PTY tests: the persistent agent loop reaps
+    /// with `waitpid(-1)`, which cannot tell its own zombies from
+    /// a sibling test's still-unwaited PTY child (same rationale
+    /// as the guest binary's `CHILD_TEST_MUTEX`). An async mutex:
+    /// it is held across each whole test (tokio lint-clean,
+    /// unlike a std mutex held across awaits).
+    #[cfg(unix)]
+    static CHILD_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn sample_request() -> ExecRequest {
         ExecRequest {
             pty: None,
@@ -604,6 +620,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         }
     }
 
@@ -734,15 +751,18 @@ mod tests {
 
     /// Bind a session with the REAL guest agent thread on the other
     /// end (not a fake guest): returns the session, the agent join
-    /// handle, and the listener path.
+    /// handle, and the listener path. The caller picks the guest
+    /// entry point (`run_agent` for one shot, the persistent loop
+    /// for reuse).
     #[cfg(unix)]
-    async fn connected_session(
+    async fn connected_session_with<F, T>(
         path: &Path,
-    ) -> (
-        VsockSession,
-        std::thread::JoinHandle<Result<runner_guest_agent::AgentSession, String>>,
-        PathBuf,
-    ) {
+        guest_entry: F,
+    ) -> (VsockSession, std::thread::JoinHandle<T>, PathBuf)
+    where
+        F: FnOnce(std::os::unix::net::UnixStream) -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let listen_path = guest_listen_path(path);
         let dial_path = listen_path.clone();
         let connect_path = path.to_path_buf();
@@ -755,12 +775,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let guest = std::thread::spawn(move || {
-            let stream = std::os::unix::net::UnixStream::connect(&dial_path)
-                .map_err(|e| format!("guest dial: {e}"))?;
-            runner_guest_agent::run_agent(stream)
+            let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            guest_entry(stream)
         });
         let session = dialed.await.unwrap().unwrap();
         (session, guest, listen_path)
+    }
+
+    #[cfg(unix)]
+    async fn connected_session(
+        path: &Path,
+    ) -> (
+        VsockSession,
+        std::thread::JoinHandle<Result<runner_guest_agent::AgentSession, String>>,
+        PathBuf,
+    ) {
+        connected_session_with(path, runner_guest_agent::run_agent).await
     }
 
     #[cfg(unix)]
@@ -776,6 +806,7 @@ mod tests {
             instance_hostname: None,
             keep_alive: None,
             services: Vec::new(),
+            stream_stdin: None,
         }
     }
 
@@ -786,6 +817,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pty_stream_roundtrips_stdin_and_exit_code() {
+        let _guard = CHILD_TEST_MUTEX.lock().await;
         let dir = runner_core::test_support::TempDir::new("vsock-pty").unwrap();
         let path = dir.path().join("vsock.sock");
         let (mut session, guest, listen_path) = connected_session(&path).await;
@@ -839,6 +871,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pty_stream_finish_returns_exit_code() {
+        let _guard = CHILD_TEST_MUTEX.lock().await;
         let dir = runner_core::test_support::TempDir::new("vsock-pty-finish").unwrap();
         let path = dir.path().join("vsock.sock");
         let (mut session, guest, listen_path) = connected_session(&path).await;
@@ -854,5 +887,67 @@ mod tests {
             guest.join().unwrap().unwrap(),
             runner_guest_agent::AgentSession::Executed
         );
+    }
+
+    // Non-streaming PTY execs leave the stream immediately reusable:
+    // no guest stdin pump parks, so no end marker is needed between
+    // a PTY exec and the next command. Runs against the real
+    // persistent agent loop (single-shot `run_agent` exits after
+    // one request by design, so reuse needs the loop entry).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_reuses_stream_after_non_streaming_pty_exec() {
+        use base64::Engine;
+
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-pty-reuse").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let (mut session, guest, listen_path) =
+            connected_session_with(&path, runner_guest_agent::run_persistent_agent_loop).await;
+
+        // Streaming requests refuse outside open_pty_stream (before
+        // any guest traffic).
+        let mut streaming = sample_request();
+        streaming.stream_stdin = Some(true);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let msg = session
+            .exec(&streaming, Duration::from_secs(5), &mut out, &mut err)
+            .await
+            .unwrap_err();
+        assert!(msg.contains("open_pty_stream"), "{msg}");
+
+        // First: PTY exec with up-front stdin (non-streaming).
+        let mut pty = pty_request();
+        assert!(pty.stream_stdin.is_none());
+        pty.stdin_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"hello\n"));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = session
+            .exec(&pty, Duration::from_secs(10), &mut out, &mut err)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&out).contains("hello"),
+            "output: {out:?}"
+        );
+
+        // Second exec on the same stream: no deadlock, no marker.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = session
+            .exec(
+                &sample_request(),
+                Duration::from_secs(10),
+                &mut out,
+                &mut err,
+            )
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        session.close().await.unwrap();
+        assert!(!listen_path.exists());
+        guest.join().unwrap().unwrap();
     }
 }
