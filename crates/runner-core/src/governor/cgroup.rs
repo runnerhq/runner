@@ -309,6 +309,324 @@ impl CgroupSlice {
             "cgroups unavailable on Windows",
         ))
     }
+
+    /// Whether the `dmem` device-memory controller is usable on
+    /// this slice (the `dmem.max` knob exists).
+    #[cfg(unix)]
+    pub fn dmem_available(&self) -> bool {
+        self.path.join("dmem.max").exists()
+    }
+
+    #[cfg(windows)]
+    pub fn dmem_available(&self) -> bool {
+        false
+    }
+
+    /// Cap one `dmem` region (`dmem.max` line `<region>
+    /// <limit>`; `limit` is `max` or decimal bytes). Blank or
+    /// whitespace-bearing regions and malformed limits fail
+    /// closed before any write.
+    #[cfg(unix)]
+    pub fn set_dmem_max(&self, region: &str, limit: &str) -> io::Result<()> {
+        if region.trim().is_empty() || region.chars().any(char::is_whitespace) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dmem region '{region}' must be a single token"),
+            ));
+        }
+        if limit != "max" && (limit.is_empty() || !limit.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dmem limit '{limit}' must be 'max' or decimal bytes"),
+            ));
+        }
+        fs::write(self.path.join("dmem.max"), format!("{region} {limit}"))
+    }
+
+    #[cfg(windows)]
+    pub fn set_dmem_max(&self, _region: &str, _limit: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Read one region's current `dmem` usage in bytes from the
+    /// `dmem.current` `<region> <bytes>` lines. Missing regions
+    /// and malformed values fail closed.
+    #[cfg(unix)]
+    pub fn read_dmem_current(&self, region: &str) -> io::Result<u64> {
+        let raw = fs::read_to_string(self.path.join("dmem.current"))?;
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some(region) {
+                let value = parts.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("dmem.current line '{line}' lacks a value"),
+                    )
+                })?;
+                return value.parse::<u64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("dmem.current line '{line}' is not decimal"),
+                    )
+                });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("dmem region '{region}' missing from dmem.current"),
+        ))
+    }
+
+    #[cfg(windows)]
+    pub fn read_dmem_current(&self, _region: &str) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Controllers enabled on this slice, from
+    /// `cgroup.controllers` (space-separated).
+    #[cfg(unix)]
+    pub fn controllers_available(&self) -> io::Result<Vec<String>> {
+        let raw = fs::read_to_string(self.path.join("cgroup.controllers"))?;
+        Ok(raw.split_whitespace().map(str::to_string).collect())
+    }
+
+    #[cfg(windows)]
+    pub fn controllers_available(&self) -> io::Result<Vec<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Pin the slice to `cpuset.cpus`. Empty masks, masks with
+    /// characters outside `[0-9,-]`, and inverted ranges fail
+    /// closed; a slice without the `cpuset` knob refuses too.
+    #[cfg(unix)]
+    pub fn set_cpuset_cpus(&self, mask: &str) -> io::Result<()> {
+        validate_cpuset_mask(mask)?;
+        if !self.path.join("cpuset.cpus").exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cpuset.cpus missing: cpuset controller not enabled here",
+            ));
+        }
+        fs::write(self.path.join("cpuset.cpus"), mask.trim())
+    }
+
+    #[cfg(windows)]
+    pub fn set_cpuset_cpus(&self, _mask: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Pin the slice to `cpuset.mems` (same validation as CPUs).
+    #[cfg(unix)]
+    pub fn set_cpuset_mems(&self, mask: &str) -> io::Result<()> {
+        validate_cpuset_mask(mask)?;
+        if !self.path.join("cpuset.mems").exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cpuset.mems missing: cpuset controller not enabled here",
+            ));
+        }
+        fs::write(self.path.join("cpuset.mems"), mask.trim())
+    }
+
+    #[cfg(windows)]
+    pub fn set_cpuset_mems(&self, _mask: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `cpu.max` as `{quota} {period}` with an explicit
+    /// period: `100_000` us (default) or `10_000` us for
+    /// low-latency slices. `pct` follows
+    /// [`CgroupSlice::set_cpu_max_percent`] (1..=1000, 100 =
+    /// one CPU); anything else fails closed.
+    #[cfg(unix)]
+    pub fn set_cpu_max_period_us(&self, pct: u32, period_us: u64) -> io::Result<()> {
+        if !(1..=1000).contains(&pct) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpu.max percent {pct} must be 1..=1000"),
+            ));
+        }
+        if period_us != 10_000 && period_us != 100_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpu.max period {period_us} must be 10000 or 100000 us"),
+            ));
+        }
+        let quota = u64::from(pct).saturating_mul(period_us) / 100;
+        fs::write(self.path.join("cpu.max"), format!("{quota} {period_us}"))
+    }
+
+    #[cfg(windows)]
+    pub fn set_cpu_max_period_us(&self, _pct: u32, _period_us: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `cpu.max.burst` (burst allowance in us).
+    #[cfg(unix)]
+    pub fn set_cpu_max_burst_us(&self, burst_us: u64) -> io::Result<()> {
+        fs::write(self.path.join("cpu.max.burst"), burst_us.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn set_cpu_max_burst_us(&self, _burst_us: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+}
+
+/// Validate a cpuset mask (`0-3,8`): non-empty, digits with
+/// `,`/`-` separators only, no inverted ranges. Pure.
+#[cfg(unix)]
+fn validate_cpuset_mask(mask: &str) -> io::Result<()> {
+    let trimmed = mask.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cpuset mask must not be empty",
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cpuset mask '{mask}' has escaped characters"),
+        ));
+    }
+    for part in trimmed.split(',') {
+        if part.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpuset mask '{mask}' has an empty range"),
+            ));
+        }
+        if let Some((lo, hi)) = part.split_once('-') {
+            let (lo, hi): (u32, u32) = match (lo.parse(), hi.parse()) {
+                (Ok(lo), Ok(hi)) => (lo, hi),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cpuset mask '{mask}' has a malformed range"),
+                    ));
+                }
+            };
+            if lo > hi {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("cpuset mask '{mask}' has an inverted range"),
+                ));
+            }
+        } else if part.parse::<u32>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpuset mask '{mask}' has a malformed cpu"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hardware cache-QoS availability: Intel RDT (`resctrl`),
+/// ARM MPAM (ACPI table), AMD PQOS (resctrl + `amd-pstate`
+/// driver marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheQos {
+    pub intel_rdt: bool,
+    pub arm_mpam: bool,
+    pub amd_pqos: bool,
+}
+
+impl CacheQos {
+    /// Whether any cache-QoS mechanism is available.
+    pub fn any(self) -> bool {
+        self.intel_rdt || self.arm_mpam || self.amd_pqos
+    }
+}
+
+/// Probe cache-QoS availability from a `/sys`-shaped root.
+/// Read-only and fail-open (missing files read `false`).
+pub fn probe_hw_cache_qos_from(sysfs_root: &Path) -> CacheQos {
+    let resctrl = sysfs_root.join("fs/resctrl/info").exists();
+    let mpam = sysfs_root.join("firmware/acpi/tables/MPAM").exists();
+    // AMD PQOS rides resctrl; the amd-pstate scaling driver
+    // tells AMD hosts apart from Intel ones.
+    let amd_driver = (0..256).any(|cpu: u32| {
+        std::fs::read_to_string(sysfs_root.join(format!(
+            "devices/system/cpu/cpu{cpu}/cpufreq/scaling_driver"
+        )))
+        .is_ok_and(|text| text.contains("amd"))
+    });
+    CacheQos {
+        intel_rdt: resctrl && !amd_driver,
+        arm_mpam: mpam,
+        amd_pqos: resctrl && amd_driver,
+    }
+}
+
+// Linux `PR_SCHED_CORE` UAPI (stable kernel ABI; libc 0.2
+// only ships these for Android, so Linux defines them here).
+#[cfg(target_os = "linux")]
+const PR_SCHED_CORE: libc::c_int = 62;
+#[cfg(target_os = "linux")]
+const PR_SCHED_CORE_CREATE: libc::c_int = 1;
+#[cfg(target_os = "linux")]
+const PIDTYPE_PID: libc::c_ulong = 0;
+
+/// Assign `pid` a fresh core-scheduling cookie
+/// (`PR_SCHED_CORE_CREATE`): SMT siblings without a shared
+/// cookie never run the target's threads. Returns `Ok(true)`
+/// when the cookie lands, `Ok(false)` when the kernel or
+/// policy refuses (`ENOSYS`/`ENOTSUP`/`EPERM` — old kernels
+/// and unprivileged callers degrade cleanly); only unexpected
+/// errnos become errors.
+#[cfg(target_os = "linux")]
+pub fn assign_core_sched_cookie(pid: u32) -> Result<bool, String> {
+    // SAFETY: numeric prctl args only; no pointers cross.
+    let rc = unsafe {
+        libc::prctl(
+            PR_SCHED_CORE,
+            PR_SCHED_CORE_CREATE as libc::c_ulong,
+            pid as libc::c_ulong,
+            PIDTYPE_PID,
+            0 as libc::c_ulong,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+    if errno == libc::ENOSYS || errno == libc::ENOTSUP || errno == libc::EPERM {
+        return Ok(false);
+    }
+    Err(format!("PR_SCHED_CORE_CREATE for pid {pid}: errno {errno}"))
+}
+
+/// Core scheduling is Linux-only: always cleanly unsupported
+/// elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn assign_core_sched_cookie(_pid: u32) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -440,6 +758,154 @@ mod tests {
             assert_eq!(slice.pids_max().unwrap(), DEFAULT_PIDS_MAX);
             fs::write(slice.path().join("pids.max"), "max\n").unwrap();
             assert_eq!(slice.pids_max().unwrap(), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn dmem_roundtrip_in_tempdir() {
+        let dir = crate::test_support::TempDir::new("cgroup-dmem").unwrap();
+        let slice = CgroupSlice::new(dir.path().join(SLICE_NAME));
+        if cfg!(windows) {
+            assert!(!slice.dmem_available());
+            assert_eq!(
+                slice.set_dmem_max("tier0", "max").unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                slice.read_dmem_current("tier0").unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        } else {
+            slice.ensure().unwrap();
+            assert!(!slice.dmem_available());
+            fs::write(slice.path().join("dmem.max"), "").unwrap();
+            assert!(slice.dmem_available());
+            assert!(slice.set_dmem_max("", "max").is_err());
+            assert!(slice.set_dmem_max("tier 0", "max").is_err());
+            assert!(slice.set_dmem_max("tier0", "lots").is_err());
+            slice.set_dmem_max("tier0", "1073741824").unwrap();
+            assert_eq!(
+                fs::read_to_string(slice.path().join("dmem.max")).unwrap(),
+                "tier0 1073741824"
+            );
+            fs::write(slice.path().join("dmem.current"), "tier0 4096\ntier1 8\n").unwrap();
+            assert_eq!(slice.read_dmem_current("tier1").unwrap(), 8);
+            assert_eq!(
+                slice.read_dmem_current("tier9").unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            fs::write(slice.path().join("dmem.current"), "tier0 nope\n").unwrap();
+            assert_eq!(
+                slice.read_dmem_current("tier0").unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn cpuset_and_controllers_roundtrip_in_tempdir() {
+        let dir = crate::test_support::TempDir::new("cgroup-cpuset").unwrap();
+        let slice = CgroupSlice::new(dir.path().join(SLICE_NAME));
+        if cfg!(windows) {
+            assert!(slice.set_cpuset_cpus("0-1").is_err());
+            assert!(slice.set_cpuset_mems("0").is_err());
+            assert!(slice.controllers_available().is_err());
+        } else {
+            slice.ensure().unwrap();
+            // Mask validation fires before the presence check.
+            for bad in ["", "  ", "0-3;8", "3-1", "0,,1", "a-b"] {
+                assert!(slice.set_cpuset_cpus(bad).is_err(), "mask {bad}");
+            }
+            // Present masks refuse without the knob, then write.
+            assert_eq!(
+                slice.set_cpuset_cpus("0-1").unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            fs::write(slice.path().join("cpuset.cpus"), "").unwrap();
+            fs::write(slice.path().join("cpuset.mems"), "").unwrap();
+            slice.set_cpuset_cpus("0-3,8").unwrap();
+            slice.set_cpuset_mems("0").unwrap();
+            assert_eq!(
+                fs::read_to_string(slice.path().join("cpuset.cpus")).unwrap(),
+                "0-3,8"
+            );
+            fs::write(
+                slice.path().join("cgroup.controllers"),
+                "cpu memory cpuset\n",
+            )
+            .unwrap();
+            assert_eq!(
+                slice.controllers_available().unwrap(),
+                vec![
+                    "cpu".to_string(),
+                    "memory".to_string(),
+                    "cpuset".to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_period_and_burst_roundtrip_in_tempdir() {
+        let dir = crate::test_support::TempDir::new("cgroup-period").unwrap();
+        let slice = CgroupSlice::new(dir.path().join(SLICE_NAME));
+        if cfg!(windows) {
+            assert!(slice.set_cpu_max_period_us(100, 100_000).is_err());
+            assert!(slice.set_cpu_max_burst_us(1000).is_err());
+        } else {
+            slice.ensure().unwrap();
+            assert!(slice.set_cpu_max_period_us(0, 100_000).is_err());
+            assert!(slice.set_cpu_max_period_us(100, 50_000).is_err());
+            slice.set_cpu_max_period_us(100, 100_000).unwrap();
+            assert_eq!(slice.cpu_max().unwrap(), "100000 100000");
+            slice.set_cpu_max_period_us(50, 10_000).unwrap();
+            assert_eq!(slice.cpu_max().unwrap(), "5000 10000");
+            slice.set_cpu_max_burst_us(20_000).unwrap();
+            assert_eq!(
+                fs::read_to_string(slice.path().join("cpu.max.burst")).unwrap(),
+                "20000"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_qos_probe_reads_vendor_markers() {
+        use super::{probe_hw_cache_qos_from, CacheQos};
+        let bare = crate::test_support::TempDir::new("qos-bare").unwrap();
+        assert_eq!(probe_hw_cache_qos_from(bare.path()), CacheQos::default());
+        assert!(!probe_hw_cache_qos_from(bare.path()).any());
+        let intel = crate::test_support::TempDir::new("qos-intel").unwrap();
+        fs::create_dir_all(intel.path().join("fs/resctrl/info")).unwrap();
+        let qos = probe_hw_cache_qos_from(intel.path());
+        assert!(qos.intel_rdt && !qos.amd_pqos && !qos.arm_mpam);
+        let mpam = crate::test_support::TempDir::new("qos-mpam").unwrap();
+        fs::create_dir_all(mpam.path().join("firmware/acpi/tables")).unwrap();
+        fs::write(mpam.path().join("firmware/acpi/tables/MPAM"), [0u8; 4]).unwrap();
+        assert!(probe_hw_cache_qos_from(mpam.path()).arm_mpam);
+        let amd = crate::test_support::TempDir::new("qos-amd").unwrap();
+        fs::create_dir_all(amd.path().join("fs/resctrl/info")).unwrap();
+        fs::create_dir_all(amd.path().join("devices/system/cpu/cpu0/cpufreq")).unwrap();
+        fs::write(
+            amd.path()
+                .join("devices/system/cpu/cpu0/cpufreq/scaling_driver"),
+            "amd-pstate\n",
+        )
+        .unwrap();
+        let qos = probe_hw_cache_qos_from(amd.path());
+        assert!(qos.amd_pqos && !qos.intel_rdt);
+    }
+
+    #[test]
+    fn core_sched_cookie_degrades_cleanly() {
+        // Own pid never errors (lands true on cooperating
+        // kernels, false where refused/unsupported); off-Linux
+        // it is always false.
+        let mine = std::process::id();
+        let landed = super::assign_core_sched_cookie(mine).unwrap();
+        if cfg!(target_os = "linux") {
+            let _ = landed;
+        } else {
+            assert!(!landed);
         }
     }
 }

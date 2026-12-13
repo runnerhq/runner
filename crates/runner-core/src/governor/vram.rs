@@ -7,7 +7,6 @@
 //! never an error — callers decide whether unknown blocks (GPU jobs
 //! fail closed on unknown VRAM; CPU jobs never notice).
 
-#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Stable per-device identity for hold pinning and usage
@@ -2155,6 +2154,459 @@ fn sense_vram_metal() -> Option<VramSample> {
     })
 }
 
+// ================= hardware slices (Candidate W) =================
+// Pure, deterministic hardware-slice discovery types: every
+// parser below takes strings (or an injectable sysfs root) so
+// unit tests pin behavior against fixtures — no GPU required.
+// Whole devices only count as slices when hardware-walled
+// (`dmem`); everything else is soft sharing gated by the
+// planner's `advisory_ok` escape hatch.
+
+/// Default runtime context headroom (MiB) subtracted before
+/// slice-fit checks: CUDA context + driver reservations the job
+/// can never spend.
+pub const DEFAULT_SLICE_HEADROOM_MIB: u64 = 512;
+
+/// Hardware-isolated GPU slice kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SliceKind {
+    /// NVIDIA MIG GPU/Compute Instance pair.
+    Mig { gi: u32, ci: u32 },
+    /// AMD CDNA partition mode (compute × memory).
+    AmdPartition {
+        compute: AmdComputePartition,
+        memory: AmdMemoryPartition,
+    },
+    /// Intel `xe` SR-IOV virtual function index.
+    IntelVf { index: u32 },
+    /// Whole device: isolated only behind a `dmem` wall, soft
+    /// sharing otherwise (needs `advisory_ok`).
+    WholeDevice { dmem_walled: bool },
+}
+
+/// AMD CDNA compute partition modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmdComputePartition {
+    Spx,
+    Dpx,
+    Qpx,
+    Cpx,
+}
+
+/// AMD CDNA memory (NPS) partition modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmdMemoryPartition {
+    Nps1,
+    Nps2,
+    Nps4,
+}
+
+/// Parse an AMD `compute_partition` sysfs value (`SPX`/`DPX`/
+/// `QPX`/`CPX`, case-insensitive, surrounding whitespace
+/// tolerated). Anything else fails closed.
+pub fn parse_amd_compute_partition(text: &str) -> Result<AmdComputePartition, String> {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "SPX" => Ok(AmdComputePartition::Spx),
+        "DPX" => Ok(AmdComputePartition::Dpx),
+        "QPX" => Ok(AmdComputePartition::Qpx),
+        "CPX" => Ok(AmdComputePartition::Cpx),
+        other => Err(format!("unknown AMD compute_partition '{other}'")),
+    }
+}
+
+/// Parse an AMD `memory_partition` sysfs value
+/// (`NPS1`/`NPS2`/`NPS4`, case-insensitive). Anything else fails
+/// closed.
+pub fn parse_amd_memory_partition(text: &str) -> Result<AmdMemoryPartition, String> {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "NPS1" => Ok(AmdMemoryPartition::Nps1),
+        "NPS2" => Ok(AmdMemoryPartition::Nps2),
+        "NPS4" => Ok(AmdMemoryPartition::Nps4),
+        other => Err(format!("unknown AMD memory_partition '{other}'")),
+    }
+}
+
+/// Read AMD partition mode from a card sysfs dir
+/// (`compute_partition` + `memory_partition` files). Production
+/// passes `/sys/class/drm/cardN/device`; tests pass fixtures.
+#[cfg(target_os = "linux")]
+pub fn read_amd_partitions_from(
+    sysfs_card_dir: &Path,
+) -> Result<(AmdComputePartition, AmdMemoryPartition), String> {
+    let compute_raw = std::fs::read_to_string(sysfs_card_dir.join("compute_partition"))
+        .map_err(|e| format!("read compute_partition: {e}"))?;
+    let memory_raw = std::fs::read_to_string(sysfs_card_dir.join("memory_partition"))
+        .map_err(|e| format!("read memory_partition: {e}"))?;
+    Ok((
+        parse_amd_compute_partition(&compute_raw)?,
+        parse_amd_memory_partition(&memory_raw)?,
+    ))
+}
+
+/// Intel `xe` SR-IOV layout: enabled VF count plus per-VF VRAM
+/// quotas in MiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelVfLayout {
+    pub num_vfs: u32,
+    pub vf_quotas_mib: Vec<u64>,
+}
+
+/// Parse an Intel `sriov_numvfs` value (plain decimal).
+pub fn parse_intel_numvfs(text: &str) -> Result<u32, String> {
+    text.trim()
+        .parse::<u32>()
+        .map_err(|e| format!("bad sriov_numvfs '{}': {e}", text.trim()))
+}
+
+/// Parse one Intel per-VF `vram_quota` value (MiB, plain
+/// decimal).
+pub fn parse_intel_vf_quota_mib(text: &str) -> Result<u64, String> {
+    text.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("bad vram_quota '{}': {e}", text.trim()))
+}
+
+/// Read Intel SR-IOV layout from a PF device dir:
+/// `sriov_numvfs` plus `virtfn{i}/vram_quota` for each enabled
+/// VF. Production passes the PF `/sys/.../device` dir; tests
+/// pass fixtures.
+#[cfg(target_os = "linux")]
+pub fn read_intel_vf_layout_from(device_dir: &Path) -> Result<IntelVfLayout, String> {
+    let num_raw = std::fs::read_to_string(device_dir.join("sriov_numvfs"))
+        .map_err(|e| format!("read sriov_numvfs: {e}"))?;
+    let num_vfs = parse_intel_numvfs(&num_raw)?;
+    let mut vf_quotas_mib = Vec::new();
+    for index in 0..num_vfs {
+        let quota_raw =
+            std::fs::read_to_string(device_dir.join(format!("virtfn{index}")).join("vram_quota"))
+                .map_err(|e| format!("read virtfn{index}/vram_quota: {e}"))?;
+        vf_quotas_mib.push(parse_intel_vf_quota_mib(&quota_raw)?);
+    }
+    Ok(IntelVfLayout {
+        num_vfs,
+        vf_quotas_mib,
+    })
+}
+
+/// Verify Intel VF quotas fit the card: `sum(vf_quotas) +
+/// pf_reserve <= physical_vram` (all MiB). Over-commitment,
+/// arithmetic overflow, or a quota count mismatch fails closed.
+/// Returns the summed VF quotas on success.
+pub fn check_intel_vf_quotas(
+    vf_quotas_mib: &[u64],
+    pf_reserve_mib: u64,
+    physical_vram_mib: u64,
+) -> Result<u64, String> {
+    let mut total = pf_reserve_mib;
+    for quota in vf_quotas_mib {
+        total = total
+            .checked_add(*quota)
+            .ok_or_else(|| "Intel VF quotas overflow u64".to_string())?;
+    }
+    if total > physical_vram_mib {
+        return Err(format!(
+            "Intel VF quotas over-commit: {total} MiB ({} VFs + {pf_reserve_mib} PF reserve) exceeds {physical_vram_mib} MiB physical",
+            vf_quotas_mib.len()
+        ));
+    }
+    Ok(total - pf_reserve_mib)
+}
+
+/// Parse a MIG `(gi, ci)` pair from an NVIDIA capability path:
+/// the `gi{N}` and `ci{M}` path segments (e.g.
+/// `/proc/driver/nvidia/capabilities/mig/gi3/ci0/access`).
+/// Returns `None` when the segments are absent or malformed —
+/// callers skip non-MIG nodes rather than erroring.
+pub fn parse_mig_cap_gi_ci(path: &Path) -> Option<(u32, u32)> {
+    let mut gi = None;
+    let mut ci = None;
+    for component in path.components() {
+        let text = component.as_os_str().to_str()?;
+        if let Some(id) = text.strip_prefix("gi") {
+            gi = id.parse::<u32>().ok();
+        } else if let Some(id) = text.strip_prefix("ci") {
+            ci = ci.or_else(|| id.parse::<u32>().ok());
+        }
+    }
+    match (gi, ci) {
+        (Some(gi), Some(ci)) => Some((gi, ci)),
+        _ => None,
+    }
+}
+
+/// Parse a MIG `(gi, ci)` pair from a CDI device name. Accepted
+/// shapes: `N:M` and `N-M` (decimal GPU-instance and
+/// compute-instance ids). Anything else fails closed with the
+/// offending name attached.
+pub fn parse_mig_device_name(name: &str) -> Result<(u32, u32), String> {
+    let (gi_raw, ci_raw) = name
+        .split_once(':')
+        .or_else(|| name.split_once('-'))
+        .ok_or_else(|| format!("MIG device name '{name}' is not '<gi>:<ci>'"))?;
+    let gi = gi_raw
+        .parse::<u32>()
+        .map_err(|_| format!("MIG device name '{name}' has a non-decimal gi"))?;
+    let ci = ci_raw
+        .parse::<u32>()
+        .map_err(|_| format!("MIG device name '{name}' has a non-decimal ci"))?;
+    Ok((gi, ci))
+}
+
+/// One schedulable hardware slice (or whole device).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceCandidate {
+    /// Stable owner key (`cuda:0`, `rocm:card1`, PCI BDF, ...).
+    pub device: String,
+    pub kind: SliceKind,
+    /// Usable slice VRAM in MiB (before headroom).
+    pub vram_mib: u64,
+    /// True hardware isolation (MIG/XCP/VF/`dmem` wall).
+    pub isolated: bool,
+    /// Vendor profile name (`1g.5gb`, `SPX+NPS4`, `vf-4g`, ...).
+    pub profile: Option<String>,
+}
+
+/// Deterministic kind rank for planner tiebreaks (MIG, then AMD
+/// partitions, then Intel VFs, then whole devices).
+fn slice_kind_rank(kind: &SliceKind) -> u8 {
+    match kind {
+        SliceKind::Mig { .. } => 0,
+        SliceKind::AmdPartition { .. } => 1,
+        SliceKind::IntelVf { .. } => 2,
+        SliceKind::WholeDevice { .. } => 3,
+    }
+}
+
+/// Discovered schedulable slices across all local GPUs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuSliceInventory {
+    pub slices: Vec<SliceCandidate>,
+}
+
+impl GpuSliceInventory {
+    /// Empty inventory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push one candidate (builder style for inventory assembly).
+    pub fn push(mut self, slice: SliceCandidate) -> Self {
+        self.slices.push(slice);
+        self
+    }
+
+    /// Candidates sorted deterministically (device key, kind
+    /// rank, VRAM): stable iteration for planners and logs.
+    pub fn sorted(&self) -> Vec<SliceCandidate> {
+        let mut out = self.slices.clone();
+        out.sort_by(|a, b| {
+            (a.device.as_str(), slice_kind_rank(&a.kind), a.vram_mib).cmp(&(
+                b.device.as_str(),
+                slice_kind_rank(&b.kind),
+                b.vram_mib,
+            ))
+        });
+        out
+    }
+}
+
+/// One PCI GPU function for correlation (BDF + vendor slug).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciGpu {
+    /// Full PCI domain:BDF (`0000:01:00.0`).
+    pub bdf: String,
+    /// Lowercase vendor slug (`nvidia`, `amd`, `intel`, ...).
+    pub vendor: String,
+}
+
+/// One DRI card for correlation (card + render node + BDF read
+/// from the `device` symlink target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriCard {
+    pub card: String,
+    pub render: Option<String>,
+    pub bdf: String,
+}
+
+/// One GPU with its PCI, DRI, and CDI identities joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorrelatedGpu {
+    pub bdf: String,
+    pub vendor: String,
+    pub card: Option<String>,
+    pub render: Option<String>,
+    pub cdi: Vec<String>,
+}
+
+/// Join PCI BDFs, DRI cards, and CDI device names into
+/// per-GPU records on heterogeneous multi-vendor hosts.
+/// Deterministic: GPUs sort by BDF; positional CDI indices
+/// resolve per-vendor over BDF-sorted PCI lists, so a second
+/// vendor's cards can never shift the first vendor's indices
+/// (no index drift). DRI cards with unknown BDFs and CDI names
+/// that match nothing are dropped, never guessed.
+pub fn correlate_pci_dri_cdi(
+    pci: &[PciGpu],
+    dri: &[DriCard],
+    cdi: &[String],
+) -> Vec<CorrelatedGpu> {
+    let mut sorted_pci: Vec<&PciGpu> = pci.iter().collect();
+    sorted_pci.sort_by(|a, b| a.bdf.cmp(&b.bdf));
+    let mut out: Vec<CorrelatedGpu> = sorted_pci
+        .iter()
+        .map(|gpu| CorrelatedGpu {
+            bdf: gpu.bdf.clone(),
+            vendor: gpu.vendor.clone(),
+            card: None,
+            render: None,
+            cdi: Vec::new(),
+        })
+        .collect();
+    for card in dri {
+        if let Some(slot) = out.iter_mut().find(|slot| slot.bdf == card.bdf) {
+            slot.card = Some(card.card.clone());
+            slot.render = card.render.clone();
+        }
+    }
+    for name in cdi {
+        let (vendor_domain, device) = match name.split_once('/') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let (_class, requested) = match device.split_once('=') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let vendor_slug = vendor_domain.split('.').next().unwrap_or("");
+        if let Ok(index) = requested.parse::<usize>() {
+            // Bare per-vendor ordinal over BDF-sorted PCI slots.
+            for (ordinal, slot) in out
+                .iter_mut()
+                .filter(|slot| slot.vendor == vendor_slug)
+                .enumerate()
+            {
+                if ordinal == index {
+                    slot.cdi.push(name.clone());
+                    break;
+                }
+            }
+        } else {
+            // Exact names attach by DRI card/render name or BDF.
+            for slot in out.iter_mut() {
+                let card_hit = slot.card.as_deref().is_some_and(|c| c == requested);
+                let render_hit = slot.render.as_deref().is_some_and(|r| r == requested);
+                if card_hit || render_hit || requested.contains(slot.bdf.as_str()) {
+                    slot.cdi.push(name.clone());
+                    break;
+                }
+            }
+        }
+    }
+    for slot in out.iter_mut() {
+        slot.cdi.sort();
+        slot.cdi.dedup();
+    }
+    out
+}
+
+/// Pick the smallest hardware slice holding `vram_mib` plus
+/// `context_headroom_mib` (use [`DEFAULT_SLICE_HEADROOM_MIB`]
+/// when the caller states none). `slice_profile` pins an exact
+/// vendor profile when `Some`. Strict hardware-slice gating by
+/// default: only `isolated` slices admit unless `advisory_ok`
+/// explicitly allows unisolated soft/time sharing. Best-fit is
+/// deterministic (VRAM, then device key, then kind rank).
+/// Small slices that cannot hold context + request, profile
+/// misses, and strict-mode soft-only inventories all fail
+/// closed with the reason attached.
+pub fn plan_gpu_slice_fit(
+    vram_mib: u64,
+    slice_profile: Option<&str>,
+    context_headroom_mib: u64,
+    advisory_ok: bool,
+    slices: &[SliceCandidate],
+) -> Result<SliceCandidate, String> {
+    let need = vram_mib
+        .checked_add(context_headroom_mib)
+        .ok_or_else(|| "slice request overflows u64".to_string())?;
+    let mut soft_only = false;
+    let mut best: Option<&SliceCandidate> = None;
+    for slice in slices {
+        if let Some(profile) = slice_profile {
+            if slice.profile.as_deref() != Some(profile) {
+                continue;
+            }
+        }
+        if slice.vram_mib < need {
+            continue;
+        }
+        if !slice.isolated && !advisory_ok {
+            soft_only = true;
+            continue;
+        }
+        let key = (
+            slice.vram_mib,
+            slice.device.as_str(),
+            slice_kind_rank(&slice.kind),
+        );
+        let better = best.is_none_or(|current: &SliceCandidate| {
+            key < (
+                current.vram_mib,
+                current.device.as_str(),
+                slice_kind_rank(&current.kind),
+            )
+        });
+        if better {
+            best = Some(slice);
+        }
+    }
+    if let Some(fit) = best {
+        return Ok(fit.clone());
+    }
+    if soft_only {
+        return Err(format!(
+            "no isolated hardware slice fits {vram_mib} MiB (+{context_headroom_mib} headroom): only unisolated soft sharing available (set advisory_ok to allow)"
+        ));
+    }
+    Err(format!(
+        "no hardware slice fits {vram_mib} MiB (+{context_headroom_mib} headroom)"
+    ))
+}
+
+/// GPU driver model for VRAM-authority labeling: WDDM
+/// shared-memory telemetry is NOT authoritative for VRAM
+/// caps (the pool is paged host RAM); TCC is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuDriverModel {
+    /// NVIDIA TCC (Tesla Compute Cluster): dedicated VRAM.
+    Tcc,
+    /// Windows Display Driver Model: shared/paged memory.
+    Wddm,
+    /// Undetected (non-NVIDIA hosts, missing tooling).
+    Unknown,
+}
+
+impl GpuDriverModel {
+    /// Whether telemetry under this model authoritatively
+    /// measures dedicated VRAM (TCC only).
+    pub fn is_vram_authoritative(self) -> bool {
+        matches!(self, GpuDriverModel::Tcc)
+    }
+}
+
+/// Parse a driver-model label (`TCC`/`WDDM`,
+/// case-insensitive, e.g. from `nvidia-smi
+/// --query-gpu=driver_model.current`). Anything
+/// unrecognized — including empty input — labels `Unknown`
+/// (labeling fails open; gating fails closed elsewhere).
+pub fn parse_gpu_driver_model(text: &str) -> GpuDriverModel {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "TCC" => GpuDriverModel::Tcc,
+        "WDDM" => GpuDriverModel::Wddm,
+        _ => GpuDriverModel::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4276,5 +4728,240 @@ drm-memory-vram:\t2 GiB
             .map(|(_, v)| v.clone())
             .unwrap();
         assert_eq!(visible, "1,0");
+    }
+
+    #[test]
+    fn amd_partition_parsers_cover_all_modes_and_reject_garbage() {
+        use super::{
+            parse_amd_compute_partition, parse_amd_memory_partition, AmdComputePartition,
+            AmdMemoryPartition,
+        };
+        for (text, want) in [
+            ("SPX", AmdComputePartition::Spx),
+            ("dpx\n", AmdComputePartition::Dpx),
+            ("  Qpx  ", AmdComputePartition::Qpx),
+            ("cpx", AmdComputePartition::Cpx),
+        ] {
+            assert_eq!(parse_amd_compute_partition(text).unwrap(), want);
+        }
+        for (text, want) in [
+            ("NPS1", AmdMemoryPartition::Nps1),
+            ("nps2\n", AmdMemoryPartition::Nps2),
+            ("Nps4", AmdMemoryPartition::Nps4),
+        ] {
+            assert_eq!(parse_amd_memory_partition(text).unwrap(), want);
+        }
+        assert!(parse_amd_compute_partition("TPX").is_err());
+        assert!(parse_amd_compute_partition("").is_err());
+        assert!(parse_amd_memory_partition("NPS8").is_err());
+        assert!(parse_amd_memory_partition("SPX").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn amd_partitions_read_from_sysfs_fixture() {
+        use super::{read_amd_partitions_from, AmdComputePartition, AmdMemoryPartition};
+        let dir = crate::test_support::TempDir::new("vram-amd").unwrap();
+        let card = dir.path().join("card1");
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join("compute_partition"), "CPX\n").unwrap();
+        std::fs::write(card.join("memory_partition"), "NPS4\n").unwrap();
+        let (compute, memory) = read_amd_partitions_from(&card).unwrap();
+        assert_eq!(compute, AmdComputePartition::Cpx);
+        assert_eq!(memory, AmdMemoryPartition::Nps4);
+        std::fs::write(card.join("memory_partition"), "NPS9\n").unwrap();
+        assert!(read_amd_partitions_from(&card).is_err());
+    }
+
+    #[test]
+    fn intel_vf_quota_check_rejects_overcommit_and_overflow() {
+        use super::check_intel_vf_quotas;
+        assert_eq!(
+            check_intel_vf_quotas(&[4096, 4096], 1024, 16384).unwrap(),
+            8192
+        );
+        // Exact fit passes.
+        assert_eq!(check_intel_vf_quotas(&[4096], 0, 4096).unwrap(), 4096);
+        // Over-commit fails closed.
+        let err = check_intel_vf_quotas(&[8192, 8192], 1024, 16384).unwrap_err();
+        assert!(err.contains("over-commit"), "{err}");
+        // Overflow fails closed, never wraps.
+        let err = check_intel_vf_quotas(&[u64::MAX], 1, u64::MAX).unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intel_vf_layout_reads_numvfs_and_quotas() {
+        use super::read_intel_vf_layout_from;
+        let dir = crate::test_support::TempDir::new("vram-vf").unwrap();
+        let pf = dir.path().join("device");
+        std::fs::create_dir_all(pf.join("virtfn0")).unwrap();
+        std::fs::create_dir_all(pf.join("virtfn1")).unwrap();
+        std::fs::write(pf.join("sriov_numvfs"), "2\n").unwrap();
+        std::fs::write(pf.join("virtfn0").join("vram_quota"), "4096\n").unwrap();
+        std::fs::write(pf.join("virtfn1").join("vram_quota"), "2048\n").unwrap();
+        let layout = read_intel_vf_layout_from(&pf).unwrap();
+        assert_eq!(layout.num_vfs, 2);
+        assert_eq!(layout.vf_quotas_mib, vec![4096, 2048]);
+        // Missing quota for an enabled VF fails closed.
+        std::fs::remove_file(pf.join("virtfn1").join("vram_quota")).unwrap();
+        assert!(read_intel_vf_layout_from(&pf).is_err());
+    }
+
+    #[test]
+    fn mig_parsers_cover_cap_paths_and_cdi_names() {
+        use super::{parse_mig_cap_gi_ci, parse_mig_device_name};
+        use std::path::Path;
+        assert_eq!(
+            parse_mig_cap_gi_ci(Path::new(
+                "/proc/driver/nvidia/capabilities/mig/gi3/ci0/access"
+            )),
+            Some((3, 0))
+        );
+        assert_eq!(
+            parse_mig_cap_gi_ci(Path::new("/proc/driver/nvidia/gpus/0")),
+            None
+        );
+        assert_eq!(parse_mig_cap_gi_ci(Path::new("/caps/mig/giX/ci0")), None);
+        assert_eq!(parse_mig_device_name("3:0").unwrap(), (3, 0));
+        assert_eq!(parse_mig_device_name("3-0").unwrap(), (3, 0));
+        assert!(parse_mig_device_name("gi3").is_err());
+        assert!(parse_mig_device_name("3:x").is_err());
+        assert!(parse_mig_device_name("").is_err());
+    }
+
+    #[test]
+    fn pci_dri_cdi_correlation_has_no_index_drift() {
+        use super::{correlate_pci_dri_cdi, DriCard, PciGpu};
+        // Input deliberately unsorted: AMD first, then NVIDIA.
+        let pci = vec![
+            PciGpu {
+                bdf: "0000:02:00.0".to_string(),
+                vendor: "amd".to_string(),
+            },
+            PciGpu {
+                bdf: "0000:01:00.0".to_string(),
+                vendor: "nvidia".to_string(),
+            },
+            PciGpu {
+                bdf: "0000:03:00.0".to_string(),
+                vendor: "nvidia".to_string(),
+            },
+        ];
+        let dri = vec![
+            DriCard {
+                card: "card0".to_string(),
+                render: Some("renderD128".to_string()),
+                bdf: "0000:01:00.0".to_string(),
+            },
+            DriCard {
+                card: "card9".to_string(),
+                render: None,
+                bdf: "0000:ff:00.0".to_string(),
+            },
+        ];
+        let cdi = vec![
+            "nvidia.com/gpu=0".to_string(),
+            "nvidia.com/gpu=1".to_string(),
+            "amd.com/gpu=0".to_string(),
+            "bogus".to_string(),
+        ];
+        let out = correlate_pci_dri_cdi(&pci, &dri, &cdi);
+        // BDF-sorted; NVIDIA ordinals resolve over NVIDIA slots
+        // only, so the AMD card cannot shift them.
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].bdf, "0000:01:00.0");
+        assert_eq!(out[0].card.as_deref(), Some("card0"));
+        assert_eq!(out[0].cdi, vec!["nvidia.com/gpu=0".to_string()]);
+        assert_eq!(out[1].bdf, "0000:02:00.0");
+        assert_eq!(out[1].cdi, vec!["amd.com/gpu=0".to_string()]);
+        assert_eq!(out[2].cdi, vec!["nvidia.com/gpu=1".to_string()]);
+    }
+
+    #[test]
+    fn slice_fit_planner_enforces_headroom_profile_and_strict_gating() {
+        use super::{plan_gpu_slice_fit, SliceCandidate, SliceKind, DEFAULT_SLICE_HEADROOM_MIB};
+        let mig = |device: &str, vram: u64, profile: Option<&str>| SliceCandidate {
+            device: device.to_string(),
+            kind: SliceKind::Mig { gi: 0, ci: 0 },
+            vram_mib: vram,
+            isolated: true,
+            profile: profile.map(str::to_string),
+        };
+        let soft = SliceCandidate {
+            device: "cuda:9".to_string(),
+            kind: SliceKind::WholeDevice { dmem_walled: false },
+            vram_mib: 81920,
+            isolated: false,
+            profile: None,
+        };
+        let slices = vec![
+            mig("cuda:0", 5120, Some("1g.5gb")),
+            mig("cuda:1", 10240, Some("2g.10gb")),
+            soft.clone(),
+        ];
+        // Best fit: smallest slice holding request + headroom.
+        let fit =
+            plan_gpu_slice_fit(4096, None, DEFAULT_SLICE_HEADROOM_MIB, false, &slices).unwrap();
+        assert_eq!(fit.device, "cuda:0");
+        // Headroom rejects slices that fit the request alone:
+        // 5120 - 512 < 4608 + ... request 4609 needs 5121.
+        let err = plan_gpu_slice_fit(
+            4609,
+            Some("1g.5gb"),
+            DEFAULT_SLICE_HEADROOM_MIB,
+            false,
+            &slices,
+        )
+        .unwrap_err();
+        assert!(err.contains("no hardware slice fits"), "{err}");
+        // Profile pin selects exactly.
+        let fit = plan_gpu_slice_fit(4096, Some("2g.10gb"), 0, false, &slices).unwrap();
+        assert_eq!(fit.device, "cuda:1");
+        // Strict gating: an all-soft inventory fails closed with
+        // the advisory hint, then passes with advisory_ok.
+        let err =
+            plan_gpu_slice_fit(1024, None, 0, false, std::slice::from_ref(&soft)).unwrap_err();
+        assert!(err.contains("advisory_ok"), "{err}");
+        let fit = plan_gpu_slice_fit(1024, None, 0, true, std::slice::from_ref(&soft)).unwrap();
+        assert_eq!(fit.device, "cuda:9");
+        // Overflow-safe request math.
+        assert!(plan_gpu_slice_fit(u64::MAX, None, 1, true, &[]).is_err());
+    }
+
+    #[test]
+    fn slice_inventory_sorts_deterministically() {
+        use super::{GpuSliceInventory, SliceCandidate, SliceKind};
+        let inv = GpuSliceInventory::new()
+            .push(SliceCandidate {
+                device: "cuda:1".to_string(),
+                kind: SliceKind::WholeDevice { dmem_walled: true },
+                vram_mib: 1024,
+                isolated: true,
+                profile: None,
+            })
+            .push(SliceCandidate {
+                device: "cuda:0".to_string(),
+                kind: SliceKind::Mig { gi: 0, ci: 1 },
+                vram_mib: 2048,
+                isolated: true,
+                profile: None,
+            });
+        let sorted = inv.sorted();
+        assert_eq!(sorted[0].device, "cuda:0");
+        assert_eq!(sorted[1].device, "cuda:1");
+    }
+
+    #[test]
+    fn driver_model_labels_authority() {
+        use super::{parse_gpu_driver_model, GpuDriverModel};
+        assert_eq!(parse_gpu_driver_model("TCC"), GpuDriverModel::Tcc);
+        assert_eq!(parse_gpu_driver_model("wddm\n"), GpuDriverModel::Wddm);
+        assert_eq!(parse_gpu_driver_model(""), GpuDriverModel::Unknown);
+        assert_eq!(parse_gpu_driver_model("banana"), GpuDriverModel::Unknown);
+        assert!(GpuDriverModel::Tcc.is_vram_authoritative());
+        assert!(!GpuDriverModel::Wddm.is_vram_authoritative());
+        assert!(!GpuDriverModel::Unknown.is_vram_authoritative());
     }
 }

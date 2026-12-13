@@ -247,6 +247,39 @@ pub struct ExecResult {
     pub exit_code: i32,
 }
 
+/// Mid-session PTY input (host -> guest, interactive stdin and
+/// terminal resizes). These frames flow only while a PTY exec is
+/// running — after the guest read the [`ExecRequest`] and before
+/// it wrote the [`ExecResult`] — so they never collide with
+/// request/response framing, and [`ExecRequest`] stays
+/// byte-identical on the wire. Host and guest ship in lockstep
+/// (same release builds both), so no version gate is needed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyInput {
+    /// Keystrokes for the PTY master (base64). Written verbatim;
+    /// the line discipline echoes and delivers them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_b64: Option<String>,
+    /// Terminal resize applied via `TIOCSWINSZ` (+ `SIGWINCH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<PtySpec>,
+    /// End-of-input marker: the host sends exactly one, after
+    /// reading the result frame, so the guest stdin reader exits
+    /// before the next request line arrives on a reused stream.
+    #[serde(default)]
+    pub end: bool,
+}
+
+/// Largest decoded stdin payload accepted in one [`PtyInput`]
+/// frame (256 KiB, mirroring the host's max protocol line).
+pub const PTY_INPUT_MAX_BYTES: usize = 256 * 1024;
+/// Largest raw input line read off the wire (512 KiB: twice the
+/// biggest legitimate base64 frame, bounding pre-decode
+/// buffering against runaway guests).
+#[cfg(unix)]
+const PTY_INPUT_LINE_MAX: usize = 512 * 1024;
+
 /// Serialize one protocol line, newline-terminated.
 pub fn encode_line<T: Serialize>(value: &T) -> Result<String, String> {
     let mut line =
@@ -372,15 +405,37 @@ impl ShutdownWrite for std::os::unix::net::UnixStream {
     }
 }
 
+/// An independently readable clone of a session stream: the PTY
+/// stdin thread reads [`PtyInput`] frames through one while the
+/// pump threads write chunks through the original. Both clones
+/// share the socket; only the read side is ever used here.
+pub trait CloneStream: Sized {
+    fn clone_stream(&self) -> std::io::Result<Self>;
+}
+
+impl CloneStream for std::fs::File {
+    fn clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+#[cfg(unix)]
+impl CloneStream for std::os::unix::net::UnixStream {
+    fn clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+
 /// Serve one exec session on an established stream: read the request, run
 /// it, stream chunks, send the result. Blocking; call on a thread.
-pub fn run_agent<S: Read + Write + ShutdownWrite + Send + 'static>(
+pub fn run_agent<S: Read + Write + ShutdownWrite + CloneStream + Send + 'static>(
     mut stream: S,
 ) -> Result<AgentSession, String> {
     let mut reader = BufReader::new(&mut stream);
     let request = read_request(&mut reader)?
         .ok_or_else(|| "host closed the stream before sending a request".to_string())?;
-    serve_request(reader.into_inner(), request, true)
+    let pending = drain_pty_pending(&mut reader, request.pty.is_some());
+    serve_request(reader.into_inner(), request, true, pending)
 }
 
 /// Read one request frame through a caller-held buffered reader.
@@ -397,6 +452,22 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<ExecRequest>, Strin
         return Ok(None);
     }
     decode_line(&line).map(Some)
+}
+
+/// Drain bytes the request fill already pulled past a PTY
+/// request line: pipelined input frames belong to the PTY
+/// stdin thread, not the next `read_request` (dropping the
+/// buffer here would swallow them and deadlock the session).
+/// Non-PTY requests leave the buffer untouched — a pipelined
+/// request N+1 stays for the loop, exactly as before.
+fn drain_pty_pending<R: Read>(reader: &mut BufReader<R>, is_pty: bool) -> Vec<u8> {
+    if !is_pty {
+        return Vec::new();
+    }
+    let pending = reader.buffer().to_vec();
+    let n = pending.len();
+    reader.consume(n);
+    pending
 }
 
 /// Serve one already-read request: warmup short-circuit or spawn,
@@ -427,7 +498,7 @@ fn write_result_frame<S: Write>(stream: &mut S, exit_code: i32) -> Result<(), St
 mod pty {
     use base64::Engine;
     use std::ffi::{CStr, CString};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -550,6 +621,117 @@ mod pty {
         Ok(PtyChild { child, master })
     }
 
+    /// Apply one [`PtyInput`](super::PtyInput) frame: keystrokes go
+    /// to the master, resizes via `TIOCSWINSZ` (+ best-effort
+    /// `SIGWINCH`; the child may have exited, so notify failures
+    /// never fail the exec). Returns `true` on the end marker.
+    /// Bad base64, oversized payloads, invalid sizes, and failed
+    /// writes/ioctls fail closed (a confused stdin thread must
+    /// never feed garbage to the terminal).
+    pub fn apply_pty_input(
+        input: &super::PtyInput,
+        master: &std::fs::File,
+        child_pid: u32,
+    ) -> Result<bool, String> {
+        if let Some(payload) = input.stdin_b64.as_deref() {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|e| format!("decode pty stdin: {e}"))?;
+            if bytes.len() > super::PTY_INPUT_MAX_BYTES {
+                return Err(format!(
+                    "pty stdin frame carries {} bytes (max {})",
+                    bytes.len(),
+                    super::PTY_INPUT_MAX_BYTES
+                ));
+            }
+            let mut sink = master;
+            sink.write_all(&bytes)
+                .map_err(|e| format!("write pty stdin: {e}"))?;
+        }
+        if let Some(size) = input.resize.as_ref() {
+            super::validate_pty_spec(size)?;
+            let winsize = libc::winsize {
+                ws_row: size.rows,
+                ws_col: size.cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: live master fd; `TIOCSWINSZ` reads the
+            // winsize struct only.
+            let rc = unsafe {
+                use std::os::unix::io::AsRawFd;
+                libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &winsize)
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "pty resize ioctl: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // Best-effort notify; ignore when the child is gone.
+            unsafe {
+                libc::kill(child_pid as libc::pid_t, libc::SIGWINCH);
+            }
+        }
+        Ok(input.end)
+    }
+
+    /// Read one `\n`-terminated frame without over-reading:
+    /// byte-wise, so bytes past the end marker (request N+1 on a
+    /// reused stream) stay on the wire for the main loop instead
+    /// of dying in a dropped buffer. `Ok(None)` is clean EOF; a
+    /// partial tail decodes (and fails closed) like `lines()` does.
+    fn read_frame_line<R: std::io::Read>(reader: &mut R) -> Result<Option<String>, String> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = reader
+                .read(&mut byte)
+                .map_err(|e| format!("read pty input: {e}"))?;
+            if n == 0 {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            line.push(byte[0]);
+            if line.len() > super::PTY_INPUT_LINE_MAX {
+                return Err(format!(
+                    "pty input line exceeds {} bytes",
+                    super::PTY_INPUT_LINE_MAX
+                ));
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        String::from_utf8(line)
+            .map(Some)
+            .map_err(|e| format!("pty input is not UTF-8: {e}"))
+    }
+
+    /// Pump [`PtyInput`](super::PtyInput) frames from the host into
+    /// the PTY master until the end marker or host EOF. Runs on its
+    /// own thread beside the output pump; the caller joins it only
+    /// after the result frame is out (the host sends the marker
+    /// after reading the result — joining earlier deadlocks).
+    /// Frames arrive byte-wise (see [`read_frame_line`]), never
+    /// swallowing the next request on a reused stream.
+    pub fn pump_stdin_frames<R: std::io::Read>(
+        mut input: R,
+        master: std::fs::File,
+        child_pid: u32,
+    ) -> Result<(), String> {
+        while let Some(line) = read_frame_line(&mut input)? {
+            let frame: super::PtyInput =
+                super::decode_line(&line).map_err(|e| format!("pty input error: {e}"))?;
+            if apply_pty_input(&frame, &master, child_pid)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Pump PTY master bytes as `STREAM_STDOUT` chunks until EOF.
     /// A dead child surfaces as `EIO` on the master (not EOF),
     /// so both end the pump cleanly; other errors fail the exec.
@@ -588,10 +770,11 @@ mod pty {
     }
 }
 
-fn serve_request<S: Read + Write + ShutdownWrite + Send>(
+fn serve_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
     stream: &mut S,
     request: ExecRequest,
     shutdown_at_end: bool,
+    pending: Vec<u8>,
 ) -> Result<AgentSession, String> {
     if request.argv.is_empty() {
         return Err("empty argv in exec request".to_string());
@@ -618,7 +801,7 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
         return Err("service status queries require a persistent session".to_string());
     }
     if request.pty.is_some() {
-        return serve_pty_request(stream, request, shutdown_at_end);
+        return serve_pty_request(stream, request, shutdown_at_end, pending);
     }
     prepare_guest_isolation(
         request.entropy_seed_b64.as_deref(),
@@ -707,12 +890,14 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
 
 /// Serve one PTY request: spawn under a pseudo-terminal, stream
 /// merged output as `STREAM_STDOUT` chunks, enforce the timeout.
-/// Unix guests only.
+/// Unix guests only. `pending` carries input frames the request
+/// fill already pulled off the wire (see [`drain_pty_pending`]).
 #[cfg(unix)]
-fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
+fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
     stream: &mut S,
     request: ExecRequest,
     shutdown_at_end: bool,
+    pending: Vec<u8>,
 ) -> Result<AgentSession, String> {
     let spec = request
         .pty
@@ -745,42 +930,68 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
         .master
         .try_clone()
         .map_err(|e| format!("clone pty master: {e}"))?;
+    let master_in = pty_child
+        .master
+        .try_clone()
+        .map_err(|e| format!("clone pty master: {e}"))?;
     let mut child = pty_child.child;
+    // Mid-session stdin frames ride the outer scope's thread: it
+    // must outlive the output pump and join only after the result
+    // frame is out — the host sends the end marker (or EOF) after
+    // reading the result, so joining earlier would deadlock.
+    let child_pid = child.id();
+    let input_stream = stream
+        .clone_stream()
+        .map_err(|e| format!("clone pty input stream: {e}"))?;
+    // Frames the request fill already swallowed ride ahead of the
+    // live stream; the pump reads both byte-wise (no over-read).
+    let chained = std::io::Cursor::new(pending).chain(input_stream);
     let writer = std::sync::Mutex::new(&mut *stream);
-    let exit_code = std::thread::scope(|scope| -> Result<i32, String> {
-        let pump = scope.spawn(|| pty::pump_pty_master(master, &writer));
-        let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
-        let exit_code = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| format!("wait for pty command: {e}"))?
-            {
-                break status.code().unwrap_or(1);
-            }
-            if Instant::now() >= deadline {
-                // The child is a session/process-group leader
-                // (`spawn_pty` calls `setsid`), so reap the whole
-                // group: backgrounded grandchildren holding the
-                // slave open would otherwise keep the pump alive
-                // forever. The direct kill stays as a fallback.
-                unsafe {
-                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    std::thread::scope(|outer| -> Result<(), String> {
+        let stdin_handle = outer.spawn(|| pty::pump_stdin_frames(chained, master_in, child_pid));
+        let exit_code = std::thread::scope(|inner| -> Result<i32, String> {
+            let pump = inner.spawn(|| pty::pump_pty_master(master, &writer));
+            let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
+            let exit_code = loop {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| format!("wait for pty command: {e}"))?
+                {
+                    break status.code().unwrap_or(1);
                 }
-                child.kill().ok();
-                let _ = child.wait();
-                break EXIT_TIMEOUT;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        pump.join().map_err(|_| "pty pump panicked".to_string())??;
-        Ok(exit_code)
+                if Instant::now() >= deadline {
+                    // The child is a session/process-group leader
+                    // (`spawn_pty` calls `setsid`), so reap the whole
+                    // group: backgrounded grandchildren holding the
+                    // slave open would otherwise keep the pump alive
+                    // forever. The direct kill stays as a fallback.
+                    unsafe {
+                        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                    }
+                    child.kill().ok();
+                    let _ = child.wait();
+                    break EXIT_TIMEOUT;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            pump.join().map_err(|_| "pty pump panicked".to_string())??;
+            Ok(exit_code)
+        })?;
+        {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| "result writer lock poisoned".to_string())?;
+            write_result_frame(&mut *guard, exit_code)?;
+        }
+        // Join only now: the host answers the result with the end
+        // marker (or EOF on teardown), which is what releases this
+        // thread. A garbage frame errors here, after the result the
+        // host already holds — fail-closed, no silent swallow.
+        stdin_handle
+            .join()
+            .map_err(|_| "pty stdin pump panicked".to_string())??;
+        Ok(())
     })?;
-    {
-        let mut guard = writer
-            .lock()
-            .map_err(|_| "result writer lock poisoned".to_string())?;
-        write_result_frame(&mut *guard, exit_code)?;
-    }
     if shutdown_at_end {
         stream
             .shutdown_write()
@@ -793,10 +1004,11 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
 /// Windows guests have no PTY stack: refuse explicitly rather
 /// than faking terminal semantics on pipes.
 #[cfg(windows)]
-fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
+fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
     _stream: &mut S,
     _request: ExecRequest,
     _shutdown_at_end: bool,
+    _pending: Vec<u8>,
 ) -> Result<AgentSession, String> {
     Err("PTY execution is unsupported on Windows guest targets".to_string())
 }
@@ -830,7 +1042,7 @@ fn serve_status_query<S: Write>(
 pub fn run_until_executed<F, S>(mut connect: F) -> Result<(), String>
 where
     F: FnMut() -> std::io::Result<S>,
-    S: Read + Write + ShutdownWrite + Send + 'static,
+    S: Read + Write + ShutdownWrite + CloneStream + Send + 'static,
 {
     let mut backoff = Duration::from_millis(1);
     let mut deadline = Instant::now() + Duration::from_secs(5);
@@ -1162,7 +1374,7 @@ fn reap_orphaned_children() -> usize {
 /// the first request that declares any are supervised for the
 /// session (warmup requests never start services) and torn down
 /// gracefully on stop. Blocking; call on a thread.
-pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + Send>(
+pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + CloneStream + Send>(
     mut stream: S,
 ) -> Result<(), String> {
     let mut supervisor: Option<ServiceSupervisor> = None;
@@ -1196,7 +1408,8 @@ pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + Send>(
             }
             continue;
         }
-        serve_request(&mut **reader.get_mut(), request, false)?;
+        let pending = drain_pty_pending(&mut reader, request.pty.is_some());
+        serve_request(&mut **reader.get_mut(), request, false, pending)?;
         reap_orphaned_children();
         if !keep_alive {
             break;
@@ -1709,8 +1922,27 @@ mod tests {
         }
         assert!(saw_output, "expected pty output chunk");
         assert_eq!(exit_code, Some(0));
+        // PTY completion needs input-end: the guest joins its
+        // stdin thread before shutting down. Dropping our write
+        // clone is NOT enough (the read half holds the socket
+        // open, so no EOF arrives) — send the end marker like a
+        // real host; only then does shutdown EOF arrive.
+        send_pty_end(&mut host_write);
+        drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    /// Test driver for the input-end marker (mirrors what
+    /// `VsockSession` sends after a PTY result).
+    #[cfg(unix)]
+    fn send_pty_end(host_write: &mut std::os::unix::net::UnixStream) {
+        let end = PtyInput {
+            stdin_b64: None,
+            resize: None,
+            end: true,
+        };
+        std::io::Write::write_all(host_write, encode_line(&end).unwrap().as_bytes()).unwrap();
     }
 
     // Invalid dims and undecodable stdin payloads fail closed
@@ -1773,7 +2005,6 @@ mod tests {
         let mut host_write = host.try_clone().unwrap();
         std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
             .unwrap();
-        drop(host_write);
         let mut lines = std::io::BufReader::new(host).lines();
         let mut saw_output = false;
         let mut exit_code = None;
@@ -1794,8 +2025,178 @@ mod tests {
         }
         assert!(saw_output, "expected pty roundtrip output");
         assert_eq!(exit_code, Some(0));
+        // Input-end marker (the write handle must stay alive past
+        // the result; dropping the clone alone never EOFs the
+        // guest while our read half is open).
+        send_pty_end(&mut host_write);
+        drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    // Mid-session stdin frames reach a live shell and its reply
+    // streams back; a resize frame applies cleanly mid-exec.
+    #[cfg(unix)]
+    #[test]
+    fn pty_mid_session_stdin_roundtrip() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let request = ExecRequest {
+            pty: Some(PtySpec { cols: 80, rows: 24 }),
+            argv: vec!["/bin/sh".to_string()],
+            timeout_secs: 10,
+            ..sample_request()
+        };
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        let send = |host_write: &mut UnixStream, input: &PtyInput| {
+            std::io::Write::write_all(host_write, encode_line(input).unwrap().as_bytes()).unwrap();
+        };
+        // Keystrokes after spawn: the shell echoes and runs them.
+        send(
+            &mut host_write,
+            &PtyInput {
+                stdin_b64: Some(engine.encode("echo mid-ok\n")),
+                resize: None,
+                end: false,
+            },
+        );
+        // A resize mid-exec applies (ioctl + SIGWINCH) silently.
+        send(
+            &mut host_write,
+            &PtyInput {
+                stdin_b64: None,
+                resize: Some(PtySpec {
+                    cols: 100,
+                    rows: 30,
+                }),
+                end: false,
+            },
+        );
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut saw_output = false;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if decode_line::<ExecResult>(&line).is_ok() {
+                panic!("result arrived before the shell exited");
+            }
+            let chunk = decode_line::<ExecChunk>(&line).unwrap();
+            let raw = engine.decode(&chunk.data_b64).unwrap();
+            if String::from_utf8_lossy(&raw).contains("mid-ok") {
+                saw_output = true;
+                break;
+            }
+        }
+        assert!(saw_output, "expected mid-session stdin echo");
+        send(
+            &mut host_write,
+            &PtyInput {
+                stdin_b64: Some(engine.encode("exit\n")),
+                resize: None,
+                end: false,
+            },
+        );
+        let mut exit_code = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                exit_code = Some(result.exit_code);
+                break;
+            }
+        }
+        assert_eq!(exit_code, Some(0));
+        send_pty_end(&mut host_write);
+        drop(host_write);
+        assert!(lines.next().is_none(), "expected EOF after result");
+        assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    #[test]
+    fn pty_input_frame_roundtrips() {
+        let full = PtyInput {
+            stdin_b64: Some("aGk=".to_string()),
+            resize: Some(PtySpec {
+                cols: 100,
+                rows: 30,
+            }),
+            end: false,
+        };
+        let line = encode_line(&full).unwrap();
+        assert_eq!(decode_line::<PtyInput>(&line).unwrap(), full);
+        // Bare `{}` defaults to a no-op frame (never an error).
+        let noop = decode_line::<PtyInput>("{}\n").unwrap();
+        assert_eq!(
+            noop,
+            PtyInput {
+                stdin_b64: None,
+                resize: None,
+                end: false,
+            }
+        );
+        let end = decode_line::<PtyInput>("{\"end\":true}\n").unwrap();
+        assert!(end.end);
+        // Unknown fields fail closed like every protocol frame.
+        assert!(decode_line::<PtyInput>("{\"stdin_b64\":\"eA==\",\"bogus\":1}\n").is_err());
+    }
+
+    // `apply_pty_input` against a null master: stdin writes land,
+    // bad/oversized payloads refuse, resize ioctls on a non-tty
+    // fail closed, and the end marker reports done.
+    #[cfg(unix)]
+    #[test]
+    fn apply_pty_input_writes_resizes_and_ends() {
+        use base64::Engine as _;
+
+        let engine = base64::engine::general_purpose::STANDARD;
+        let null = std::fs::File::create("/dev/null").unwrap();
+        let me = std::process::id();
+        let stdin = PtyInput {
+            stdin_b64: Some(engine.encode("hello")),
+            resize: None,
+            end: false,
+        };
+        assert!(!pty::apply_pty_input(&stdin, &null, me).unwrap());
+        let bad = PtyInput {
+            stdin_b64: Some("@@@not-base64@@@".to_string()),
+            resize: None,
+            end: false,
+        };
+        assert!(pty::apply_pty_input(&bad, &null, me).is_err());
+        let huge = PtyInput {
+            stdin_b64: Some(engine.encode(vec![0u8; PTY_INPUT_MAX_BYTES + 1])),
+            resize: None,
+            end: false,
+        };
+        let err = pty::apply_pty_input(&huge, &null, me).unwrap_err();
+        assert!(err.contains("max"), "{err}");
+        // A resize on a non-terminal fails the ioctl (ENOTTY),
+        // proving the ioctl runs (success rides a live PTY).
+        let resize = PtyInput {
+            stdin_b64: None,
+            resize: Some(PtySpec { cols: 80, rows: 24 }),
+            end: false,
+        };
+        let err = pty::apply_pty_input(&resize, &null, me).unwrap_err();
+        assert!(err.contains("ioctl"), "{err}");
+        // Invalid dims refuse before any ioctl.
+        let bad_size = PtyInput {
+            stdin_b64: None,
+            resize: Some(PtySpec { cols: 0, rows: 24 }),
+            end: false,
+        };
+        assert!(pty::apply_pty_input(&bad_size, &null, me).is_err());
+        let end = PtyInput {
+            stdin_b64: None,
+            resize: None,
+            end: true,
+        };
+        assert!(pty::apply_pty_input(&end, &null, me).unwrap());
     }
 
     // Timeout with a backgrounded grandchild (`sleep 30 & wait`):
@@ -1826,7 +2227,6 @@ mod tests {
         let mut host_write = host.try_clone().unwrap();
         std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
             .unwrap();
-        drop(host_write);
         let mut lines = std::io::BufReader::new(host).lines();
         let mut exit_code = None;
         for line in lines.by_ref() {
@@ -1839,6 +2239,10 @@ mod tests {
             let _ = decode_line::<ExecChunk>(&line).unwrap();
         }
         assert_eq!(exit_code, Some(EXIT_TIMEOUT));
+        // Input-end marker releases the guest stdin join (a dropped
+        // write clone alone never EOFs while we still read).
+        send_pty_end(&mut host_write);
+        drop(host_write);
         assert!(lines.next().is_none(), "expected EOF after result");
         assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
     }

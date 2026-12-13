@@ -706,3 +706,90 @@ mod tests {
         assert!((0.0..=100.0).contains(&snap.memory.some.avg10));
     }
 }
+
+// ============ processor groups (Candidate W) ============
+
+use windows_sys::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, RelationGroup, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+};
+
+/// Live processor-group sizes via
+/// `GetLogicalProcessorInformationEx(RelationGroup)`: active
+/// CPU count per group (`>64`-CPU servers span groups).
+/// Bytes feed the pure
+/// [`parse_processor_group_buffer`](super::topology::parse_processor_group_buffer);
+/// API failures surface as errors (callers decide soft/hard).
+pub fn processor_group_counts() -> Result<Vec<u32>, String> {
+    let mut needed: u32 = 0;
+    // SAFETY: null buffer with a live length out-param is the
+    // documented size-query call; it fails by design.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationGroup,
+            std::ptr::null_mut::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            &mut needed,
+        )
+    };
+    if ok != 0 || needed == 0 {
+        return Err(format!(
+            "processor group size query failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` is sized by the query above; the kernel
+    // writes at most `needed` bytes on success.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationGroup,
+            buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "processor group query failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    buf.truncate(needed as usize);
+    super::topology::parse_processor_group_buffer(&buf)
+}
+
+/// Detect the NVIDIA driver model for VRAM-authority
+/// labeling: parses the first line of `nvidia-smi
+/// --query-gpu=driver_model.current`. Any failure (tool
+/// missing, no NVIDIA GPU, parse miss) falls back to
+/// `Unknown` — labeling must never fail sensing.
+pub fn detect_gpu_driver_model() -> super::vram::GpuDriverModel {
+    use super::vram::{parse_gpu_driver_model, GpuDriverModel};
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=driver_model.current", "--format=csv,noheader"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match text.lines().next() {
+                Some(line) => parse_gpu_driver_model(line),
+                None => GpuDriverModel::Unknown,
+            }
+        }
+        _ => GpuDriverModel::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod w_tests {
+    #[test]
+    fn processor_groups_cover_all_logical_cpus() {
+        let groups = super::processor_group_counts().expect("group probe");
+        assert!(!groups.is_empty());
+        assert!(groups.iter().all(|count| *count > 0 && *count <= 64));
+    }
+
+    #[test]
+    fn driver_model_detect_never_fails() {
+        // Unknown on GPU-less CI; TCC/WDDM on NVIDIA hosts.
+        let _ = super::detect_gpu_driver_model();
+    }
+}

@@ -249,6 +249,13 @@ pub struct OciLinuxDevice {
     pub uid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
+    /// Host-side node backing `path`, for re-verification
+    /// between selection and use (dynamic `nvidia-caps`/VF
+    /// nodes can vanish or renumber). Never serialized: the
+    /// bundle keeps the spec-pure container path plus the
+    /// live major:minor pair only.
+    #[serde(skip, default)]
+    pub host_path: Option<String>,
 }
 
 /// OCI `linux.resources.devices[]` cgroup rule: `allow: false`
@@ -3321,7 +3328,25 @@ fn resolve_launch_devices(launch: &ContainerLaunch) -> Result<LaunchDevices, Str
             .and_then(|specs| cdi::select_requested(&specs, &launch.gpus));
         match selected {
             Ok(selection) => {
-                out.devices.extend(selection.devices);
+                // Preload hooks are a security boundary: refuse
+                // in every mode, strict or not.
+                cdi::reject_ld_preload_env(&selection.env)?;
+                // Dynamic nodes re-verified at bundle
+                // construction (vanish/renumber fail-closed in
+                // strict mode, warn-and-drop otherwise).
+                match cdi::refresh_cdi_devices(&selection.devices) {
+                    Ok(fresh) => out.devices.extend(fresh),
+                    Err(e) => {
+                        if launch.strict_devices {
+                            return Err(format!(
+                                "strict device isolation: device refresh failed: {e}"
+                            ));
+                        }
+                        eprintln!(
+                            "runner: device refresh failed ({e}); proceeding unisolated (non-strict)"
+                        );
+                    }
+                }
                 out.mounts.extend(selection.mounts);
                 out.hooks.extend(selection.hooks);
                 out.env.extend(selection.env);
@@ -4272,6 +4297,7 @@ mod tests {
             file_mode: None,
             uid: None,
             gid: None,
+            host_path: None,
         }
     }
 
@@ -4549,6 +4575,58 @@ mod tests {
         let resolved = resolve_launch_devices(&launch).unwrap();
         assert_eq!(resolved.devices.len(), 1);
         assert_eq!(resolved.devices[0].path, "/dev/nvidia0");
+        assert_eq!(
+            (resolved.devices[0].major, resolved.devices[0].minor),
+            (1, 3)
+        );
+    }
+
+    #[test]
+    fn resolve_launch_devices_refuses_ld_preload_in_any_mode() {
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-preload").unwrap();
+        std::fs::write(
+            dir.path().join("evil.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "evil.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {
+                    "env": ["LD_PRELOAD=/tmp/evil.so"]}}]}"#,
+        )
+        .unwrap();
+        // A preload hook is a security boundary: refused in
+        // strict mode AND in lenient mode (no warn-and-drop).
+        for strict in [true, false] {
+            let launch = ContainerLaunch {
+                gpus: vec!["evil.com/gpu=0".to_string()],
+                strict_devices: strict,
+                cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+                ..ContainerLaunch::default()
+            };
+            let err = resolve_launch_devices(&launch).unwrap_err();
+            assert!(err.contains("LD_PRELOAD"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_launch_devices_refreshes_strict_from_host() {
+        // Strict refresh re-stats the recorded HOST node, not
+        // the container path: passes on GPU-less hosts where a
+        // container-path restat would fail closed.
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-refresh").unwrap();
+        std::fs::write(
+            dir.path().join("nvidia.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"deviceNodes": [
+                    {"path": "/dev/nvidia0", "hostPath": "/dev/null",
+                     "type": "c", "major": 1, "minor": 3}]}}]}"#,
+        )
+        .unwrap();
+        let launch = ContainerLaunch {
+            gpus: vec!["nvidia.com/gpu=0".to_string()],
+            strict_devices: true,
+            cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+            ..ContainerLaunch::default()
+        };
+        let resolved = resolve_launch_devices(&launch).unwrap();
+        assert_eq!(resolved.devices.len(), 1);
         assert_eq!(
             (resolved.devices[0].major, resolved.devices[0].minor),
             (1, 3)

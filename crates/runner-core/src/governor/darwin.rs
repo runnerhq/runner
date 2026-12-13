@@ -252,3 +252,78 @@ mod tests {
         DarwinQos.background_thread().unwrap();
     }
 }
+
+// ============ Apple UMA sensing (Candidate W) ============
+
+/// Apple unified-memory budget hint: the IOGPU wired limit
+/// plus the recommended host-RAM reserve. UMA has no
+/// per-sandbox VRAM isolation, so this scales a reserve —
+/// never a cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmaBudgetHint {
+    /// `iogpu.wired_limit_mb` in MiB.
+    pub wired_limit_mib: u64,
+    /// Recommended host-RAM reserve in MiB.
+    pub recommended_reserve_mib: u64,
+}
+
+/// Parse `iogpu.wired_limit_mb` from `sysctl` text output
+/// (`iogpu.wired_limit_mb: 12345`). Pure and unit-tested on
+/// every platform; only the live reader below is macOS-gated.
+pub fn parse_iogpu_wired_limit_mb(text: &str) -> Result<u64, String> {
+    for line in text.lines() {
+        let (key, value) = match line.split_once(':') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        if key.trim() == "iogpu.wired_limit_mb" {
+            return value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("bad iogpu.wired_limit_mb value '{line}'"));
+        }
+    }
+    Err("iogpu.wired_limit_mb missing from sysctl output".to_string())
+}
+
+/// Scale the recommended host-RAM reserve from the wired
+/// limit: the limit itself, clamped to [1/8, 1/2] of total
+/// host RAM so tiny and huge limits stay sane. Pure.
+pub fn uma_budget_hint(total_ram_mib: u64, wired_limit_mib: u64) -> UmaBudgetHint {
+    let lo = total_ram_mib / 8;
+    let hi = total_ram_mib / 2;
+    UmaBudgetHint {
+        wired_limit_mib,
+        recommended_reserve_mib: wired_limit_mib.clamp(lo, hi),
+    }
+}
+
+/// Read the live `iogpu.wired_limit_mb` sysctl (macOS only).
+#[cfg(target_os = "macos")]
+pub fn read_iogpu_wired_limit_mb() -> Result<u64, String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("iogpu.wired_limit_mb")
+        .output()
+        .map_err(|e| format!("sysctl iogpu.wired_limit_mb: {e}"))?;
+    if !output.status.success() {
+        return Err("sysctl iogpu.wired_limit_mb failed".to_string());
+    }
+    parse_iogpu_wired_limit_mb(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(test)]
+mod uma_tests {
+    #[test]
+    fn iogpu_wired_limit_parses_sysctl_output() {
+        use super::{parse_iogpu_wired_limit_mb, uma_budget_hint};
+        let text = "kern.ostype: Darwin\niogpu.wired_limit_mb: 12288\n";
+        assert_eq!(parse_iogpu_wired_limit_mb(text).unwrap(), 12288);
+        assert!(parse_iogpu_wired_limit_mb("iogpu.wired_limit_mb: lots").is_err());
+        assert!(parse_iogpu_wired_limit_mb("hw.memsize: 1\n").is_err());
+        let hint = uma_budget_hint(32768, 12288);
+        assert_eq!(hint.recommended_reserve_mib, 12288);
+        // Clamp both directions.
+        assert_eq!(uma_budget_hint(32768, 100).recommended_reserve_mib, 4096);
+        assert_eq!(uma_budget_hint(32768, 99999).recommended_reserve_mib, 16384);
+    }
+}

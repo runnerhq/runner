@@ -106,6 +106,264 @@ pub fn detect_topology() -> io::Result<CpuTopology> {
     detect_topology_from(Path::new("/sys/devices/system/cpu"))
 }
 
+// ============ heterogeneous topology (Candidate W) ============
+// Additive extended topology: `CpuTopology` stays frozen while
+// these types carry P/E/LP-E classes, cache clusters, and NUMA.
+// Every reader takes an injectable sysfs root (or a string), so
+// unit tests pin fixtures — no heterogeneous host required.
+
+/// CPU core class for heterogeneous (P/E/LP-E) hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreClass {
+    /// Performance core.
+    Performance,
+    /// Efficiency core.
+    Efficiency,
+    /// Low-power efficiency core.
+    LowPowerEfficiency,
+    /// Homogeneous/unclassified core (or unlisted CPU).
+    Standard,
+}
+
+/// Extended CPU topology: classes, shared-cache clusters, and
+/// NUMA membership alongside the base counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtendedCpuTopology {
+    /// Logical CPUs visible to the kernel.
+    pub logical: u32,
+    /// Physical cores (distinct sibling sets).
+    pub physical: u32,
+    /// Class per CPU id, sorted by id.
+    pub class_by_cpu: Vec<(u32, CoreClass)>,
+    /// Capacity (`cpu_capacity`) per CPU id, sorted by id.
+    pub capacity_by_cpu: Vec<(u32, u32)>,
+    /// Shared L3 / CCD clusters (sorted CPU lists, sorted).
+    pub l3_clusters: Vec<Vec<u32>>,
+    /// NUMA node id → member CPUs (sorted by node).
+    pub numa_nodes: Vec<(u32, Vec<u32>)>,
+    /// Windows processor-group sizes (empty off-Windows).
+    pub processor_groups: Vec<u32>,
+}
+
+/// Classify one CPU id from explicit heterogeneity lists.
+/// Precedence: Performance > Efficiency > LowPowerEfficiency;
+/// unlisted CPUs are Standard (homogeneous hosts list none).
+pub fn classify_cpu(cpu: u32, p_cpus: &[u32], e_cpus: &[u32], lp_cpus: &[u32]) -> CoreClass {
+    if p_cpus.contains(&cpu) {
+        CoreClass::Performance
+    } else if e_cpus.contains(&cpu) {
+        CoreClass::Efficiency
+    } else if lp_cpus.contains(&cpu) {
+        CoreClass::LowPowerEfficiency
+    } else {
+        CoreClass::Standard
+    }
+}
+
+/// Read an optional CPU-list file (`0-3,8`), returning an empty
+/// vec when the file is absent (homogeneous hosts omit the
+/// class lists entirely).
+fn read_cpu_list_opt(path: &Path) -> Result<Vec<u32>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_sibling_list(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+/// Detect extended topology from a `/sys`-shaped root: CPU
+/// data under `devices/system/cpu`, class lists under
+/// `devices/{cpu_core,cpu_atom,cpu_lowpower}/cpus`, NUMA under
+/// `devices/system/node`. Missing optional files degrade to
+/// empty/Standard; malformed present files fail closed.
+pub fn detect_extended_topology_from(sysfs_root: &Path) -> io::Result<ExtendedCpuTopology> {
+    let cpu_dir = sysfs_root.join("devices/system/cpu");
+    let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let p_cpus = read_cpu_list_opt(&sysfs_root.join("devices/cpu_core/cpus")).map_err(invalid)?;
+    let e_cpus = read_cpu_list_opt(&sysfs_root.join("devices/cpu_atom/cpus")).map_err(invalid)?;
+    let lp_cpus =
+        read_cpu_list_opt(&sysfs_root.join("devices/cpu_lowpower/cpus")).map_err(invalid)?;
+    let mut logical = 0u32;
+    let mut physical_sets: HashSet<Vec<u32>> = HashSet::new();
+    let mut class_by_cpu = Vec::new();
+    let mut capacity_by_cpu = Vec::new();
+    let mut cluster_sets: HashSet<Vec<u32>> = HashSet::new();
+    let mut index = 0u32;
+    loop {
+        let cpu_path = cpu_dir.join(format!("cpu{index}"));
+        let siblings = cpu_path.join("topology/thread_siblings_list");
+        if !siblings.exists() {
+            break;
+        }
+        let text = fs::read_to_string(&siblings)?;
+        let set = parse_sibling_list(&text).map_err(invalid)?;
+        physical_sets.insert(set);
+        class_by_cpu.push((index, classify_cpu(index, &p_cpus, &e_cpus, &lp_cpus)));
+        if let Ok(raw) = fs::read_to_string(cpu_path.join("cpu_capacity")) {
+            let cap: u32 = raw
+                .trim()
+                .parse()
+                .map_err(|_| invalid(format!("bad cpu_capacity for cpu{index}")))?;
+            capacity_by_cpu.push((index, cap));
+        }
+        let l3 = cpu_path.join("cache/index3/shared_cpu_list");
+        if let Ok(raw) = fs::read_to_string(&l3) {
+            let cluster = parse_sibling_list(&raw).map_err(invalid)?;
+            cluster_sets.insert(cluster);
+        }
+        logical += 1;
+        index += 1;
+    }
+    if logical == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no cpuN entries under {}", cpu_dir.display()),
+        ));
+    }
+    let mut l3_clusters: Vec<Vec<u32>> = cluster_sets.into_iter().collect();
+    l3_clusters.sort();
+    let mut numa_nodes = Vec::new();
+    let mut node = 0u32;
+    loop {
+        let cpulist = sysfs_root
+            .join("devices/system/node")
+            .join(format!("node{node}/cpulist"));
+        if !cpulist.exists() {
+            break;
+        }
+        let raw = fs::read_to_string(&cpulist)?;
+        numa_nodes.push((node, parse_sibling_list(&raw).map_err(invalid)?));
+        node += 1;
+    }
+    Ok(ExtendedCpuTopology {
+        logical,
+        physical: physical_sets.len() as u32,
+        class_by_cpu,
+        capacity_by_cpu,
+        l3_clusters,
+        numa_nodes,
+        processor_groups: Vec::new(),
+    })
+}
+
+/// Normalized compute units for heterogeneous placement:
+/// each CPU contributes its class weight (P = 1.0, Standard =
+/// 1.0, E = 0.5, LP-E = 0.25) divided by the uniform
+/// threads-per-core, plus 0.3 per logical CPU beyond the
+/// physical count (SMT bonus). Deterministic pure arithmetic
+/// over the detected topology.
+pub fn compute_units(topo: &ExtendedCpuTopology) -> f64 {
+    fn weight(class: CoreClass) -> f64 {
+        match class {
+            CoreClass::Performance | CoreClass::Standard => 1.0,
+            CoreClass::Efficiency => 0.5,
+            CoreClass::LowPowerEfficiency => 0.25,
+        }
+    }
+    let threads = (topo.logical / topo.physical.max(1)).max(1) as f64;
+    let mut units = 0.0;
+    for (_, class) in &topo.class_by_cpu {
+        units += weight(*class) / threads;
+    }
+    units += 0.3 * topo.logical.saturating_sub(topo.physical) as f64;
+    units
+}
+
+/// Parse macOS heterogeneity levels from `sysctl` output text:
+/// `hw.nperflevels`, `hw.perflevel0.physicalcpu` (P),
+/// `hw.perflevel1.physicalcpu` (E). Returns `(p_cores,
+/// e_cores)`; single-level hosts report `(0, 0)` E. Pure and
+/// unit-tested on every platform; only the live reader below is
+/// macOS-gated.
+pub fn parse_macos_perflevels(
+    nperflevels: &str,
+    level0: &str,
+    level1: &str,
+) -> Result<(u32, u32), String> {
+    let levels: u32 = nperflevels
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad hw.nperflevels '{nperflevels}'"))?;
+    let p: u32 = level0
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad hw.perflevel0.physicalcpu '{level0}'"))?;
+    if levels <= 1 {
+        return Ok((p, 0));
+    }
+    let e: u32 = level1
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad hw.perflevel1.physicalcpu '{level1}'"))?;
+    Ok((p, e))
+}
+
+/// Read live macOS perflevel core counts via `sysctlbyname`.
+#[cfg(target_os = "macos")]
+pub fn read_macos_perflevels() -> Result<(u32, u32), String> {
+    fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
+        let mut value: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as libc::size_t;
+        // SAFETY: sysctlbyname writes at most `len` bytes of a
+        // u32 sysctl into a live u32.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                &mut value as *mut u32 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "sysctlbyname {}: {}",
+                name.to_string_lossy(),
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(value)
+    }
+    let levels = sysctl_u32(c"hw.nperflevels")?;
+    let p = sysctl_u32(c"hw.perflevel0.physicalcpu")?;
+    let e = if levels > 1 {
+        sysctl_u32(c"hw.perflevel1.physicalcpu")?
+    } else {
+        0
+    };
+    parse_macos_perflevels(&levels.to_string(), &p.to_string(), &e.to_string())
+}
+
+/// Parse Windows processor-group sizes from a
+/// `GetLogicalProcessorInformationEx(RelationGroup)` byte
+/// buffer (64-bit `GROUP_RELATIONSHIP` layout). Bounds-checked
+/// and fail-closed; the live Win32 probe feeds real bytes
+/// while unit tests pin hand-built buffers on every platform.
+pub fn parse_processor_group_buffer(buf: &[u8]) -> Result<Vec<u32>, String> {
+    // GROUP_RELATIONSHIP (64-bit): Relationship:u32,
+    // Size:u32, MaximumGroupCount:u16, ActiveGroupCount:u16,
+    // Reserved:[u8; 20], then ActiveGroupCount ×
+    // PROCESSOR_GROUP_INFO { Maximum:u8, Active:u8,
+    // Reserved:[u8; 38], Mask:u64 } (48 bytes each). Sizes are
+    // the per-group active processor counts.
+    if buf.len() < 32 {
+        return Err(format!(
+            "processor group buffer too short: {} bytes",
+            buf.len()
+        ));
+    }
+    let active = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+    let mut groups = Vec::new();
+    for index in 0..active {
+        let base = 32 + index * 48;
+        if buf.len() < base + 48 {
+            return Err(format!("processor group {index} truncated"));
+        }
+        groups.push(buf[base + 1] as u32);
+    }
+    Ok(groups)
+}
+
 /// Default interactive core headroom: `max(2, 0.25 * C_total)`.
 pub fn default_reserved_cores(c_total: u32) -> f64 {
     MIN_RESERVED_CORES.max(0.25 * c_total as f64)
@@ -478,5 +736,92 @@ mod tests {
         );
         assert!(topo.smt_enabled());
         assert_eq!(topo.threads_per_core(), 2);
+    }
+
+    #[test]
+    fn extended_topology_classifies_clusters_and_numa() {
+        use super::{compute_units, detect_extended_topology_from, CoreClass};
+        let dir = crate::test_support::TempDir::new("topo-ext").unwrap();
+        let root = dir.path();
+        // 2 P threads (one SMT core) + 2 E cores, distinct L3s.
+        for (cpu, siblings, cap, l3) in [
+            (0, "0-1", "1024", "0-1"),
+            (1, "0-1", "1024", "0-1"),
+            (2, "2", "512", "2-3"),
+            (3, "3", "512", "2-3"),
+        ] {
+            let base = root.join(format!("devices/system/cpu/cpu{cpu}"));
+            fs::create_dir_all(base.join("topology")).unwrap();
+            fs::create_dir_all(base.join("cache/index3")).unwrap();
+            fs::write(base.join("topology/thread_siblings_list"), siblings).unwrap();
+            fs::write(base.join("cpu_capacity"), cap).unwrap();
+            fs::write(base.join("cache/index3/shared_cpu_list"), l3).unwrap();
+        }
+        fs::create_dir_all(root.join("devices/cpu_core")).unwrap();
+        fs::write(root.join("devices/cpu_core/cpus"), "0-1").unwrap();
+        fs::create_dir_all(root.join("devices/cpu_atom")).unwrap();
+        fs::write(root.join("devices/cpu_atom/cpus"), "2-3").unwrap();
+        fs::create_dir_all(root.join("devices/system/node/node0")).unwrap();
+        fs::write(root.join("devices/system/node/node0/cpulist"), "0-3").unwrap();
+        let topo = detect_extended_topology_from(root).unwrap();
+        assert_eq!((topo.logical, topo.physical), (4, 3));
+        assert_eq!(
+            topo.class_by_cpu,
+            vec![
+                (0, CoreClass::Performance),
+                (1, CoreClass::Performance),
+                (2, CoreClass::Efficiency),
+                (3, CoreClass::Efficiency),
+            ]
+        );
+        assert_eq!(
+            topo.capacity_by_cpu,
+            vec![(0, 1024), (1, 1024), (2, 512), (3, 512)]
+        );
+        assert_eq!(topo.l3_clusters, vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(topo.numa_nodes, vec![(0, vec![0, 1, 2, 3])]);
+        // (1+1+0.5+0.5)/1 + 0.3⋅1 SMT thread.
+        assert!((compute_units(&topo) - 3.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extended_topology_degrades_on_homogeneous_hosts() {
+        use super::{detect_extended_topology_from, CoreClass};
+        let dir = crate::test_support::TempDir::new("topo-homo").unwrap();
+        for cpu in 0..2 {
+            let base = dir.path().join(format!("devices/system/cpu/cpu{cpu}"));
+            fs::create_dir_all(base.join("topology")).unwrap();
+            fs::write(base.join("topology/thread_siblings_list"), cpu.to_string()).unwrap();
+        }
+        let topo = detect_extended_topology_from(dir.path()).unwrap();
+        assert!(topo
+            .class_by_cpu
+            .iter()
+            .all(|(_, c)| *c == CoreClass::Standard));
+        assert!(topo.l3_clusters.is_empty());
+        assert!(topo.numa_nodes.is_empty());
+        assert!(detect_extended_topology_from(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn macos_perflevel_parser_covers_dual_and_single_level() {
+        use super::parse_macos_perflevels;
+        assert_eq!(parse_macos_perflevels("2\n", "8\n", "4\n").unwrap(), (8, 4));
+        assert_eq!(parse_macos_perflevels("1", "8", "ignored").unwrap(), (8, 0));
+        assert!(parse_macos_perflevels("two", "8", "4").is_err());
+        assert!(parse_macos_perflevels("2", "8", "x").is_err());
+    }
+
+    #[test]
+    fn processor_group_buffer_parses_and_rejects_truncation() {
+        use super::parse_processor_group_buffer;
+        // Header (12) + reserved (20) + 2 × 48-byte entries.
+        let mut buf = vec![0u8; 32 + 96];
+        buf[10] = 2; // ActiveGroupCount
+        buf[32 + 1] = 64; // group 0 active
+        buf[80 + 1] = 32; // group 1 active
+        assert_eq!(parse_processor_group_buffer(&buf).unwrap(), vec![64, 32]);
+        assert!(parse_processor_group_buffer(&buf[..40]).is_err());
+        assert!(parse_processor_group_buffer(&[]).is_err());
     }
 }

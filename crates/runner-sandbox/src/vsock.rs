@@ -18,7 +18,7 @@ use base64::Engine;
 use runner_guest_agent::ExecRequest;
 #[cfg(unix)]
 use runner_guest_agent::{
-    decode_line, encode_line, ExecChunk, ExecResult, STREAM_STDERR, STREAM_STDOUT,
+    decode_line, encode_line, ExecChunk, ExecResult, PtyInput, STREAM_STDERR, STREAM_STDOUT,
 };
 #[cfg(unix)]
 use tokio::io::AsyncBufReadExt;
@@ -244,7 +244,52 @@ impl VsockSession {
         let (reader, writer) = self.halves()?;
         let mut live = request.clone();
         live.keep_alive = Some(true);
-        run_session(reader, writer, &live, timeout, stdout, stderr).await
+        let outcome = run_session(reader, writer, &live, timeout, stdout, stderr).await;
+        // PTY execs park a guest stdin reader: release it with the
+        // end marker (best-effort; the outcome stands either way)
+        // so the next request on this stream is not eaten.
+        if request.pty.is_some() {
+            if let Ok((_, writer)) = self.halves() {
+                let _ = send_pty_end(writer).await;
+            }
+        }
+        outcome
+    }
+
+    /// Open an interactive PTY stream: the request (which must
+    /// carry a `pty` spec) is sent now; stdin, resizes, and output
+    /// chunks then flow through the returned handle until
+    /// [`PtyStream::finish`]. The session borrows into the stream,
+    /// so no other exec runs concurrently on it.
+    pub async fn open_pty_stream(
+        &mut self,
+        request: &ExecRequest,
+    ) -> Result<PtyStream<'_>, String> {
+        use tokio::io::AsyncWriteExt;
+        if request.argv.is_empty() {
+            return Err("no command to execute".to_string());
+        }
+        let spec = request
+            .pty
+            .as_ref()
+            .ok_or_else(|| "pty stream needs a pty spec".to_string())?;
+        runner_guest_agent::validate_pty_spec(spec)?;
+        let (reader, writer) = self.halves()?;
+        let mut live = request.clone();
+        live.keep_alive = Some(true);
+        writer
+            .write_all(encode_line(&live)?.as_bytes())
+            .await
+            .map_err(|e| format!("send pty request: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("send pty request: {e}"))?;
+        Ok(PtyStream {
+            reader,
+            writer,
+            exit_code: None,
+        })
     }
 
     /// Query the in-guest service supervisor without spawning a
@@ -315,6 +360,155 @@ impl Drop for VsockSession {
     }
 }
 
+/// Send the PTY end-of-input marker: releases the guest stdin
+/// reader so a reused stream's next request line is not eaten.
+#[cfg(unix)]
+async fn send_pty_end(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let end = PtyInput {
+        stdin_b64: None,
+        resize: None,
+        end: true,
+    };
+    writer
+        .write_all(encode_line(&end)?.as_bytes())
+        .await
+        .map_err(|e| format!("send pty end marker: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("send pty end marker: {e}"))
+}
+
+/// One interactive PTY exec on a [`VsockSession`]: stdin and
+/// resizes flow guest-ward while output chunks stream back,
+/// until the result frame lands. Created by
+/// [`VsockSession::open_pty_stream`]; draining to `None` (or
+/// [`finish`](Self::finish)) sends the end marker, so dropping
+/// a drained stream leaves the session reusable. Dropping
+/// mid-exec abandons the read side — close the session after.
+#[cfg(unix)]
+pub struct PtyStream<'a> {
+    reader: &'a mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &'a mut tokio::net::unix::OwnedWriteHalf,
+    exit_code: Option<i32>,
+}
+
+#[cfg(unix)]
+impl PtyStream<'_> {
+    /// Write keystrokes to the guest PTY master. Refused after
+    /// the result frame (the stream is finished, not broken —
+    /// open a new one).
+    pub async fn write_stdin(&mut self, data: &[u8]) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        self.check_open()?;
+        let input = PtyInput {
+            stdin_b64: Some(base64::engine::general_purpose::STANDARD.encode(data)),
+            resize: None,
+            end: false,
+        };
+        self.writer
+            .write_all(encode_line(&input)?.as_bytes())
+            .await
+            .map_err(|e| format!("send pty stdin: {e}"))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| format!("send pty stdin: {e}"))
+    }
+
+    /// Resize the guest terminal (validated here; the guest
+    /// re-validates before the ioctl). Refused after the result.
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        self.check_open()?;
+        let size = runner_guest_agent::PtySpec { cols, rows };
+        runner_guest_agent::validate_pty_spec(&size)?;
+        let input = PtyInput {
+            stdin_b64: None,
+            resize: Some(size),
+            end: false,
+        };
+        self.writer
+            .write_all(encode_line(&input)?.as_bytes())
+            .await
+            .map_err(|e| format!("send pty resize: {e}"))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| format!("send pty resize: {e}"))
+    }
+
+    /// Read the next output chunk (`timeout` bounds each read, so
+    /// idle interactive sessions never trip it). `Ok(None)` is the
+    /// result frame: the exit code lands in [`exit_code`](Self::exit_code),
+    /// the end marker goes out, and later calls stay `None`.
+    /// PTY output is merged `STREAM_STDOUT` — any other stream id
+    /// is a protocol violation and fails closed.
+    pub async fn next_chunk(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        if self.exit_code.is_some() {
+            return Ok(None);
+        }
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| {
+                format!(
+                    "pty stream timed out after {}s waiting for the guest",
+                    timeout.as_secs()
+                )
+            })?
+            .map_err(|e| format!("read pty output: {e}"))?;
+        if n == 0 {
+            return Err("guest disconnected before sending a result".to_string());
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err("guest sent an oversized protocol line".to_string());
+        }
+        if let Ok(result) = decode_line::<ExecResult>(&line) {
+            self.exit_code = Some(result.exit_code);
+            send_pty_end(self.writer).await?;
+            return Ok(None);
+        }
+        let chunk: ExecChunk =
+            decode_line(&line).map_err(|e| format!("guest protocol error: {e}"))?;
+        if chunk.stream != STREAM_STDOUT {
+            return Err(format!(
+                "pty stream got stream {} (want merged stdout {})",
+                chunk.stream, STREAM_STDOUT
+            ));
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data_b64)
+            .map(Some)
+            .map_err(|e| format!("guest sent invalid base64: {e}"))
+    }
+
+    /// Exit code once the result frame has landed (`None` until).
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    /// Drain output to the result frame and return the exit code
+    /// (`timeout` per chunk, as in [`next_chunk`](Self::next_chunk)).
+    pub async fn finish(mut self, timeout: Duration) -> Result<i32, String> {
+        loop {
+            if self.next_chunk(timeout).await?.is_none() {
+                break;
+            }
+        }
+        self.exit_code
+            .ok_or_else(|| "pty stream ended without a result".to_string())
+    }
+
+    fn check_open(&self) -> Result<(), String> {
+        if self.exit_code.is_some() {
+            return Err("pty stream is finished".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Windows has no vsock/UDS transport; the session constructor
 /// fails loudly like [`dispatch`].
 #[cfg(windows)]
@@ -350,7 +544,46 @@ impl VsockSession {
         Err("unsupported on Windows: vsock transport".to_string())
     }
 
+    pub async fn open_pty_stream(
+        &mut self,
+        _request: &ExecRequest,
+    ) -> Result<PtyStream<'_>, String> {
+        eprintln!("[runner] unsupported on Windows: vsock transport");
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
     pub async fn close(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+}
+
+/// Windows has no vsock/UDS transport; the stream handle exists
+/// only so cross-platform callers compile (it is never built —
+/// [`VsockSession::open_pty_stream`] always fails first).
+#[cfg(windows)]
+pub struct PtyStream<'a> {
+    _session: &'a mut VsockSession,
+}
+
+#[cfg(windows)]
+impl PtyStream<'_> {
+    pub async fn write_stdin(&mut self, _data: &[u8]) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn next_chunk(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        None
+    }
+
+    pub async fn finish(self, _timeout: Duration) -> Result<i32, String> {
         Err("unsupported on Windows: vsock transport".to_string())
     }
 }
@@ -497,5 +730,129 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    /// Bind a session with the REAL guest agent thread on the other
+    /// end (not a fake guest): returns the session, the agent join
+    /// handle, and the listener path.
+    #[cfg(unix)]
+    async fn connected_session(
+        path: &Path,
+    ) -> (
+        VsockSession,
+        std::thread::JoinHandle<Result<runner_guest_agent::AgentSession, String>>,
+        PathBuf,
+    ) {
+        let listen_path = guest_listen_path(path);
+        let dial_path = listen_path.clone();
+        let connect_path = path.to_path_buf();
+        let dialed = tokio::spawn(async move {
+            VsockSession::connect(&connect_path, Duration::from_secs(10)).await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !listen_path.exists() {
+            assert!(std::time::Instant::now() < deadline, "listener never bound");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let guest = std::thread::spawn(move || {
+            let stream = std::os::unix::net::UnixStream::connect(&dial_path)
+                .map_err(|e| format!("guest dial: {e}"))?;
+            runner_guest_agent::run_agent(stream)
+        });
+        let session = dialed.await.unwrap().unwrap();
+        (session, guest, listen_path)
+    }
+
+    #[cfg(unix)]
+    fn pty_request() -> ExecRequest {
+        ExecRequest {
+            pty: Some(runner_guest_agent::PtySpec { cols: 80, rows: 24 }),
+            stdin_b64: None,
+            argv: vec!["head".to_string(), "-c".to_string(), "5".to_string()],
+            cwd: "/".to_string(),
+            env: Vec::new(),
+            timeout_secs: 10,
+            entropy_seed_b64: None,
+            instance_hostname: None,
+            keep_alive: None,
+            services: Vec::new(),
+        }
+    }
+
+    // Full PTY roundtrip against the real guest agent: mid-session
+    // stdin unblocks `head -c 5` (it cannot exit without our five
+    // bytes), merged output streams back chunk by chunk, and the
+    // result + end marker leave the session reusable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_stream_roundtrips_stdin_and_exit_code() {
+        let dir = runner_core::test_support::TempDir::new("vsock-pty").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let (mut session, guest, listen_path) = connected_session(&path).await;
+
+        // Validation precedes any guest traffic.
+        assert!(session.open_pty_stream(&sample_request()).await.is_err());
+        let mut no_argv = pty_request();
+        no_argv.argv.clear();
+        assert!(session.open_pty_stream(&no_argv).await.is_err());
+
+        let mut stream = session.open_pty_stream(&pty_request()).await.unwrap();
+        assert!(stream.resize(0, 24).await.is_err());
+        // Canonical-mode line discipline: the newline delivers
+        // the line; `head -c 5` eats "hello" and exits.
+        stream.write_stdin(b"hello\n").await.unwrap();
+        stream.resize(100, 30).await.unwrap();
+        // Manual drain: chunk boundaries are timing-shaped, so the
+        // assertion rides the concatenation (PTY echo and/or head's
+        // own stdout — either way our bytes came back).
+        let mut output = Vec::new();
+        let mut chunks = 0;
+        while let Some(chunk) = stream.next_chunk(Duration::from_secs(10)).await.unwrap() {
+            output.extend_from_slice(&chunk);
+            chunks += 1;
+        }
+        assert!(chunks >= 1, "expected at least one output chunk");
+        assert!(
+            String::from_utf8_lossy(&output).contains("hello"),
+            "output: {output:?}"
+        );
+        assert_eq!(stream.exit_code(), Some(0));
+        // Drained streams stay drained; writes refuse after result.
+        assert!(stream
+            .next_chunk(Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(stream.write_stdin(b"x").await.is_err());
+        assert!(stream.resize(80, 24).await.is_err());
+        // The stream borrow ends here (NLL); the session is reusable.
+        session.close().await.unwrap();
+        assert!(!listen_path.exists());
+        assert_eq!(
+            guest.join().unwrap().unwrap(),
+            runner_guest_agent::AgentSession::Executed
+        );
+    }
+
+    // `finish` drains to the exit code in one call (second guest:
+    // `run_agent` serves one request per stream by design).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_stream_finish_returns_exit_code() {
+        let dir = runner_core::test_support::TempDir::new("vsock-pty-finish").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let (mut session, guest, listen_path) = connected_session(&path).await;
+        let mut stream = session.open_pty_stream(&pty_request()).await.unwrap();
+        // Canonical-mode line discipline needs the newline to
+        // deliver the line to `head -c 5`.
+        stream.write_stdin(b"hello\n").await.unwrap();
+        assert_eq!(stream.finish(Duration::from_secs(10)).await.unwrap(), 0);
+        drop(session);
+        // Dropping the session removes the socket file (Drop guard).
+        assert!(!listen_path.exists());
+        assert_eq!(
+            guest.join().unwrap().unwrap(),
+            runner_guest_agent::AgentSession::Executed
+        );
     }
 }

@@ -407,6 +407,136 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
     Ok(merged)
 }
 
+/// One NVIDIA MIG slice enumerated from CDI: GPU/compute
+/// instance ids plus the qualified device name. VRAM is NOT
+/// carried (CDI names no sizes) — callers join sizes from
+/// NVML/capability telemetry before planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigSliceRef {
+    pub gi: u32,
+    pub ci: u32,
+    pub cdi_name: String,
+}
+
+impl MigSliceRef {
+    /// Build the schedulable candidate once telemetry supplies
+    /// the slice VRAM. MIG slices are always hardware-isolated.
+    pub fn to_candidate(
+        &self,
+        device: &str,
+        vram_mib: u64,
+    ) -> runner_core::governor::vram::SliceCandidate {
+        runner_core::governor::vram::SliceCandidate {
+            device: device.to_string(),
+            kind: runner_core::governor::vram::SliceKind::Mig {
+                gi: self.gi,
+                ci: self.ci,
+            },
+            vram_mib,
+            isolated: true,
+            profile: None,
+        }
+    }
+}
+
+/// Re-verify CDI-selected device nodes at bundle
+/// construction: re-reads each live major:minor pair from its
+/// recorded host node (dynamic `nvidia-caps`/VF nodes can
+/// vanish or renumber between selection and build),
+/// preserving the container path and mode/ownership.
+/// Vanished nodes, non-device paths, changed types, and
+/// invalid major/minor fail closed. Entries without a
+/// recorded host path fall back to `path` (legacy and
+/// deserialized bundles predate host tracking).
+pub fn refresh_cdi_devices(devices: &[OciLinuxDevice]) -> Result<Vec<OciLinuxDevice>, String> {
+    let mut out = Vec::with_capacity(devices.len());
+    for device in devices {
+        if device.device_type != "c" && device.device_type != "b" {
+            return Err(format!(
+                "device '{}' has invalid type '{}'",
+                device.path, device.device_type
+            ));
+        }
+        let host = device.host_path.as_deref().unwrap_or(&device.path);
+        let (live_type, major, minor) = verify_device_node(Path::new(host), None, None, None)
+            .map_err(|e| {
+                format!(
+                    "device '{}' (host '{}') failed re-verification: {e}",
+                    device.path, host
+                )
+            })?;
+        if major < 0 || minor < 0 {
+            return Err(format!(
+                "device '{}' has invalid major:minor {major}:{minor}",
+                device.path
+            ));
+        }
+        let live = live_type.to_string();
+        if live != device.device_type {
+            return Err(format!(
+                "device '{}' changed type {} -> {live}",
+                device.path, device.device_type
+            ));
+        }
+        out.push(OciLinuxDevice {
+            path: device.path.clone(),
+            device_type: device.device_type.clone(),
+            major,
+            minor,
+            file_mode: device.file_mode,
+            uid: device.uid,
+            gid: device.gid,
+            host_path: device.host_path.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Refuse `LD_PRELOAD` injections from CDI-selected env: a
+/// preload hook would run library code in every container
+/// process. There is no operator allowlist in this release,
+/// so any occurrence fails closed (mirrors the hook-env deny
+/// list).
+pub fn reject_ld_preload_env(env: &[String]) -> Result<(), String> {
+    for entry in env {
+        let key = entry.split('=').next().unwrap_or("").trim();
+        if key == "LD_PRELOAD" {
+            return Err("CDI env refuses LD_PRELOAD injection (unsafe preload hook)".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Enumerate MIG slices from accepted `*/mig` CDI specs, in
+/// spec order. Malformed device names fail closed with the
+/// offending spec attached (never skipped: a half-read MIG
+/// inventory would mis-plan placements).
+pub fn mig_slices_from_specs(specs: &[CdiSpec]) -> Result<Vec<MigSliceRef>, String> {
+    let mut out = Vec::new();
+    for spec in specs {
+        if !is_accepted_kind(&spec.kind) {
+            continue;
+        }
+        let is_mig = spec
+            .kind
+            .split_once('/')
+            .is_some_and(|(_, class)| class == "mig");
+        if !is_mig {
+            continue;
+        }
+        for device in &spec.devices {
+            let (gi, ci) = runner_core::governor::vram::parse_mig_device_name(&device.name)
+                .map_err(|e| format!("CDI spec '{}': {e}", spec.path.display()))?;
+            out.push(MigSliceRef {
+                gi,
+                ci,
+                cdi_name: format!("{}={}", spec.kind, device.name),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Vendor owning `name` in accepted-kind specs, in
 /// [`ordered_vendors`] order (pinned vendors first, then
 /// discovered vendors lexicographic — deterministic).
@@ -890,6 +1020,7 @@ fn apply_edits(
             file_mode: None,
             uid: None,
             gid: None,
+            host_path: Some(host.to_string()),
         });
     }
     for mount in &edits.mounts {
@@ -1017,6 +1148,7 @@ pub fn verify_kvm_node_at(path: &Path) -> Result<OciLinuxDevice, String> {
         file_mode: None,
         uid: None,
         gid: None,
+        host_path: Some(path.display().to_string()),
     })
 }
 
@@ -1456,6 +1588,7 @@ mod tests {
                     file_mode: None,
                     uid: None,
                     gid: None,
+                    host_path: None,
                 },
                 OciLinuxDevice {
                     path: "/dev/nvidia0".to_string(),
@@ -1465,6 +1598,7 @@ mod tests {
                     file_mode: None,
                     uid: None,
                     gid: None,
+                    host_path: None,
                 },
                 OciLinuxDevice {
                     path: "/dev/nvidia1".to_string(),
@@ -1474,6 +1608,7 @@ mod tests {
                     file_mode: None,
                     uid: None,
                     gid: None,
+                    host_path: None,
                 },
             ],
             mounts: vec![
@@ -2204,5 +2339,126 @@ mod tests {
             .collect();
         let err = select_requested(&tainted, &["nvidia.com/gpu=0".to_string()]).unwrap_err();
         assert!(err.contains("/etc/shadow"), "{err}");
+    }
+
+    #[test]
+    fn mig_slices_enumerate_from_mig_specs_only() {
+        let mig = parse_cdi_spec_bytes(
+            std::path::Path::new("mig.json"),
+            br#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/mig",
+                "devices": [
+                    {"name": "0:0", "containerEdits": {}},
+                    {"name": "1-2", "containerEdits": {}}
+                ]}"#,
+        )
+        .unwrap();
+        let gpu = parse_cdi_spec_bytes(
+            std::path::Path::new("gpu.json"),
+            br#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {}}]}"#,
+        )
+        .unwrap();
+        let refs = mig_slices_from_specs(&[mig, gpu]).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].gi, 0);
+        assert_eq!(refs[0].ci, 0);
+        assert_eq!(refs[0].cdi_name, "nvidia.com/mig=0:0");
+        assert_eq!(refs[1].cdi_name, "nvidia.com/mig=1-2");
+        let candidate = refs[0].to_candidate("cuda:0", 5120);
+        assert!(candidate.isolated);
+        assert_eq!(candidate.vram_mib, 5120);
+        // Malformed MIG names fail closed with the spec named.
+        let bad = parse_cdi_spec_bytes(
+            std::path::Path::new("bad-mig.json"),
+            br#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/mig",
+                "devices": [{"name": "gi0", "containerEdits": {}}]}"#,
+        )
+        .unwrap();
+        let err = mig_slices_from_specs(&[bad]).unwrap_err();
+        assert!(err.contains("bad-mig.json"), "{err}");
+    }
+
+    fn refresh_entry(path: &str, host: Option<&str>, device_type: &str) -> OciLinuxDevice {
+        OciLinuxDevice {
+            path: path.to_string(),
+            device_type: device_type.to_string(),
+            major: 195,
+            minor: 0,
+            file_mode: Some(0o666),
+            uid: None,
+            gid: None,
+            host_path: host.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn refresh_cdi_devices_reads_live_numbers_from_host() {
+        // Stale recorded numbers (195:0) refresh to the live
+        // host node (/dev/null = 1:3); the container path and
+        // file mode survive untouched.
+        let entry = refresh_entry("/dev/nvidia0", Some("/dev/null"), "c");
+        let fresh = refresh_cdi_devices(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].path, "/dev/nvidia0");
+        assert_eq!((fresh[0].major, fresh[0].minor), (1, 3));
+        assert_eq!(fresh[0].file_mode, Some(0o666));
+        assert_eq!(fresh[0].host_path.as_deref(), Some("/dev/null"));
+        // Entries without host tracking fall back to `path`.
+        let legacy = refresh_entry("/dev/null", None, "c");
+        let fresh = refresh_cdi_devices(std::slice::from_ref(&legacy)).unwrap();
+        assert_eq!((fresh[0].major, fresh[0].minor), (1, 3));
+    }
+
+    #[test]
+    fn refresh_cdi_devices_fails_closed() {
+        let dir = runner_core::test_support::TempDir::new("cdi-refresh").unwrap();
+        let regular = dir.path().join("plain");
+        std::fs::write(&regular, b"x").unwrap();
+        // Vanished host node.
+        let missing = refresh_entry("/dev/nvidia9", Some("/dev/definitely-missing"), "c");
+        let err = refresh_cdi_devices(std::slice::from_ref(&missing)).unwrap_err();
+        assert!(err.contains("/dev/nvidia9"), "{err}");
+        // Host path is not a device node.
+        let plain = refresh_entry("/dev/nvidia0", Some(&regular.display().to_string()), "c");
+        assert!(refresh_cdi_devices(std::slice::from_ref(&plain)).is_err());
+        // Recorded type outside the c/b pair.
+        let bad_type = refresh_entry("/dev/null", Some("/dev/null"), "x");
+        assert!(refresh_cdi_devices(std::slice::from_ref(&bad_type)).is_err());
+        // Live type no longer matches the recorded type.
+        let flipped = refresh_entry("/dev/null", Some("/dev/null"), "b");
+        let err = refresh_cdi_devices(std::slice::from_ref(&flipped)).unwrap_err();
+        assert!(err.contains("changed type"), "{err}");
+    }
+
+    #[test]
+    fn reject_ld_preload_env_refuses_injections() {
+        assert!(reject_ld_preload_env(&[]).is_ok());
+        assert!(reject_ld_preload_env(&["PATH=/bin".to_string()]).is_ok());
+        // Prefix-similar keys are not the hook (no false positives).
+        assert!(reject_ld_preload_env(&["LD_PRELOAD_FOO=x".to_string()]).is_ok());
+        assert!(reject_ld_preload_env(&["ld_preload=x".to_string()]).is_ok());
+        let err = reject_ld_preload_env(&["LD_PRELOAD=/evil.so".to_string()]).unwrap_err();
+        assert!(err.contains("LD_PRELOAD"), "{err}");
+        // Surrounding whitespace does not smuggle it past.
+        assert!(reject_ld_preload_env(&[" LD_PRELOAD =/evil.so".to_string()]).is_err());
+    }
+
+    #[test]
+    fn selection_records_host_path_and_omits_it_from_bundle_json() {
+        let spec = parse_cdi_spec_bytes(
+            std::path::Path::new("nvidia.json"),
+            br#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"deviceNodes": [
+                    {"path": "/dev/nvidia0", "hostPath": "/dev/null",
+                     "type": "c", "major": 1, "minor": 3}]}}]}"#,
+        )
+        .unwrap();
+        let selection = select_requested(&[spec], &["nvidia.com/gpu=0".to_string()]).unwrap();
+        assert_eq!(selection.devices.len(), 1);
+        assert_eq!(selection.devices[0].host_path.as_deref(), Some("/dev/null"));
+        // Bundle JSON stays spec-pure: no host path leaks.
+        let json = serde_json::to_value(&selection.devices[0]).unwrap();
+        assert!(json.get("host_path").is_none(), "{json}");
+        assert_eq!(json.get("path").unwrap(), "/dev/nvidia0");
     }
 }

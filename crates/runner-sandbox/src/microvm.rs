@@ -28,6 +28,14 @@ pub struct MicroVmConfig {
     /// console). `None` discards (production default); the live
     /// harness points at a TempDir file for failure triage.
     pub fc_log_path: Option<PathBuf>,
+    /// Firecracker CPU template name (`T2`, `C3`, `V1N1`,
+    /// ...). `None` takes Firecracker's default.
+    pub cpu_template: Option<String>,
+    /// Host CPUs pinning the Firecracker process (vCPU
+    /// threads inherit the process mask). Empty means
+    /// unpinned; otherwise one entry per vCPU, validated by
+    /// [`validate_vcpu_pins`] before boot.
+    pub vcpu_pin_cpus: Vec<usize>,
 }
 
 impl MicroVmConfig {
@@ -46,6 +54,8 @@ impl MicroVmConfig {
             vsock_cid: 3,
             vsock_path,
             fc_log_path: None,
+            cpu_template: None,
+            vcpu_pin_cpus: Vec::new(),
         }
     }
 
@@ -55,6 +65,168 @@ impl MicroVmConfig {
         self.fc_log_path = Some(path);
         self
     }
+
+    /// Request a Firecracker CPU template (validated at
+    /// [`machine_config_payload`], never passed blind).
+    pub fn with_cpu_template(mut self, template: &str) -> Self {
+        self.cpu_template = Some(template.to_string());
+        self
+    }
+
+    /// Pin the Firecracker process (and its vCPU threads) to
+    /// `cpus` (validated at boot by [`validate_vcpu_pins`]).
+    pub fn with_vcpu_pins(mut self, cpus: Vec<usize>) -> Self {
+        self.vcpu_pin_cpus = cpus;
+        self
+    }
+}
+
+/// Longest accepted CPU template token (Firecracker names are
+/// short tags like `T2`/`V1N1`; anything longer is a typo or
+/// an injection attempt, never a real template).
+const MAX_CPU_TEMPLATE_LEN: usize = 64;
+
+/// Validate a Firecracker CPU template token: non-empty
+/// ASCII `[A-Za-z0-9_-]`, at most 64 bytes. Rejects
+/// empty/whitespace/slashed/control values
+/// fail-closed (they would only die later inside
+/// Firecracker's PUT with a worse error).
+pub fn validate_cpu_template(template: &str) -> Result<(), String> {
+    if template.is_empty() || template.len() > MAX_CPU_TEMPLATE_LEN {
+        return Err(format!(
+            "cpu_template has invalid length {} (want 1..={MAX_CPU_TEMPLATE_LEN})",
+            template.len()
+        ));
+    }
+    if !template
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "cpu_template '{template}' uses characters outside [A-Za-z0-9_-]"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate vCPU pinning: empty means unpinned (`Ok`); otherwise
+/// the pin list must carry exactly one host CPU per vCPU, each
+/// below `host_cpus`, with no duplicates (two vCPUs sharing a
+/// host CPU silently halves throughput — refuse, never guess).
+/// `host_cpus == 0` means the host count is unknown: refuse.
+pub fn validate_vcpu_pins(pins: &[usize], vcpu_count: u8, host_cpus: usize) -> Result<(), String> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    if host_cpus == 0 {
+        return Err("vcpu pins need a known host CPU count".to_string());
+    }
+    if pins.len() != usize::from(vcpu_count) {
+        return Err(format!(
+            "vcpu pins carry {} entries for {vcpu_count} vCPUs (want one per vCPU)",
+            pins.len()
+        ));
+    }
+    let mut seen = Vec::with_capacity(pins.len());
+    for (i, cpu) in pins.iter().enumerate() {
+        if *cpu >= host_cpus {
+            return Err(format!(
+                "vcpu {i} pins host CPU {cpu}, beyond {host_cpus} host CPUs"
+            ));
+        }
+        if seen.contains(cpu) {
+            return Err(format!("host CPU {cpu} is pinned to more than one vCPU"));
+        }
+        seen.push(*cpu);
+    }
+    Ok(())
+}
+
+/// `PUT /machine-config` payload (pure; unit-tested). Always
+/// carries the configured vCPU/RAM pair (both must be
+/// nonzero); the CPU template rides along only when set (and
+/// validated — see [`validate_cpu_template`]). vCPU pins are
+/// NOT part of this payload (Firecracker has no such field):
+/// the supervisor applies them via [`pin_process_cpus`].
+pub fn machine_config_payload(config: &MicroVmConfig) -> Result<serde_json::Value, String> {
+    if config.vcpu_count == 0 {
+        return Err("machine-config refuses vcpu_count 0".to_string());
+    }
+    if config.mem_size_mib == 0 {
+        return Err("machine-config refuses mem_size_mib 0".to_string());
+    }
+    let mut payload = serde_json::json!({
+        "vcpu_count": config.vcpu_count,
+        "mem_size_mib": config.mem_size_mib,
+    });
+    if let Some(template) = &config.cpu_template {
+        validate_cpu_template(template)?;
+        payload["cpu_template"] = serde_json::Value::String(template.clone());
+    }
+    Ok(payload)
+}
+
+/// Pin process `pid` (the Firecracker supervisor child; vCPU
+/// threads inherit the mask) to `cpus` via
+/// `sched_setaffinity`. Empty means unpinned (`Ok`, no
+/// syscall). Entries at or above `CPU_SETSIZE` never reach
+/// the kernel bitset (out-of-range `CPU_SET` is memory
+/// corruption, not an error return). Linux-only: other
+/// kernels fail closed (Firecracker is KVM-bound anyway).
+#[cfg(target_os = "linux")]
+pub fn pin_process_cpus(pid: u32, cpus: &[usize]) -> Result<(), String> {
+    if cpus.is_empty() {
+        return Ok(());
+    }
+    const CPU_SETSIZE: usize = 1024;
+    for cpu in cpus {
+        if *cpu >= CPU_SETSIZE {
+            return Err(format!(
+                "refusing to pin pid {pid} to CPU {cpu} (beyond CPU_SETSIZE {CPU_SETSIZE})"
+            ));
+        }
+    }
+    // SAFETY: zeroed set, in-range indices only (checked
+    // above), size matches `cpu_set_t`; no pointers escape.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for cpu in cpus {
+            libc::CPU_SET(*cpu, &mut set);
+        }
+        let rc = libc::sched_setaffinity(
+            pid as libc::pid_t,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        );
+        if rc != 0 {
+            let errno = std::io::Error::last_os_error();
+            return Err(format!("sched_setaffinity for pid {pid}: {errno}"));
+        }
+    }
+    Ok(())
+}
+
+/// vCPU pinning is Linux-only: explicit pins off-Linux fail
+/// closed (silently ignoring a placement request would run
+/// the VM on the wrong cores); empty pins stay a no-op.
+#[cfg(not(target_os = "linux"))]
+pub fn pin_process_cpus(pid: u32, cpus: &[usize]) -> Result<(), String> {
+    if cpus.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "vcpu pinning for pid {pid} needs Linux (sched_setaffinity)"
+    ))
+}
+
+/// Host CPU count for pin validation (`available_parallelism`;
+/// 0 when unknown, which makes [`validate_vcpu_pins`] refuse
+/// explicit pins fail-closed rather than guessing).
+fn host_cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0)
 }
 
 /// `PUT /boot-source` payload (pure; unit-tested).
@@ -213,6 +385,14 @@ impl FirecrackerClient {
         } else {
             Err(format!("firecracker {path}: HTTP {code}"))
         }
+    }
+
+    /// `PUT /machine-config` ahead of boot (vCPU/RAM always;
+    /// CPU template when configured). Payload validation runs
+    /// first so a bad template refuses before any PUT lands.
+    pub async fn set_machine_config(&self, config: &MicroVmConfig) -> Result<(), String> {
+        let payload = machine_config_payload(config)?;
+        self.put("/machine-config", &payload).await
     }
 
     pub async fn set_boot_source(&self, kernel_path: &Path, boot_args: &str) -> Result<(), String> {
@@ -703,7 +883,7 @@ impl MicroVmSupervisor {
     }
 
     /// Launch Firecracker, wait for the API socket, and configure
-    /// boot/rootfs/vsock. Fails gracefully (Err, never panic) without KVM
+    /// machine/boot/rootfs/vsock. Fails gracefully (Err, never panic) without KVM
     /// or when the binary is missing.
     pub async fn launch(&mut self, firecracker_bin: &Path) -> Result<(), String> {
         if !probe_kvm() {
@@ -712,6 +892,7 @@ impl MicroVmSupervisor {
         self.config.kernel_path = absolute_kernel_path(&self.config.kernel_path)?;
         let _ = std::fs::remove_file(&self.config.socket_path);
         let mut child = self.spawn_firecracker(firecracker_bin)?;
+        self.apply_vcpu_pins(&child)?;
         // Fail fast if the process exits during socket wait.
         let socket_path = self.config.socket_path.clone();
         let ready =
@@ -723,6 +904,7 @@ impl MicroVmSupervisor {
             }
         }
         let client = self.client();
+        client.set_machine_config(&self.config).await?;
         client
             .set_boot_source(&self.config.kernel_path, DEFAULT_BOOT_ARGS)
             .await?;
@@ -751,6 +933,7 @@ impl MicroVmSupervisor {
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
         let mut child = self.spawn_firecracker(firecracker_bin)?;
+        self.apply_vcpu_pins(&child)?;
         let socket_path = self.config.socket_path.clone();
         let ready =
             async { wait_for_socket(&socket_path, std::time::Duration::from_secs(10)).await };
@@ -768,6 +951,25 @@ impl MicroVmSupervisor {
             .await?;
         self.child = Some(child);
         Ok(())
+    }
+
+    /// Validate configured vCPU pins against this host and pin
+    /// the freshly spawned Firecracker child (vCPU threads
+    /// inherit the mask). Runs before any API traffic so a bad
+    /// pin list refuses with no VM and no side effects.
+    fn apply_vcpu_pins(&self, child: &tokio::process::Child) -> Result<(), String> {
+        validate_vcpu_pins(
+            &self.config.vcpu_pin_cpus,
+            self.config.vcpu_count,
+            host_cpu_count(),
+        )?;
+        if self.config.vcpu_pin_cpus.is_empty() {
+            return Ok(());
+        }
+        let pid = child
+            .id()
+            .ok_or_else(|| "firecracker child has no pid yet".to_string())?;
+        pin_process_cpus(pid, &self.config.vcpu_pin_cpus)
     }
 
     fn spawn_firecracker(&self, firecracker_bin: &Path) -> Result<tokio::process::Child, String> {
@@ -1355,6 +1557,106 @@ mod tests {
         assert_eq!(config.vcpu_count, 2);
         assert_eq!(config.mem_size_mib, 1024);
         assert_eq!(config.vsock_cid, 3);
+        assert!(config.cpu_template.is_none());
+        assert!(config.vcpu_pin_cpus.is_empty());
+    }
+
+    #[test]
+    fn machine_config_payload_carries_pair_and_template() {
+        let config = MicroVmConfig::new("a".into(), "k".into(), "r".into(), "v".into());
+        let payload = machine_config_payload(&config).unwrap();
+        assert_eq!(payload["vcpu_count"], 2);
+        assert_eq!(payload["mem_size_mib"], 1024);
+        assert!(payload.get("cpu_template").is_none(), "{payload}");
+        // Template rides along only when configured.
+        let config = config.with_cpu_template("T2");
+        let payload = machine_config_payload(&config).unwrap();
+        assert_eq!(payload["cpu_template"], "T2");
+        // Zero vCPU/RAM refuse (Firecracker would too, later).
+        let mut bad = MicroVmConfig::new("a".into(), "k".into(), "r".into(), "v".into());
+        bad.vcpu_count = 0;
+        assert!(machine_config_payload(&bad).is_err());
+        bad.vcpu_count = 2;
+        bad.mem_size_mib = 0;
+        assert!(machine_config_payload(&bad).is_err());
+    }
+
+    #[test]
+    fn cpu_template_tokens_validate_fail_closed() {
+        for good in ["T2", "C3", "V1N1", "T2S", "a-_0"] {
+            assert!(validate_cpu_template(good).is_ok(), "{good}");
+        }
+        assert!(validate_cpu_template("").is_err());
+        assert!(validate_cpu_template("T2;x").is_err());
+        assert!(validate_cpu_template("T 2").is_err());
+        assert!(validate_cpu_template("../T2").is_err());
+        assert!(validate_cpu_template("T2\n").is_err());
+        assert!(validate_cpu_template(&"T".repeat(65)).is_err());
+        assert!(validate_cpu_template(&"T".repeat(64)).is_ok());
+        // Bad templates refuse at payload build, not at PUT.
+        let config = MicroVmConfig::new("a".into(), "k".into(), "r".into(), "v".into())
+            .with_cpu_template("T2;evil");
+        let err = machine_config_payload(&config).unwrap_err();
+        assert!(err.contains("cpu_template"), "{err}");
+    }
+
+    #[test]
+    fn vcpu_pins_validate_per_vcpu_unique_and_in_range() {
+        assert!(validate_vcpu_pins(&[], 2, 8).is_ok());
+        assert!(validate_vcpu_pins(&[0, 1], 2, 8).is_ok());
+        // One entry per vCPU: short, long, and unknown-host refuse.
+        assert!(validate_vcpu_pins(&[0], 2, 8).is_err());
+        assert!(validate_vcpu_pins(&[0, 1, 2], 2, 8).is_err());
+        assert!(validate_vcpu_pins(&[0, 1], 2, 0).is_err());
+        // Out-of-range and shared CPUs refuse.
+        let err = validate_vcpu_pins(&[0, 8], 2, 8).unwrap_err();
+        assert!(err.contains("beyond 8"), "{err}");
+        let err = validate_vcpu_pins(&[3, 3], 2, 8).unwrap_err();
+        assert!(err.contains("more than one vCPU"), "{err}");
+    }
+
+    #[test]
+    fn pin_process_cpus_guards_empty_range_and_errno() {
+        // Empty pins never touch the kernel.
+        assert!(pin_process_cpus(1, &[]).is_ok());
+        // Out-of-range indices refuse before any syscall.
+        assert!(pin_process_cpus(1, &[1024]).is_err());
+        assert!(pin_process_cpus(1, &[usize::MAX]).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            // Bogus pid surfaces the kernel errno (ESRCH).
+            let err = pin_process_cpus(i32::MAX as u32, &[0]).unwrap_err();
+            assert!(err.contains("sched_setaffinity"), "{err}");
+            // Re-pinning self to its own live mask is a
+            // behavior-preserving roundtrip through the real
+            // syscall (proves the success path end to end).
+            let me = std::process::id();
+            let live = current_affinity(me);
+            pin_process_cpus(me, &live).unwrap();
+            assert_eq!(current_affinity(me), live);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(pin_process_cpus(1, &[0]).is_err());
+        }
+    }
+
+    /// Read back a process affinity mask (test helper; Linux-only).
+    #[cfg(target_os = "linux")]
+    fn current_affinity(pid: u32) -> Vec<usize> {
+        // SAFETY: zeroed set sized for the call; read-only query.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            let rc = libc::sched_getaffinity(
+                pid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &mut set,
+            );
+            assert_eq!(rc, 0);
+            (0..1024)
+                .filter(|cpu| libc::CPU_ISSET(*cpu, &set))
+                .collect()
+        }
     }
 
     #[cfg(unix)]
