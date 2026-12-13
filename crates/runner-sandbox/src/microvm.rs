@@ -272,6 +272,82 @@ impl FirecrackerClient {
         )
         .await
     }
+
+    /// Pause a running VM (`PATCH /vm { "state": "Paused" }`).
+    pub async fn pause(&self) -> Result<(), String> {
+        self.patch_vm_state("Paused").await
+    }
+
+    /// Resume a paused VM (`PATCH /vm { "state": "Resumed" }`).
+    pub async fn resume(&self) -> Result<(), String> {
+        self.patch_vm_state("Resumed").await
+    }
+
+    /// Snapshot a running VM for a live fork: pause, capture a full
+    /// snapshot into `<staging_dir>/capture/`, CoW-clone the state,
+    /// memory, and optional rootfs files into `staging_dir`, then
+    /// resume the source. The resume is attempted on both the
+    /// success and snapshot-error paths so the source VM is never
+    /// left stranded paused; only a failed pause itself returns
+    /// without a resume (the VM was never confirmed paused, and a
+    /// blind resume would mask the real error).
+    pub async fn live_fork_snapshot(
+        &self,
+        staging_dir: &Path,
+        src_rootfs: Option<&Path>,
+    ) -> Result<ForkSnapshotArtifacts, String> {
+        let capture = staging_dir.join("capture");
+        std::fs::create_dir_all(&capture)
+            .map_err(|e| format!("fork staging {}: {e}", staging_dir.display()))?;
+        let capture_snapshot = capture.join("snapshot.json");
+        let capture_mem = capture.join("vm.mem");
+        self.pause().await.map_err(|e| format!("fork pause: {e}"))?;
+        let snapshot_result = self
+            .create_snapshot(&capture_snapshot, &capture_mem)
+            .await
+            .map_err(|e| format!("fork snapshot: {e}"));
+        if let Err(snapshot_err) = snapshot_result {
+            return Err(self.with_resume_note(snapshot_err).await);
+        }
+        let artifacts = ForkSnapshotArtifacts {
+            snapshot_path: staging_dir.join("snapshot.json"),
+            mem_path: staging_dir.join("vm.mem"),
+            rootfs_path: src_rootfs.map(|_| staging_dir.join(RELATIVE_ROOTFS)),
+        };
+        let copy_result = (|| -> Result<(), String> {
+            materialize_private_file(&capture_snapshot, &artifacts.snapshot_path)?;
+            materialize_private_file(&capture_mem, &artifacts.mem_path)?;
+            if let (Some(src), Some(dst)) = (src_rootfs, artifacts.rootfs_path.as_ref()) {
+                materialize_private_file(src, dst)?;
+            }
+            Ok(())
+        })();
+        if let Err(copy_err) = copy_result {
+            return Err(self.with_resume_note(copy_err).await);
+        }
+        self.resume()
+            .await
+            .map_err(|e| format!("fork resume source: {e}"))?;
+        Ok(artifacts)
+    }
+
+    /// Best-effort resume that folds the outcome into `primary`:
+    /// callers always learn whether the source VM is running again.
+    async fn with_resume_note(&self, primary: String) -> String {
+        match self.resume().await {
+            Ok(()) => format!("{primary} (source resumed)"),
+            Err(resume_err) => format!("{primary} (source resume also failed: {resume_err})"),
+        }
+    }
+}
+
+/// Fork-ready snapshot artifacts inside a staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkSnapshotArtifacts {
+    pub snapshot_path: PathBuf,
+    pub mem_path: PathBuf,
+    /// Present exactly when the fork carries its own rootfs copy.
+    pub rootfs_path: Option<PathBuf>,
 }
 
 /// Bound for one API response read (local UDS; milliseconds normally).
@@ -582,6 +658,10 @@ pub struct MicroVmSupervisor {
     child: Option<tokio::process::Child>,
     /// Set when this process owns a private run directory.
     run_dir: Option<VmRunDir>,
+    /// Persistent working directory (machine slots): used as the
+    /// child cwd exactly like `run_dir` but never deleted, since
+    /// the slot outlives the supervisor.
+    persistent_dir: Option<PathBuf>,
 }
 
 impl MicroVmSupervisor {
@@ -590,12 +670,22 @@ impl MicroVmSupervisor {
             config,
             child: None,
             run_dir: None,
+            persistent_dir: None,
         }
     }
 
     /// Own `dir` and use it as Firecracker's working directory.
     pub fn with_run_dir(mut self, dir: VmRunDir) -> Self {
         self.run_dir = Some(dir);
+        self
+    }
+
+    /// Use `dir` as Firecracker's working directory without taking
+    /// ownership: the directory is never removed on drop. For
+    /// persistent machine slots, where `rootfs.ext4` resolves
+    /// relative to the slot.
+    pub fn with_persistent_run_dir(mut self, dir: PathBuf) -> Self {
+        self.persistent_dir = Some(dir);
         self
     }
 
@@ -682,6 +772,8 @@ impl MicroVmSupervisor {
             .kill_on_drop(true);
         if let Some(dir) = &self.run_dir {
             cmd.current_dir(dir.path());
+        } else if let Some(dir) = &self.persistent_dir {
+            cmd.current_dir(dir);
         }
         cmd.spawn().map_err(|e| format!("firecracker spawn: {e}"))
     }
@@ -980,6 +1072,8 @@ async fn capture_into(
         timeout_secs: 30,
         entropy_seed_b64: None,
         instance_hostname: None,
+        keep_alive: None,
+        services: Vec::new(),
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

@@ -169,6 +169,8 @@ mod tests {
             timeout_secs: 60,
             entropy_seed_b64: None,
             instance_hostname: None,
+            keep_alive: None,
+            services: Vec::new(),
         }
     }
 

@@ -689,6 +689,102 @@ impl OciBundleSpec {
         Ok(self)
     }
 
+    /// Opt in to user-namespace root for persisted sandboxes: map
+    /// container `0..count` onto the validated subordinate range
+    /// (`uid_start..`, `gid_start..`). Every range must be
+    /// unprivileged (`start >= 1000`), non-empty, overflow-safe,
+    /// never cover host `0`, and the uid/gid ranges must not
+    /// overlap; anything else fails closed with the 1:1 caller
+    /// mapping untouched.
+    pub fn with_userns_root_mapping(
+        mut self,
+        uid_start: u32,
+        gid_start: u32,
+        count: u32,
+    ) -> Result<Self, String> {
+        if count == 0 {
+            return Err("userns root mapping count must be > 0".to_string());
+        }
+        for (label, start) in [("uid_start", uid_start), ("gid_start", gid_start)] {
+            if start < 1000 {
+                return Err(format!(
+                    "userns root mapping {label} {start} must be >= 1000"
+                ));
+            }
+            start
+                .checked_add(count)
+                .ok_or_else(|| format!("userns root mapping {label} range overflows u32"))?;
+        }
+        // The >= 1000 floor above already excludes host 0 from
+        // both ranges; the overlap check below uses saturating
+        // ends (overflow was refused, so these are exact).
+        let uid_end = uid_start.saturating_add(count);
+        let gid_end = gid_start.saturating_add(count);
+        if uid_start < gid_end && gid_start < uid_end {
+            return Err("userns root mapping uid and gid ranges must not overlap".to_string());
+        }
+        self.linux.uid_mappings = vec![OciIdMapping {
+            container_id: 0,
+            host_id: uid_start,
+            size: count,
+        }];
+        self.linux.gid_mappings = vec![OciIdMapping {
+            container_id: 0,
+            host_id: gid_start,
+            size: count,
+        }];
+        Ok(self)
+    }
+
+    /// Opt in to a writable persistent rootfs for machine slots.
+    /// The directory must exist, must not be a symlink, and must
+    /// pass the sensitive-host-path gate; anything else fails
+    /// closed with `readonly: true` untouched.
+    pub fn with_writable_persistent_rootfs(mut self, rootfs_dir: &Path) -> Result<Self, String> {
+        if std::fs::symlink_metadata(rootfs_dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "persistent rootfs must not be a symlink: {}",
+                rootfs_dir.display()
+            ));
+        }
+        if !rootfs_dir.is_dir() {
+            return Err(format!(
+                "persistent rootfs is not a directory: {}",
+                rootfs_dir.display()
+            ));
+        }
+        validate_no_sensitive_mount(&[rootfs_dir])?;
+        self.root.path = rootfs_dir.to_string_lossy().into_owned();
+        self.root.readonly = false;
+        Ok(self)
+    }
+
+    /// Mount isolated service-supervision scratch: container `/run`
+    /// and `/tmp` as `tmpfs` (capped at `tmpfs_mb` MiB each,
+    /// `nosuid,nodev`, `/tmp` additionally `noexec`). Refuses a zero
+    /// cap fail-closed.
+    pub fn with_service_runtime_mounts(mut self, tmpfs_mb: usize) -> Result<Self, String> {
+        if tmpfs_mb == 0 {
+            return Err("service runtime tmpfs cap must be > 0 MiB".to_string());
+        }
+        let size = format!("size={tmpfs_mb}M");
+        for (destination, extra) in [("/run", "mode=755"), ("/tmp", "noexec,mode=1777")] {
+            self.mounts.retain(|mount| mount.destination != destination);
+            let mut options = vec!["nosuid".to_string(), "nodev".to_string(), size.clone()];
+            options.extend(extra.split(',').map(str::to_string));
+            self.mounts.push(OciMount {
+                destination: destination.to_string(),
+                mount_type: Some("tmpfs".to_string()),
+                source: Some("tmpfs".to_string()),
+                options,
+            });
+        }
+        Ok(self)
+    }
+
     /// Serialize to the bundle `config.json` value.
     pub fn to_json(&self) -> Result<serde_json::Value, String> {
         serde_json::to_value(self).map_err(|e| format!("cannot encode bundle spec: {e}"))
@@ -9489,5 +9585,129 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("never mounted"), "{err}");
+    }
+
+    fn machine_spec() -> OciBundleSpec {
+        OciBundleSpec::new(vec!["/init".to_string()], Vec::new())
+    }
+
+    #[test]
+    fn bundle_defaults_stay_unprivileged() {
+        let spec = machine_spec();
+        assert!(spec.root.readonly);
+        assert!(spec.process.no_new_privileges);
+        assert_eq!(spec.linux.uid_mappings.len(), 1);
+        assert_eq!(spec.linux.uid_mappings[0].size, 1);
+        assert_eq!(spec.linux.gid_mappings.len(), 1);
+        assert_eq!(spec.linux.gid_mappings[0].size, 1);
+    }
+
+    #[test]
+    fn userns_root_mapping_applies_validated_ranges() {
+        let spec = machine_spec()
+            .with_userns_root_mapping(100000, 200000, 65536)
+            .unwrap();
+        assert_eq!(
+            spec.linux.uid_mappings,
+            vec![OciIdMapping {
+                container_id: 0,
+                host_id: 100000,
+                size: 65536,
+            }]
+        );
+        assert_eq!(
+            spec.linux.gid_mappings,
+            vec![OciIdMapping {
+                container_id: 0,
+                host_id: 200000,
+                size: 65536,
+            }]
+        );
+        // Unrelated defaults are untouched.
+        assert!(spec.root.readonly);
+        assert!(spec.process.no_new_privileges);
+    }
+
+    #[test]
+    fn userns_root_mapping_refuses_privileged_and_bad_ranges() {
+        // Host 0 and unprivileged-looking starts.
+        assert!(machine_spec()
+            .with_userns_root_mapping(0, 200000, 100)
+            .is_err());
+        assert!(machine_spec()
+            .with_userns_root_mapping(100000, 0, 100)
+            .is_err());
+        assert!(machine_spec()
+            .with_userns_root_mapping(999, 200000, 100)
+            .is_err());
+        assert!(machine_spec()
+            .with_userns_root_mapping(100000, 999, 100)
+            .is_err());
+        // Empty and overflowing ranges.
+        assert!(machine_spec()
+            .with_userns_root_mapping(100000, 200000, 0)
+            .is_err());
+        assert!(machine_spec()
+            .with_userns_root_mapping(u32::MAX - 10, 200000, 100)
+            .is_err());
+        // Overlapping uid/gid ranges.
+        assert!(machine_spec()
+            .with_userns_root_mapping(100000, 100050, 100)
+            .is_err());
+        // Adjacent ranges are fine.
+        assert!(machine_spec()
+            .with_userns_root_mapping(100000, 100100, 100)
+            .is_ok());
+    }
+
+    #[test]
+    fn writable_persistent_rootfs_refuses_sensitive_and_symlinks() {
+        let dir = runner_core::test_support::TempDir::new("oci-machine-rootfs").unwrap();
+        let rootfs = dir.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let spec = machine_spec()
+            .with_writable_persistent_rootfs(&rootfs)
+            .unwrap();
+        assert!(!spec.root.readonly);
+        assert_eq!(spec.root.path, rootfs.to_string_lossy());
+
+        // Missing dir, sensitive host path, and symlink all refuse.
+        assert!(machine_spec()
+            .with_writable_persistent_rootfs(&dir.path().join("ghost"))
+            .is_err());
+        assert!(machine_spec()
+            .with_writable_persistent_rootfs(Path::new("/home/dev/data"))
+            .is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&rootfs, &link).unwrap();
+            assert!(machine_spec()
+                .with_writable_persistent_rootfs(&link)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn service_runtime_mounts_add_capped_tmpfs() {
+        let spec = machine_spec().with_service_runtime_mounts(64).unwrap();
+        for destination in ["/run", "/tmp"] {
+            let mount = spec
+                .mounts
+                .iter()
+                .find(|mount| mount.destination == destination)
+                .unwrap_or_else(|| panic!("missing {destination} mount"));
+            assert_eq!(mount.mount_type.as_deref(), Some("tmpfs"));
+            assert!(mount.options.iter().any(|o| o == "nosuid"), "{mount:?}");
+            assert!(mount.options.iter().any(|o| o == "nodev"), "{mount:?}");
+            assert!(mount.options.iter().any(|o| o == "size=64M"), "{mount:?}");
+        }
+        let tmp = spec
+            .mounts
+            .iter()
+            .find(|mount| mount.destination == "/tmp")
+            .unwrap();
+        assert!(tmp.options.iter().any(|o| o == "noexec"), "{tmp:?}");
+        assert!(machine_spec().with_service_runtime_mounts(0).is_err());
     }
 }

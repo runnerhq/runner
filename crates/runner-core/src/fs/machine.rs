@@ -1,0 +1,831 @@
+//! Persistent named sandbox machines (Candidate U Phase 1).
+//!
+//! A [`MachineStore`] owns `<root>/<name>/` slots holding `meta.json`
+//! ([`MachineRecord`]), a CoW-cloned `workspace/`, and backend
+//! artifacts. Forks hydrate an independent workspace copy via
+//! [`cow_clone_tree_excluding`] (minus `.git`/`.runner`),
+//! so destroying a parent never breaks
+//! forked children. `meta.json` never stores cloud or forge
+//! secrets — it holds scheduling identity and resource shape only.
+//!
+//! `vsock_cid` allocation is monotonic (`>= 10`) and persisted in
+//! `<root>/allocator.json` under an exclusive [`StoreLock`], so a
+//! source Firecracker VM and its live fork can never collide.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::cow::cow_clone_tree_excluding;
+use crate::auth::store::StoreLock;
+
+/// First assignable guest vsock context id (1-2 are host/hypervisor).
+pub const MIN_VSOCK_CID: u32 = 10;
+/// Longest accepted machine name (`1 + 62` per the name grammar).
+pub const MAX_MACHINE_NAME_LEN: usize = 63;
+/// File holding the [`MachineRecord`] inside a machine slot.
+pub const META_FILE: &str = "meta.json";
+/// File holding the persisted `vsock_cid` allocator state.
+pub const ALLOCATOR_FILE: &str = "allocator.json";
+/// Lock file serializing `vsock_cid` allocation.
+pub const ALLOCATOR_LOCK_FILE: &str = "allocator.lock";
+/// Workspace entries never carried into a fork (re-cloned instead).
+pub const FORK_EXCLUDED_ENTRIES: [&str; 2] = [".git", ".runner"];
+
+/// Sandbox backend backing a machine slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineBackend {
+    Microvm,
+    Container,
+    Process,
+}
+
+/// Lifecycle state of a machine slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineState {
+    Created,
+    Running,
+    Paused,
+    Stopped,
+    Failed,
+}
+
+/// Root privilege available inside the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootMode {
+    Unprivileged,
+    UserNsRoot,
+    GuestRoot,
+}
+
+/// Workload profile shaping the sandbox (resolved in
+/// `runner-sandbox`, recorded here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadProfile {
+    AgentWorkspace,
+    CudaDev,
+    LlmInference,
+    MediaPipeline,
+    NestedDocker,
+}
+
+/// One supervised guest service unit declared on a machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceUnitSpec {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub restart_on_exit: bool,
+    /// Optional readiness probe target (path or `host:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_target: Option<String>,
+}
+
+/// Scheduling identity and resource shape of a machine slot.
+///
+/// Never carries cloud or forge secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineRecord {
+    pub name: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_machine: Option<String>,
+    pub fork_generation: u32,
+    pub backend: MachineBackend,
+    pub profile: WorkloadProfile,
+    pub state: MachineState,
+    pub root_access: RootMode,
+    pub services_enabled: bool,
+    pub docker_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_sku: Option<String>,
+    pub gpu_count: u32,
+    pub vcpu_count: u32,
+    pub mem_size_mib: u64,
+    pub vsock_cid: u32,
+    /// Supervisor/agent pid while running, `0` otherwise.
+    pub pid: u32,
+    pub created_secs: u64,
+    pub updated_secs: u64,
+    pub snapshot_count: u32,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+}
+
+/// Inputs for [`MachineStore::create_machine`]. Identity fields
+/// (`id`, `vsock_cid`, timestamps, `state`) are assigned by the
+/// store, never taken from the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMachineSpec {
+    pub name: String,
+    pub backend: MachineBackend,
+    pub profile: WorkloadProfile,
+    pub root_access: RootMode,
+    pub services_enabled: bool,
+    pub docker_enabled: bool,
+    pub gpu_sku: Option<String>,
+    pub gpu_count: u32,
+    pub vcpu_count: u32,
+    pub mem_size_mib: u64,
+    pub env: HashMap<String, String>,
+}
+
+impl NewMachineSpec {
+    pub fn named(name: &str, backend: MachineBackend, profile: WorkloadProfile) -> Self {
+        Self {
+            name: name.to_string(),
+            backend,
+            profile,
+            root_access: RootMode::Unprivileged,
+            services_enabled: false,
+            docker_enabled: false,
+            gpu_sku: None,
+            gpu_count: 0,
+            vcpu_count: 2,
+            mem_size_mib: 2048,
+            env: HashMap::new(),
+        }
+    }
+}
+
+/// Refuse anything but a single path segment:
+/// `[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}`. This rejects `.`, `..`,
+/// slashes, whitespace, and control characters by construction.
+pub fn validate_machine_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_MACHINE_NAME_LEN {
+        return Err(format!(
+            "machine name must be 1..={MAX_MACHINE_NAME_LEN} chars: {name:?}"
+        ));
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or('\0');
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!("machine name must start alphanumeric: {name:?}"));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+        return Err(format!(
+            "machine name allows only [a-zA-Z0-9._-] after the first char: {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the machine store root: `RUNNER_MACHINE_DIR` (when set
+/// and non-blank) wins, then the explicit config dir, then
+/// `$XDG_DATA_HOME/runner/machines`, then `~/.runner/machines`.
+pub fn resolve_machine_dir(config_dir: Option<&Path>) -> PathBuf {
+    if let Ok(dir) = std::env::var("RUNNER_MACHINE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir.trim());
+        }
+    }
+    if let Some(dir) = config_dir {
+        return dir.to_path_buf();
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg.trim()).join("runner/machines");
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".runner").join("machines"))
+        .unwrap_or_else(|| PathBuf::from(".runner-machines"))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Refuse symlink slot/root paths: a symlinked slot would redirect
+/// reads, writes, and recursive deletes outside the store.
+fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{what} must not be a symlink: {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Atomic JSON write (staging file + rename). `meta.json` holds no
+/// secrets, so default file permissions apply.
+fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|e| format!("encode {}: {e}", path.display()))?;
+    let staging = path.with_extension("json.staging");
+    std::fs::write(&staging, &bytes).map_err(|e| format!("write {}: {e}", staging.display()))?;
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    }
+    std::fs::rename(&staging, path).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        format!("rename {} -> {}: {e}", staging.display(), path.display())
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct AllocatorState {
+    next_cid: u32,
+}
+
+/// Persistent named-machine store. See the module docs.
+pub struct MachineStore {
+    root: PathBuf,
+    max_machines: usize,
+    max_fork_depth: u32,
+}
+
+impl MachineStore {
+    /// Open (creating) the store root. Refuses symlink roots.
+    pub fn open(root: PathBuf, max_machines: usize, max_fork_depth: u32) -> Result<Self, String> {
+        refuse_symlink(&root, "machine store root")?;
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("create machine store {}: {e}", root.display()))?;
+        refuse_symlink(&root, "machine store root")?;
+        Ok(Self {
+            root,
+            max_machines,
+            max_fork_depth,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn slot_path(&self, name: &str) -> Result<PathBuf, String> {
+        validate_machine_name(name)?;
+        Ok(self.root.join(name))
+    }
+
+    fn live_slot_count(&self) -> Result<usize, String> {
+        let entries =
+            std::fs::read_dir(&self.root).map_err(|e| format!("list machine store: {e}"))?;
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("list machine store: {e}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("list machine store: {e}"))?;
+            if file_type.is_dir() && entry.path().join(META_FILE).is_file() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Allocate the next monotonic `vsock_cid` under an exclusive
+    /// cross-process lock. Gaps are fine (a failed fork may consume
+    /// one); collisions are impossible.
+    fn allocate_vsock_cid(&self) -> Result<u32, String> {
+        let _lock = StoreLock::acquire(&self.root.join(ALLOCATOR_LOCK_FILE))
+            .map_err(|e| format!("vsock_cid allocator lock: {e}"))?;
+        let path = self.root.join(ALLOCATOR_FILE);
+        let mut state = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<AllocatorState>(&bytes)
+                .map_err(|e| format!("decode {}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AllocatorState {
+                next_cid: MIN_VSOCK_CID,
+            },
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        if state.next_cid < MIN_VSOCK_CID {
+            state.next_cid = MIN_VSOCK_CID;
+        }
+        let cid = state.next_cid;
+        state.next_cid = cid
+            .checked_add(1)
+            .ok_or_else(|| "vsock_cid allocator exhausted".to_string())?;
+        atomic_write_json(&path, &state)?;
+        Ok(cid)
+    }
+
+    fn write_record(&self, slot: &Path, record: &MachineRecord) -> Result<(), String> {
+        atomic_write_json(&slot.join(META_FILE), record)
+    }
+
+    /// Create a root (`fork_generation: 0`) machine slot with a fresh
+    /// `vsock_cid`, empty workspace, and `Created` state.
+    pub fn create_machine(&self, spec: &NewMachineSpec) -> Result<MachineRecord, String> {
+        let slot = self.slot_path(&spec.name)?;
+        refuse_symlink(&slot, "machine slot")?;
+        if slot.exists() {
+            return Err(format!("machine {:?} already exists", spec.name));
+        }
+        if self.live_slot_count()? >= self.max_machines {
+            return Err(format!(
+                "machine capacity reached (max_machines {})",
+                self.max_machines
+            ));
+        }
+        let cid = self.allocate_vsock_cid()?;
+        let now = now_secs();
+        let record = MachineRecord {
+            name: spec.name.clone(),
+            id: format!("mach-{now:x}-{}-{cid}", std::process::id()),
+            parent_machine: None,
+            fork_generation: 0,
+            backend: spec.backend,
+            profile: spec.profile,
+            state: MachineState::Created,
+            root_access: spec.root_access,
+            services_enabled: spec.services_enabled,
+            docker_enabled: spec.docker_enabled,
+            gpu_sku: spec.gpu_sku.clone(),
+            gpu_count: spec.gpu_count,
+            vcpu_count: spec.vcpu_count,
+            mem_size_mib: spec.mem_size_mib,
+            vsock_cid: cid,
+            pid: 0,
+            created_secs: now,
+            updated_secs: now,
+            snapshot_count: 0,
+            env: spec.env.clone(),
+        };
+        std::fs::create_dir_all(slot.join("workspace"))
+            .map_err(|e| format!("create machine slot: {e}"))?;
+        if let Err(err) = self.write_record(&slot, &record) {
+            let _ = std::fs::remove_dir_all(&slot);
+            return Err(err);
+        }
+        Ok(record)
+    }
+
+    /// Load one machine record. Refuses symlinked slots.
+    pub fn load_machine(&self, name: &str) -> Result<MachineRecord, String> {
+        let slot = self.slot_path(name)?;
+        refuse_symlink(&slot, "machine slot")?;
+        let path = slot.join(META_FILE);
+        let bytes = std::fs::read(&path).map_err(|e| format!("read machine {name:?}: {e}"))?;
+        let record: MachineRecord =
+            serde_json::from_slice(&bytes).map_err(|e| format!("decode machine {name:?}: {e}"))?;
+        if record.name != name {
+            return Err(format!(
+                "machine slot {name:?} holds record for {:?}",
+                record.name
+            ));
+        }
+        Ok(record)
+    }
+
+    /// List every slot whose `meta.json` loads. Slots with missing
+    /// or corrupt records are skipped (a listing must stay useful
+    /// while mutations fail closed); symlinked slots are skipped.
+    pub fn list_machines(&self) -> Result<Vec<MachineRecord>, String> {
+        let entries =
+            std::fs::read_dir(&self.root).map_err(|e| format!("list machine store: {e}"))?;
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("list machine store: {e}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("list machine store: {e}"))?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_machine_name(&name).is_err() {
+                continue;
+            }
+            if let Ok(record) = self.load_machine(&name) {
+                out.push(record);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Transition one machine's state (bumps `updated_secs`).
+    pub fn update_state(&self, name: &str, state: MachineState) -> Result<MachineRecord, String> {
+        let slot = self.slot_path(name)?;
+        refuse_symlink(&slot, "machine slot")?;
+        let mut record = self.load_machine(name)?;
+        record.state = state;
+        record.updated_secs = now_secs();
+        self.write_record(&slot, &record)?;
+        Ok(record)
+    }
+
+    /// Delete one machine slot recursively. Forks hold independent
+    /// workspace copies, so removing a parent never breaks children.
+    pub fn remove_machine(&self, name: &str) -> Result<(), String> {
+        let slot = self.slot_path(name)?;
+        refuse_symlink(&slot, "machine slot")?;
+        if !slot.join(META_FILE).is_file() {
+            return Err(format!("machine {name:?} does not exist"));
+        }
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("remove machine {name:?}: {e}"))?;
+        Ok(())
+    }
+
+    /// Hydrate an independent workspace copy for a fork candidate.
+    /// Used by the runtime before [`Self::commit_fork`].
+    pub fn hydrate_fork_workspace(&self, parent: &str, dst: &Path) -> Result<(), String> {
+        let slot = self.slot_path(parent)?;
+        refuse_symlink(&slot, "machine slot")?;
+        let src = slot.join("workspace");
+        if !src.is_dir() {
+            return Err(format!("machine {parent:?} has no workspace to fork"));
+        }
+        cow_clone_tree_excluding(&src, dst, &FORK_EXCLUDED_ENTRIES)
+            .map_err(|e| format!("hydrate fork workspace: {e}"))?;
+        Ok(())
+    }
+
+    /// Atomically publish a prepared staging slot as `fork_name`.
+    /// The staging dir carries the backend artifacts and workspace;
+    /// this call stamps identity (`parent_machine`,
+    /// `fork_generation = parent + 1`, fresh `vsock_cid`,
+    /// timestamps, `Created` state) and renames it into place.
+    /// Refuses duplicates, self-forks, depth overflow, and capacity
+    /// overflow; the staging dir is left untouched on refusal.
+    pub fn commit_fork(
+        &self,
+        staging: &Path,
+        fork_name: &str,
+        parent: &str,
+    ) -> Result<MachineRecord, String> {
+        validate_machine_name(fork_name)?;
+        validate_machine_name(parent)?;
+        if fork_name == parent {
+            return Err(format!("machine cannot fork itself: {fork_name:?}"));
+        }
+        let slot = self.root.join(fork_name);
+        refuse_symlink(&slot, "machine slot")?;
+        if slot.exists() {
+            return Err(format!("machine {fork_name:?} already exists"));
+        }
+        let parent_record = self.load_machine(parent)?;
+        let generation = parent_record
+            .fork_generation
+            .checked_add(1)
+            .ok_or_else(|| "fork generation overflow".to_string())?;
+        if generation > self.max_fork_depth {
+            return Err(format!(
+                "fork depth {generation} exceeds max_fork_depth {}",
+                self.max_fork_depth
+            ));
+        }
+        if self.live_slot_count()? >= self.max_machines {
+            return Err(format!(
+                "machine capacity reached (max_machines {})",
+                self.max_machines
+            ));
+        }
+        refuse_symlink(staging, "fork staging dir")?;
+        if !staging.is_dir() {
+            return Err(format!(
+                "fork staging is not a directory: {}",
+                staging.display()
+            ));
+        }
+        let cid = self.allocate_vsock_cid()?;
+        let now = now_secs();
+        let mut record = parent_record.clone();
+        record.name = fork_name.to_string();
+        record.id = format!("mach-{now:x}-{}-{cid}", std::process::id());
+        record.parent_machine = Some(parent.to_string());
+        record.fork_generation = generation;
+        record.state = MachineState::Created;
+        record.vsock_cid = cid;
+        record.pid = 0;
+        record.created_secs = now;
+        record.updated_secs = now;
+        record.snapshot_count = 0;
+        atomic_write_json(&staging.join(META_FILE), &record)?;
+        std::fs::rename(staging, &slot).map_err(|e| {
+            format!(
+                "commit fork {} -> {}: {e}",
+                staging.display(),
+                slot.display()
+            )
+        })?;
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    fn store(tag: &str) -> (TempDir, MachineStore) {
+        let dir = TempDir::new(tag).unwrap();
+        let root = dir.path().join("machines");
+        let store = MachineStore::open(root, 16, 8).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn name_validation_accepts_single_segments_only() {
+        for good in ["a", "vm1", "my.vm-2_x", &"n".repeat(63)] {
+            assert!(validate_machine_name(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "-lead",
+            ".lead",
+            &"n".repeat(64),
+            "semi;colon",
+        ] {
+            assert!(validate_machine_name(bad).is_err(), "{bad:?}");
+        }
+        // Interior dots are fine: still a single slash-free segment.
+        assert!(validate_machine_name("up..up").is_ok());
+    }
+
+    #[test]
+    fn create_load_update_remove_round_trip() {
+        let (_dir, store) = store("machine-crud");
+        let spec = NewMachineSpec::named(
+            "web",
+            MachineBackend::Microvm,
+            WorkloadProfile::AgentWorkspace,
+        );
+        let created = store.create_machine(&spec).unwrap();
+        assert_eq!(created.name, "web");
+        assert_eq!(created.state, MachineState::Created);
+        assert_eq!(created.parent_machine, None);
+        assert_eq!(created.fork_generation, 0);
+        assert!(created.vsock_cid >= MIN_VSOCK_CID);
+        assert_eq!(created.pid, 0);
+        assert!(store.root().join("web").join("workspace").is_dir());
+
+        let loaded = store.load_machine("web").unwrap();
+        assert_eq!(loaded, created);
+
+        let running = store.update_state("web", MachineState::Running).unwrap();
+        assert_eq!(running.state, MachineState::Running);
+        assert!(running.updated_secs >= running.created_secs);
+
+        let listed = store.list_machines().unwrap();
+        assert_eq!(listed.len(), 1);
+
+        store.remove_machine("web").unwrap();
+        assert!(store.load_machine("web").is_err());
+        assert!(store.list_machines().unwrap().is_empty());
+        assert!(store.remove_machine("web").is_err());
+    }
+
+    #[test]
+    fn duplicate_create_is_refused() {
+        let (_dir, store) = store("machine-dup");
+        let spec = NewMachineSpec::named(
+            "dup",
+            MachineBackend::Process,
+            WorkloadProfile::AgentWorkspace,
+        );
+        store.create_machine(&spec).unwrap();
+        let err = store.create_machine(&spec).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn capacity_is_enforced() {
+        let dir = TempDir::new("machine-cap").unwrap();
+        let store = MachineStore::open(dir.path().join("m"), 1, 8).unwrap();
+        store
+            .create_machine(&NewMachineSpec::named(
+                "one",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let err = store
+            .create_machine(&NewMachineSpec::named(
+                "two",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap_err();
+        assert!(err.contains("capacity"), "{err}");
+    }
+
+    #[test]
+    fn symlinked_slots_are_refused() {
+        let (_dir, store) = store("machine-symlink");
+        #[cfg(unix)]
+        {
+            let target = store.root().join("real");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, store.root().join("link")).unwrap();
+            assert!(store.load_machine("link").is_err());
+            assert!(store.remove_machine("link").is_err());
+            assert!(store.list_machines().unwrap().is_empty());
+        }
+        #[cfg(windows)]
+        {
+            // Windows CI lacks symlink privilege; the charset still
+            // blocks traversal names.
+            assert!(store.load_machine("..").is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_creates_allocate_distinct_monotonic_cids() {
+        let dir = TempDir::new("machine-cids").unwrap();
+        let store = MachineStore::open(dir.path().join("machines"), 64, 8).unwrap();
+        let _dir = dir;
+        let shared = &store;
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                scope.spawn(move || {
+                    for index in 0..4 {
+                        let name = format!("t{thread}-{index}");
+                        let spec = NewMachineSpec::named(
+                            &name,
+                            MachineBackend::Process,
+                            WorkloadProfile::AgentWorkspace,
+                        );
+                        shared.create_machine(&spec).unwrap();
+                    }
+                });
+            }
+        });
+        let mut cids: Vec<u32> = store
+            .list_machines()
+            .unwrap()
+            .iter()
+            .map(|record| record.vsock_cid)
+            .collect();
+        assert_eq!(cids.len(), 32);
+        cids.sort_unstable();
+        cids.dedup();
+        assert_eq!(cids.len(), 32);
+        assert!(cids.iter().all(|cid| *cid >= MIN_VSOCK_CID));
+        assert_eq!(*cids.first().unwrap(), MIN_VSOCK_CID);
+    }
+
+    #[test]
+    fn fork_commit_assigns_identity_and_independent_workspace() {
+        let (_dir, store) = store("machine-fork");
+        let mut spec =
+            NewMachineSpec::named("parent", MachineBackend::Process, WorkloadProfile::CudaDev);
+        spec.gpu_count = 1;
+        spec.gpu_sku = Some("sm_90".to_string());
+        let parent = store.create_machine(&spec).unwrap();
+        let workspace = store.root().join("parent").join("workspace");
+        std::fs::write(workspace.join("app.txt"), "v1").unwrap();
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".git").join("HEAD"), "ref").unwrap();
+
+        let staging = store.root().join(".staging-child");
+        std::fs::create_dir_all(&staging).unwrap();
+        store
+            .hydrate_fork_workspace("parent", &staging.join("workspace"))
+            .unwrap();
+        // Excluded entries never hydrate into the fork.
+        assert!(!staging.join("workspace").join(".git").exists());
+        assert!(staging.join("workspace").join("app.txt").is_file());
+
+        let child = store.commit_fork(&staging, "child", "parent").unwrap();
+        assert_eq!(child.parent_machine.as_deref(), Some("parent"));
+        assert_eq!(child.fork_generation, 1);
+        assert_eq!(child.state, MachineState::Created);
+        assert_ne!(child.vsock_cid, parent.vsock_cid);
+        assert_ne!(child.id, parent.id);
+        // Resource shape is inherited.
+        assert_eq!(child.gpu_count, 1);
+        assert_eq!(child.gpu_sku.as_deref(), Some("sm_90"));
+
+        // Destroying the parent never breaks the forked child.
+        store.remove_machine("parent").unwrap();
+        let reloaded = store.load_machine("child").unwrap();
+        assert_eq!(reloaded.id, child.id);
+        assert!(store
+            .root()
+            .join("child")
+            .join("workspace")
+            .join("app.txt")
+            .is_file());
+    }
+
+    #[test]
+    fn fork_refusals_self_duplicate_depth() {
+        let dir = TempDir::new("machine-fork-refuse").unwrap();
+        let store = MachineStore::open(dir.path().join("m"), 16, 1).unwrap();
+        store
+            .create_machine(&NewMachineSpec::named(
+                "root",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let mk_staging = |tag: &str| {
+            let staging = store.root().join(format!(".staging-{tag}"));
+            std::fs::create_dir_all(&staging).unwrap();
+            staging
+        };
+        // Self-fork.
+        let err = store
+            .commit_fork(&mk_staging("self"), "root", "root")
+            .unwrap_err();
+        assert!(err.contains("itself"), "{err}");
+        // Missing parent.
+        let err = store
+            .commit_fork(&mk_staging("orphan"), "orphan", "ghost")
+            .unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+        // Depth overflow (max_fork_depth 1: root -> a ok, a -> b refused).
+        store.commit_fork(&mk_staging("a"), "a", "root").unwrap();
+        let err = store.commit_fork(&mk_staging("b"), "b", "a").unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+        // Duplicate name.
+        let err = store
+            .commit_fork(&mk_staging("dup"), "a", "root")
+            .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn record_carries_no_secret_fields() {
+        let record = MachineRecord {
+            name: "n".to_string(),
+            id: "id".to_string(),
+            parent_machine: None,
+            fork_generation: 0,
+            backend: MachineBackend::Microvm,
+            profile: WorkloadProfile::AgentWorkspace,
+            state: MachineState::Created,
+            root_access: RootMode::Unprivileged,
+            services_enabled: false,
+            docker_enabled: false,
+            gpu_sku: None,
+            gpu_count: 0,
+            vcpu_count: 2,
+            mem_size_mib: 2048,
+            vsock_cid: 10,
+            pid: 0,
+            created_secs: 0,
+            updated_secs: 0,
+            snapshot_count: 0,
+            env: HashMap::new(),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        for secret in ["token", "secret", "password", "key", "credential"] {
+            assert!(!json.to_lowercase().contains(secret), "{json}");
+        }
+    }
+
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn resolve_machine_dir_precedence() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let saved_runner = std::env::var_os("RUNNER_MACHINE_DIR");
+        let saved_xdg = std::env::var_os("XDG_DATA_HOME");
+        // Blank env values behave as unset.
+        std::env::set_var("RUNNER_MACHINE_DIR", "  ");
+        std::env::remove_var("XDG_DATA_HOME");
+        assert_eq!(
+            resolve_machine_dir(Some(Path::new("/cfg/dir"))),
+            PathBuf::from("/cfg/dir")
+        );
+        std::env::set_var("RUNNER_MACHINE_DIR", "/env/dir");
+        assert_eq!(
+            resolve_machine_dir(Some(Path::new("/cfg/dir"))),
+            PathBuf::from("/env/dir")
+        );
+        std::env::remove_var("RUNNER_MACHINE_DIR");
+        std::env::set_var("XDG_DATA_HOME", "/xdg");
+        assert_eq!(
+            resolve_machine_dir(None),
+            PathBuf::from("/xdg/runner/machines")
+        );
+        std::env::remove_var("XDG_DATA_HOME");
+        let fallback = resolve_machine_dir(None);
+        assert!(
+            fallback.ends_with(".runner/machines")
+                || fallback.as_path() == Path::new(".runner-machines"),
+            "{}",
+            fallback.display()
+        );
+        match saved_runner {
+            Some(v) => std::env::set_var("RUNNER_MACHINE_DIR", v),
+            None => std::env::remove_var("RUNNER_MACHINE_DIR"),
+        }
+        match saved_xdg {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+    }
+}

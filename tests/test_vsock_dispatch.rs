@@ -27,6 +27,8 @@ fn request() -> ExecRequest {
         timeout_secs: 30,
         entropy_seed_b64: None,
         instance_hostname: None,
+        keep_alive: None,
+        services: Vec::new(),
     }
 }
 
@@ -205,6 +207,8 @@ fn run_agent_against(argv: Vec<String>, timeout_secs: u64) -> (Vec<u8>, Vec<u8>,
         timeout_secs,
         entropy_seed_b64: None,
         instance_hostname: None,
+        keep_alive: None,
+        services: Vec::new(),
     };
     writer
         .write_all(encode_line(&req).unwrap().as_bytes())

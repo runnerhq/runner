@@ -1302,6 +1302,9 @@ pub struct SandboxConfig {
     /// Pre-warmed CoW workspace pool (`[sandbox.workspaces]`).
     #[serde(default)]
     pub workspaces: SandboxWorkspacesConfig,
+    /// Persistent named sandbox machines (`[sandbox.machines]`).
+    #[serde(default)]
+    pub machines: SandboxMachinesConfig,
 }
 
 fn default_snapshots_true() -> bool {
@@ -1446,7 +1449,117 @@ impl Default for SandboxConfig {
             microvm: SandboxMicrovmConfig::default(),
             mirrors: SandboxMirrorsConfig::default(),
             workspaces: SandboxWorkspacesConfig::default(),
+            machines: SandboxMachinesConfig::default(),
         }
+    }
+}
+
+fn default_machines_backend() -> String {
+    "auto".to_string()
+}
+
+fn default_max_machines() -> usize {
+    16
+}
+
+fn default_max_fork_depth() -> u32 {
+    8
+}
+
+fn default_subid_count() -> u32 {
+    65536
+}
+
+/// Persistent named sandbox machine settings (`[sandbox.machines]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMachinesConfig {
+    /// Enable the machine store (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Override the machine store directory.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Default backend for new machines (`auto`, `microvm`,
+    /// `container`, `process`).
+    #[serde(default = "default_machines_backend")]
+    pub default_backend: String,
+    /// Cap on live machine slots (default 16).
+    #[serde(default = "default_max_machines")]
+    pub max_machines: usize,
+    /// Cap on fork generation depth (default 8).
+    #[serde(default = "default_max_fork_depth")]
+    pub max_fork_depth: u32,
+    /// Allow user-namespace root mappings from subordinate ids.
+    #[serde(default)]
+    pub allow_userns_subids: bool,
+    /// Subordinate UID range start (required when
+    /// `allow_userns_subids`, must be `>= 1000`).
+    #[serde(default)]
+    pub subuid_start: Option<u32>,
+    /// Subordinate GID range start (required when
+    /// `allow_userns_subids`, must be `>= 1000`).
+    #[serde(default)]
+    pub subgid_start: Option<u32>,
+    /// Subordinate id range length (default 65536).
+    #[serde(default = "default_subid_count")]
+    pub subid_count: u32,
+    /// Allow nested-Docker workload profiles (requires
+    /// `allow_services`).
+    #[serde(default)]
+    pub allow_nested_docker: bool,
+    /// Allow supervised guest service units.
+    #[serde(default)]
+    pub allow_services: bool,
+}
+
+impl Default for SandboxMachinesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            default_backend: default_machines_backend(),
+            max_machines: default_max_machines(),
+            max_fork_depth: default_max_fork_depth(),
+            allow_userns_subids: false,
+            subuid_start: None,
+            subgid_start: None,
+            subid_count: default_subid_count(),
+            allow_nested_docker: false,
+            allow_services: false,
+        }
+    }
+}
+
+impl SandboxMachinesConfig {
+    /// Fail closed on unprivileged-looking subordinate ranges and on
+    /// nested Docker without the service supervisor to isolate it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.allow_userns_subids {
+            for (label, start) in [
+                ("subuid_start", self.subuid_start),
+                ("subgid_start", self.subgid_start),
+            ] {
+                let start = start.ok_or_else(|| {
+                    format!("sandbox.machines.{label} is required when allow_userns_subids is true")
+                })?;
+                if start < 1000 {
+                    return Err(format!("sandbox.machines.{label} {start} must be >= 1000"));
+                }
+                start
+                    .checked_add(self.subid_count)
+                    .ok_or_else(|| format!("sandbox.machines.{label} range overflows u32"))?;
+            }
+            if self.subid_count == 0 {
+                return Err(
+                    "sandbox.machines.subid_count must be > 0 when allow_userns_subids is true"
+                        .to_string(),
+                );
+            }
+        }
+        if self.allow_nested_docker && !self.allow_services {
+            return Err("sandbox.machines.allow_nested_docker requires allow_services".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -2564,5 +2677,80 @@ mod tests {
             custom.mesh.relay_url.as_deref(),
             Some("http://127.0.0.1:48718")
         );
+    }
+
+    #[test]
+    fn machines_section_defaults_without_table() {
+        // Existing config.toml files without [sandbox.machines]
+        // parse identically, with secure feature defaults.
+        let config: RunnerConfig = toml::from_str("[sandbox]\ndriver = \"process\"\n").unwrap();
+        let machines = &config.sandbox.machines;
+        assert!(machines.enabled);
+        assert_eq!(machines.dir, None);
+        assert_eq!(machines.default_backend, "auto");
+        assert_eq!(machines.max_machines, 16);
+        assert_eq!(machines.max_fork_depth, 8);
+        assert!(!machines.allow_userns_subids);
+        assert!(!machines.allow_nested_docker);
+        assert!(!machines.allow_services);
+        assert_eq!(machines.subid_count, 65536);
+        assert!(machines.validate().is_ok());
+    }
+
+    #[test]
+    fn machines_section_parses_explicit_values() {
+        let config: RunnerConfig = toml::from_str(
+            "[sandbox.machines]\nenabled = false\ndefault_backend = \"microvm\"\nmax_machines = 4\nmax_fork_depth = 2\nallow_services = true\nallow_nested_docker = true\n",
+        )
+        .unwrap();
+        let machines = &config.sandbox.machines;
+        assert!(!machines.enabled);
+        assert_eq!(machines.default_backend, "microvm");
+        assert_eq!(machines.max_machines, 4);
+        assert_eq!(machines.max_fork_depth, 2);
+        assert!(machines.validate().is_ok());
+    }
+
+    #[test]
+    fn machines_validate_refuses_bad_subids_and_lone_docker() {
+        assert!(SandboxMachinesConfig::default().validate().is_ok());
+        // Nested Docker without the service supervisor.
+        let lone_docker = SandboxMachinesConfig {
+            allow_nested_docker: true,
+            ..SandboxMachinesConfig::default()
+        };
+        assert!(lone_docker.validate().is_err());
+        let with_services = SandboxMachinesConfig {
+            allow_services: true,
+            ..lone_docker
+        };
+        assert!(with_services.validate().is_ok());
+        // Subordinate ids: missing, privileged, zero-length, overflow.
+        let base = SandboxMachinesConfig {
+            allow_userns_subids: true,
+            allow_services: true,
+            ..SandboxMachinesConfig::default()
+        };
+        assert!(base.validate().is_err());
+        for (uid, gid, count) in [
+            (Some(999), Some(100000), 65536),
+            (Some(0), Some(100000), 65536),
+            (Some(100000), Some(100000), 0),
+            (Some(100000), Some(100000), u32::MAX),
+        ] {
+            let bad = SandboxMachinesConfig {
+                subuid_start: uid,
+                subgid_start: gid,
+                subid_count: count,
+                ..base.clone()
+            };
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let good = SandboxMachinesConfig {
+            subuid_start: Some(100000),
+            subgid_start: Some(200000),
+            ..base
+        };
+        assert!(good.validate().is_ok());
     }
 }

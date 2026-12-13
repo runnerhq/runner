@@ -46,6 +46,8 @@ fn guest_binary_serves_one_uds_session() {
         timeout_secs: 30,
         entropy_seed_b64: None,
         instance_hostname: None,
+        keep_alive: None,
+        services: Vec::new(),
     };
     writer
         .write_all(encode_line(&request).unwrap().as_bytes())

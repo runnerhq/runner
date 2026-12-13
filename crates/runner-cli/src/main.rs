@@ -2519,6 +2519,10 @@ async fn main() -> Result<()> {
                 eprintln!("runner: {err}");
                 std::process::exit(1);
             }
+            if let Err(err) = config.sandbox.machines.validate() {
+                eprintln!("runner: {err}");
+                std::process::exit(1);
+            }
             let slice = runner_core::governor::cgroup::CgroupSlice::system_default();
             if let Err(err) = slice.ensure_baseline_with_caps(&config.governor) {
                 eprintln!("runner: cgroup caps unavailable ({err})");

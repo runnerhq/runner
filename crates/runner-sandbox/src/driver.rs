@@ -296,6 +296,8 @@ async fn dispatch_command(
         timeout_secs: timeout.as_secs().max(1),
         entropy_seed_b64,
         instance_hostname,
+        keep_alive: None,
+        services: Vec::new(),
     };
     crate::vsock::dispatch(
         vsock,
