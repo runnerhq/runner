@@ -914,6 +914,100 @@ fn check_cow_storage(config: &runner_core::config::RunnerConfig) -> Check {
     })
 }
 
+/// Facts feeding the `machines` verdict (pure for tests).
+struct MachineFacts {
+    enabled: bool,
+    dir: std::path::PathBuf,
+    store_open: Result<usize, String>,
+    cow: Result<String, String>,
+    kvm_ready: bool,
+    oci_ready: bool,
+    gpu_count: u32,
+    gpu_tokens: String,
+}
+
+/// Pure machines verdict: store dir + writability, machine
+/// count, CoW support, KVM/OCI readiness, and universal GPU
+/// count/inventory. Additive surface, so problems warn (never
+/// fail the whole report).
+fn machines_verdict(facts: &MachineFacts) -> Check {
+    if !facts.enabled {
+        return Check::warn(
+            "machines",
+            "sandbox.machines disabled; machine slots unavailable".to_string(),
+        );
+    }
+    let count = match &facts.store_open {
+        Ok(count) => count.to_string(),
+        Err(e) => {
+            return Check::warn(
+                "machines",
+                format!("store {} unusable: {e}", facts.dir.display()),
+            );
+        }
+    };
+    let cow = match &facts.cow {
+        Ok(kind) => kind.clone(),
+        Err(e) => format!("cow probe failed ({e})"),
+    };
+    let kvm = if facts.kvm_ready { "ready" } else { "missing" };
+    let oci = if facts.oci_ready { "ready" } else { "missing" };
+    Check::pass(
+        "machines",
+        format!(
+            "store {} ({} machines, cow {cow}; kvm {kvm}, oci {oci}; gpus {} [{}])",
+            facts.dir.display(),
+            count,
+            facts.gpu_count,
+            facts.gpu_tokens,
+        ),
+    )
+}
+
+fn check_machines(config: &runner_core::config::RunnerConfig) -> Check {
+    use runner_core::fs::cow::probe_cow_capability;
+    use runner_core::fs::machine::resolve_machine_dir;
+
+    let machines = &config.sandbox.machines;
+    let dir = resolve_machine_dir(machines.dir.as_deref());
+    let store_open = runner_sandbox::machine_runtime::MachineRuntime::open(machines)
+        .map_err(|e| e.to_string())
+        .and_then(|runtime| {
+            runtime
+                .store()
+                .list_machines()
+                .map(|records| records.len())
+                .map_err(|e| e.to_string())
+        });
+    // Probe CoW on the store root (creating it mirrors the cache
+    // check precedent so the probe tests the real volume).
+    let cow = match std::fs::create_dir_all(&dir) {
+        Ok(()) => probe_cow_capability(&dir)
+            .map(|cap| format!("{cap:?}"))
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let caps = runner_core::governor::vram::detect_host_capabilities();
+    let gpu_tokens = if caps.capabilities.is_empty() {
+        "generic".to_string()
+    } else {
+        caps.capabilities.join(",")
+    };
+    machines_verdict(&MachineFacts {
+        enabled: machines.enabled,
+        dir,
+        store_open,
+        cow: cow.map_err(|e| e.to_string()),
+        kvm_ready: runner_sandbox::microvm::probe_kvm(),
+        oci_ready: runner_sandbox::oci::probe_oci_runtime(
+            config.sandbox.container.runtime_path.as_deref(),
+        )
+        .is_ok(),
+        gpu_count: caps.gpu_count(),
+        gpu_tokens,
+    })
+}
+
 /// Real writability proof: permission bits lie under ACLs and
 /// overlays, so create the directory and round-trip a probe file.
 fn store_writable(dir: &std::path::Path) -> bool {
@@ -1250,6 +1344,7 @@ pub async fn run_all(
         check_swarm_bus(),
         check_storage(config),
         check_cow_storage(config),
+        check_machines(config),
         check_daemon().await,
         check_mcp(),
         check_cache(config),
@@ -1358,6 +1453,44 @@ pub fn render_json(checks: &[Check]) -> String {
 mod tests {
     use super::*;
 
+    fn machine_facts() -> MachineFacts {
+        MachineFacts {
+            enabled: true,
+            dir: std::path::PathBuf::from("/data/machines"),
+            store_open: Ok(3),
+            cow: Ok("Reflink".to_string()),
+            kvm_ready: true,
+            oci_ready: false,
+            gpu_count: 2,
+            gpu_tokens: "cuda".to_string(),
+        }
+    }
+
+    #[test]
+    fn machines_verdict_reports_store_cow_kvm_oci_and_gpus() {
+        let pass = machines_verdict(&machine_facts());
+        assert_eq!(pass.name, "machines");
+        assert!(matches!(pass.status, Status::Pass));
+        assert!(pass.detail.contains("/data/machines"), "{}", pass.detail);
+        assert!(pass.detail.contains("3 machines"), "{}", pass.detail);
+        assert!(pass.detail.contains("cow Reflink"), "{}", pass.detail);
+        assert!(pass.detail.contains("kvm ready"), "{}", pass.detail);
+        assert!(pass.detail.contains("oci missing"), "{}", pass.detail);
+        assert!(pass.detail.contains("gpus 2 [cuda]"), "{}", pass.detail);
+
+        let mut disabled = machine_facts();
+        disabled.enabled = false;
+        let verdict = machines_verdict(&disabled);
+        assert!(matches!(verdict.status, Status::Warn));
+        assert!(verdict.detail.contains("disabled"), "{}", verdict.detail);
+
+        let mut broken = machine_facts();
+        broken.store_open = Err("lock wedged".to_string());
+        let verdict = machines_verdict(&broken);
+        assert!(matches!(verdict.status, Status::Warn));
+        assert!(verdict.detail.contains("unusable"), "{}", verdict.detail);
+    }
+
     #[test]
     fn windows_tier2_and_tool_cache_verdicts() {
         let ready = windows_tier2_verdict(true);
@@ -1384,6 +1517,7 @@ mod tests {
         use runner_core::governor::vram::HostCapabilities;
         // Known free: free/total line.
         let check = gpu_verdict(&HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: Vec::new(),
@@ -1397,6 +1531,7 @@ mod tests {
         // Total without host free (macOS): says unknown, never
         // echoes total/total.
         let check = gpu_verdict(&HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: None,
             cuda_devices: Vec::new(),
@@ -1409,6 +1544,7 @@ mod tests {
         assert!(!check.detail.contains("24576/24576"), "{}", check.detail);
         // Bare tokens without readings.
         let check = gpu_verdict(&HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: Vec::new(),
@@ -1426,6 +1562,7 @@ mod tests {
     fn gpu_verdict_appends_sensed_skus() {
         use runner_core::governor::vram::{DeviceId, HostCapabilities, VramSample};
         let caps = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(98304),
             vram_free_mb: Some(98304),
             cuda_devices: vec![
@@ -1455,6 +1592,7 @@ mod tests {
         assert!(check.detail.contains("skus: h100,t4"), "{}", check.detail);
         // No inventory: no suffix (detail shape unchanged).
         let bare = gpu_verdict(&HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: Vec::new(),

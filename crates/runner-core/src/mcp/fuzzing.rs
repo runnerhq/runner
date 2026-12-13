@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use super::reservation::ReservationRequest;
 use super::server::McpServer;
-use super::tools::{AgentTools, ExecRequest, RunnerSnapshotArgs, ToolContext, ToolError};
+use super::tools::{
+    AgentTools, ExecRequest, MachineControlArgs, MachineCreateArgs, MachineExecArgs,
+    MachineForkArgs, RunnerSnapshotArgs, ToolContext, ToolError,
+};
 use crate::config::RunnerConfig;
 use crate::governor::supervisor::new_shared_state;
 
@@ -229,6 +232,22 @@ impl AgentTools for FuzzAgentTools {
     }
 
     async fn snapshot(&self, args: &RunnerSnapshotArgs) -> Result<Value, ToolError> {
+        Ok(serde_json::json!({ "action": args.action, "mocked": true }))
+    }
+
+    async fn machine_create(&self, args: &MachineCreateArgs) -> Result<Value, ToolError> {
+        Ok(serde_json::json!({ "name": args.name, "mocked": true }))
+    }
+
+    async fn machine_fork(&self, args: &MachineForkArgs) -> Result<Value, ToolError> {
+        Ok(serde_json::json!({ "fork_name": args.fork_name, "mocked": true }))
+    }
+
+    async fn machine_exec(&self, _args: &MachineExecArgs) -> Result<Value, ToolError> {
+        Ok(serde_json::json!({ "exit_code": 0, "mocked": true }))
+    }
+
+    async fn machine_control(&self, args: &MachineControlArgs) -> Result<Value, ToolError> {
         Ok(serde_json::json!({ "action": args.action, "mocked": true }))
     }
 }

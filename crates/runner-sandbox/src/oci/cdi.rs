@@ -1,6 +1,6 @@
 //! OCI CDI (Container Device Interface) discovery, selection,
 //! and verification for GPU isolation: zero-dependency JSON
-//! parsing, vendor matching (NVIDIA CUDA/MIG, AMD ROCm),
+//! parsing, vendor matching (NVIDIA CUDA/MIG, AMD ROCm, Intel),
 //! device-node verification that never follows symlinks, and
 //! fail-closed hook/mount policy. Selected devices feed
 //! [`OciBundleSpec::with_devices`](super::OciBundleSpec::with_devices).
@@ -15,10 +15,15 @@ use super::{OciHook, OciLinuxDevice, OciMount};
 /// [`CDI search dirs`](super::ContainerLaunch::cdi_dirs)).
 pub const DEFAULT_CDI_DIRS: [&str; 2] = ["/etc/cdi", "/var/run/cdi"];
 
-/// Accepted CDI `kind` values: NVIDIA CUDA + MIG, AMD ROCm.
-/// Anything else fails closed (unknown vendors never map to
+/// Accepted CDI `kind` values: NVIDIA CUDA + MIG, AMD ROCm,
+/// Intel GPU. Anything else fails closed (unknown vendors
 /// device rules).
-const ACCEPTED_KINDS: [&str; 3] = ["nvidia.com/gpu", "nvidia.com/mig", "amd.com/gpu"];
+const ACCEPTED_KINDS: [&str; 4] = [
+    "nvidia.com/gpu",
+    "nvidia.com/mig",
+    "amd.com/gpu",
+    "intel.com/gpu",
+];
 
 /// CDI spec file subset (`cdiVersion`, `kind`, `devices`, plus
 /// optional top-level `containerEdits` applied once per spec that
@@ -175,8 +180,8 @@ pub fn parse_cdi_spec_bytes(path: &Path, bytes: &[u8]) -> Result<CdiSpec, String
     })
 }
 
-/// Select `device_ids` from `specs` for one `vendor` (`nvidia.com`
-/// or `amd.com`, derived from Phase 1 placement picks) and verify
+/// Select `device_ids` from `specs` for one `vendor` (`nvidia.com`,
+/// `amd.com`, or `intel.com`) and verify
 /// every device node against the live host. `"all"` selects every
 /// device in every matching-kind spec; anything else must name an
 /// existing device exactly. Unknown/other-vendor kinds skip;
@@ -263,8 +268,9 @@ fn select_cdi_devices_filtered(
 /// (CDI-CLI syntax, e.g. `nvidia.com/gpu=0`) selects exactly that
 /// `kind` (a MIG id does not match a GPU named the same); a
 /// bare name resolves against the first vendor whose specs
-/// contain it (`nvidia.com` before `amd.com`, deterministic —
-/// and slash-bearing MIG names stay bare since only `=` splits).
+/// contain it (`nvidia.com` before `amd.com` before
+/// `intel.com`, deterministic — and slash-bearing MIG names
+/// stay bare since only `=` splits).
 /// Unknown names fail closed; verification failures propagate
 /// (never fall through to another vendor — a selected device
 /// that fails to verify is an error, not a miss).
@@ -272,7 +278,7 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
     let mut merged = CdiSelection::default();
     for request in requests {
         if request == "all" {
-            for vendor in ["nvidia.com", "amd.com"] {
+            for vendor in ["nvidia.com", "amd.com", "intel.com"] {
                 let one = select_cdi_devices(specs, vendor, std::slice::from_ref(request))?;
                 merged.devices.extend(one.devices);
                 merged.mounts.extend(one.mounts);
@@ -313,9 +319,10 @@ pub fn select_requested(specs: &[CdiSpec], requests: &[String]) -> Result<CdiSel
 }
 
 /// Vendor owning `name` in accepted-kind specs (`nvidia.com`
-/// before `amd.com` when both claim it — deterministic).
+/// before `amd.com` before `intel.com` when several claim
+/// it — deterministic).
 fn find_device_vendor(specs: &[CdiSpec], name: &str) -> Option<&'static str> {
-    for vendor in ["nvidia.com", "amd.com"] {
+    for vendor in ["nvidia.com", "amd.com", "intel.com"] {
         let owned = specs.iter().any(|spec| {
             ACCEPTED_KINDS.contains(&spec.kind.as_str())
                 && spec.kind.starts_with(vendor)
@@ -957,6 +964,15 @@ mod tests {
         ]
     }"#;
 
+    /// Intel fixture: one card (env-only).
+    const INTEL_JSON: &str = r#"{
+        "cdiVersion": "0.5.0",
+        "kind": "intel.com/gpu",
+        "devices": [
+            {"name": "card1", "containerEdits": {"env": ["ONEAPI_DEVICE_SELECTOR=level_zero:0"]}}
+        ]
+    }"#;
+
     /// Unknown-vendor fixture: skipped, never an error.
     const OTHER_JSON: &str = r#"{
         "cdiVersion": "0.5.0",
@@ -971,6 +987,7 @@ mod tests {
         std::fs::write(dir.path().join("nvidia.json"), NVIDIA_JSON).unwrap();
         std::fs::write(dir.path().join("mig.json"), MIG_JSON).unwrap();
         std::fs::write(dir.path().join("amd.json"), AMD_JSON).unwrap();
+        std::fs::write(dir.path().join("intel.json"), INTEL_JSON).unwrap();
         std::fs::write(dir.path().join("other.json"), OTHER_JSON).unwrap();
         std::fs::write(dir.path().join("notes.txt"), "not a spec").unwrap();
         dir
@@ -981,8 +998,8 @@ mod tests {
         let dir = fixture_dir();
         let missing = dir.path().join("absent-dir");
         let specs = discover_cdi_specs(&[missing, dir.path().to_path_buf()]).unwrap();
-        // Four JSON specs (notes.txt ignored), sorted by path.
-        assert_eq!(specs.len(), 4);
+        // Five JSON specs (notes.txt ignored), sorted by path.
+        assert_eq!(specs.len(), 5);
         assert!(specs.windows(2).all(|pair| pair[0].path <= pair[1].path));
         // Malformed JSON fails closed, naming the file.
         std::fs::write(dir.path().join("bad.json"), "{oops").unwrap();
@@ -1011,9 +1028,10 @@ mod tests {
         assert!(select_requested(&specs, &["ghost".to_string()]).is_err());
         // "all" takes every device in every accepted-kind spec.
         // Base edits apply once per contributing spec (1 nvidia
-        // base + 2 device + 1 mig + 1 amd; unknown kind skips).
+        // base + 2 device + 1 mig + 1 amd + 1 intel; unknown
+        // kind skips).
         let all = select_requested(&specs, &["all".to_string()]).unwrap();
-        assert_eq!(all.env.len(), 1 + 2 + 1 + 1);
+        assert_eq!(all.env.len(), 1 + 2 + 1 + 1 + 1);
         assert!(!all.env.iter().any(|e| e == "OTHER=1"));
         // Vendor isolation: amd selection sees only amd devices.
         let amd = select_cdi_devices(&specs, "amd.com", &["card0".to_string()]).unwrap();
@@ -1022,6 +1040,25 @@ mod tests {
         // MIG kind accepted under the nvidia vendor.
         let mig = select_requested(&specs, &["MIG-GPU-0/0/0".to_string()]).unwrap();
         assert!(mig.env.iter().any(|e| e.contains("MIG-GPU-0/0/0")));
+    }
+
+    #[test]
+    fn select_accepts_intel_vendor_last() {
+        let dir = fixture_dir();
+        let specs = discover_cdi_specs(&[dir.path().to_path_buf()]).unwrap();
+        // Qualified and bare Intel names resolve; vendor
+        // isolation holds (intel selection never sees nvidia).
+        let qualified = select_requested(&specs, &["intel.com/gpu=card1".to_string()]).unwrap();
+        assert_eq!(
+            qualified.env,
+            vec!["ONEAPI_DEVICE_SELECTOR=level_zero:0".to_string()]
+        );
+        let bare = select_requested(&specs, &["card1".to_string()]).unwrap();
+        assert_eq!(
+            bare.env,
+            vec!["ONEAPI_DEVICE_SELECTOR=level_zero:0".to_string()]
+        );
+        assert!(select_cdi_devices(&specs, "intel.com", &["0".to_string()]).is_err());
     }
 
     #[test]

@@ -256,6 +256,11 @@ enum Commands {
         #[command(subcommand)]
         command: SnapshotCommands,
     },
+    /// Manage persistent named sandbox machines for agents
+    Machine {
+        #[command(subcommand)]
+        command: MachineCommands,
+    },
     /// Execute a command locally inside the zero-freeze sandbox
     Exec {
         /// Command and arguments to execute
@@ -540,6 +545,108 @@ enum SnapshotCommands {
     Rm {
         /// Snapshot name
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MachineCommands {
+    /// Create a persistent named machine
+    Create {
+        /// Machine name ([a-zA-Z0-9][a-zA-Z0-9._-]{0,62})
+        name: String,
+        /// Sandbox backend: auto (config default), microvm, container, or process
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        /// Workload profile: agent-workspace, cuda-dev, llm-inference,
+        /// media-pipeline, or nested-docker
+        #[arg(long, default_value = "agent-workspace")]
+        profile: String,
+        /// Coding-agent harness preset: claude-code, codex, opencode, or muse-cli
+        #[arg(long)]
+        agent: Option<String>,
+        /// Root mode: unprivileged, userns-root, or guest-root
+        #[arg(long, default_value = "unprivileged")]
+        root: String,
+        /// GPU devices for the machine
+        #[arg(long, default_value_t = 0)]
+        gpu_count: u32,
+        /// GPU SKU constraint (h100, rtx-4090, ...); fails closed when unmet
+        #[arg(long)]
+        gpu_sku: Option<String>,
+        /// Virtual CPUs
+        #[arg(long, default_value_t = 2)]
+        vcpus: u32,
+        /// Memory in MiB
+        #[arg(long, default_value_t = 2048)]
+        mem_mib: u64,
+        /// Enable supervised guest service units
+        #[arg(long, default_value_t = false)]
+        services: bool,
+    },
+    /// Fork a parent machine into an independent child slot
+    Fork {
+        /// Parent machine name
+        parent: String,
+        /// Fork (child) machine name
+        fork_name: String,
+    },
+    /// Execute a command in a process-backend machine workspace
+    Exec {
+        /// Machine name
+        name: String,
+        /// Working directory, relative to the machine workspace
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Execution timeout in seconds
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Transition a machine to running
+    Start {
+        /// Machine name
+        name: String,
+    },
+    /// Pause a running machine
+    Pause {
+        /// Machine name
+        name: String,
+    },
+    /// Resume a paused machine
+    Resume {
+        /// Machine name
+        name: String,
+    },
+    /// Stop a running or paused machine
+    Stop {
+        /// Machine name
+        name: String,
+    },
+    /// Delete a machine slot
+    Rm {
+        /// Machine name
+        name: String,
+    },
+    /// Print a running machine's attach endpoints
+    Attach {
+        /// Machine name
+        name: String,
+    },
+    /// List machines
+    Ls {
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Inspect one machine
+    Inspect {
+        /// Machine name
+        name: String,
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
     },
 }
 
@@ -1991,6 +2098,219 @@ fn cmd_snapshot_rm(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `runner machine create`: create a persistent named machine slot.
+#[allow(clippy::too_many_arguments)]
+fn cmd_machine_create(
+    config: &RunnerConfig,
+    name: &str,
+    backend: &str,
+    profile: &str,
+    agent: Option<&str>,
+    root: &str,
+    gpu_count: u32,
+    gpu_sku: Option<&str>,
+    vcpus: u32,
+    mem_mib: u64,
+    services: bool,
+) -> Result<()> {
+    use runner_cli::commands::machine::{
+        build_create_spec, open_machine_runtime, render_create_text, MachineCreateOptions,
+    };
+
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let spec = build_create_spec(
+        name,
+        &MachineCreateOptions {
+            backend,
+            profile,
+            agent,
+            root,
+            gpu_count,
+            gpu_sku,
+            vcpus,
+            mem_mib,
+            services,
+        },
+        &config.sandbox.machines,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let record = runtime
+        .create_machine(&spec)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    print!("{}", render_create_text(&record));
+    Ok(())
+}
+
+/// `runner machine fork`: fork a parent slot into a child slot.
+async fn cmd_machine_fork(config: &RunnerConfig, parent: &str, fork_name: &str) -> Result<()> {
+    use runner_cli::commands::machine::{open_machine_runtime, render_fork_text};
+
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let record = runtime
+        .fork_machine(parent, fork_name)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    print!("{}", render_fork_text(parent, &record));
+    Ok(())
+}
+
+/// `runner machine exec`: run a command for a process-backend
+/// machine. Process machines run under the standard sandboxed
+/// provider contract (inherited stdio, timeout kill, exit-code
+/// propagation); microvm/container machines fail closed because
+/// exec needs a live supervisor session, which Phase 3 does not
+/// boot. The validated workspace cwd is exported to the child
+/// (`RUNNER_MACHINE_WORKSPACE`/`RUNNER_MACHINE_CWD`) since the
+/// provider owns the actual process cwd.
+async fn cmd_machine_exec(
+    config: &RunnerConfig,
+    name: &str,
+    cwd: Option<&str>,
+    timeout_secs: u64,
+    command: &[String],
+) -> Result<()> {
+    use runner_cli::commands::machine::{
+        open_machine_runtime, resolve_machine_cwd, validate_exec_request,
+    };
+    use runner_core::fs::machine::MachineBackend;
+
+    validate_exec_request(name, timeout_secs, command).map_err(|e| anyhow::anyhow!(e))?;
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let record = runtime
+        .store()
+        .load_machine(name)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if record.backend != MachineBackend::Process {
+        anyhow::bail!(
+            "machine '{name}' uses the {:?} backend: exec needs a live supervisor session (process-backend machines only)",
+            record.backend
+        );
+    }
+    let workspace = runtime
+        .store()
+        .root()
+        .join(name)
+        .join(runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR);
+    let resolved_cwd = resolve_machine_cwd(&workspace, cwd).map_err(|e| anyhow::anyhow!(e))?;
+    let strict = runner_core::config::is_strict(false, config);
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let env = vec![
+        (
+            "RUNNER_MACHINE_WORKSPACE".to_string(),
+            workspace.display().to_string(),
+        ),
+        (
+            "RUNNER_MACHINE_CWD".to_string(),
+            resolved_cwd.display().to_string(),
+        ),
+    ];
+    match runner_providers::providers::local::execute_local_sandboxed_with_env(
+        command, &env, false, timeout, strict,
+    )
+    .await
+    {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("machine exec failed: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `runner machine start|pause|resume|stop|rm`: lifecycle control.
+fn cmd_machine_control(config: &RunnerConfig, name: &str, action: &str) -> Result<()> {
+    use runner_cli::commands::machine::{
+        apply_control_action, control_action_from_name, open_machine_runtime, render_control_text,
+        render_remove_text,
+    };
+    use runner_core::fs::machine::{validate_machine_name, MachineControlAction};
+
+    validate_machine_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    let action = control_action_from_name(action).map_err(|e| anyhow::anyhow!(e))?;
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    if action == MachineControlAction::Remove {
+        runtime
+            .store()
+            .remove_machine(name)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        print!("{}", render_remove_text(name));
+        return Ok(());
+    }
+    let record = runtime
+        .store()
+        .load_machine(name)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let from = record.state;
+    let updated =
+        apply_control_action(&runtime, &record, action).map_err(|e| anyhow::anyhow!(e))?;
+    print!("{}", render_control_text(name, from, updated.state));
+    Ok(())
+}
+
+/// `runner machine ls`: list machine slots.
+fn cmd_machine_ls(config: &RunnerConfig, format: &str) -> Result<()> {
+    use runner_cli::commands::machine::{open_machine_runtime, render_list_json, render_list_text};
+
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let records = runtime
+        .store()
+        .list_machines()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "text" => print!("{}", render_list_text(&records)),
+        "json" => println!("{}", render_list_json(&records)),
+        other => anyhow::bail!("unsupported machine ls format {other:?}: want text|json"),
+    }
+    Ok(())
+}
+
+/// `runner machine inspect`: show one machine slot.
+fn cmd_machine_inspect(config: &RunnerConfig, name: &str, format: &str) -> Result<()> {
+    use runner_cli::commands::machine::{
+        open_machine_runtime, render_inspect_json, render_inspect_text,
+    };
+    use runner_core::fs::machine::validate_machine_name;
+
+    validate_machine_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let record = runtime
+        .store()
+        .load_machine(name)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "text" => print!("{}", render_inspect_text(&record)),
+        "json" => println!("{}", render_inspect_json(&record)),
+        other => anyhow::bail!("unsupported machine inspect format {other:?}: want text|json"),
+    }
+    Ok(())
+}
+
+/// `runner machine attach`: print a running machine's endpoints.
+fn cmd_machine_attach(config: &RunnerConfig, name: &str) -> Result<()> {
+    use runner_cli::commands::machine::{format_state, open_machine_runtime, render_attach_text};
+    use runner_core::fs::machine::{validate_machine_name, MachineState};
+
+    validate_machine_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let record = runtime
+        .store()
+        .load_machine(name)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if record.state != MachineState::Running {
+        anyhow::bail!(
+            "machine '{name}' is not running (state: {}); attach needs a running machine",
+            format_state(record.state)
+        );
+    }
+    let workspace = runtime
+        .store()
+        .root()
+        .join(name)
+        .join(runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR);
+    print!("{}", render_attach_text(name, &record, &workspace));
+    Ok(())
+}
+
 /// `runner image prune`: drop unreferenced blobs and stale staging files.
 fn cmd_image_prune(config: &RunnerConfig, dry_run: bool) -> Result<()> {
     use runner_cli::commands::image::{
@@ -3118,6 +3438,76 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 cmd_snapshot_rm(&name)?;
             }
         },
+        Commands::Machine { command } => {
+            Box::pin(async {
+                match command {
+                    MachineCommands::Create {
+                        name,
+                        backend,
+                        profile,
+                        agent,
+                        root,
+                        gpu_count,
+                        gpu_sku,
+                        vcpus,
+                        mem_mib,
+                        services,
+                    } => {
+                        cmd_machine_create(
+                            &config,
+                            &name,
+                            &backend,
+                            &profile,
+                            agent.as_deref(),
+                            &root,
+                            gpu_count,
+                            gpu_sku.as_deref(),
+                            vcpus,
+                            mem_mib,
+                            services,
+                        )?;
+                    }
+                    MachineCommands::Fork { parent, fork_name } => {
+                        cmd_machine_fork(&config, &parent, &fork_name).await?;
+                    }
+                    MachineCommands::Exec {
+                        name,
+                        cwd,
+                        timeout_secs,
+                        command,
+                    } => {
+                        cmd_machine_exec(&config, &name, cwd.as_deref(), timeout_secs, &command)
+                            .await?;
+                    }
+                    MachineCommands::Start { name } => {
+                        cmd_machine_control(&config, &name, "start")?;
+                    }
+                    MachineCommands::Pause { name } => {
+                        cmd_machine_control(&config, &name, "pause")?;
+                    }
+                    MachineCommands::Resume { name } => {
+                        cmd_machine_control(&config, &name, "resume")?;
+                    }
+                    MachineCommands::Stop { name } => {
+                        cmd_machine_control(&config, &name, "stop")?;
+                    }
+                    MachineCommands::Rm { name } => {
+                        cmd_machine_control(&config, &name, "rm")?;
+                    }
+                    MachineCommands::Attach { name } => {
+                        cmd_machine_attach(&config, &name)?;
+                    }
+                    MachineCommands::Ls { format } => {
+                        cmd_machine_ls(&config, &format)?;
+                    }
+                    MachineCommands::Inspect { name, format } => {
+                        cmd_machine_inspect(&config, &name, &format)?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
         Commands::Exec {
             command,
             no_sandbox,

@@ -353,6 +353,27 @@ Shipped (Phases 1–4) in the v2.25.0 tag.
   (`RouteDecision::CloudGpu`; cheapest sufficient shape under
   best-fit/local-first, KVM jobs still wait).
 
+## Candidate U — Persistent Machines, Tenant Control Plane & Generic GPU (unreleased)
+
+Implemented on `main`, unreleased (no tag yet).
+
+- **Part 1** (`c3c7b1f`, `b964c64`): persistent named
+  sandboxes, live microVM forking, workload profiles; closure
+  fixes (fork preflight, capture cleanup, store lock,
+  subuid==subgid).
+- **Phase 3**: machine CLI + dispatch (`machine create/fork/
+  exec/attach/...`), guest-agent persistent mode, doctor + IPC
+  + MCP machine tools (`machine_*`), schema/docs lockstep.
+- **Phase 4**: multi-tenant control plane (`TenantStore` with
+  strict slugs, hashed API keys, single-use enrollment tokens,
+  quotas/profile gates), tenant machine routes, role-gated
+  dashboard sections.
+- **Phase 5**: generic PCI GPU discovery (Intel + future
+  vendors via DRM class/vendor ids, `gpu-generic-<vendor>`
+  pins, `ONEAPI_DEVICE_SELECTOR` placement, `intel.com/gpu`
+  CDI kind), expanded GPU SKU coverage (`gb200`, `mi325x`,
+  `max-1550`).
+
 ## Shipped in v2.26.0: Candidate T — Multi-Forge GPU Parity & Cloud Auto-Join
 
 Shipped (Phases 1–4) in the v2.26.0 tag.

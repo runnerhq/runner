@@ -36,9 +36,13 @@ pub const TOOL_REGISTER_SWARM_AGENT: &str = "register_swarm_agent";
 pub const TOOL_LEAVE_SWARM: &str = "leave_swarm";
 pub const TOOL_RUNNER_SNAPSHOT: &str = "runner_snapshot";
 pub const TOOL_GET_FLAKE_BISECT: &str = "get_flake_bisect";
+pub const TOOL_MACHINE_CREATE: &str = "machine_create";
+pub const TOOL_MACHINE_FORK: &str = "machine_fork";
+pub const TOOL_MACHINE_EXEC: &str = "machine_exec";
+pub const TOOL_MACHINE_CONTROL: &str = "machine_control";
 
 /// All tool names, in contract order.
-pub const ALL_TOOLS: [&str; 16] = [
+pub const ALL_TOOLS: [&str; 20] = [
     TOOL_GET_CI_STATUS,
     TOOL_GET_FLEET_TOPOLOGY,
     TOOL_RESERVE_HOST_RESOURCES,
@@ -55,6 +59,10 @@ pub const ALL_TOOLS: [&str; 16] = [
     TOOL_LEAVE_SWARM,
     TOOL_RUNNER_SNAPSHOT,
     TOOL_GET_FLAKE_BISECT,
+    TOOL_MACHINE_CREATE,
+    TOOL_MACHINE_FORK,
+    TOOL_MACHINE_EXEC,
+    TOOL_MACHINE_CONTROL,
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +246,103 @@ pub struct RunnerSnapshotArgs {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineCreateArgs {
+    pub name: String,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub gpu_count: Option<u32>,
+    #[serde(default)]
+    pub gpu_sku: Option<String>,
+    #[serde(default)]
+    pub vcpus: Option<u32>,
+    #[serde(default)]
+    pub mem_mib: Option<u64>,
+    #[serde(default)]
+    pub services: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineForkArgs {
+    pub parent: String,
+    pub fork_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineExecArgs {
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineControlArgs {
+    pub action: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Default `machine_exec` timeout when `timeout_secs` is omitted.
+pub const DEFAULT_MACHINE_EXEC_TIMEOUT_SECS: u64 = 300;
+
+/// Validate `machine_create` args: the machine name must pass the
+/// store grammar. Backend/profile/agent/root strings are parsed
+/// by the agent implementation (unknown values fail there).
+pub fn validate_machine_create_args(args: &MachineCreateArgs) -> Result<(), ToolError> {
+    crate::fs::machine::validate_machine_name(&args.name).map_err(ToolError::invalid_params)
+}
+
+/// Validate `machine_fork` args: both names must pass the store
+/// grammar (self-forks, depth, and capacity are enforced by the
+/// store at commit).
+pub fn validate_machine_fork_args(args: &MachineForkArgs) -> Result<(), ToolError> {
+    crate::fs::machine::validate_machine_name(&args.parent).map_err(ToolError::invalid_params)?;
+    crate::fs::machine::validate_machine_name(&args.fork_name).map_err(ToolError::invalid_params)
+}
+
+/// Validate `machine_exec` args: machine name, positive timeout,
+/// and non-empty argv with a non-blank command.
+pub fn validate_machine_exec_args(args: &MachineExecArgs) -> Result<(), ToolError> {
+    crate::fs::machine::validate_machine_name(&args.name).map_err(ToolError::invalid_params)?;
+    let timeout = args
+        .timeout_secs
+        .unwrap_or(DEFAULT_MACHINE_EXEC_TIMEOUT_SECS);
+    crate::fs::machine::validate_machine_exec(timeout, &args.command)
+        .map_err(ToolError::invalid_params)
+}
+
+/// Validate `machine_control` args: the action must be one of
+/// `list|inspect|start|pause|resume|stop|rm`, and every action
+/// except `list` needs a valid machine name.
+pub fn validate_machine_control_args(args: &MachineControlArgs) -> Result<(), ToolError> {
+    match args.action.trim().to_ascii_lowercase().as_str() {
+        "list" => Ok(()),
+        "inspect" | "start" | "pause" | "resume" | "stop" | "rm" => {
+            let Some(name) = args.name.as_deref() else {
+                return Err(ToolError::invalid_params(format!(
+                    "machine_control {:?} needs a machine name",
+                    args.action
+                )));
+            };
+            crate::fs::machine::validate_machine_name(name).map_err(ToolError::invalid_params)
+        }
+        other => Err(ToolError::invalid_params(format!(
+            "unsupported machine_control action {other:?}: \
+             want list|inspect|start|pause|resume|stop|rm"
+        ))),
+    }
+}
+
 /// Agent-native capabilities, implemented outside `runner-core`.
 ///
 /// The provider, sandbox, and CLI crates all depend on this one, so
@@ -310,6 +415,27 @@ pub trait AgentTools: Send + Sync + std::fmt::Debug {
             .await
             .map_err(|e| ToolError::internal(format!("snapshot task failed: {e}")))?
     }
+    /// Create a persistent named machine slot (args arrive
+    /// name-validated; backend/profile/agent/root strings are
+    /// parsed fail-closed by the implementation).
+    async fn machine_create(
+        &self,
+        args: &MachineCreateArgs,
+    ) -> Result<serde_json::Value, ToolError>;
+    /// Fork a parent machine into an independent child slot (both
+    /// names arrive validated).
+    async fn machine_fork(&self, args: &MachineForkArgs) -> Result<serde_json::Value, ToolError>;
+    /// Execute a command for a process-backend machine (name,
+    /// positive timeout, and non-empty argv arrive validated).
+    async fn machine_exec(&self, args: &MachineExecArgs) -> Result<serde_json::Value, ToolError>;
+    /// List, inspect, or lifecycle-control machines (`action`
+    /// arrives validated to
+    /// `list|inspect|start|pause|resume|stop|rm` with a name
+    /// unless listing).
+    async fn machine_control(
+        &self,
+        args: &MachineControlArgs,
+    ) -> Result<serde_json::Value, ToolError>;
 }
 
 /// Placeholder impl used until the host wires the real agent tools.
@@ -384,6 +510,28 @@ impl AgentTools for StubAgentTools {
 
     async fn fleet_topology(&self) -> Result<serde_json::Value, ToolError> {
         Err(ToolError::offline("agent tools not configured"))
+    }
+
+    async fn machine_create(
+        &self,
+        _args: &MachineCreateArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        Err(ToolError::internal("agent tools not configured"))
+    }
+
+    async fn machine_fork(&self, _args: &MachineForkArgs) -> Result<serde_json::Value, ToolError> {
+        Err(ToolError::internal("agent tools not configured"))
+    }
+
+    async fn machine_exec(&self, _args: &MachineExecArgs) -> Result<serde_json::Value, ToolError> {
+        Err(ToolError::internal("agent tools not configured"))
+    }
+
+    async fn machine_control(
+        &self,
+        _args: &MachineControlArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        Err(ToolError::internal("agent tools not configured"))
     }
 }
 
@@ -994,6 +1142,26 @@ pub async fn execute_tool(
             };
             get_flake_bisect(&args, ctx).await
         }
+        TOOL_MACHINE_CREATE => {
+            let args: MachineCreateArgs = parse_args(args)?;
+            validate_machine_create_args(&args)?;
+            ctx.agent.machine_create(&args).await
+        }
+        TOOL_MACHINE_FORK => {
+            let args: MachineForkArgs = parse_args(args)?;
+            validate_machine_fork_args(&args)?;
+            ctx.agent.machine_fork(&args).await
+        }
+        TOOL_MACHINE_EXEC => {
+            let args: MachineExecArgs = parse_args(args)?;
+            validate_machine_exec_args(&args)?;
+            ctx.agent.machine_exec(&args).await
+        }
+        TOOL_MACHINE_CONTROL => {
+            let args: MachineControlArgs = parse_args(args)?;
+            validate_machine_control_args(&args)?;
+            ctx.agent.machine_control(&args).await
+        }
         _ => Err(ToolError {
             code: -32601,
             message: format!("unknown tool: {name}"),
@@ -1466,6 +1634,44 @@ pub fn tool_schema(name: &str) -> serde_json::Value {
             }),
             vec![],
         ),
+        TOOL_MACHINE_CREATE => (
+            serde_json::json!({
+                "name": { "type": "string" },
+                "backend": { "type": "string", "enum": ["auto", "microvm", "container", "process"] },
+                "profile": { "type": "string", "enum": ["agent-workspace", "cuda-dev", "llm-inference", "media-pipeline", "nested-docker"] },
+                "agent": { "type": "string", "enum": ["claude-code", "codex", "opencode", "muse-cli"] },
+                "root": { "type": "string", "enum": ["unprivileged", "userns-root", "guest-root"] },
+                "gpu_count": { "type": "integer" },
+                "gpu_sku": { "type": "string" },
+                "vcpus": { "type": "integer" },
+                "mem_mib": { "type": "integer" },
+                "services": { "type": "boolean" },
+            }),
+            vec!["name"],
+        ),
+        TOOL_MACHINE_FORK => (
+            serde_json::json!({
+                "parent": { "type": "string" },
+                "fork_name": { "type": "string" },
+            }),
+            vec!["parent", "fork_name"],
+        ),
+        TOOL_MACHINE_EXEC => (
+            serde_json::json!({
+                "name": { "type": "string" },
+                "command": { "type": "array", "items": { "type": "string" } },
+                "timeout_secs": { "type": "integer" },
+                "cwd": { "type": "string" },
+            }),
+            vec!["name", "command"],
+        ),
+        TOOL_MACHINE_CONTROL => (
+            serde_json::json!({
+                "action": { "type": "string", "enum": ["list", "inspect", "start", "pause", "resume", "stop", "rm"] },
+                "name": { "type": "string" },
+            }),
+            vec!["action"],
+        ),
         _ => (serde_json::json!({}), vec![]),
     };
     serde_json::json!({ "type": "object", "properties": props, "required": required })
@@ -1493,6 +1699,14 @@ pub fn tool_description(name: &str) -> &'static str {
         }
         TOOL_GET_FLAKE_BISECT => {
             "Flake score, pass/fail timeline, and bisect revision hints for recent jobs."
+        }
+        TOOL_MACHINE_CREATE => "Create a persistent named sandbox machine for agents.",
+        TOOL_MACHINE_FORK => "Fork a parent machine into an independent child slot.",
+        TOOL_MACHINE_EXEC => {
+            "Execute a command for a process-backend machine (cwd-confined, timeout-bounded)."
+        }
+        TOOL_MACHINE_CONTROL => {
+            "List, inspect, or lifecycle-control machines (start|pause|resume|stop|rm)."
         }
         _ => "Unknown tool.",
     }
@@ -2068,8 +2282,8 @@ mod tests {
     }
 
     #[test]
-    fn all_sixteen_tools_have_schemas_and_descriptions() {
-        assert_eq!(ALL_TOOLS.len(), 16);
+    fn all_twenty_tools_have_schemas_and_descriptions() {
+        assert_eq!(ALL_TOOLS.len(), 20);
         for name in ALL_TOOLS {
             let schema = tool_schema(name);
             assert_eq!(schema["type"], "object", "{name}");
@@ -2181,6 +2395,34 @@ mod tests {
         }
 
         async fn fleet_topology(&self) -> Result<serde_json::Value, ToolError> {
+            Err(ToolError::offline("scripted offline"))
+        }
+
+        async fn machine_create(
+            &self,
+            _args: &MachineCreateArgs,
+        ) -> Result<serde_json::Value, ToolError> {
+            Err(ToolError::offline("scripted offline"))
+        }
+
+        async fn machine_fork(
+            &self,
+            _args: &MachineForkArgs,
+        ) -> Result<serde_json::Value, ToolError> {
+            Err(ToolError::offline("scripted offline"))
+        }
+
+        async fn machine_exec(
+            &self,
+            _args: &MachineExecArgs,
+        ) -> Result<serde_json::Value, ToolError> {
+            Err(ToolError::offline("scripted offline"))
+        }
+
+        async fn machine_control(
+            &self,
+            _args: &MachineControlArgs,
+        ) -> Result<serde_json::Value, ToolError> {
             Err(ToolError::offline("scripted offline"))
         }
     }
@@ -2559,5 +2801,118 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn machine_tools_reject_invalid_args_before_the_agent() {
+        let context = ctx();
+        // (tool, args) pairs that must fail validation with -32602.
+        let cases: &[(&str, serde_json::Value)] = &[
+            (
+                TOOL_MACHINE_CREATE,
+                serde_json::json!({ "name": "../escape" }),
+            ),
+            (TOOL_MACHINE_CREATE, serde_json::json!({ "name": "" })),
+            (
+                TOOL_MACHINE_FORK,
+                serde_json::json!({ "parent": "ok", "fork_name": ".." }),
+            ),
+            (
+                TOOL_MACHINE_FORK,
+                serde_json::json!({ "parent": "", "fork_name": "child" }),
+            ),
+            (
+                TOOL_MACHINE_EXEC,
+                serde_json::json!({ "name": "ok", "command": ["echo"], "timeout_secs": 0 }),
+            ),
+            (
+                TOOL_MACHINE_EXEC,
+                serde_json::json!({ "name": "ok", "command": [] }),
+            ),
+            (
+                TOOL_MACHINE_EXEC,
+                serde_json::json!({ "name": "ok", "command": ["  "] }),
+            ),
+            (
+                TOOL_MACHINE_EXEC,
+                serde_json::json!({ "name": "a/b", "command": ["echo"] }),
+            ),
+            (
+                TOOL_MACHINE_CONTROL,
+                serde_json::json!({ "action": "explode", "name": "ok" }),
+            ),
+            (
+                TOOL_MACHINE_CONTROL,
+                serde_json::json!({ "action": "start" }),
+            ),
+            (
+                TOOL_MACHINE_CONTROL,
+                serde_json::json!({ "action": "inspect", "name": ".." }),
+            ),
+        ];
+        for (tool, args) in cases {
+            let err = execute_tool(tool, Some(args), &context).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{tool} {args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_tools_dispatch_to_the_agent_when_valid() {
+        // The stub has no agent wired, so valid args must reach it
+        // and fail with -32603 (not -32602): proof validation
+        // passed and dispatch works.
+        let context = ctx();
+        let cases: &[(&str, serde_json::Value)] = &[
+            (
+                TOOL_MACHINE_CREATE,
+                serde_json::json!({ "name": "dev", "backend": "process" }),
+            ),
+            (
+                TOOL_MACHINE_FORK,
+                serde_json::json!({ "parent": "dev", "fork_name": "dev2" }),
+            ),
+            (
+                TOOL_MACHINE_EXEC,
+                serde_json::json!({ "name": "dev", "command": ["echo", "hi"] }),
+            ),
+            (
+                TOOL_MACHINE_CONTROL,
+                serde_json::json!({ "action": "list" }),
+            ),
+            (
+                TOOL_MACHINE_CONTROL,
+                serde_json::json!({ "action": "start", "name": "dev" }),
+            ),
+        ];
+        for (tool, args) in cases {
+            let err = execute_tool(tool, Some(args), &context).await.unwrap_err();
+            assert_eq!(err.code, -32603, "{tool} {args}");
+            assert!(
+                err.message.contains("not configured"),
+                "{tool}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn machine_tool_schemas_pin_shapes() {
+        let create = tool_schema(TOOL_MACHINE_CREATE);
+        assert_eq!(create["required"], serde_json::json!(["name"]));
+        assert_eq!(
+            create["properties"]["backend"]["enum"],
+            serde_json::json!(["auto", "microvm", "container", "process"])
+        );
+        let fork = tool_schema(TOOL_MACHINE_FORK);
+        assert_eq!(fork["required"], serde_json::json!(["parent", "fork_name"]));
+        let exec = tool_schema(TOOL_MACHINE_EXEC);
+        assert_eq!(exec["required"], serde_json::json!(["name", "command"]));
+        assert_eq!(exec["properties"]["command"]["type"], "array");
+        let control = tool_schema(TOOL_MACHINE_CONTROL);
+        assert_eq!(control["required"], serde_json::json!(["action"]));
+        assert_eq!(
+            control["properties"]["action"]["enum"],
+            serde_json::json!(["list", "inspect", "start", "pause", "resume", "stop", "rm"])
+        );
     }
 }

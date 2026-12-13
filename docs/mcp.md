@@ -41,7 +41,7 @@ below and `tests/test_schema_freeze.rs`).
 ## What agents can do
 
 The server speaks newline-delimited JSON-RPC on stdio
-(`initialize`, `tools/list`, `tools/call`). Sixteen tools are exposed:
+(`initialize`, `tools/list`, `tools/call`). Twenty tools are exposed:
 
 | Tool | Purpose |
 |---|---|
@@ -61,6 +61,10 @@ The server speaks newline-delimited JSON-RPC on stdio
 | `leave_swarm` | Leave an agent swarm; return the headroom slice |
 | `runner_snapshot` | Checkpoint and roll back workspaces with copy-on-write snapshots |
 | `get_flake_bisect` | Flake score, pass/fail timeline, and bisect revision hints |
+| `machine_create` | Create a persistent named sandbox machine for agents |
+| `machine_fork` | Fork a parent machine into an independent child slot |
+| `machine_exec` | Execute a command for a process-backend machine; capture output |
+| `machine_control` | List, inspect, or lifecycle-control machines |
 
 Example — check status, then throttle a noisy neighbor during a demo:
 
@@ -245,3 +249,45 @@ captured any, when `include_logs` is true, otherwise null),
 `flake_score` is `transitions / (samples - 1)` when at least two
 samples are retained, else `0`. Log text is redacted before it is
 stored. A bad argument type is `-32602`. Local state only.
+
+`machine_create` — input: `name` (string, required, store
+grammar `[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}`), `backend`
+(`auto`|`microvm`|`container`|`process`, default `auto` → the
+portable process backend unless configured otherwise),
+`profile` (default `agent-workspace`), `agent`
+(`claude-code`|`codex`|`opencode`|`muse-cli`, pins sanitized
+non-secret harness env), `root` (default `unprivileged`),
+`gpu_count` (integer, default 0), `gpu_sku` (string),
+`vcpus` (integer, default 2, ≥ 1), `mem_mib` (integer, default
+2048, ≥ 1), `services` (boolean, default false). Output: the
+created machine record. GPU profiles with zero devices,
+nested-docker off its allowlist, bad names, and zero
+vcpus/mem → `-32602`; duplicates and capacity → `-32603`.
+
+`machine_fork` — input: `parent` and `fork_name` (strings,
+required). Output: the committed child record (independent
+workspace copy, `fork_generation = parent + 1`, fresh
+`vsock_cid`). Bad names, self-forks, occupied slots, depth and
+capacity overflow → `-32602`/`-32603` with zero staging left
+behind.
+
+`machine_exec` — input: `name` (string, required), `command`
+(string array, required, non-empty with a non-blank head),
+`timeout_secs` (integer, default 300, ≥ 1), `cwd` (string,
+workspace-relative, confined). Process-backend machines only:
+microvm/container machines fail closed (`-32602`, exec needs a
+live supervisor session). Output mirrors `exec_command`:
+`code`, `stdout`, `stderr`, `elapsed_secs`, `timeout`
+(timeouts are data, not RPC errors). The validated cwd is
+exported as `RUNNER_MACHINE_CWD` (plus
+`RUNNER_MACHINE_WORKSPACE`); the provider owns the actual
+process cwd. Cwd escapes → `-32602` before any spawn.
+
+`machine_control` — input: `action`
+(`list`|`inspect`|`start`|`pause`|`resume`|`stop`|`rm`,
+required), `name` (string, required except `list`). Output:
+`list` returns the record array; `inspect`/`start`/`pause`/
+`resume`/`stop` return the record; `rm` returns `removed`.
+Unknown actions, missing/invalid names, and illegal
+transitions (pausing a stopped machine, starting a running
+one) → `-32602`; unknown slots → `-32603`.

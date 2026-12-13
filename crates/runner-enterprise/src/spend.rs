@@ -618,6 +618,28 @@ mod tests {
         runner_core::test_support::TempDir::new(tag).unwrap()
     }
 
+    /// Retry one ledger write while it fails on lock contention
+    /// (bounded): the hammer tests pin "no lost writes", not
+    /// "every acquisition wins within one 2s flock budget" —
+    /// under full-workspace parallel load a waiter can starve
+    /// past the fixed retry budget while a holder fsyncs.
+    /// Non-lock errors fail immediately; attempts are bounded so
+    /// a genuinely wedged lock still fails loudly.
+    fn retry_on_lock<T>(mut write: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        const ATTEMPTS: u32 = 10;
+        let mut attempt = 0;
+        loop {
+            match write() {
+                Ok(value) => return Ok(value),
+                Err(err) if err.contains("lock:") && attempt < ATTEMPTS => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     fn entry(id: &str, cores: f64, granted_at: u64, duration_secs: u64) -> ReservationSpendEntry {
         ReservationSpendEntry {
             reservation_id: id.to_string(),
@@ -987,9 +1009,15 @@ mod tests {
                 let ledger = ledger.clone();
                 scope.spawn(move || {
                     for index in 0..EACH {
-                        ledger
-                            .record_grant(entry(&format!("t{thread}-{index}"), 1.0, NOV_16, 60))
-                            .unwrap();
+                        retry_on_lock(|| {
+                            ledger.record_grant(entry(
+                                &format!("t{thread}-{index}"),
+                                1.0,
+                                NOV_16,
+                                60,
+                            ))
+                        })
+                        .unwrap();
                     }
                 });
             }
@@ -1010,8 +1038,8 @@ mod tests {
                 let ledger = ledger.clone();
                 scope.spawn(move || {
                     for index in 0..EACH {
-                        let inserted = ledger
-                            .record(charge(
+                        let inserted = retry_on_lock(|| {
+                            ledger.record(charge(
                                 &format!("e{thread}-{index}"),
                                 "acme",
                                 1.0,
@@ -1020,7 +1048,8 @@ mod tests {
                                 0.0,
                                 NOV_16,
                             ))
-                            .unwrap();
+                        })
+                        .unwrap();
                         assert!(inserted);
                     }
                 });

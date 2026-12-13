@@ -159,9 +159,86 @@ pub fn resolve_profile(
     }
 }
 
+/// Isolated agent home inside the machine workspace. Every
+/// harness preset pins tool state here so agent caches never
+/// touch the host home directory.
+pub const AGENT_HOME: &str = "/workspace/.agent-home";
+
+/// Coding-agent harness preset for agent workspaces. Produces
+/// sanitized, non-secret sandbox env plus workspace hints; the
+/// values are constants and never copy host env vars, so host
+/// secrets and credentials cannot leak into the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentHarnessPreset {
+    ClaudeCode,
+    Codex,
+    Opencode,
+    MuseCli,
+}
+
+impl AgentHarnessPreset {
+    /// Parse a harness name (`claude-code|codex|opencode|muse-cli`).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "claude-code" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "opencode" => Ok(Self::Opencode),
+            "muse-cli" => Ok(Self::MuseCli),
+            other => Err(format!(
+                "unsupported agent harness {other:?}: want claude-code|codex|opencode|muse-cli"
+            )),
+        }
+    }
+
+    /// Canonical harness name (`claude-code`, ...).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::MuseCli => "muse-cli",
+        }
+    }
+
+    /// Sanitized sandbox env for the harness: isolated `HOME`,
+    /// XDG cache/config roots under it, plus the harness's
+    /// well-known config-dir knob where one exists. Constant
+    /// values only — host env is never read.
+    pub fn sandbox_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("HOME".to_string(), AGENT_HOME.to_string()),
+            ("XDG_CACHE_HOME".to_string(), format!("{AGENT_HOME}/.cache")),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                format!("{AGENT_HOME}/.config"),
+            ),
+        ];
+        match self {
+            Self::ClaudeCode => env.push((
+                "CLAUDE_CONFIG_DIR".to_string(),
+                format!("{AGENT_HOME}/.claude"),
+            )),
+            Self::Codex => env.push(("CODEX_HOME".to_string(), format!("{AGENT_HOME}/.codex"))),
+            // Opencode and muse-cli follow the XDG roots above;
+            // no extra tool-specific knob.
+            Self::Opencode | Self::MuseCli => {}
+        }
+        env
+    }
+
+    /// Workspace hint exported alongside the env: the machine
+    /// workspace root the harness should treat as its project.
+    pub fn workspace_hint(&self) -> &'static str {
+        let _ = self;
+        "/workspace"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn machines() -> SandboxMachinesConfig {
         SandboxMachinesConfig::default()
@@ -374,5 +451,77 @@ mod tests {
         assert_eq!(spec.services.len(), 1);
         assert_eq!(spec.services[0].name, "dockerd");
         assert!(spec.services[0].restart_on_exit);
+    }
+
+    #[test]
+    fn harness_presets_parse_and_pin_isolated_home() {
+        use AgentHarnessPreset::*;
+        for (name, preset) in [
+            ("claude-code", ClaudeCode),
+            ("codex", Codex),
+            ("opencode", Opencode),
+            ("muse-cli", MuseCli),
+        ] {
+            assert_eq!(AgentHarnessPreset::parse(name), Ok(preset));
+            assert_eq!(preset.name(), name);
+            let env = preset.sandbox_env();
+            assert_eq!(
+                env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| v),
+                Some(&AGENT_HOME.to_string()),
+                "{name}"
+            );
+            assert_eq!(preset.workspace_hint(), "/workspace");
+            for (key, value) in &env {
+                assert!(
+                    value.starts_with("/workspace/"),
+                    "{name}: {key}={value} escapes the workspace"
+                );
+                let lower = format!("{key}={value}").to_ascii_lowercase();
+                assert!(
+                    !lower.contains("token") && !lower.contains("secret"),
+                    "{name}: {key}={value} looks secret-bearing"
+                );
+            }
+        }
+        assert!(AgentHarnessPreset::parse("cursor").is_err());
+        assert!(AgentHarnessPreset::parse("").is_err());
+        let claude = ClaudeCode.sandbox_env();
+        assert!(
+            claude
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.ends_with("/.claude")),
+            "{claude:?}"
+        );
+        let codex = Codex.sandbox_env();
+        assert!(
+            codex
+                .iter()
+                .any(|(k, v)| k == "CODEX_HOME" && v.ends_with("/.codex")),
+            "{codex:?}"
+        );
+    }
+
+    #[test]
+    fn harness_env_never_copies_host_secrets() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        std::env::set_var("RUNNER_TEST_SECRET_PROBE", "s3cr3t-probe-value");
+        std::env::set_var("GITHUB_TOKEN", "gh-probe-token");
+        for preset in [
+            AgentHarnessPreset::ClaudeCode,
+            AgentHarnessPreset::Codex,
+            AgentHarnessPreset::Opencode,
+            AgentHarnessPreset::MuseCli,
+        ] {
+            let flat = preset
+                .sandbox_env()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!flat.contains("s3cr3t-probe-value"), "{flat}");
+            assert!(!flat.contains("gh-probe-token"), "{flat}");
+        }
+        std::env::remove_var("RUNNER_TEST_SECRET_PROBE");
+        std::env::remove_var("GITHUB_TOKEN");
     }
 }

@@ -4,3 +4,4 @@
 pub mod auth;
 pub mod fleet;
 pub mod server;
+pub mod tenants;

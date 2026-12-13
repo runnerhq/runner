@@ -554,6 +554,7 @@ mod tests {
             fleet_policy: SelectionPolicy::BestFit,
             liabilities: HashMap::new(),
             host: HostCapabilities {
+                generic_devices: Vec::new(),
                 vram_mb: Some(2 * 80 * 1024),
                 vram_free_mb: Some(2 * 80 * 1024),
                 cuda_devices: vec![card(0), card(1)],

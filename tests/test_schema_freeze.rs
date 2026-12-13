@@ -66,6 +66,10 @@ async fn mcp_tools_list_pins_tool_names_and_schemas() {
             "leave_swarm",
             "runner_snapshot",
             "get_flake_bisect",
+            "machine_create",
+            "machine_fork",
+            "machine_exec",
+            "machine_control",
         ]
     );
     // Exact served input schemas: any drift breaks the freeze.
@@ -200,12 +204,134 @@ async fn mcp_tools_list_pins_tool_names_and_schemas() {
                 "include_logs": { "type": "boolean" }},
             "required": []}),
     );
+    expected.insert(
+        "machine_create",
+        serde_json::json!({"type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "backend": { "type": "string", "enum": ["auto", "microvm", "container", "process"] },
+                "profile": { "type": "string", "enum": ["agent-workspace", "cuda-dev", "llm-inference", "media-pipeline", "nested-docker"] },
+                "agent": { "type": "string", "enum": ["claude-code", "codex", "opencode", "muse-cli"] },
+                "root": { "type": "string", "enum": ["unprivileged", "userns-root", "guest-root"] },
+                "gpu_count": { "type": "integer" },
+                "gpu_sku": { "type": "string" },
+                "vcpus": { "type": "integer" },
+                "mem_mib": { "type": "integer" },
+                "services": { "type": "boolean" }},
+            "required": ["name"]}),
+    );
+    expected.insert(
+        "machine_fork",
+        serde_json::json!({"type": "object",
+            "properties": {
+                "parent": { "type": "string" },
+                "fork_name": { "type": "string" }},
+            "required": ["parent", "fork_name"]}),
+    );
+    expected.insert(
+        "machine_exec",
+        serde_json::json!({"type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "command": { "type": "array", "items": { "type": "string" } },
+                "timeout_secs": { "type": "integer" },
+                "cwd": { "type": "string" }},
+            "required": ["name", "command"]}),
+    );
+    expected.insert(
+        "machine_control",
+        serde_json::json!({"type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "inspect", "start", "pause", "resume", "stop", "rm"] },
+                "name": { "type": "string" }},
+            "required": ["action"]}),
+    );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(tool["description"].is_string(), "{name}");
         assert_eq!(
             &tool["inputSchema"], &expected[name],
             "schema drift for {name}"
+        );
+    }
+}
+
+#[test]
+fn machine_record_json_pins_key_sets() {
+    use runner::fs::machine::{
+        MachineBackend, MachineRecord, MachineState, RootMode, WorkloadProfile,
+    };
+
+    let record = MachineRecord {
+        name: "dev".to_string(),
+        id: "mach-1".to_string(),
+        parent_machine: Some("parent".to_string()),
+        fork_generation: 1,
+        backend: MachineBackend::Process,
+        profile: WorkloadProfile::AgentWorkspace,
+        state: MachineState::Running,
+        root_access: RootMode::Unprivileged,
+        services_enabled: false,
+        docker_enabled: false,
+        gpu_sku: Some("rtx-4090".to_string()),
+        gpu_count: 1,
+        vcpu_count: 4,
+        mem_size_mib: 8192,
+        vsock_cid: 11,
+        pid: 1234,
+        created_secs: 100,
+        updated_secs: 200,
+        snapshot_count: 0,
+        env: std::collections::HashMap::from([(
+            "HOME".to_string(),
+            "/workspace/.agent-home".to_string(),
+        )]),
+        tenant_id: Some("acme".to_string()),
+    };
+    let value = serde_json::to_value(&record).unwrap();
+    assert_key_set(
+        &value,
+        &[
+            "name",
+            "id",
+            "parent_machine",
+            "fork_generation",
+            "backend",
+            "profile",
+            "state",
+            "root_access",
+            "services_enabled",
+            "docker_enabled",
+            "gpu_sku",
+            "gpu_count",
+            "vcpu_count",
+            "mem_size_mib",
+            "vsock_cid",
+            "pid",
+            "created_secs",
+            "updated_secs",
+            "snapshot_count",
+            "env",
+            "tenant_id",
+        ],
+        &[],
+    );
+    assert_eq!(value["backend"], "process");
+    assert_eq!(value["profile"], "agent_workspace");
+    assert_eq!(value["state"], "running");
+    // Unset optionals are omitted, never null.
+    let bare = MachineRecord {
+        parent_machine: None,
+        gpu_sku: None,
+        env: std::collections::HashMap::new(),
+        tenant_id: None,
+        ..record
+    };
+    let bare_value = serde_json::to_value(&bare).unwrap();
+    for key in ["parent_machine", "gpu_sku", "env", "tenant_id"] {
+        assert!(
+            bare_value.get(key).is_none(),
+            "expected omitted key {key}: {bare_value}"
         );
     }
 }

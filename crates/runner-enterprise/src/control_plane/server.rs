@@ -42,6 +42,12 @@ pub struct AppState {
     pub fleet_policy: Option<PathBuf>,
     /// Chargeback ledger file. `None` is an empty ledger.
     pub chargeback_ledger: Option<PathBuf>,
+    /// Tenant file override (defaults to
+    /// [`super::tenants::resolve_tenant_file`]).
+    pub tenant_file: Option<PathBuf>,
+    /// Machine store dir override (defaults to
+    /// [`runner_core::fs::machine::resolve_machine_dir`]).
+    pub machines_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -66,7 +72,19 @@ impl AppState {
             ha_leases: std::sync::Arc::new(HaLeaseStore::default()),
             fleet_policy: None,
             chargeback_ledger: None,
+            tenant_file: None,
+            machines_dir: None,
         }
+    }
+
+    pub fn with_tenant_file(mut self, path: PathBuf) -> Self {
+        self.tenant_file = Some(path);
+        self
+    }
+
+    pub fn with_machines_dir(mut self, path: PathBuf) -> Self {
+        self.machines_dir = Some(path);
+        self
     }
 
     pub fn with_prometheus(mut self, enabled: bool) -> Self {
@@ -609,20 +627,35 @@ async fn ipc_result(method: &str) -> Option<serde_json::Value> {
     proxy_ipc(method, None).await.ok()
 }
 
-/// Additive fleet fields shared by `/health` and the metrics
-/// stream: every leg is null when its source is unreachable.
+/// Additive fleet fields for the authenticated metrics stream
+/// (`/health` stays at its summary scalars and never includes
+/// these): every leg is null when its source is unreachable.
 struct FleetAdditives {
     selection_policy: serde_json::Value,
     gpu_devices: serde_json::Value,
     wan_peers: serde_json::Value,
     drained_nodes: serde_json::Value,
     cloud: serde_json::Value,
+    machines: serde_json::Value,
+    tenants: serde_json::Value,
 }
 
-/// Project fleet fields out of one `snapshot` result plus a
-/// `cloud_list` fetch. Callers pass the snapshot they already
-/// hold so no path pays for it twice.
-async fn fleet_additives(snapshot: &Option<serde_json::Value>) -> FleetAdditives {
+/// Sanitized machine summary for the stream (no env, no paths).
+fn machine_stream_summary(record: &runner_core::fs::machine::MachineRecord) -> serde_json::Value {
+    serde_json::json!({
+        "name": record.name,
+        "backend": format!("{:?}", record.backend).to_ascii_lowercase(),
+        "profile": serde_json::to_value(record.profile).unwrap_or(serde_json::Value::Null),
+        "state": format!("{:?}", record.state).to_ascii_lowercase(),
+        "tenant_id": record.tenant_id,
+    })
+}
+
+/// Project fleet fields out of one `snapshot` result plus
+/// `cloud_list`, machine-store, and tenant-store fetches.
+/// Callers pass the snapshot they already hold so no path pays
+/// for it twice.
+async fn fleet_additives(snapshot: &Option<serde_json::Value>, state: &AppState) -> FleetAdditives {
     let leg = |key: &str| {
         snapshot
             .as_ref()
@@ -672,12 +705,43 @@ async fn fleet_additives(snapshot: &Option<serde_json::Value>) -> FleetAdditives
         ),
         other => other,
     };
+    // Machine + tenant legs: sanitized summaries (records
+    // carry no secrets, but the stream still projects to
+    // display keys). Each leg is null when its own store is
+    // unreachable; tenant counts degrade to zero when the
+    // machine store (but not the tenant file) is unreadable.
+    let machine_records = control_machine_store(state)
+        .and_then(|store| store.list_machines())
+        .ok();
+    let machines = machine_records
+        .as_ref()
+        .map(|records| {
+            let summaries: Vec<serde_json::Value> =
+                records.iter().map(machine_stream_summary).collect();
+            serde_json::to_value(&summaries).unwrap_or(serde_json::Value::Null)
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    if let Some(records) = &machine_records {
+        for record in records {
+            if let Some(tenant) = &record.tenant_id {
+                *counts.entry(tenant.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let tenants = control_tenant_store(state)
+        .map(|tenant_store| tenant_store.list_summaries(&counts))
+        .ok()
+        .and_then(|list| serde_json::to_value(&list).ok())
+        .unwrap_or(serde_json::Value::Null);
     FleetAdditives {
         selection_policy: leg("selection_policy"),
         gpu_devices: leg("gpu_devices"),
         wan_peers,
         drained_nodes: leg("drained_nodes"),
         cloud,
+        machines,
+        tenants,
     }
 }
 
@@ -762,7 +826,7 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let fleet = fleet_additives(&snapshot).await;
+    let fleet = fleet_additives(&snapshot, state).await;
     serde_json::json!({
         "ts_secs": ts_secs,
         "psi": psi,
@@ -780,6 +844,8 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
         "wan_peers": fleet.wan_peers,
         "drained_nodes": fleet.drained_nodes,
         "cloud": fleet.cloud,
+        "machines": fleet.machines,
+        "tenants": fleet.tenants,
     })
 }
 
@@ -1770,6 +1836,591 @@ fn chargeback_body(
     Ok((body, content_type))
 }
 
+/// `{"error": message}` with a status code.
+fn api_error(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+}
+
+/// Open the tenant store for this server (override or default).
+fn control_tenant_store(state: &AppState) -> Result<super::tenants::TenantStore, String> {
+    let path = state
+        .tenant_file
+        .clone()
+        .unwrap_or_else(super::tenants::resolve_tenant_file);
+    super::tenants::TenantStore::open(path)
+}
+
+/// Machine settings for this server: default caps, optional dir
+/// override (explicit dir wins, else `RUNNER_MACHINE_DIR`/XDG).
+fn control_machines_config(state: &AppState) -> runner_core::config::SandboxMachinesConfig {
+    runner_core::config::SandboxMachinesConfig {
+        dir: state.machines_dir.clone(),
+        ..runner_core::config::SandboxMachinesConfig::default()
+    }
+}
+
+/// Open the machine store for this server.
+fn control_machine_store(
+    state: &AppState,
+) -> Result<runner_core::fs::machine::MachineStore, String> {
+    let machines = control_machines_config(state);
+    machines.validate()?;
+    let root = runner_core::fs::machine::resolve_machine_dir(machines.dir.as_deref());
+    runner_core::fs::machine::MachineStore::open(
+        root,
+        machines.max_machines,
+        machines.max_fork_depth,
+    )
+}
+
+/// Open the full machine runtime (forks need the sandbox crate).
+fn control_machine_runtime(
+    state: &AppState,
+) -> Result<runner_sandbox::machine_runtime::MachineRuntime, String> {
+    runner_sandbox::machine_runtime::MachineRuntime::open(&control_machines_config(state))
+}
+
+/// Machine-route caller: a session grant (global roles) or a
+/// tenant API key (scoped operator inside its own tenant).
+enum MachineCaller {
+    Session(Grant),
+    Tenant(String),
+}
+
+impl MachineCaller {
+    fn actor(&self) -> String {
+        match self {
+            MachineCaller::Session(grant) => grant.actor.clone().unwrap_or("unknown".to_string()),
+            MachineCaller::Tenant(tenant) => format!("tenant {tenant} [api-key]"),
+        }
+    }
+
+    fn tenant_scope(&self) -> Option<&str> {
+        match self {
+            MachineCaller::Session(_) => None,
+            MachineCaller::Tenant(tenant) => Some(tenant),
+        }
+    }
+}
+
+/// Authorize a machine route: session roles first, then a tenant
+/// API key fallback (tenant-scoped). A valid-but-weak session
+/// keeps its 403; only 401s fall through to key verification.
+async fn machine_caller(
+    headers: &axum::http::HeaderMap,
+    state: &AppState,
+    min: Role,
+) -> Result<MachineCaller, Box<axum::response::Response>> {
+    match authorize(headers, state, min).await {
+        Ok(grant) => Ok(MachineCaller::Session(grant)),
+        Err(denied) => {
+            if denied.status() != StatusCode::UNAUTHORIZED {
+                return Err(denied);
+            }
+            let token = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .unwrap_or("");
+            let store = control_tenant_store(state)
+                .map_err(|e| Box::new(api_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+            match store.verify_api_key(token) {
+                Some(tenant) => Ok(MachineCaller::Tenant(tenant)),
+                None => Err(denied),
+            }
+        }
+    }
+}
+
+/// Refuse tenant-scoped callers touching another tenant's (or an
+/// unscoped) machine. Session callers pass through. Returns the
+/// denial response when refused, `None` when allowed.
+fn check_tenant_ownership(
+    caller: &MachineCaller,
+    record: &runner_core::fs::machine::MachineRecord,
+) -> Option<axum::response::Response> {
+    if let Some(tenant) = caller.tenant_scope() {
+        if record.tenant_id.as_deref() != Some(tenant) {
+            return Some(api_error(
+                StatusCode::FORBIDDEN,
+                format!("machine '{}' belongs to another tenant", record.name),
+            ));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTenantBody {
+    tenant_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    max_machines: Option<u32>,
+    #[serde(default)]
+    allowed_profiles: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnrollmentTokenBody {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnrollBody {
+    token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateMachineBody {
+    name: String,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    gpu_count: Option<u32>,
+    #[serde(default)]
+    gpu_sku: Option<String>,
+    #[serde(default)]
+    vcpus: Option<u32>,
+    #[serde(default)]
+    mem_mib: Option<u64>,
+    #[serde(default)]
+    services: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForkMachineBody {
+    fork_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlMachineBody {
+    action: String,
+}
+
+/// `GET /api/v1/tenants` (Viewer): sanitized tenant summaries
+/// with live machine counts. Never exposes key/token material.
+async fn list_tenants(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
+    let store = match control_tenant_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    // Counts are best-effort: a broken machine store must not
+    // hide tenant administration.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    if let Ok(machines) = control_machine_store(&state).and_then(|s| s.list_machines()) {
+        for record in &machines {
+            if let Some(tenant) = &record.tenant_id {
+                *counts.entry(tenant.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    Json(store.list_summaries(&counts)).into_response()
+}
+
+/// `POST /api/v1/tenants` (Admin): create a tenant and mint its
+/// first API key. The raw key is returned once and never stored.
+async fn create_tenant(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<CreateTenantBody>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let who = grant.actor.clone().unwrap_or("unknown".to_string());
+    let mut store = match control_tenant_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let name = body.name.unwrap_or_else(|| body.tenant_id.clone());
+    match store.create_tenant(
+        &body.tenant_id,
+        &name,
+        body.max_machines.unwrap_or(4),
+        body.allowed_profiles.unwrap_or_default(),
+    ) {
+        Ok((tenant, api_key)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("{} created tenant '{}'", who, tenant.tenant_id),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "tenant": tenant, "api_key": api_key })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("{} create tenant '{}' refused: {e}", who, body.tenant_id),
+            )
+            .await;
+            api_error(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+/// `POST /api/v1/tenants/:id/enrollment-tokens` (Admin): mint a
+/// single-use enrollment token. Raw token returned once.
+async fn create_enrollment_token(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(tenant_id): axum::extract::Path<String>,
+    Json(body): Json<EnrollmentTokenBody>,
+) -> axum::response::Response {
+    let grant = match authorize(&headers, &state, Role::Admin).await {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let who = grant.actor.clone().unwrap_or("unknown".to_string());
+    let mut store = match control_tenant_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match store.create_enrollment_token(&tenant_id, body.ttl_secs.unwrap_or(0)) {
+        Ok((token, expires_secs)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("{who} minted enrollment token for tenant '{tenant_id}'"),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "token": token, "expires_secs": expires_secs })),
+            )
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /api/v1/tenants/enroll`: exchange an unexpired
+/// single-use enrollment token for a tenant API key. The token
+/// itself is the credential (no session); the exchange is
+/// HA-gated and audited without ever logging token material.
+async fn enroll_tenant(
+    State(state): State<AppState>,
+    Json(body): Json<EnrollBody>,
+) -> axum::response::Response {
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    let mut store = match control_tenant_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match store.enroll_with_token(body.token.trim()) {
+        Ok((tenant_id, api_key)) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("tenant '{tenant_id}' enrolled via single-use token"),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "tenant_id": tenant_id, "api_key": api_key })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Warn,
+                format!("tenant enrollment refused: {e}"),
+            )
+            .await;
+            api_error(StatusCode::UNAUTHORIZED, e)
+        }
+    }
+}
+
+/// `GET /api/v1/machines` (Viewer, or tenant key scoped to its
+/// own machines): full records (the store holds no secrets).
+async fn list_machines(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let caller = match machine_caller(&headers, &state, Role::Viewer).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    let store = match control_machine_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match store.list_machines() {
+        Ok(records) => {
+            let scoped: Vec<_> = match caller.tenant_scope() {
+                Some(tenant) => records
+                    .into_iter()
+                    .filter(|record| record.tenant_id.as_deref() == Some(tenant))
+                    .collect(),
+                None => records,
+            };
+            Json(scoped).into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// `POST /api/v1/machines` (Operator, or tenant key): create a
+/// machine, stamping the caller's tenant and enforcing its quota
+/// and profile allowlist.
+async fn create_machine_route(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<CreateMachineBody>,
+) -> axum::response::Response {
+    use runner_core::fs::machine::validate_machine_name;
+    use runner_sandbox::machine_runtime::{build_create_spec, MachineCreateOptions};
+
+    let caller = match machine_caller(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    if let Err(e) = validate_machine_name(&body.name) {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    let machines = control_machines_config(&state);
+    let mut spec = match build_create_spec(
+        &body.name,
+        &MachineCreateOptions {
+            backend: body.backend.as_deref().unwrap_or("auto"),
+            profile: body.profile.as_deref().unwrap_or("agent-workspace"),
+            agent: body.agent.as_deref(),
+            root: body.root.as_deref().unwrap_or("unprivileged"),
+            gpu_count: body.gpu_count.unwrap_or(0),
+            gpu_sku: body.gpu_sku.as_deref(),
+            vcpus: body.vcpus.unwrap_or(2),
+            mem_mib: body.mem_mib.unwrap_or(2048),
+            services: body.services.unwrap_or(false),
+        },
+        &machines,
+    ) {
+        Ok(spec) => spec,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+    };
+    let runtime = match runner_sandbox::machine_runtime::MachineRuntime::open(&machines) {
+        Ok(runtime) => runtime,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if let Some(tenant) = caller.tenant_scope() {
+        let store = match control_tenant_store(&state) {
+            Ok(store) => store,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let profile_snake = serde_json::to_value(spec.profile)
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| serde::de::Error::custom("profile not a string"))
+            })
+            .unwrap_or_default();
+        if let Err(e) = store.check_profile(tenant, &profile_snake) {
+            return api_error(StatusCode::FORBIDDEN, e);
+        }
+        let current = runtime
+            .store()
+            .count_for_tenant(tenant)
+            .unwrap_or(usize::MAX);
+        if let Err(e) = store.check_quota(tenant, current) {
+            return api_error(StatusCode::FORBIDDEN, e);
+        }
+        spec.tenant_id = Some(tenant.to_string());
+    }
+    match runtime.create_machine(&spec) {
+        Ok(record) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!("{} created machine '{}'", caller.actor(), record.name),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "machine": record })),
+            )
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /api/v1/machines/:name/fork` (Operator, or tenant key
+/// owning the parent): fork into an independent child slot.
+async fn fork_machine_route(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<ForkMachineBody>,
+) -> axum::response::Response {
+    use runner_core::fs::machine::validate_machine_name;
+
+    let caller = match machine_caller(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    if let Err(e) =
+        validate_machine_name(&name).and_then(|()| validate_machine_name(&body.fork_name))
+    {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    let runtime = match control_machine_runtime(&state) {
+        Ok(runtime) => runtime,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let parent = match runtime.store().load_machine(&name) {
+        Ok(record) => record,
+        Err(_) => {
+            return api_error(StatusCode::NOT_FOUND, format!("unknown machine {name:?}"));
+        }
+    };
+    if let Some(response) = check_tenant_ownership(&caller, &parent) {
+        return response;
+    }
+    if let Some(tenant) = caller.tenant_scope() {
+        let store = match control_tenant_store(&state) {
+            Ok(store) => store,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let current = runtime
+            .store()
+            .count_for_tenant(tenant)
+            .unwrap_or(usize::MAX);
+        if let Err(e) = store.check_quota(tenant, current) {
+            return api_error(StatusCode::FORBIDDEN, e);
+        }
+    }
+    match runtime.fork_machine(&name, &body.fork_name).await {
+        Ok(record) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!(
+                    "{} forked machine '{name}' -> '{}'",
+                    caller.actor(),
+                    record.name
+                ),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "machine": record })),
+            )
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /api/v1/machines/:name/control` (Operator, or tenant
+/// key owning the machine): lifecycle transitions and removal.
+async fn control_machine_route(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<ControlMachineBody>,
+) -> axum::response::Response {
+    use runner_core::fs::machine::{
+        check_control_transition, parse_control_action, validate_machine_name, MachineControlAction,
+    };
+
+    let caller = match machine_caller(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    if let Err(e) = validate_machine_name(&name) {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    let action = match parse_control_action(&body.action) {
+        Ok(action) => action,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+    };
+    let store = match control_machine_store(&state) {
+        Ok(store) => store,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let record = match store.load_machine(&name) {
+        Ok(record) => record,
+        Err(_) => {
+            return api_error(StatusCode::NOT_FOUND, format!("unknown machine {name:?}"));
+        }
+    };
+    if let Some(response) = check_tenant_ownership(&caller, &record) {
+        return response;
+    }
+    if action == MachineControlAction::Remove {
+        return match store.remove_machine(&name) {
+            Ok(()) => {
+                audit_mutation(
+                    state.audit_log.as_ref(),
+                    crate::audit::LogLevel::Info,
+                    format!("{} removed machine '{name}'", caller.actor()),
+                )
+                .await;
+                Json(serde_json::json!({ "removed": name })).into_response()
+            }
+            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+    }
+    let target = match check_control_transition(record.state, action) {
+        Ok(target) => target,
+        Err(e) => return api_error(StatusCode::CONFLICT, e),
+    };
+    match store.update_state(&name, target) {
+        Ok(updated) => {
+            audit_mutation(
+                state.audit_log.as_ref(),
+                crate::audit::LogLevel::Info,
+                format!(
+                    "{} machine '{name}' control '{}'",
+                    caller.actor(),
+                    body.action.trim().to_ascii_lowercase(),
+                ),
+            )
+            .await;
+            Json(serde_json::json!({ "machine": updated })).into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 /// Build the router (pure constructor; integration-tested over TCP).
 pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -1798,6 +2449,21 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/v1/cloud/:id/terminate", post(terminate_cloud))
         .route("/api/v1/cloud/purge", post(purge_cloud))
         .route("/api/v1/chargeback", get(chargeback))
+        .route("/api/v1/tenants", get(list_tenants).post(create_tenant))
+        .route(
+            "/api/v1/tenants/:id/enrollment-tokens",
+            post(create_enrollment_token),
+        )
+        .route("/api/v1/tenants/enroll", post(enroll_tenant))
+        .route(
+            "/api/v1/machines",
+            get(list_machines).post(create_machine_route),
+        )
+        .route("/api/v1/machines/:name/fork", post(fork_machine_route))
+        .route(
+            "/api/v1/machines/:name/control",
+            post(control_machine_route),
+        )
         .with_state(state)
 }
 
@@ -1809,8 +2475,56 @@ pub async fn serve_on(listener: tokio::net::TcpListener, state: AppState) -> any
 
 #[cfg(test)]
 mod tests {
+    use super::super::auth::SessionStore;
+    use super::super::fleet::FleetRegistry;
     use super::chargeback_body;
     use super::fleet_additives;
+    use super::AppState;
+    use axum::response::IntoResponse;
+
+    fn test_state(dir: &std::path::Path, ha: crate::ha::HaCoordinator) -> AppState {
+        AppState::new(
+            FleetRegistry::new(),
+            SessionStore::new(std::time::Duration::from_secs(3600)),
+            None,
+            None,
+            None,
+            Some(dir.join("audit.log")),
+        )
+        .with_tenant_file(dir.join("tenants.json"))
+        .with_machines_dir(dir.join("machines"))
+        .with_ha(ha)
+    }
+
+    async fn session_token(state: &AppState, groups: &[&str]) -> String {
+        state
+            .sessions
+            .create(
+                Some("tester@example.com".to_string()),
+                groups.iter().map(|group| group.to_string()).collect(),
+            )
+            .await
+            .token
+    }
+
+    fn bearer(token: &str) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn response_json(
+        response: axum::response::Response,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
 
     #[test]
     fn metrics_fill_counters_gauges_and_histograms() {
@@ -1910,7 +2624,9 @@ mod tests {
             }],
             "drained_nodes": {},
         });
-        let fleet = fleet_additives(&Some(snapshot)).await;
+        let dir = runner_core::test_support::TempDir::new("sse-peers").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let fleet = fleet_additives(&Some(snapshot), &state).await;
         assert_eq!(fleet.selection_policy, "best-fit");
         let peers = fleet.wan_peers.as_array().unwrap();
         assert_eq!(peers.len(), 1);
@@ -1928,8 +2644,426 @@ mod tests {
         assert!(!wire.contains("wg-secret"), "{wire}");
         assert!(!wire.contains("10.0.0.2"), "{wire}");
         // Absent snapshot degrades every leg to null.
-        let fleet = fleet_additives(&None).await;
+        let fleet = fleet_additives(&None, &state).await;
         assert!(fleet.wan_peers.is_null());
         assert!(fleet.selection_policy.is_null());
+    }
+
+    #[tokio::test]
+    async fn tenant_routes_enforce_rbac_and_single_use_enroll() {
+        use super::CreateTenantBody;
+        use super::EnrollBody;
+        use super::EnrollmentTokenBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-tenants").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let admin = session_token(&state, &["admin"]).await;
+        let viewer = session_token(&state, &[]).await;
+
+        // Admin creates; viewer is refused.
+        let (status, body) = response_json(
+            super::create_tenant(
+                axum::extract::State(state.clone()),
+                bearer(&admin),
+                axum::Json(CreateTenantBody {
+                    tenant_id: "acme".to_string(),
+                    name: Some("Acme".to_string()),
+                    max_machines: Some(1),
+                    allowed_profiles: Some(vec!["agent_workspace".to_string()]),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["tenant"]["tenant_id"], "acme");
+        let api_key = body["api_key"].as_str().unwrap().to_string();
+        assert!(api_key.starts_with("ak_"), "{api_key}");
+
+        let (status, _) = response_json(
+            super::create_tenant(
+                axum::extract::State(state.clone()),
+                bearer(&viewer),
+                axum::Json(CreateTenantBody {
+                    tenant_id: "evil".to_string(),
+                    name: None,
+                    max_machines: None,
+                    allowed_profiles: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+        // Bad slugs and duplicates fail closed.
+        for bad in ["Bad", "", "a/b"] {
+            let (status, _) = response_json(
+                super::create_tenant(
+                    axum::extract::State(state.clone()),
+                    bearer(&admin),
+                    axum::Json(CreateTenantBody {
+                        tenant_id: bad.to_string(),
+                        name: None,
+                        max_machines: None,
+                        allowed_profiles: None,
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (status, _) = response_json(
+            super::create_tenant(
+                axum::extract::State(state.clone()),
+                bearer(&admin),
+                axum::Json(CreateTenantBody {
+                    tenant_id: "acme".to_string(),
+                    name: None,
+                    max_machines: None,
+                    allowed_profiles: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Viewer lists sanitized summaries (no key/token material).
+        let (status, body) = response_json(
+            super::list_tenants(axum::extract::State(state.clone()), bearer(&viewer)).await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["tenant_id"], "acme");
+        assert_eq!(body[0]["machine_count"], 0);
+        let wire = body.to_string();
+        assert!(!wire.contains("sha256"), "{wire}");
+        assert!(!wire.contains(&api_key), "{wire}");
+
+        // Enrollment token: mint, exchange, replay refused.
+        let (status, body) = response_json(
+            super::create_enrollment_token(
+                axum::extract::State(state.clone()),
+                bearer(&admin),
+                axum::extract::Path("acme".to_string()),
+                axum::Json(EnrollmentTokenBody { ttl_secs: Some(60) }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        let token = body["token"].as_str().unwrap().to_string();
+        let (status, body) = response_json(
+            super::enroll_tenant(
+                axum::extract::State(state.clone()),
+                axum::Json(EnrollBody {
+                    token: token.clone(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["tenant_id"], "acme");
+        let (status, _) = response_json(
+            super::enroll_tenant(
+                axum::extract::State(state.clone()),
+                axum::Json(EnrollBody {
+                    token: token.clone(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        // Unknown token refused without oracle detail.
+        let (status, body) = response_json(
+            super::enroll_tenant(
+                axum::extract::State(state.clone()),
+                axum::Json(EnrollBody {
+                    token: "enr_dead".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown or expired"));
+
+        // Audit trail carries decisions, never secrets.
+        let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        assert!(audit.contains("created tenant 'acme'"), "{audit}");
+        assert!(!audit.contains(&api_key), "{audit}");
+        assert!(!audit.contains(&token), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn machine_routes_scope_tenants_gate_quota_and_ha() {
+        use super::ControlMachineBody;
+        use super::CreateMachineBody;
+        use super::ForkMachineBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-machines").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let operator = session_token(&state, &["ops"]).await;
+        let viewer = session_token(&state, &[]).await;
+        // Seed a quota-1 tenant + key directly through the store.
+        let mut tenants =
+            super::super::tenants::TenantStore::open(dir.path().join("tenants.json")).unwrap();
+        let (_, tenant_key) = tenants
+            .create_tenant("acme", "Acme", 1, vec!["agent_workspace".to_string()])
+            .unwrap();
+
+        let create_body = |name: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some("process".to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        // Operator creates unscoped.
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::Json(create_body("ops-box")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert!(body["machine"]["tenant_id"].is_null(), "{body}");
+        // Viewer cannot create (403 stands, no tenant fallback).
+        let (status, _) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&viewer),
+                axum::Json(create_body("nope")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // Tenant key creates scoped; quota-1 blocks the second.
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::Json(create_body("t1")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["machine"]["tenant_id"], "acme");
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::Json(create_body("t2")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
+        // Fork own machine: quota still applies (create path).
+        let (status, _) = response_json(
+            super::fork_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("t1".to_string()),
+                axum::Json(ForkMachineBody {
+                    fork_name: "t1-fork".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // Tenant cannot fork the operator's unscoped box.
+        let (status, _) = response_json(
+            super::fork_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("ops-box".to_string()),
+                axum::Json(ForkMachineBody {
+                    fork_name: "steal".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // Tenant list sees only its own slot.
+        let (status, body) = response_json(
+            super::list_machines(axum::extract::State(state.clone()), bearer(&tenant_key)).await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["name"], "t1");
+        // Control: start own, illegal pause conflicts, foreign refused.
+        let (status, body) = response_json(
+            super::control_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("t1".to_string()),
+                axum::Json(ControlMachineBody {
+                    action: "start".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["machine"]["state"], "running");
+        let (status, _) = response_json(
+            super::control_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::extract::Path("ops-box".to_string()),
+                axum::Json(ControlMachineBody {
+                    action: "pause".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        let (status, _) = response_json(
+            super::control_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("ops-box".to_string()),
+                axum::Json(ControlMachineBody {
+                    action: "stop".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+        // Standby coordinators reject mutations with 409.
+        let standby = test_state(
+            dir.path(),
+            crate::ha::HaCoordinator::memory("standby-1", 30_000),
+        );
+        let standby_admin = session_token(&standby, &["admin"]).await;
+        let (status, _) = response_json(
+            super::create_machine_route(
+                axum::extract::State(standby.clone()),
+                bearer(&standby_admin),
+                axum::Json(create_body("ha-box")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn health_hides_fleet_tenant_and_machine_detail() {
+        let dir = runner_core::test_support::TempDir::new("srv-health").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let _ = state;
+        let (status, body) = response_json(super::health().await.into_response()).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 7, "{keys:?}");
+        let wire = body.to_string().to_ascii_lowercase();
+        assert!(!wire.contains("tenant"), "{wire}");
+        assert!(!wire.contains("machine"), "{wire}");
+        assert!(!wire.contains("fleet"), "{wire}");
+    }
+
+    #[tokio::test]
+    async fn sse_projects_machine_and_tenant_summaries() {
+        let dir = runner_core::test_support::TempDir::new("srv-sse").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let mut tenants =
+            super::super::tenants::TenantStore::open(dir.path().join("tenants.json")).unwrap();
+        tenants.create_tenant("acme", "Acme", 4, vec![]).unwrap();
+        let runtime = runner_sandbox::machine_runtime::MachineRuntime::open(
+            &runner_core::config::SandboxMachinesConfig {
+                dir: Some(dir.path().join("machines")),
+                ..runner_core::config::SandboxMachinesConfig::default()
+            },
+        )
+        .unwrap();
+        let mut spec = runner_core::fs::machine::NewMachineSpec::named(
+            "web",
+            runner_core::fs::machine::MachineBackend::Process,
+            runner_core::fs::machine::WorkloadProfile::AgentWorkspace,
+        );
+        spec.tenant_id = Some("acme".to_string());
+        spec.env
+            .insert("HOME".to_string(), "/workspace/.agent-home".to_string());
+        runtime.create_machine(&spec).unwrap();
+
+        let fleet = fleet_additives(&None, &state).await;
+        let machines = fleet.machines.as_array().unwrap();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0]["name"], "web");
+        assert_eq!(machines[0]["tenant_id"], "acme");
+        let tenants = fleet.tenants.as_array().unwrap();
+        assert_eq!(tenants.len(), 1);
+        assert_eq!(tenants[0]["tenant_id"], "acme");
+        assert_eq!(tenants[0]["machine_count"], 1);
+        let wire = serde_json::to_string(&fleet.machines).unwrap()
+            + &serde_json::to_string(&fleet.tenants).unwrap();
+        assert!(!wire.contains("agent-home"), "{wire}");
+        assert!(!wire.contains("sha256"), "{wire}");
+    }
+
+    #[test]
+    fn dashboard_renders_machine_and_tenant_sections() {
+        let html = super::DASHBOARD_HTML;
+        // Sections, tables, and live renderers exist.
+        for needle in [
+            "<h2>Machines",
+            "<h2>Tenants",
+            "id=\"machines\"",
+            "id=\"tenants\"",
+            "id=\"machine-status\"",
+            "renderMachines(evt.machines)",
+            "renderTenants(evt.tenants)",
+            "doMachineControl",
+            "/api/v1/machines/\" + encodeURIComponent(id) + \"/control",
+        ] {
+            assert!(html.contains(needle), "dashboard missing {needle}");
+        }
+        // Escaping + role gating on every machine row/button.
+        for needle in [
+            "esc(tenant)",
+            "esc(t.tenant_id",
+            "esc(m.profile",
+            "canUse(\"operator\")",
+            "Requires operator role",
+        ] {
+            assert!(html.contains(needle), "dashboard missing {needle}");
+        }
+        // No tenant-secret-bearing field is ever rendered
+        // (the console session token is a separate surface).
+        for banned in ["api_key", "secret_sha256", "enr_", "enrollment"] {
+            assert!(!html.contains(banned), "dashboard leaks {banned}");
+        }
     }
 }

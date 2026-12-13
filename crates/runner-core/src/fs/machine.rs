@@ -34,6 +34,10 @@ pub const ALLOCATOR_FILE: &str = "allocator.json";
 pub const STORE_LOCK_FILE: &str = "store.lock";
 /// Workspace entries never carried into a fork (re-cloned instead).
 pub const FORK_EXCLUDED_ENTRIES: [&str; 2] = [".git", ".runner"];
+/// Workspace subdirectory inside a machine slot.
+pub const MACHINE_WORKSPACE_SUBDIR: &str = "workspace";
+/// Container bundle rootfs subdirectory inside a machine slot.
+pub const MACHINE_BUNDLE_SUBDIR: &str = "rootfs";
 
 /// Sandbox backend backing a machine slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +121,10 @@ pub struct MachineRecord {
     pub snapshot_count: u32,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+    /// Owning control-plane tenant slug, when created through a
+    /// tenant credential. Pre-tenant records load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 /// Inputs for [`MachineStore::create_machine`]. Identity fields
@@ -135,6 +143,8 @@ pub struct NewMachineSpec {
     pub vcpu_count: u32,
     pub mem_size_mib: u64,
     pub env: HashMap<String, String>,
+    /// Owning tenant slug, stamped only by tenant-scoped creates.
+    pub tenant_id: Option<String>,
 }
 
 impl NewMachineSpec {
@@ -151,8 +161,87 @@ impl NewMachineSpec {
             vcpu_count: 2,
             mem_size_mib: 2048,
             env: HashMap::new(),
+            tenant_id: None,
         }
     }
+}
+
+/// Lifecycle control actions shared by the CLI, MCP
+/// `machine_control`, daemon IPC, and the control plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineControlAction {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Remove,
+}
+
+/// Parse a control action (`start|pause|resume|stop|rm`).
+/// Anything else (including `list`/`inspect`, which are reads)
+/// fails closed.
+pub fn parse_control_action(action: &str) -> Result<MachineControlAction, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "start" => Ok(MachineControlAction::Start),
+        "pause" => Ok(MachineControlAction::Pause),
+        "resume" => Ok(MachineControlAction::Resume),
+        "stop" => Ok(MachineControlAction::Stop),
+        "rm" | "remove" => Ok(MachineControlAction::Remove),
+        other => Err(format!(
+            "unsupported machine control action {other:?}: want start|pause|resume|stop|rm"
+        )),
+    }
+}
+
+/// Validate a lifecycle transition, returning the target state.
+/// Illegal transitions (pausing a stopped machine, starting a
+/// running one, ...) fail closed with a descriptive error.
+pub fn check_control_transition(
+    from: MachineState,
+    action: MachineControlAction,
+) -> Result<MachineState, String> {
+    let from_name = format!("{from:?}").to_ascii_lowercase();
+    match (action, from) {
+        (MachineControlAction::Start, MachineState::Created | MachineState::Stopped) => {
+            Ok(MachineState::Running)
+        }
+        (MachineControlAction::Start, _) => Err(format!(
+            "machine cannot start from state {from_name} (want created|stopped)"
+        )),
+        (MachineControlAction::Pause, MachineState::Running) => Ok(MachineState::Paused),
+        (MachineControlAction::Pause, _) => Err(format!(
+            "machine cannot pause from state {from_name} (want running)"
+        )),
+        (MachineControlAction::Resume, MachineState::Paused) => Ok(MachineState::Running),
+        (MachineControlAction::Resume, _) => Err(format!(
+            "machine cannot resume from state {from_name} (want paused)"
+        )),
+        (MachineControlAction::Stop, MachineState::Running | MachineState::Paused) => {
+            Ok(MachineState::Stopped)
+        }
+        (MachineControlAction::Stop, _) => Err(format!(
+            "machine cannot stop from state {from_name} (want running|paused)"
+        )),
+        (MachineControlAction::Remove, _) => {
+            Err("machine rm deletes the slot directly and has no target state".to_string())
+        }
+    }
+}
+
+/// Validate a machine exec request: positive timeout and a
+/// non-empty argv whose command is non-blank. The machine name
+/// itself is validated separately via [`validate_machine_name`].
+pub fn validate_machine_exec(timeout_secs: u64, argv: &[String]) -> Result<(), String> {
+    if timeout_secs == 0 {
+        return Err("machine exec timeout_secs must be >= 1".to_string());
+    }
+    let Some(command) = argv.first() else {
+        return Err("machine exec needs a command (empty argv)".to_string());
+    };
+    if command.trim().is_empty() {
+        return Err("machine exec command must not be blank".to_string());
+    }
+    Ok(())
 }
 
 /// Refuse anything but a single path segment:
@@ -360,6 +449,7 @@ impl MachineStore {
             updated_secs: now,
             snapshot_count: 0,
             env: spec.env.clone(),
+            tenant_id: spec.tenant_id.clone(),
         };
         std::fs::create_dir_all(slot.join("workspace"))
             .map_err(|e| format!("create machine slot: {e}"))?;
@@ -385,6 +475,16 @@ impl MachineStore {
             ));
         }
         Ok(record)
+    }
+
+    /// Count live slots attributed to one tenant slug. Used for
+    /// control-plane quota checks.
+    pub fn count_for_tenant(&self, tenant_id: &str) -> Result<usize, String> {
+        Ok(self
+            .list_machines()?
+            .iter()
+            .filter(|record| record.tenant_id.as_deref() == Some(tenant_id))
+            .count())
     }
 
     /// List every slot whose `meta.json` loads. Slots with missing
@@ -901,6 +1001,7 @@ mod tests {
             updated_secs: 0,
             snapshot_count: 0,
             env: HashMap::new(),
+            tenant_id: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         for secret in ["token", "secret", "password", "key", "credential"] {
@@ -949,5 +1050,47 @@ mod tests {
             Some(v) => std::env::set_var("XDG_DATA_HOME", v),
             None => std::env::remove_var("XDG_DATA_HOME"),
         }
+    }
+
+    #[test]
+    fn control_action_parsing_is_strict() {
+        use MachineControlAction::*;
+        assert_eq!(parse_control_action("start"), Ok(Start));
+        assert_eq!(parse_control_action(" Pause "), Ok(Pause));
+        assert_eq!(parse_control_action("RESUME"), Ok(Resume));
+        assert_eq!(parse_control_action("stop"), Ok(Stop));
+        assert_eq!(parse_control_action("rm"), Ok(Remove));
+        assert!(parse_control_action("list").is_err());
+        assert!(parse_control_action("inspect").is_err());
+        assert!(parse_control_action("delete").is_err());
+        assert!(parse_control_action("").is_err());
+    }
+
+    #[test]
+    fn control_transitions_allow_legal_paths_only() {
+        use MachineControlAction::*;
+        use MachineState::*;
+        assert_eq!(check_control_transition(Created, Start), Ok(Running));
+        assert_eq!(check_control_transition(Stopped, Start), Ok(Running));
+        assert_eq!(check_control_transition(Running, Pause), Ok(Paused));
+        assert_eq!(check_control_transition(Paused, Resume), Ok(Running));
+        assert_eq!(check_control_transition(Running, Stop), Ok(Stopped));
+        assert_eq!(check_control_transition(Paused, Stop), Ok(Stopped));
+        assert!(check_control_transition(Running, Start).is_err());
+        assert!(check_control_transition(Created, Pause).is_err());
+        assert!(check_control_transition(Running, Resume).is_err());
+        assert!(check_control_transition(Created, Stop).is_err());
+        assert!(check_control_transition(Stopped, Stop).is_err());
+        assert!(check_control_transition(Failed, Start).is_err());
+        assert!(check_control_transition(Running, Remove).is_err());
+    }
+
+    #[test]
+    fn exec_validation_rejects_zero_timeout_and_empty_argv() {
+        let argv = vec!["echo".to_string(), "hi".to_string()];
+        assert!(validate_machine_exec(30, &argv).is_ok());
+        assert!(validate_machine_exec(0, &argv).is_err());
+        assert!(validate_machine_exec(30, &[]).is_err());
+        assert!(validate_machine_exec(30, &["  ".to_string()]).is_err());
     }
 }

@@ -1406,6 +1406,7 @@ fn cacheable_host(host: &runner_core::governor::vram::HostCapabilities) -> bool 
         || !host.capabilities.is_empty()
         || !host.cuda_devices.is_empty()
         || !host.rocm_devices.is_empty()
+        || !host.generic_devices.is_empty()
 }
 
 pub async fn run_coordinator(
@@ -3710,6 +3711,7 @@ mod tests {
         let gpu_req = parse_job_requirements(&labels(&["gpu", "cuda", "vram-8gb"])).unwrap();
         let cpu_req = parse_job_requirements(&labels(&["cpu-2"])).unwrap();
         let gpu_host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: vec![runner_core::governor::vram::VramSample {
@@ -3939,6 +3941,7 @@ mod tests {
             compute_cap: None,
         };
         let t4_host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(16384),
             cuda_devices: vec![card(0, 16384)],
@@ -3947,6 +3950,7 @@ mod tests {
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
         };
         let h100_host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(81920),
             vram_free_mb: Some(81920),
             cuda_devices: vec![card(0, 81920)],
@@ -4199,6 +4203,7 @@ mod tests {
         let host = {
             use runner_core::governor::vram::{DeviceId, HostCapabilities, VramSample};
             HostCapabilities {
+                generic_devices: Vec::new(),
                 vram_mb: Some(16384),
                 vram_free_mb: Some(16384),
                 cuda_devices: vec![VramSample {
@@ -4611,6 +4616,7 @@ mod tests {
             .await
             .settle_gpu_hold(hold, &[(card.clone(), 2048)]);
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(14336),
             cuda_devices: vec![VramSample {
@@ -4897,6 +4903,7 @@ mod tests {
             status: "active".to_string(),
         };
         let fresh = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: vec![runner_core::governor::vram::VramSample {
@@ -4957,6 +4964,7 @@ mod tests {
         let bare = parse_job_requirements(&labels(&["gpu", "vram-8gb"])).unwrap();
         let cuda = parse_job_requirements(&labels(&["cuda", "vram-8gb"])).unwrap();
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(16384),
             cuda_devices: vec![
@@ -5014,6 +5022,7 @@ mod tests {
         let req = parse_job_requirements(&labels(&["cuda", "vram-4gb"])).unwrap();
         let big = parse_job_requirements(&labels(&["cuda", "vram-12gb"])).unwrap();
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(4096),
             cuda_devices: vec![runner_core::governor::vram::VramSample {
@@ -5063,6 +5072,7 @@ mod tests {
         // 12GB settles the hold, so the fitting 4GB commits beside
         // the running job.
         let full = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(16384),
             cuda_devices: vec![runner_core::governor::vram::VramSample {
@@ -5253,6 +5263,7 @@ mod tests {
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: vec![runner_core::governor::vram::VramSample {

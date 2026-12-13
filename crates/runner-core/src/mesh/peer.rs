@@ -646,6 +646,7 @@ mod tests {
         // Host satisfaction: tokens subset + VRAM floor; unknown
         // host VRAM only satisfies a zero floor.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: cuda_sample(),
@@ -665,6 +666,7 @@ mod tests {
         assert!(!big_job.satisfied_by(&host));
         // Backpressure parity: plenty total, too little free.
         let tight = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(1024),
             cuda_devices: Vec::new(),
@@ -687,6 +689,7 @@ mod tests {
         assert_eq!(cpu_job.effective_min_vram_mb(), 0);
         // Bare-gpu jobs refuse zero-VRAM hosts (the 1MB floor).
         let no_vram = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(0),
             vram_free_mb: Some(0),
             cuda_devices: Vec::new(),
@@ -697,6 +700,7 @@ mod tests {
         assert!(!bare_gpu.satisfied_by(&no_vram));
         // Total-known-free-unknown (macOS proxy) satisfies.
         let proxied = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: None,
             cuda_devices: Vec::new(),
@@ -714,6 +718,7 @@ mod tests {
         let labels = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // Mixed box: 8GB NVIDIA + 24GB AMD (32GB aggregate).
         let mixed = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(28672),
             cuda_devices: vec![VramSample {
@@ -742,6 +747,7 @@ mod tests {
         // cuda token with unsensed cuda VRAM (broken NVML beside an
         // AMD sample) fails closed despite the fat aggregate.
         let cuda_blind = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20480),
             cuda_devices: Vec::new(),
@@ -760,6 +766,7 @@ mod tests {
         // Backpressure still bites per vendor: plenty of cuda
         // total, too little cuda free.
         let cuda_tight = HostCapabilities {
+            generic_devices: Vec::new(),
             cuda_devices: vec![VramSample {
                 id: DeviceId::Cuda(0),
                 total_mb: 24576,
@@ -797,6 +804,7 @@ mod tests {
         // Two 8GB cards (16GB aggregate): a bare 12GB job fits no
         // single card, so the Shared fallback stays shut.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(16384),
             cuda_devices: vec![
@@ -993,6 +1001,10 @@ mod tests {
             ("gpu-4090", "rtx-4090"),
             ("gpu-l4", "l4"),
             ("gpu-t4", "t4"),
+            ("gpu-gb200", "gb200"),
+            ("gpu-mi325x", "mi325x"),
+            ("gpu-max-1550", "max-1550"),
+            ("gpu-generic-intel", "generic-intel"),
         ] {
             let req = parse_job_requirements(&sku_labels(&["self-hosted", label])).unwrap();
             assert_eq!(req.gpu_sku.as_deref(), Some(want), "{label}");
@@ -1005,7 +1017,15 @@ mod tests {
 
     #[test]
     fn unknown_gpu_policy_and_node_tokens_fail_closed() {
-        for label in ["gpu-tpu", "gpu-", "policy-round-robin", "policy-", "node-"] {
+        for label in [
+            "gpu-tpu",
+            "gpu-",
+            "gpu-generic",
+            "gpu-max-q",
+            "policy-round-robin",
+            "policy-",
+            "node-",
+        ] {
             let err = parse_job_requirements(&sku_labels(&[label])).unwrap_err();
             assert!(!err.is_empty(), "{label}");
         }
@@ -1142,6 +1162,7 @@ mod tests {
             compute_cap: None,
         };
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![card(0, 16384, Some("t4")), card(1, 81920, Some("h100"))],
@@ -1156,6 +1177,7 @@ mod tests {
         // SKU-less hosts refuse pinned jobs (fail closed) but still
         // take unpinned ones at the same floor.
         let bare = HostCapabilities {
+            generic_devices: Vec::new(),
             cuda_devices: vec![card(0, 81920, None)],
             ..host.clone()
         };
@@ -1176,6 +1198,7 @@ mod tests {
             compute_cap: None,
         };
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![card(0, 81920), card(1, 81920)],
@@ -1192,6 +1215,7 @@ mod tests {
         assert!(!triple.satisfied_by(&host));
         // One card below the floor breaks the pair (no partial pin).
         let uneven = HostCapabilities {
+            generic_devices: Vec::new(),
             cuda_devices: vec![card(0, 81920), card(1, 4096)],
             ..host.clone()
         };

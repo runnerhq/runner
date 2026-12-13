@@ -785,6 +785,7 @@ mod tests {
 
     fn gpu_host() -> HostCapabilities {
         HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(20000),
             cuda_devices: vec![crate::governor::vram::VramSample {
@@ -832,6 +833,7 @@ mod tests {
         assert!(!offer_fits_capacity(no_cap_donor, &gpu_host(), &gpu));
         // Free-VRAM backpressure: plenty total, little free.
         let tight = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: Some(1024),
             cuda_devices: vec![crate::governor::vram::VramSample {
@@ -857,6 +859,7 @@ mod tests {
         // tokens: cuda memory never authorizes a rocm job.
         let rocm_big = parse_job_requirements(&labels(&["rocm", "vram-8gb"])).unwrap();
         let cuda_only = HostCapabilities {
+            generic_devices: Vec::new(),
             capabilities: vec!["gpu".to_string(), "cuda".to_string(), "rocm".to_string()],
             ..gpu_host()
         };
@@ -876,6 +879,7 @@ mod tests {
             compute_cap: None,
         };
         let h100_host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(81920),
             vram_free_mb: Some(81920),
             cuda_devices: vec![card(0, 81920, "h100")],

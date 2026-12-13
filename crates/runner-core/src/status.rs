@@ -156,6 +156,7 @@ pub fn gpu_device_statuses() -> Vec<GpuDeviceStatus> {
     caps.cuda_devices
         .iter()
         .chain(caps.rocm_devices.iter())
+        .chain(caps.generic_devices.iter())
         .map(|sample| GpuDeviceStatus {
             id: sample.id.key(),
             sku: sample.gpu_sku.clone(),

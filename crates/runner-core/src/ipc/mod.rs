@@ -6,7 +6,8 @@
 //! permissions. Requests are newline-delimited JSON-RPC either way:
 //! `ping` (liveness), `status` (host telemetry), `peers`, `join`,
 //! `snapshot` (daemon state for `runner top`), and `poll_now` (wake the
-//! coordinator for instant dispatch).
+//! coordinator for instant dispatch), plus `machine_list`,
+//! `machine_fork`, and `machine_control` for named sandbox machines.
 
 use std::io;
 #[cfg(unix)]
@@ -27,6 +28,99 @@ use tokio::net::{UnixListener, UnixStream};
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 use crate::governor::supervisor::SharedState;
+
+/// Open the daemon's machine store from seeded `[sandbox.machines]`
+/// settings. Refuses disabled or invalid configs fail-closed.
+fn open_daemon_machine_store(
+    machines: &crate::config::SandboxMachinesConfig,
+) -> Result<crate::fs::machine::MachineStore, String> {
+    if !machines.enabled {
+        return Err("sandbox.machines is disabled".to_string());
+    }
+    machines.validate()?;
+    let root = crate::fs::machine::resolve_machine_dir(machines.dir.as_deref());
+    crate::fs::machine::MachineStore::open(root, machines.max_machines, machines.max_fork_depth)
+}
+
+/// Daemon-side fork: preflight, hydrate an independent workspace
+/// (+ container bundle when present), and commit atomically with
+/// staging rollback on any failure. Mirrors the process/container
+/// path of the sandbox runtime fork; microvm parents fail closed
+/// (live snapshot fork needs the caller-side runtime).
+fn daemon_fork_machine(
+    machines: &crate::config::SandboxMachinesConfig,
+    parent: &str,
+    fork_name: &str,
+) -> Result<crate::fs::machine::MachineRecord, (i32, String)> {
+    use crate::fs::machine::{MachineBackend, MACHINE_BUNDLE_SUBDIR, MACHINE_WORKSPACE_SUBDIR};
+
+    let store = open_daemon_machine_store(machines).map_err(|e| (-32603, e))?;
+    let parent_record = store
+        .validate_fork_plan(parent, fork_name)
+        .map_err(|e| (-32602, e))?;
+    if parent_record.backend == MachineBackend::Microvm {
+        return Err((
+            -32603,
+            format!(
+                "machine {parent:?} uses the microvm backend: live fork needs the local runtime (use `runner machine fork`)"
+            ),
+        ));
+    }
+    let staging = store
+        .root()
+        .join(format!(".staging-{fork_name}-{}", std::process::id()));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| (-32603, format!("clear stale fork staging: {e}")))?;
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| (-32603, format!("create fork staging: {e}")))?;
+    let staged = (|| -> Result<(), String> {
+        store.hydrate_fork_workspace(parent, &staging.join(MACHINE_WORKSPACE_SUBDIR))?;
+        if parent_record.backend == MachineBackend::Container {
+            let src = store.root().join(parent).join(MACHINE_BUNDLE_SUBDIR);
+            if src.is_dir() {
+                crate::fs::cow::cow_clone_tree(&src, &staging.join(MACHINE_BUNDLE_SUBDIR))
+                    .map_err(|e| format!("fork container bundle: {e}"))?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err((-32603, e));
+    }
+    match store.commit_fork(&staging, fork_name, parent) {
+        Ok(record) => Ok(record),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err((-32603, e))
+        }
+    }
+}
+
+/// Daemon-side lifecycle control: validated name + action, then a
+/// checked state transition or slot removal.
+fn daemon_control_machine(
+    machines: &crate::config::SandboxMachinesConfig,
+    name: &str,
+    action: &str,
+) -> Result<Option<crate::fs::machine::MachineRecord>, (i32, String)> {
+    use crate::fs::machine::{
+        check_control_transition, parse_control_action, validate_machine_name, MachineControlAction,
+    };
+
+    validate_machine_name(name).map_err(|e| (-32602, e))?;
+    let action = parse_control_action(action).map_err(|e| (-32602, e))?;
+    let store = open_daemon_machine_store(machines).map_err(|e| (-32603, e))?;
+    if action == MachineControlAction::Remove {
+        store.remove_machine(name).map_err(|e| (-32603, e))?;
+        return Ok(None);
+    }
+    let record = store.load_machine(name).map_err(|e| (-32603, e))?;
+    let target = check_control_transition(record.state, action).map_err(|e| (-32602, e))?;
+    let updated = store.update_state(name, target).map_err(|e| (-32603, e))?;
+    Ok(Some(updated))
+}
 
 /// Privileged supervisor socket path.
 pub const SOCK_PATH: &str = "/run/runner.sock";
@@ -358,6 +452,42 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                 }
                 Err(e) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
                     "error": { "code": -32602, "message": format!("bad peer record: {e}") } }),
+            }
+        }
+        "machine_list" => {
+            let machines = state.read().await.machines_config().clone();
+            match open_daemon_machine_store(&machines).and_then(|store| store.list_machines()) {
+                Ok(records) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "machines": records } }),
+                Err(e) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32603, "message": e } }),
+            }
+        }
+        "machine_fork" => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let parent = params.get("parent").and_then(Value::as_str).unwrap_or("");
+            let fork_name = params
+                .get("fork_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let machines = state.read().await.machines_config().clone();
+            match daemon_fork_machine(&machines, parent, fork_name) {
+                Ok(record) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "machine": record } }),
+                Err((code, message)) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": code, "message": message } }),
+            }
+        }
+        "machine_control" => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+            let machines = state.read().await.machines_config().clone();
+            match daemon_control_machine(&machines, name, action) {
+                Ok(record) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "machine": record } }),
+                Err((code, message)) => serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": code, "message": message } }),
             }
         }
         "throttle_set" => {
@@ -1315,5 +1445,123 @@ mod tests {
         // Pre-existing keys survive alongside.
         assert!(res["result"]["in_flight"].is_number(), "{res}");
         assert!(res["result"]["wan_peers"].is_array(), "{res}");
+    }
+
+    fn machine_req(method: &str, params: serde_json::Value) -> Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+    }
+
+    async fn seeded_machine_state(dir: &Path) -> SharedState {
+        let state = new_shared_state();
+        let mut config = crate::config::RunnerConfig::default();
+        config.sandbox.machines.dir = Some(dir.to_path_buf());
+        state.write().await.seed_from_config(&config);
+        state
+    }
+
+    #[tokio::test]
+    async fn machine_ipc_list_fork_control_roundtrip() {
+        use crate::fs::machine::{MachineBackend, NewMachineSpec, WorkloadProfile};
+
+        let dir = crate::test_support::TempDir::new("ipc-mach").unwrap();
+        let root = dir.path().join("machines");
+        let state = seeded_machine_state(&root).await;
+        // Seed one process machine directly through the store.
+        let store = crate::fs::machine::MachineStore::open(root.clone(), 16, 8).unwrap();
+        store
+            .create_machine(&NewMachineSpec::named(
+                "dev",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+
+        let res =
+            handle_ipc_request(machine_req("machine_list", serde_json::json!({})), &state).await;
+        assert_eq!(res["result"]["machines"].as_array().unwrap().len(), 1);
+
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_fork",
+                serde_json::json!({ "parent": "dev", "fork_name": "dev2" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["result"]["machine"]["name"], "dev2");
+        assert_eq!(res["result"]["machine"]["fork_generation"], 1);
+
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_control",
+                serde_json::json!({ "name": "dev", "action": "start" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["result"]["machine"]["state"], "running");
+
+        // Traversal names fail closed with -32602.
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_control",
+                serde_json::json!({ "name": "../dev", "action": "start" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_fork",
+                serde_json::json!({ "parent": "dev", "fork_name": "../../x" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+        // Unknown action fails closed with -32602.
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_control",
+                serde_json::json!({ "name": "dev", "action": "explode" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn machine_ipc_fork_refuses_microvm_parents() {
+        use crate::fs::machine::{MachineBackend, NewMachineSpec, WorkloadProfile};
+
+        let dir = crate::test_support::TempDir::new("ipc-mach-vm").unwrap();
+        let root = dir.path().join("machines");
+        let state = seeded_machine_state(&root).await;
+        let store = crate::fs::machine::MachineStore::open(root.clone(), 16, 8).unwrap();
+        store
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let res = handle_ipc_request(
+            machine_req(
+                "machine_fork",
+                serde_json::json!({ "parent": "vm", "fork_name": "vm2" }),
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32603);
+        assert!(
+            res["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("microvm"),
+            "{res}"
+        );
     }
 }

@@ -18,30 +18,36 @@ pub enum DeviceId {
     Cuda(u32),
     /// DRM card name (`card0`).
     Rocm(String),
+    /// Generic PCI display card the NVML/amdgpu sensors do not
+    /// own (Intel, future vendors): vendor slug + DRM card name.
+    Generic { vendor: String, card: String },
     /// Unattributed/aggregate device (Metal, or summed readings
     /// that name no single card).
     Shared,
 }
 
 impl DeviceId {
-    /// Stable key (`cuda:0`, `rocm:card0`, `shared`) for hold
-    /// records and logs.
+    /// Stable key (`cuda:0`, `rocm:card0`, `<vendor>:<card>`,
+    /// `shared`) for hold records and logs.
     pub fn key(&self) -> String {
         match self {
             DeviceId::Cuda(index) => format!("cuda:{index}"),
             DeviceId::Rocm(card) => format!("rocm:{card}"),
+            DeviceId::Generic { vendor, card } => format!("{vendor}:{card}"),
             DeviceId::Shared => "shared".to_string(),
         }
     }
 }
 
 /// Deterministic device order for best-fit tiebreaks: CUDA
-/// indices first, then ROCm cards by name, then Shared.
-fn device_sort_key(id: &DeviceId) -> (u8, u32, &str) {
+/// indices first, then ROCm cards by name, then generic cards
+/// by (vendor, card), then Shared.
+fn device_sort_key(id: &DeviceId) -> (u8, u32, &str, &str) {
     match id {
-        DeviceId::Cuda(index) => (0, *index, ""),
-        DeviceId::Rocm(card) => (1, 0, card.as_str()),
-        DeviceId::Shared => (2, 0, ""),
+        DeviceId::Cuda(index) => (0, *index, "", ""),
+        DeviceId::Rocm(card) => (1, 0, "", card.as_str()),
+        DeviceId::Generic { vendor, card } => (2, 0, vendor.as_str(), card.as_str()),
+        DeviceId::Shared => (3, 0, "", ""),
     }
 }
 
@@ -54,6 +60,9 @@ fn device_sort_key(id: &DeviceId) -> (u8, u32, &str) {
 /// the device still routes by VRAM, it just never matches a
 /// `gpu-<sku>` pin. Shared by the NVML sensor and the
 /// `gpu-<sku>` label parser so both spell SKUs identically.
+/// `generic-<vendor>` is the safe explicit fallback: generic
+/// PCI devices pin by vendor slug without ever colliding with
+/// sensed product SKUs.
 pub fn normalize_gpu_sku(product_name: &str) -> Option<String> {
     const VENDOR_FILLER: [&str; 8] = [
         "nvidia",
@@ -65,15 +74,26 @@ pub fn normalize_gpu_sku(product_name: &str) -> Option<String> {
         "amd",
         "intel",
     ];
-    const EXACT_SKUS: [&str; 26] = [
-        "h100", "h200", "b100", "b200", "a100", "a40", "a30", "a16", "a10", "a2", "l40s", "l40",
-        "l4", "t4", "v100", "p100", "p40", "p4", "k80", "m60", "mi100", "mi210", "mi250", "mi300x",
-        "mi300a", "radeon",
+    const EXACT_SKUS: [&str; 28] = [
+        "h100", "h200", "b100", "b200", "gb200", "a100", "a40", "a30", "a16", "a10", "a2", "l40s",
+        "l40", "l4", "t4", "v100", "p100", "p40", "p4", "k80", "m60", "mi100", "mi210", "mi250",
+        "mi300x", "mi300a", "mi325x", "radeon",
     ];
-    let tokens: Vec<String> = product_name
-        .to_ascii_lowercase()
+    let lowered = product_name.to_ascii_lowercase();
+    let raw: Vec<&str> = lowered
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty() && !VENDOR_FILLER.contains(token))
+        .filter(|token| !token.is_empty())
+        .collect();
+    // Safe generic fallback (`generic-intel`, `generic-pci-1af4`):
+    // explicit vendor pins for generic PCI devices, checked on
+    // raw tokens (before filler stripping eats `intel`). A bare
+    // `generic` (no vendor) falls through to `None` below.
+    if raw.first().is_some_and(|first| *first == "generic") && raw.len() >= 2 {
+        return Some(raw.join("-"));
+    }
+    let tokens: Vec<String> = raw
+        .into_iter()
+        .filter(|token| !VENDOR_FILLER.contains(token))
         .map(str::to_string)
         .collect();
     if tokens.is_empty() {
@@ -106,6 +126,12 @@ pub fn normalize_gpu_sku(product_name: &str) -> Option<String> {
         }
         if window[0] == "arc" {
             return Some(format!("arc-{}", window[1]));
+        }
+        // Intel Data Center GPU Max (`max 1550` -> `max-1550`).
+        // Digits required: bare marketing "max" (Max-Q) must not
+        // mint a pin.
+        if window[0] == "max" && window[1].chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("max-{}", window[1]));
         }
     }
     // Bare 4-digit GeForce numbers (`gpu-4090` label form).
@@ -215,6 +241,12 @@ pub struct HostCapabilities {
     /// including unreadable cards (which never appear in
     /// `rocm_devices`): the ROCr ordinal table.
     pub rocm_ordinals: Vec<String>,
+    /// Per-device generic PCI samples (Intel, future vendors the
+    /// NVML/amdgpu sensors do not own), in deterministic
+    /// (vendor, card) order. Cards without exposed sysfs VRAM
+    /// register presence with `total_mb == 0` (visible in
+    /// inventory, never VRAM-schedulable).
+    pub generic_devices: Vec<VramSample>,
     /// Capability tokens: subset of `gpu/cuda/metal/rocm/kvm`.
     pub capabilities: Vec<String>,
 }
@@ -434,7 +466,9 @@ impl HostCapabilities {
                     // Single-card cross-vendor final: the policy
                     // winner of the two side-bests, ties toward
                     // cuda (explicit compare — `max` keeps the
-                    // LAST maximum).
+                    // LAST maximum). Generic backs bare-gpu jobs
+                    // only when NEITHER vendor sensor fits —
+                    // explicit sensors always outrank generic.
                     let cuda_best = select_n(&self.cuda_devices, 1).into_iter().next();
                     let rocm_best = select_n(&self.rocm_devices, 1).into_iter().next();
                     return match (cuda_best, rocm_best) {
@@ -442,20 +476,29 @@ impl HostCapabilities {
                             vec![pick_cross_vendor(&c, &r, policy)]
                         }
                         (Some(device), None) | (None, Some(device)) => vec![device],
-                        (None, None) => self.shared_fallback_pick(need_mb),
+                        (None, None) => {
+                            match select_n(&self.generic_devices, 1).into_iter().next() {
+                                Some(generic) => vec![generic],
+                                None => self.shared_fallback_pick(need_mb),
+                            }
+                        }
                     };
                 }
                 // Unspecified-vendor multi-card: one vendor must
                 // back all `count` cards alone. Cuda first (the
                 // single-card tie-break), rocm when cuda cannot
-                // satisfy the full count, else fail closed —
-                // never split across vendors, never the shared
-                // fallback.
+                // satisfy the full count, generic last, else fail
+                // closed — never split across vendors, never the
+                // shared fallback.
                 let cuda = select_n(&self.cuda_devices, count);
                 if !cuda.is_empty() {
                     return cuda;
                 }
-                select_n(&self.rocm_devices, count)
+                let rocm = select_n(&self.rocm_devices, count);
+                if !rocm.is_empty() {
+                    return rocm;
+                }
+                select_n(&self.generic_devices, count)
             }
         }
     }
@@ -466,7 +509,10 @@ impl HostCapabilities {
     /// aggregate must never authorize a job no single card can
     /// back.
     fn shared_fallback_pick(&self, need_mb: u64) -> Vec<DevicePick> {
-        if !self.cuda_devices.is_empty() || !self.rocm_devices.is_empty() {
+        if !self.cuda_devices.is_empty()
+            || !self.rocm_devices.is_empty()
+            || !self.generic_devices.is_empty()
+        {
             return Vec::new();
         }
         match (self.vram_mb, self.vram_free_mb.or(self.vram_mb)) {
@@ -490,12 +536,18 @@ impl HostCapabilities {
     pub fn placement_env(&self, picks: &[DevicePick]) -> Vec<(String, String)> {
         let mut cuda: Vec<String> = Vec::new();
         let mut rocm: Vec<String> = Vec::new();
+        let mut oneapi: Vec<String> = Vec::new();
         for pick in picks {
             match &pick.device_id {
                 DeviceId::Cuda(index) => cuda.push(index.to_string()),
                 DeviceId::Rocm(card) => {
                     if let Some(ordinal) = self.rocm_ordinal(card) {
                         rocm.push(ordinal.to_string());
+                    }
+                }
+                id @ DeviceId::Generic { .. } => {
+                    if let Some(ordinal) = self.generic_ordinal(id) {
+                        oneapi.push(ordinal.to_string());
                     }
                 }
                 DeviceId::Shared => {}
@@ -509,7 +561,21 @@ impl HostCapabilities {
         if !rocm.is_empty() {
             env.push(("ROCR_VISIBLE_DEVICES".to_string(), rocm.join(",")));
         }
+        if !oneapi.is_empty() {
+            env.push((
+                "ONEAPI_DEVICE_SELECTOR".to_string(),
+                format!("level_zero:{}", oneapi.join(",")),
+            ));
+        }
         env
+    }
+
+    /// Level-Zero ordinal for one generic device: its position
+    /// in the deterministically ordered `generic_devices` slice
+    /// (same order for every probe, so ordinals are stable).
+    /// A missing device skips.
+    fn generic_ordinal(&self, id: &DeviceId) -> Option<usize> {
+        self.generic_devices.iter().position(|s| &s.id == id)
     }
 
     /// ROCr ordinal for one DRM card name: its position in the
@@ -615,6 +681,7 @@ impl HostCapabilities {
                         .cuda_devices
                         .iter()
                         .chain(&self.rocm_devices)
+                        .chain(&self.generic_devices)
                         .find(|sample| &sample.id == id)
                         .map(|sample| sample.free_mb.unwrap_or(sample.total_mb)),
                 };
@@ -634,6 +701,7 @@ impl HostCapabilities {
             .cuda_devices
             .iter()
             .chain(&self.rocm_devices)
+            .chain(&self.generic_devices)
             .filter_map(|sample| sample.gpu_sku.clone())
             .collect();
         skus.sort();
@@ -652,14 +720,18 @@ impl HostCapabilities {
             .collect()
     }
 
-    /// Discrete GPU cards sensed on this host (CUDA + ROCm
-    /// samples). Shared-UMA aggregates (Metal) count zero: one
-    /// logical pool is not N pinnable cards, and `gpu-count-N`
-    /// routing must never treat it as such.
+    /// Discrete GPU cards sensed on this host (CUDA + ROCm +
+    /// generic samples — a generic card with exposed sysfs VRAM
+    /// is a pinnable card; presence-only cards count too since
+    /// they back zero-floor `gpu` jobs). Shared-UMA aggregates
+    /// (Metal) count zero: one logical pool is not N pinnable
+    /// cards, and `gpu-count-N` routing must never treat it as
+    /// such.
     pub fn gpu_count(&self) -> u32 {
         self.cuda_devices
             .len()
-            .saturating_add(self.rocm_devices.len()) as u32
+            .saturating_add(self.rocm_devices.len())
+            .saturating_add(self.generic_devices.len()) as u32
     }
 
     /// Announce-safe device-count token (`gpu-count:<N>`) for
@@ -682,6 +754,7 @@ impl HostCapabilities {
         self.cuda_devices
             .iter()
             .chain(&self.rocm_devices)
+            .chain(&self.generic_devices)
             .map(|sample| sample.total_mb)
             .max()
             .or(self.vram_mb)
@@ -716,6 +789,7 @@ impl HostCapabilities {
             .cuda_devices
             .iter_mut()
             .chain(capped.rocm_devices.iter_mut())
+            .chain(capped.generic_devices.iter_mut())
         {
             let owed = liabilities.get(&sample.id).copied().unwrap_or(0);
             sample.free_mb = Some(
@@ -730,7 +804,7 @@ impl HostCapabilities {
 }
 
 /// Detect host capabilities now (sensing + token presence).
-/// Exactly one probe pass per platform: a single sysfs walk
+/// Exactly one probe pass per platform: sysfs DRM walks
 /// (+ NVML whenever DRM claims `cuda` or no AMD sample exists)
 /// on Linux, one NVML load on Windows, one Metal query on macOS.
 pub fn detect_host_capabilities() -> HostCapabilities {
@@ -746,6 +820,7 @@ pub fn detect_host_capabilities() -> HostCapabilities {
 /// stay unloaded for KVM-only jobs).
 pub fn detect_kvm_capability() -> HostCapabilities {
     HostCapabilities {
+        generic_devices: Vec::new(),
         capabilities: if kvm_present() {
             vec!["kvm".to_string()]
         } else {
@@ -834,7 +909,11 @@ async fn run_bounded_blocking<T: Send + 'static>(
 fn detect_sample_and_tokens() -> HostCapabilities {
     #[cfg(target_os = "linux")]
     {
-        let (drm, tokens) = probe_linux_drm(Path::new("/sys/class/drm"));
+        let (drm, mut tokens) = probe_linux_drm(Path::new("/sys/class/drm"));
+        let generic_devices = probe_generic_drm(Path::new("/sys/class/drm"));
+        if !generic_devices.is_empty() && !tokens.iter().any(|token| token == "gpu") {
+            tokens.push("gpu".to_string());
+        }
         let nvml = if want_nvml(&tokens, &drm.rocm_devices) {
             sense_nvml_devices()
         } else {
@@ -847,6 +926,7 @@ fn detect_sample_and_tokens() -> HostCapabilities {
             cuda_devices,
             rocm_devices: drm.rocm_devices,
             rocm_ordinals: drm.ordinals,
+            generic_devices,
             capabilities: tokens,
         }
     }
@@ -858,6 +938,7 @@ fn detect_sample_and_tokens() -> HostCapabilities {
         } else {
             let aggregate = sum_device_samples(&cuda_devices);
             HostCapabilities {
+                generic_devices: Vec::new(),
                 vram_mb: aggregate.as_ref().map(|sample| sample.total_mb),
                 vram_free_mb: aggregate.as_ref().and_then(|sample| sample.free_mb),
                 cuda_devices,
@@ -871,6 +952,7 @@ fn detect_sample_and_tokens() -> HostCapabilities {
     {
         match sense_vram_metal() {
             Some(sample) => HostCapabilities {
+                generic_devices: Vec::new(),
                 vram_mb: Some(sample.total_mb),
                 vram_free_mb: sample.free_mb,
                 cuda_devices: Vec::new(),
@@ -982,8 +1064,19 @@ fn probe_linux_drm(root: &Path) -> (DrmSamples, Vec<String>) {
                 // Meminfo files are the amdgpu ABI: attribute to
                 // rocm unless the card positively identifies as
                 // NVIDIA (a missing/unreadable link is not evidence
-                // of NVIDIA — it stays in the rocm slice).
+                // of NVIDIA — it stays in the rocm slice). Intel
+                // Xe (and future PCI vendors) may also expose
+                // meminfo: a vendor id that generic owns moves the
+                // card to the generic slice instead — it must never
+                // land in BOTH slices.
                 if driver.as_deref() != Some("nvidia") {
+                    let generic_owned = std::fs::read_to_string(device.join("vendor"))
+                        .ok()
+                        .and_then(|id| generic_pci_vendor(&id))
+                        .is_some_and(|vendor| vendor != "nvidia" && vendor != "amd");
+                    if generic_owned {
+                        continue;
+                    }
                     // Readable but not amdgpu-labelled: the sample
                     // exists, so the ordinal must too — the table
                     // stays a superset of the samples. (Readable
@@ -1037,6 +1130,100 @@ fn probe_linux_drm(root: &Path) -> (DrmSamples, Vec<String>) {
         },
         tokens,
     )
+}
+
+/// Map a PCI vendor id (sysfs `device/vendor`, e.g. `0x8086`)
+/// to a generic device vendor slug: known display vendors name
+/// themselves, unknown-but-valid hex becomes `pci-<hex>`.
+/// Malformed values fail closed (`None`, card skipped).
+pub fn generic_pci_vendor(vendor_id: &str) -> Option<String> {
+    let lowered = vendor_id.trim().to_ascii_lowercase();
+    let hex = lowered.strip_prefix("0x").unwrap_or(&lowered);
+    if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex {
+        "10de" => Some("nvidia".to_string()),
+        "1002" => Some("amd".to_string()),
+        "8086" => Some("intel".to_string()),
+        _ => Some(format!("pci-{hex}")),
+    }
+}
+
+/// Fallback SKU for a generic device vendor: `generic-<vendor>`.
+/// Explicit opt-in pin (spelled identically by
+/// [`normalize_gpu_sku`]); never collides with sensed SKUs.
+pub fn generic_device_sku(vendor: &str) -> String {
+    format!("generic-{vendor}")
+}
+
+/// True for PCI display-class codes (`0x03xxxx`: six hex digits
+/// starting with `03`). Audio, USB, and bridge functions on the
+/// same card never qualify.
+#[cfg(any(target_os = "linux", test))]
+fn is_display_class(class_id: &str) -> bool {
+    let lowered = class_id.trim().to_ascii_lowercase();
+    let hex = lowered.strip_prefix("0x").unwrap_or(&lowered);
+    hex.len() == 6 && hex.starts_with("03") && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Walk DRM display-class cards once, returning generic samples
+/// for vendors the NVML/amdgpu sensors do not own (Intel plus
+/// future PCI GPUs). NVIDIA/AMD cards skip (owned by the
+/// cuda/rocm sensors — never double-counted); non-display
+/// classes and malformed ids skip. Sysfs VRAM fills totals when
+/// exposed, else the card registers presence (`total_mb == 0`,
+/// visible in inventory, never VRAM-schedulable). Hermetic over
+/// `root` (`/sys/class/drm` in production; fake roots in
+/// tests). Sorted by [`device_sort_key`] (vendor, card).
+#[cfg(target_os = "linux")]
+fn probe_generic_drm(root: &Path) -> Vec<VramSample> {
+    let mut devices = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let class = std::fs::read_to_string(device.join("class")).unwrap_or_default();
+            if !is_display_class(&class) {
+                continue;
+            }
+            let vendor_id = std::fs::read_to_string(device.join("vendor")).unwrap_or_default();
+            let Some(vendor) = generic_pci_vendor(&vendor_id) else {
+                continue;
+            };
+            if vendor == "nvidia" || vendor == "amd" {
+                continue;
+            }
+            let (total_mb, free_mb) = match (
+                read_sysfs_u64(&device.join("mem_info_vram_total")),
+                read_sysfs_u64(&device.join("mem_info_vram_used")),
+            ) {
+                (Some(total_b), Some(used_b)) => (
+                    total_b / 1024 / 1024,
+                    Some(total_b.saturating_sub(used_b) / 1024 / 1024),
+                ),
+                _ => (0, None),
+            };
+            devices.push(VramSample {
+                id: DeviceId::Generic {
+                    vendor: vendor.clone(),
+                    card: name,
+                },
+                total_mb,
+                free_mb,
+                product_name: None,
+                gpu_sku: Some(generic_device_sku(&vendor)),
+                compute_cap: None,
+            });
+        }
+    }
+    devices.sort_by(|a, b| device_sort_key(&a.id).cmp(&device_sort_key(&b.id)));
+    devices
 }
 
 /// Deterministic DRM card sort key: numeric `card<N>` index
@@ -1965,6 +2152,28 @@ mod tests {
         }
     }
 
+    /// Build one fake PCI DRM card with class/vendor ids and
+    /// optional `mem_info_vram_*` meminfo (absent files model
+    /// presence-only cards: detected, never VRAM-schedulable).
+    /// Sysfs values carry trailing newlines, like the kernel.
+    #[cfg(target_os = "linux")]
+    fn fake_pci_card(
+        root: &Path,
+        name: &str,
+        class: &str,
+        vendor: &str,
+        meminfo: Option<(u64, u64)>,
+    ) {
+        let device = root.join(name).join("device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("class"), format!("{class}\n")).unwrap();
+        std::fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
+        if let Some((total, used)) = meminfo {
+            std::fs::write(device.join("mem_info_vram_total"), format!("{total}\n")).unwrap();
+            std::fs::write(device.join("mem_info_vram_used"), format!("{used}\n")).unwrap();
+        }
+    }
+
     /// Build one fake DRM card exposing only its driver link (as
     /// `nvidia_drm` does: no `mem_info_vram_*` files).
     #[cfg(target_os = "linux")]
@@ -2098,6 +2307,7 @@ mod tests {
         let (aggregate, cuda_devices, tokens) =
             apply_nvml_fallback(drm.aggregate, tokens, nvml.clone());
         let caps = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: aggregate.as_ref().map(|sample| sample.total_mb),
             vram_free_mb: aggregate.as_ref().and_then(|sample| sample.free_mb),
             cuda_devices,
@@ -2294,6 +2504,7 @@ mod tests {
     fn vendor_matcher_selects_per_vendor_samples() {
         let tokens = |ls: &[&str]| ls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let caps = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(28672),
             cuda_devices: vec![VramSample {
@@ -2362,12 +2573,14 @@ mod tests {
         );
         // Unknown vendor fails closed even with a fat aggregate.
         let cuda_blind = HostCapabilities {
+            generic_devices: Vec::new(),
             cuda_devices: Vec::new(),
             ..caps.clone()
         };
         assert!(cuda_blind.pick_devices(&tokens(&["cuda"]), 1).is_empty());
         // No devices (Metal): Shared pseudo-device, total proxy.
         let metal = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: None,
             cuda_devices: Vec::new(),
@@ -2396,6 +2609,7 @@ mod tests {
         // Two 8GB NVIDIA cards: 16GB summed, but no single device
         // fits a 12GB floor.
         let caps = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(16384),
             cuda_devices: vec![
@@ -2441,6 +2655,7 @@ mod tests {
         // Same totals, fragmented free: the matcher names the 15GB
         // card by identity.
         let caps = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(16384),
             cuda_devices: vec![
@@ -2475,6 +2690,7 @@ mod tests {
         );
         // Cross-vendor ties break toward cuda, deterministically.
         let tied = HostCapabilities {
+            generic_devices: Vec::new(),
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
                 total_mb: 16384,
@@ -2498,6 +2714,7 @@ mod tests {
     #[test]
     fn advertisable_vram_is_max_vendor_else_aggregate() {
         let mixed = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(28672),
             cuda_devices: vec![VramSample {
@@ -2521,11 +2738,13 @@ mod tests {
         };
         assert_eq!(mixed.advertisable_vram_mb(), Some(24576));
         let single = HostCapabilities {
+            generic_devices: Vec::new(),
             rocm_devices: Vec::new(),
             ..mixed.clone()
         };
         assert_eq!(single.advertisable_vram_mb(), Some(8192));
         let metal = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: None,
             ..HostCapabilities::default()
@@ -2543,6 +2762,7 @@ mod tests {
         // 0 (exact reserve parity: live - liability, saturating);
         // totals untouched.
         let steady = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(16384),
             vram_free_mb: Some(4096),
             cuda_devices: vec![VramSample {
@@ -2565,6 +2785,7 @@ mod tests {
         // Burst window: telemetry not yet dropped (live 16GB) — the
         // 12GB liability still deflects via live - liability.
         let burst = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_free_mb: Some(16384),
             cuda_devices: vec![VramSample {
                 id: DeviceId::Cuda(0),
@@ -2584,6 +2805,7 @@ mod tests {
         // card1 or CUDA legs (each leg nets only its own
         // liability; the aggregate nets the total).
         let mixed = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(16384),
             cuda_devices: vec![VramSample {
@@ -2615,6 +2837,7 @@ mod tests {
         // Metal unknown-free: the total proxy nets the Shared
         // liability, so a 20GB hold on 24GB deflects.
         let metal = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(24576),
             vram_free_mb: None,
             cuda_devices: Vec::new(),
@@ -2825,6 +3048,7 @@ drm-memory-vram:\t2 GiB
         use std::sync::Arc;
         fn canned() -> HostCapabilities {
             HostCapabilities {
+                generic_devices: Vec::new(),
                 vram_mb: Some(8192),
                 capabilities: vec!["gpu".to_string()],
                 ..HostCapabilities::default()
@@ -2957,6 +3181,7 @@ drm-memory-vram:\t2 GiB
         // card0 is unreadable (absent from rocm_devices) but
         // still owns ordinal 0 in the ROCr device order.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(32768),
             cuda_devices: vec![
@@ -3036,6 +3261,7 @@ drm-memory-vram:\t2 GiB
         // Empty table: sorted-devices fallback (card5 is
         // position 1 among the two readable cards).
         let legacy = HostCapabilities {
+            generic_devices: Vec::new(),
             rocm_ordinals: Vec::new(),
             ..host.clone()
         };
@@ -3060,6 +3286,7 @@ drm-memory-vram:\t2 GiB
         // 12GB hold pins Cuda(0), so the second 12GB offer must
         // land on Cuda(1) with matching env.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(32768),
             cuda_devices: vec![
@@ -3139,15 +3366,30 @@ drm-memory-vram:\t2 GiB
             ("Tesla K80", "k80"),
             ("NVIDIA GeForce GTX 1080", "gtx-1080"),
             ("AMD Instinct MI210", "mi210"),
+            ("AMD Instinct MI325X", "mi325x"),
             ("AMD Radeon RX 7900 XTX", "rx-7900"),
             ("Intel Arc A770 Graphics", "arc-a770"),
+            ("Intel Data Center GPU Max 1550", "max-1550"),
+            ("NVIDIA GB200 NVL72", "gb200"),
+            ("generic-intel", "generic-intel"),
+            ("generic-pci-1af4", "generic-pci-1af4"),
         ];
         for (name, want) in cases {
             assert_eq!(normalize_gpu_sku(name).as_deref(), Some(want), "{name}");
         }
         // Unknown, empty, and near-miss names fail open to None
         // (VRAM routing still works; `gpu-<sku>` pins never match).
-        for name in ["", "   ", "TPU v4", "Apple M4 Pro", "Some Future Card X1"] {
+        // Bare marketing words (`Max-Q`) and a vendor-less
+        // `generic` must never mint a pin.
+        for name in [
+            "",
+            "   ",
+            "TPU v4",
+            "Apple M4 Pro",
+            "Some Future Card X1",
+            "Max-Q",
+            "generic",
+        ] {
             assert_eq!(normalize_gpu_sku(name), None, "{name}");
         }
         // Token-exact: `a100` never matches the `a1000` token.
@@ -3167,9 +3409,242 @@ drm-memory-vram:\t2 GiB
             ("4090", "rtx-4090"),
             ("l4", "l4"),
             ("t4", "t4"),
+            ("gb200", "gb200"),
+            ("mi325x", "mi325x"),
+            ("max-1550", "max-1550"),
+            ("generic-intel", "generic-intel"),
         ] {
             assert_eq!(normalize_gpu_sku(label).as_deref(), Some(want), "{label}");
         }
+    }
+
+    #[test]
+    fn generic_pci_vendor_maps_known_and_unknown_ids() {
+        for (id, want) in [
+            ("0x10de", "nvidia"),
+            ("0X1002", "amd"),
+            ("0x8086\n", "intel"),
+            ("8086", "intel"),
+            ("0x1af4", "pci-1af4"),
+            ("0xABCD", "pci-abcd"),
+        ] {
+            assert_eq!(generic_pci_vendor(id).as_deref(), Some(want), "{id:?}");
+        }
+        // Malformed ids fail closed (card skipped, never misowned).
+        for id in ["", "0x", "0x123", "0x12345", "0xZZZZ", "hello", "0x 123"] {
+            assert_eq!(generic_pci_vendor(id), None, "{id:?}");
+        }
+        assert_eq!(generic_device_sku("intel"), "generic-intel");
+        assert_eq!(generic_device_sku("pci-1af4"), "generic-pci-1af4");
+    }
+
+    #[test]
+    fn display_class_accepts_only_0x03xxxx() {
+        for class in ["0x030000", "0x030200", "0X038000", "030000", "0x030000\n"] {
+            assert!(is_display_class(class), "{class:?}");
+        }
+        // Audio, USB, bridges, and malformed codes never qualify.
+        for class in [
+            "0x040300",
+            "0x0c0330",
+            "0x060400",
+            "0x020000",
+            "",
+            "0x03000",
+            "0x0300000",
+            "vga",
+        ] {
+            assert!(!is_display_class(class), "{class:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_generic_drm_owns_only_unclaimed_display_cards() {
+        let dir = crate::test_support::TempDir::new("vram-generic").unwrap();
+        // Intel card with meminfo (16 GiB, 4 GiB used) — the
+        // generic slice owns it, the rocm slice must not.
+        fake_pci_card(
+            dir.path(),
+            "card0",
+            "0x030000",
+            "0x8086",
+            Some((16 << 30, 4 << 30)),
+        );
+        // NVIDIA + AMD display cards: owned by the cuda/rocm
+        // sensors, never double-counted here (`nvidia_drm`
+        // exposes no meminfo files on real hardware).
+        fake_pci_card(dir.path(), "card1", "0x030200", "0x10de", None);
+        fake_pci_card(
+            dir.path(),
+            "card2",
+            "0x030000",
+            "0x1002",
+            Some((24 << 30, 2 << 30)),
+        );
+        // Audio-class function, malformed vendor, and a
+        // presence-only card (no meminfo files).
+        fake_pci_card(dir.path(), "card3", "0x040300", "0x8086", None);
+        fake_pci_card(dir.path(), "card4", "0x030000", "bogus", None);
+        fake_pci_card(dir.path(), "card5", "0x030000", "0x8086", None);
+        // Unknown-but-valid vendor gets a `pci-<hex>` slug.
+        fake_pci_card(
+            dir.path(),
+            "card6",
+            "0x030000",
+            "0x1af4",
+            Some((4 << 30, 0)),
+        );
+
+        let generic = probe_generic_drm(dir.path());
+        assert_eq!(
+            generic,
+            vec![
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "intel".to_string(),
+                        card: "card0".to_string(),
+                    },
+                    total_mb: 16384,
+                    free_mb: Some(12288),
+                    product_name: None,
+                    gpu_sku: Some("generic-intel".to_string()),
+                    compute_cap: None,
+                },
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "intel".to_string(),
+                        card: "card5".to_string(),
+                    },
+                    total_mb: 0,
+                    free_mb: None,
+                    product_name: None,
+                    gpu_sku: Some("generic-intel".to_string()),
+                    compute_cap: None,
+                },
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "pci-1af4".to_string(),
+                        card: "card6".to_string(),
+                    },
+                    total_mb: 4096,
+                    free_mb: Some(4096),
+                    product_name: None,
+                    gpu_sku: Some("generic-pci-1af4".to_string()),
+                    compute_cap: None,
+                },
+            ]
+        );
+        // No double ownership: the Intel meminfo card must not
+        // also appear in the rocm slice (only the AMD card does).
+        let (drm, _) = probe_linux_drm(dir.path());
+        assert_eq!(drm.rocm_devices.len(), 1);
+        assert_eq!(drm.rocm_devices[0].id, DeviceId::Rocm("card2".to_string()));
+    }
+
+    #[test]
+    fn generic_backs_bare_gpu_jobs_after_vendor_sensors() {
+        use crate::mesh::peer::SelectionPolicy;
+        let generic_id = DeviceId::Generic {
+            vendor: "intel".to_string(),
+            card: "card0".to_string(),
+        };
+        let caps = HostCapabilities {
+            vram_mb: Some(24576),
+            vram_free_mb: Some(20480),
+            cuda_devices: vec![VramSample {
+                id: DeviceId::Cuda(0),
+                total_mb: 8192,
+                free_mb: Some(8192),
+                product_name: None,
+                gpu_sku: None,
+                compute_cap: None,
+            }],
+            generic_devices: vec![VramSample {
+                id: generic_id.clone(),
+                total_mb: 16384,
+                free_mb: Some(16384),
+                product_name: None,
+                gpu_sku: Some("generic-intel".to_string()),
+                compute_cap: None,
+            }],
+            ..HostCapabilities::default()
+        };
+        let bare_gpu = vec!["gpu".to_string()];
+        // Neither vendor sensor fits 12 GiB: generic backs it.
+        let picks = caps.pick_devices_with_policy(&bare_gpu, 12288, SelectionPolicy::BestFit, None);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].device_id, generic_id);
+        // A fitting CUDA card always outranks generic.
+        let picks = caps.pick_devices_with_policy(&bare_gpu, 4096, SelectionPolicy::BestFit, None);
+        assert_eq!(
+            picks.iter().map(|p| &p.device_id).collect::<Vec<_>>(),
+            vec![&DeviceId::Cuda(0)]
+        );
+        // Vendor-pinned jobs never see generic (contract: a
+        // `cuda` pin that no CUDA card can back fails closed).
+        let cuda_only = vec!["gpu".to_string(), "cuda".to_string()];
+        assert!(caps
+            .pick_devices_with_policy(&cuda_only, 12288, SelectionPolicy::BestFit, None)
+            .is_empty());
+        // Generic pins match by sensed fallback SKU.
+        let picks = caps.pick_devices_with_policy(
+            &bare_gpu,
+            12288,
+            SelectionPolicy::BestFit,
+            Some("generic-intel"),
+        );
+        assert_eq!(picks.len(), 1);
+        // Placement pins the generic ordinal via Level Zero.
+        let env = caps.placement_env(&picks);
+        assert_eq!(
+            env,
+            vec![(
+                "ONEAPI_DEVICE_SELECTOR".to_string(),
+                "level_zero:0".to_string()
+            )]
+        );
+        // Inventory counts and advertises generic cards.
+        assert_eq!(caps.gpu_count(), 2);
+        assert_eq!(caps.gpu_count_tokens(), vec!["gpu-count:2".to_string()]);
+        assert!(caps
+            .sku_tokens()
+            .contains(&"gpu-sku:generic-intel".to_string()));
+        assert_eq!(caps.advertisable_vram_mb(), Some(16384));
+        // Holds cap generic free legs exactly like vendor cards,
+        // and re-anchor restores raw telemetry for the reserve.
+        let mut liabilities = std::collections::HashMap::new();
+        liabilities.insert(generic_id.clone(), 12288);
+        let capped = caps.with_committed_vram_holds(&liabilities);
+        assert_eq!(capped.generic_devices[0].free_mb, Some(4096));
+        let reanchored = caps.reanchor_picks(&picks);
+        assert_eq!(reanchored[0].live_free_mb, 16384);
+    }
+
+    #[test]
+    fn presence_only_generic_cards_never_schedule_vram() {
+        use crate::mesh::peer::SelectionPolicy;
+        let caps = HostCapabilities {
+            generic_devices: vec![VramSample {
+                id: DeviceId::Generic {
+                    vendor: "intel".to_string(),
+                    card: "card0".to_string(),
+                },
+                total_mb: 0,
+                free_mb: None,
+                product_name: None,
+                gpu_sku: Some("generic-intel".to_string()),
+                compute_cap: None,
+            }],
+            ..HostCapabilities::default()
+        };
+        let bare_gpu = vec!["gpu".to_string()];
+        // Any positive floor fails closed on unknown capacity.
+        assert!(caps
+            .pick_devices_with_policy(&bare_gpu, 1, SelectionPolicy::BestFit, None)
+            .is_empty());
+        // Presence still counts (the card backs zero-floor jobs).
+        assert_eq!(caps.gpu_count(), 1);
     }
 
     #[test]
@@ -3195,6 +3670,7 @@ drm-memory-vram:\t2 GiB
         use crate::mesh::peer::SelectionPolicy;
         // Idle T4 16 GB, H100 80 GB, RTX PRO 6000 96 GB.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3227,6 +3703,7 @@ drm-memory-vram:\t2 GiB
         use crate::mesh::peer::SelectionPolicy;
         // T4 nearly full (4 GB free of 16), H100 wide open.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3249,6 +3726,7 @@ drm-memory-vram:\t2 GiB
     fn sku_pin_restricts_to_matching_cards() {
         use crate::mesh::peer::SelectionPolicy;
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3287,6 +3765,7 @@ drm-memory-vram:\t2 GiB
     fn pick_ties_break_by_id_deterministically() {
         use crate::mesh::peer::SelectionPolicy;
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3315,6 +3794,7 @@ drm-memory-vram:\t2 GiB
     fn cross_vendor_final_honors_policy_with_cuda_tiebreak() {
         use crate::mesh::peer::SelectionPolicy;
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![sku_sample(DeviceId::Cuda(0), 81920, 81920, "h100")],
@@ -3337,6 +3817,7 @@ drm-memory-vram:\t2 GiB
         assert_eq!(roomy[0].device_id, DeviceId::Cuda(0));
         // Exact tie: CUDA wins under every policy.
         let tied = HostCapabilities {
+            generic_devices: Vec::new(),
             cuda_devices: vec![sku_sample(DeviceId::Cuda(0), 16384, 16384, "t4")],
             rocm_devices: vec![VramSample {
                 id: DeviceId::Rocm("card0".to_string()),
@@ -3361,6 +3842,7 @@ drm-memory-vram:\t2 GiB
     #[test]
     fn sku_inventory_dedupes_sorts_and_tokenizes() {
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3393,6 +3875,7 @@ drm-memory-vram:\t2 GiB
     /// 6000 96/96) for multi-card ranking tests.
     fn three_card_host() -> HostCapabilities {
         HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: None,
             vram_free_mb: None,
             cuda_devices: vec![
@@ -3557,6 +4040,7 @@ drm-memory-vram:\t2 GiB
         use crate::mesh::peer::SelectionPolicy;
         // Device-less UMA host (Metal): aggregate only.
         let host = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(32768),
             cuda_devices: Vec::new(),
@@ -3635,6 +4119,7 @@ drm-memory-vram:\t2 GiB
         assert!(bare.gpu_count_tokens().is_empty());
         // UMA aggregate without discrete cards: still zero.
         let uma = HostCapabilities {
+            generic_devices: Vec::new(),
             vram_mb: Some(32768),
             vram_free_mb: Some(32768),
             capabilities: vec!["gpu".to_string(), "metal".to_string()],

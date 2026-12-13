@@ -388,6 +388,25 @@ try {
       <tbody id="fleet"><tr><td colspan="7" class="empty">loading…</td></tr></tbody>
     </table></div>
   </section>
+  <section>
+    <h2>Machines <span class="note">(live)</span></h2>
+    <div class="card table-card"><table>
+      <thead><tr><th>Name</th><th>Backend</th><th>Profile</th>
+        <th>State</th><th>Tenant</th><th>Actions</th></tr></thead>
+      <tbody id="machines"><tr><td colspan="6" class="empty">waiting for stream…</td></tr></tbody>
+    </table></div>
+    <div class="card" style="margin-top:12px">
+      <div class="actions"><span id="machine-status"></span></div>
+    </div>
+  </section>
+  <section>
+    <h2>Tenants <span class="note">(live)</span></h2>
+    <div class="card table-card"><table>
+      <thead><tr><th>Tenant ID</th><th>Name</th><th>Machines</th>
+        <th>Quota</th><th>Profiles</th></tr></thead>
+      <tbody id="tenants"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
+    </table></div>
+  </section>
   <footer><span>runner fleet console</span><span class="dotsep">single-file air-gapped bundle</span><span class="dotsep">live event stream</span></footer>
 </main>
 <script>
@@ -586,6 +605,24 @@ async function doPrune(dryRun) {
       out.blobs_removed + " blobs (" + out.blobs_bytes + " bytes), " +
       out.tmps_removed + " staging files", false);
   } catch (e) { actionStatus("Prune failed: unreachable", true); }
+}
+function machineStatus(msg, isErr) {
+  var el = document.getElementById("machine-status");
+  el.textContent = msg;
+  el.style.color = isErr ? "var(--red)" : "var(--muted)";
+}
+async function doMachineControl(id, action, destructive) {
+  if (destructive && !confirm("Remove machine " + id + "? The slot and its workspace are deleted.")) return;
+  machineStatus(action + " " + id + "…", false);
+  try {
+    var res = await fetch("/api/v1/machines/" + encodeURIComponent(id) + "/control", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + streamState.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: action })
+    });
+    if (res.ok) machineStatus(action + " " + id + " ok", false);
+    else machineStatus(action + " " + id + " failed (" + res.status + ")", true);
+  } catch (e) { machineStatus(action + " " + id + " failed: unreachable", true); }
 }
 function isStale(token, myId) {
   if (myId !== streamState.activeId) return true;
@@ -795,6 +832,52 @@ function renderCloud(cloud) {
       "\"" + off + ">Terminate</button></td></tr>";
   }).join("");
 }
+function renderMachines(machines) {
+  var tb = document.getElementById("machines");
+  if (machines == null) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">control plane unreachable (unobserved)</td></tr>';
+    return;
+  }
+  if (!machines.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">no machines provisioned yet</td></tr>';
+    return;
+  }
+  var off = canUse("operator") ? "" : " disabled title=\"Requires operator role\"";
+  tb.innerHTML = machines.map(function (m) {
+    var name = m.name == null ? "" : m.name;
+    var tenant = (m.tenant_id == null || m.tenant_id === "") ? "–" : m.tenant_id;
+    return "<tr><td class=\"mono\">" + esc(name || "–") + "</td><td>" +
+      esc(m.backend == null ? "–" : m.backend) + "</td><td>" +
+      esc(m.profile == null ? "–" : m.profile) + "</td><td>" +
+      "<span class=\"pill\">" + esc(m.state == null ? "–" : m.state) + "</span></td><td class=\"mono\">" +
+      esc(tenant) + "</td><td>" +
+      "<button data-action=\"machine-start\" data-id=\"" + esc(name) + "\"" + off + ">Start</button> " +
+      "<button data-action=\"machine-stop\" data-id=\"" + esc(name) + "\"" + off + ">Stop</button> " +
+      "<button class=\"btn-danger\" data-action=\"machine-rm\" data-id=\"" + esc(name) + "\"" + off + ">Rm</button>" +
+      "</td></tr>";
+  }).join("");
+}
+function renderTenants(tenants) {
+  var tb = document.getElementById("tenants");
+  if (tenants == null) {
+    tb.innerHTML = '<tr><td colspan="5" class="empty">control plane unreachable (unobserved)</td></tr>';
+    return;
+  }
+  if (!tenants.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="empty">no tenants registered yet</td></tr>';
+    return;
+  }
+  tb.innerHTML = tenants.map(function (t) {
+    var profiles = (t.allowed_profiles == null || !t.allowed_profiles.length)
+      ? "all" : t.allowed_profiles.join(", ");
+    var usage = (t.machine_count == null ? "–" : t.machine_count) +
+      " / " + (t.max_machines == null ? "–" : t.max_machines);
+    return "<tr><td class=\"mono\">" + esc(t.tenant_id || "–") + "</td><td>" +
+      esc(t.name == null ? "–" : t.name) + "</td><td class=\"mono\">" +
+      esc(t.machine_count == null ? "–" : t.machine_count) + "</td><td class=\"mono\">" +
+      esc(usage) + "</td><td>" + esc(profiles) + "</td></tr>";
+  }).join("");
+}
 function renderTables(evt) {
   var psi = evt.psi || {};
   gauge("g-cpu", psi.cpu); gauge("g-mem", psi.memory); gauge("g-io", psi.io);
@@ -806,6 +889,8 @@ function renderTables(evt) {
   renderPolicy(evt.selection_policy);
   renderPeers(evt.wan_peers, evt.drained_nodes);
   renderCloud(evt.cloud);
+  renderMachines(evt.machines);
+  renderTenants(evt.tenants);
   setText("tick", (evt.ts_secs == null)
     ? null : new Date(evt.ts_secs * 1000).toLocaleTimeString());
 }
@@ -1023,6 +1108,9 @@ document.addEventListener("click", function (e) {
   else if (action === "undrain") doUndrain(el.dataset.id);
   else if (action === "terminate") doTerminate(el.dataset.id);
   else if (action === "purge-cloud") doPurgeCloud();
+  else if (action === "machine-start") doMachineControl(el.dataset.id, "start", false);
+  else if (action === "machine-stop") doMachineControl(el.dataset.id, "stop", false);
+  else if (action === "machine-rm") doMachineControl(el.dataset.id, "rm", true);
 });
 document.getElementById("policy-select").addEventListener("change", function (e) {
   doPolicy(e.target.value);

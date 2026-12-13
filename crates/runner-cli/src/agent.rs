@@ -431,6 +431,171 @@ impl AgentTools for CliAgentTools {
     async fn fleet_topology(&self) -> Result<serde_json::Value, ToolError> {
         self.daemon("fleet_topology", None).await
     }
+
+    async fn machine_create(
+        &self,
+        args: &runner_core::mcp::tools::MachineCreateArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        use crate::commands::machine::{
+            build_create_spec, open_machine_runtime, MachineCreateOptions,
+        };
+
+        // Direct-local: machine slots live on disk (serialized by the
+        // store lock), so MCP and CLI share one truth without a
+        // daemon round-trip — unlike cloud/cache state, which lives
+        // in daemon memory.
+        let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
+        let spec = build_create_spec(
+            &args.name,
+            &MachineCreateOptions {
+                backend: args.backend.as_deref().unwrap_or("auto"),
+                profile: args.profile.as_deref().unwrap_or("agent-workspace"),
+                agent: args.agent.as_deref(),
+                root: args.root.as_deref().unwrap_or("unprivileged"),
+                gpu_count: args.gpu_count.unwrap_or(0),
+                gpu_sku: args.gpu_sku.as_deref(),
+                vcpus: args.vcpus.unwrap_or(2),
+                mem_mib: args.mem_mib.unwrap_or(2048),
+                services: args.services.unwrap_or(false),
+            },
+            &self.config.sandbox.machines,
+        )
+        .map_err(ToolError::invalid_params)?;
+        let record = runtime.create_machine(&spec).map_err(ToolError::internal)?;
+        serde_json::to_value(&record).map_err(|e| ToolError::internal(e.to_string()))
+    }
+
+    async fn machine_fork(
+        &self,
+        args: &runner_core::mcp::tools::MachineForkArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        use crate::commands::machine::open_machine_runtime;
+
+        let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
+        let record = runtime
+            .fork_machine(&args.parent, &args.fork_name)
+            .await
+            .map_err(ToolError::internal)?;
+        serde_json::to_value(&record).map_err(|e| ToolError::internal(e.to_string()))
+    }
+
+    async fn machine_exec(
+        &self,
+        args: &runner_core::mcp::tools::MachineExecArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        use crate::commands::machine::{open_machine_runtime, resolve_machine_cwd};
+        use runner_core::fs::machine::MACHINE_WORKSPACE_SUBDIR;
+
+        let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
+        let record = runtime
+            .store()
+            .load_machine(&args.name)
+            .map_err(ToolError::internal)?;
+        if record.backend != runner_core::fs::machine::MachineBackend::Process {
+            return Err(ToolError::invalid_params(format!(
+                "machine '{}' uses the {:?} backend: exec needs a live supervisor session (process-backend machines only)",
+                args.name, record.backend
+            )));
+        }
+        let workspace = runtime
+            .store()
+            .root()
+            .join(&args.name)
+            .join(MACHINE_WORKSPACE_SUBDIR);
+        let resolved_cwd = resolve_machine_cwd(&workspace, args.cwd.as_deref())
+            .map_err(ToolError::invalid_params)?;
+        let timeout_secs = args
+            .timeout_secs
+            .unwrap_or(runner_core::mcp::tools::DEFAULT_MACHINE_EXEC_TIMEOUT_SECS);
+        let start = Instant::now();
+        let env = vec![
+            (
+                "RUNNER_MACHINE_WORKSPACE".to_string(),
+                workspace.display().to_string(),
+            ),
+            (
+                "RUNNER_MACHINE_CWD".to_string(),
+                resolved_cwd.display().to_string(),
+            ),
+        ];
+        // Same capture contract as `exec_command`: captured stdio
+        // (never inherited — that would corrupt the MCP stream),
+        // timeouts reported as data.
+        match runner_providers::providers::local::execute_captured(
+            &args.command,
+            &env,
+            false,
+            Duration::from_secs(timeout_secs),
+        )
+        .await
+        {
+            Ok(out) => Ok(serde_json::json!({
+                "code": out.code,
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+                "elapsed_secs": start.elapsed().as_secs_f64(),
+                "timeout": false,
+            })),
+            Err(e) => {
+                let message = format!("{e:#}");
+                if message.contains("timed out") {
+                    Ok(serde_json::json!({
+                        "timeout": true,
+                        "elapsed_secs": start.elapsed().as_secs_f64(),
+                    }))
+                } else {
+                    Err(ToolError::internal(message))
+                }
+            }
+        }
+    }
+
+    async fn machine_control(
+        &self,
+        args: &runner_core::mcp::tools::MachineControlArgs,
+    ) -> Result<serde_json::Value, ToolError> {
+        use crate::commands::machine::{apply_control_action, open_machine_runtime};
+
+        let runtime = open_machine_runtime(&self.config).map_err(ToolError::internal)?;
+        match args.action.trim().to_ascii_lowercase().as_str() {
+            "list" => {
+                let records = runtime
+                    .store()
+                    .list_machines()
+                    .map_err(ToolError::internal)?;
+                serde_json::to_value(&records).map_err(|e| ToolError::internal(e.to_string()))
+            }
+            "inspect" => {
+                // Dispatch validation guarantees a name for reads.
+                let name = args.name.as_deref().unwrap_or("");
+                let record = runtime
+                    .store()
+                    .load_machine(name)
+                    .map_err(ToolError::internal)?;
+                serde_json::to_value(&record).map_err(|e| ToolError::internal(e.to_string()))
+            }
+            "rm" => {
+                let name = args.name.as_deref().unwrap_or("");
+                runtime
+                    .store()
+                    .remove_machine(name)
+                    .map_err(ToolError::internal)?;
+                Ok(serde_json::json!({ "removed": name }))
+            }
+            action => {
+                let name = args.name.as_deref().unwrap_or("");
+                let parsed = runner_core::fs::machine::parse_control_action(action)
+                    .map_err(ToolError::invalid_params)?;
+                let record = runtime
+                    .store()
+                    .load_machine(name)
+                    .map_err(ToolError::internal)?;
+                let updated = apply_control_action(&runtime, &record, parsed)
+                    .map_err(ToolError::invalid_params)?;
+                serde_json::to_value(&updated).map_err(|e| ToolError::internal(e.to_string()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -541,6 +706,174 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    fn machine_config_at(dir: &std::path::Path) -> RunnerConfig {
+        let mut config = RunnerConfig::default();
+        config.sandbox.machines.dir = Some(dir.to_path_buf());
+        config
+    }
+
+    fn create_args(name: &str) -> runner_core::mcp::tools::MachineCreateArgs {
+        runner_core::mcp::tools::MachineCreateArgs {
+            name: name.to_string(),
+            backend: Some("process".to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_create_fork_control_roundtrip() {
+        let dir = runner_core::test_support::TempDir::new("agent-mach").unwrap();
+        let agent = CliAgentTools::new(machine_config_at(dir.path()));
+        let created = agent.machine_create(&create_args("dev")).await.unwrap();
+        assert_eq!(created["name"], "dev");
+        assert_eq!(created["backend"], "process");
+        assert_eq!(created["state"], "created");
+
+        let forked = agent
+            .machine_fork(&runner_core::mcp::tools::MachineForkArgs {
+                parent: "dev".to_string(),
+                fork_name: "dev2".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(forked["name"], "dev2");
+        assert_eq!(forked["parent_machine"], "dev");
+        assert_eq!(forked["fork_generation"], 1);
+
+        let control =
+            |action: &str, name: Option<&str>| runner_core::mcp::tools::MachineControlArgs {
+                action: action.to_string(),
+                name: name.map(str::to_string),
+            };
+        let listed = agent.machine_control(&control("list", None)).await.unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        let started = agent
+            .machine_control(&control("start", Some("dev")))
+            .await
+            .unwrap();
+        assert_eq!(started["state"], "running");
+        let inspected = agent
+            .machine_control(&control("inspect", Some("dev")))
+            .await
+            .unwrap();
+        assert_eq!(inspected["state"], "running");
+        // Illegal transition (pause a created machine) fails closed.
+        let err = agent
+            .machine_control(&control("pause", Some("dev2")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        // Unknown machine fails as an internal store error.
+        let err = agent
+            .machine_control(&control("inspect", Some("ghost")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32603);
+        let removed = agent
+            .machine_control(&control("rm", Some("dev2")))
+            .await
+            .unwrap();
+        assert_eq!(removed["removed"], "dev2");
+    }
+
+    #[tokio::test]
+    async fn machine_create_rejects_bad_options() {
+        let dir = runner_core::test_support::TempDir::new("agent-mach-bad").unwrap();
+        let agent = CliAgentTools::new(machine_config_at(dir.path()));
+        let mut bad_backend = create_args("a");
+        bad_backend.backend = Some("kvm".to_string());
+        let err = agent.machine_create(&bad_backend).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+        let mut gpu_no_device = create_args("b");
+        gpu_no_device.profile = Some("cuda-dev".to_string());
+        let err = agent.machine_create(&gpu_no_device).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("gpu_count"), "{}", err.message);
+        let mut bad_agent = create_args("c");
+        bad_agent.agent = Some("clippy".to_string());
+        let err = agent.machine_create(&bad_agent).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn machine_exec_refusals_without_spawn() {
+        let dir = runner_core::test_support::TempDir::new("agent-mach-exec").unwrap();
+        let agent = CliAgentTools::new(machine_config_at(dir.path()));
+        let mut microvm = create_args("vm");
+        microvm.backend = Some("microvm".to_string());
+        agent.machine_create(&microvm).await.unwrap();
+        agent.machine_create(&create_args("proc")).await.unwrap();
+        let exec = |name: &str, command: Vec<String>, cwd: Option<String>| {
+            runner_core::mcp::tools::MachineExecArgs {
+                name: name.to_string(),
+                command,
+                timeout_secs: Some(30),
+                cwd,
+            }
+        };
+        // MicroVM backend has no live supervisor: fail closed.
+        let err = agent
+            .machine_exec(&exec("vm", vec!["echo".to_string()], None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("live supervisor"), "{}", err.message);
+        // Cwd escape fails closed before any spawn.
+        let err = agent
+            .machine_exec(&exec(
+                "proc",
+                vec!["echo".to_string()],
+                Some("../../..".to_string()),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        // Unknown machine fails as an internal store error.
+        let err = agent
+            .machine_exec(&exec("ghost", vec!["echo".to_string()], None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32603);
+    }
+
+    // Linux-only: the Linux sandbox keeps /tmp visible, while
+    // macOS Seatbelt may hide the TempDir shim (capture itself is
+    // execute_captured's tested territory on every host).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn machine_exec_captures_shim_output() {
+        let dir = runner_core::test_support::TempDir::new("agent-mach-shim").unwrap();
+        let shim = dir.path().join("probe.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho \"cwd=$RUNNER_MACHINE_CWD\"\nexit 7\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = CliAgentTools::new(machine_config_at(dir.path()));
+        agent.machine_create(&create_args("proc")).await.unwrap();
+        let out = agent
+            .machine_exec(&runner_core::mcp::tools::MachineExecArgs {
+                name: "proc".to_string(),
+                command: vec![shim.display().to_string()],
+                timeout_secs: Some(30),
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out["code"], 7);
+        assert!(out["stdout"].as_str().unwrap().contains("cwd="), "{out}");
+        assert_eq!(out["timeout"], false);
     }
 
     #[cfg(unix)]

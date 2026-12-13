@@ -221,6 +221,9 @@ pub struct SupervisorState {
     cloud_spend_cap: f64,
     cache: Option<CacheServerState>,
     donor_caps: Option<(u32, u64, Option<u64>)>,
+    /// `[sandbox.machines]` settings seeded from config, backing
+    /// the daemon IPC machine handlers.
+    machines_config: crate::config::SandboxMachinesConfig,
     /// Committed GPU VRAM holds by hold id (see
     /// [`try_reserve_gpu_slot`](Self::try_reserve_gpu_slot)).
     vram_holds: HashMap<u64, VramHold>,
@@ -306,6 +309,7 @@ impl SupervisorState {
             cloud_spend_cap: 0.0,
             cache: None,
             donor_caps: None,
+            machines_config: crate::config::SandboxMachinesConfig::default(),
             vram_holds: HashMap::new(),
             next_hold_id: 1,
             pending_peer_offers: HashMap::new(),
@@ -417,6 +421,13 @@ impl SupervisorState {
         self.reservation_limits = config.reservations.effective_limits();
         self.swarm_spend_cap_usd = config.swarm.monthly_spend_cap_usd;
         self.swarm_rate_usd = config.swarm.effective_rate();
+        self.machines_config = config.sandbox.machines.clone();
+    }
+
+    /// `[sandbox.machines]` settings for the daemon IPC machine
+    /// handlers (seeded from config; defaults when unseeded).
+    pub fn machines_config(&self) -> &crate::config::SandboxMachinesConfig {
+        &self.machines_config
     }
 
     /// Evaluate AFK boost for this tick. Always/Never modes bypass the

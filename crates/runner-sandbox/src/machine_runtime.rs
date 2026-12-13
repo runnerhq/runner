@@ -13,9 +13,11 @@ use runner_core::config::SandboxMachinesConfig;
 use runner_core::fs::cow::cow_clone_tree;
 use runner_core::fs::machine::{
     resolve_machine_dir, MachineBackend, MachineRecord, MachineState, MachineStore, NewMachineSpec,
+    MACHINE_BUNDLE_SUBDIR, MACHINE_WORKSPACE_SUBDIR,
 };
 
 use crate::microvm::{FirecrackerClient, MicroVmConfig, MicroVmSupervisor, RELATIVE_ROOTFS};
+use crate::profiles::{resolve_profile, AgentHarnessPreset};
 
 /// Run-state subdirectory inside a machine slot.
 pub const MACHINE_RUN_SUBDIR: &str = "run";
@@ -23,10 +25,6 @@ pub const MACHINE_RUN_SUBDIR: &str = "run";
 pub const MACHINE_API_SOCK: &str = "fc.sock";
 /// Fork vsock UDS name inside the run directory.
 pub const MACHINE_VSOCK_UDS: &str = "v.sock";
-/// Workspace subdirectory inside a machine slot.
-pub const MACHINE_WORKSPACE_SUBDIR: &str = "workspace";
-/// Container bundle rootfs subdirectory inside a machine slot.
-pub const MACHINE_BUNDLE_SUBDIR: &str = "rootfs";
 
 /// Fresh 64-byte CSPRNG seed, base64-encoded, for a forked guest.
 fn fresh_entropy_seed_b64() -> String {
@@ -34,6 +32,135 @@ fn fresh_entropy_seed_b64() -> String {
     let mut seed = [0u8; 64];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, seed)
+}
+
+/// Parse a `--backend` value. `None` means `auto` (resolve from
+/// config); anything else must name a backend fail-closed.
+pub fn parse_backend(name: &str) -> Result<Option<MachineBackend>, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "microvm" => Ok(Some(MachineBackend::Microvm)),
+        "container" => Ok(Some(MachineBackend::Container)),
+        "process" => Ok(Some(MachineBackend::Process)),
+        other => Err(format!(
+            "unsupported machine backend {other:?}: want auto|microvm|container|process"
+        )),
+    }
+}
+
+/// Resolve the effective backend: an explicit flag wins, `auto`
+/// falls back to the configured default, and a bare `auto` chain
+/// resolves to the portable process backend (microvm/container
+/// are explicit opt-ins, never implicit).
+pub fn resolve_backend(flag: &str, default_backend: &str) -> Result<MachineBackend, String> {
+    match parse_backend(flag)? {
+        Some(backend) => Ok(backend),
+        None => Ok(parse_backend(default_backend)?.unwrap_or(MachineBackend::Process)),
+    }
+}
+
+/// Parse a `--profile` value.
+pub fn parse_profile(name: &str) -> Result<runner_core::fs::machine::WorkloadProfile, String> {
+    use runner_core::fs::machine::WorkloadProfile;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "agent-workspace" => Ok(WorkloadProfile::AgentWorkspace),
+        "cuda-dev" => Ok(WorkloadProfile::CudaDev),
+        "llm-inference" => Ok(WorkloadProfile::LlmInference),
+        "media-pipeline" => Ok(WorkloadProfile::MediaPipeline),
+        "nested-docker" => Ok(WorkloadProfile::NestedDocker),
+        other => Err(format!(
+            "unsupported machine profile {other:?}: want \
+             agent-workspace|cuda-dev|llm-inference|media-pipeline|nested-docker"
+        )),
+    }
+}
+
+/// Parse a `--root` value.
+pub fn parse_root_mode(name: &str) -> Result<runner_core::fs::machine::RootMode, String> {
+    use runner_core::fs::machine::RootMode;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "unprivileged" => Ok(RootMode::Unprivileged),
+        "userns-root" => Ok(RootMode::UserNsRoot),
+        "guest-root" => Ok(RootMode::GuestRoot),
+        other => Err(format!(
+            "unsupported machine root mode {other:?}: want unprivileged|userns-root|guest-root"
+        )),
+    }
+}
+
+/// Validated `machine create` options (flag strings in, typed spec
+/// out). Shared by the CLI, MCP, and the control plane.
+pub struct MachineCreateOptions<'a> {
+    pub backend: &'a str,
+    pub profile: &'a str,
+    pub agent: Option<&'a str>,
+    pub root: &'a str,
+    pub gpu_count: u32,
+    pub gpu_sku: Option<&'a str>,
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    pub services: bool,
+}
+
+/// Build a validated [`NewMachineSpec`]: parses every flag,
+/// resolves the backend and agent preset env, and runs the spec
+/// through [`resolve_profile`] so invalid combinations (a GPU
+/// profile with zero devices, nested-docker on the process tier)
+/// fail closed before any slot exists.
+pub fn build_create_spec(
+    name: &str,
+    opts: &MachineCreateOptions<'_>,
+    machines: &SandboxMachinesConfig,
+) -> Result<NewMachineSpec, String> {
+    use runner_core::fs::machine::{validate_machine_name, WorkloadProfile};
+    use std::collections::HashMap;
+
+    validate_machine_name(name)?;
+    let backend = resolve_backend(opts.backend, &machines.default_backend)?;
+    let profile = parse_profile(opts.profile)?;
+    let root_access = parse_root_mode(opts.root)?;
+    if opts.vcpus == 0 {
+        return Err("machine --vcpus must be >= 1".to_string());
+    }
+    if opts.mem_mib == 0 {
+        return Err("machine --mem-mib must be >= 1".to_string());
+    }
+    let mut env = HashMap::new();
+    if let Some(agent) = opts.agent {
+        let preset = AgentHarnessPreset::parse(agent)?;
+        env.insert(
+            "RUNNER_AGENT_HARNESS".to_string(),
+            preset.name().to_string(),
+        );
+        for (key, value) in preset.sandbox_env() {
+            env.insert(key, value);
+        }
+    }
+    let spec = NewMachineSpec {
+        name: name.to_string(),
+        backend,
+        profile,
+        root_access,
+        services_enabled: opts.services || profile == WorkloadProfile::NestedDocker,
+        docker_enabled: profile == WorkloadProfile::NestedDocker,
+        gpu_sku: opts.gpu_sku.map(str::to_string),
+        gpu_count: opts.gpu_count,
+        vcpu_count: opts.vcpus,
+        mem_size_mib: opts.mem_mib,
+        env,
+        tenant_id: None,
+    };
+    // Fail-closed profile validation (GPU floors, nested-docker
+    // allowlist + tier pinning); the resolved spec is consumed by
+    // launchers, the record keeps the requested shape.
+    resolve_profile(
+        spec.profile,
+        spec.backend,
+        machines,
+        spec.gpu_count,
+        spec.gpu_sku.as_deref(),
+    )?;
+    Ok(spec)
 }
 
 /// A booted fork: the live supervisor plus the identity to inject
