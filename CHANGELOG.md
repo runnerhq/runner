@@ -8,6 +8,29 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.28.0] - 2026-12-14
+
+Candidate V, Phases 1–4: persistent machines go multi-backend end
+to end — guest execution, container lifecycle, CLI/MCP parity,
+and enterprise command execution.
+
+- Phase 1: guest PTY + timeout process-group kill (backgrounded
+  grandchildren never hang the pump), service supervisor
+  introspection, and persistent vsock streams with
+  `exec_in_microvm_session`.
+- Phase 2: persistent container lifecycle (`Start` through the
+  persistent OCI starter with a metadata-only fallback) and
+  container exec with record env, limits, GPUs, and the service
+  gate.
+- Phase 3: multi-backend `runner machine exec`/`attach`/`control`
+  (endpoint or interactive-shell attach on Unix TTYs) with MCP
+  `machine_exec`/`machine_control` runtime parity; all 20 tool
+  input schemas frozen.
+- Phase 4: enterprise `POST /api/v1/machines/:name/exec`
+  (409/400/502 mapping, timeouts as data), runtime-backed
+  control route, PID-liveness sweeps on list/quota/SSE legs, and
+  an operator-gated dashboard exec action.
+
 ## [2.27.0] - 2026-12-13
 
 Candidate U, Phases 1–5: persistent machines, multi-tenant

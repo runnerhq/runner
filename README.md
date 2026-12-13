@@ -3,14 +3,14 @@
 [![CI](https://github.com/runnerhq/runner/actions/workflows/ci.yml/badge.svg)](https://github.com/runnerhq/runner/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/runnerhq/runner?color=blue&label=release)](https://github.com/runnerhq/runner/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/runnerhq/runner#platform-support)
-[![Tests](https://img.shields.io/badge/tests-1562%20passed-success.svg)](https://github.com/runnerhq/runner/actions)
+[![Tests](https://img.shields.io/badge/tests-1603%20passed-success.svg)](https://github.com/runnerhq/runner/actions)
 [![License: Runner Commercial Source-Available v1.0](https://img.shields.io/badge/License-Runner%20Commercial%20Source--Available%20v1.0-yellow.svg)](https://github.com/runnerhq/runner/blob/main/LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/runtime-single%20static%20binary-brightgreen.svg)](#)
 
 ### High-Performance, Zero-Freeze, AI-Agent-Native Local & Federated GitHub Actions Runner Mesh
 
-> **Status**: Installable release v2.27.0 (`./install.sh`, `runner start`) with Candidate U Phases 1–5 (persistent machine slots + live microVM forking, `runner machine` CLI + frozen MCP tools, multi-tenant control plane, and universal PCI/DRM GPU discovery). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), Candidate R Waves 1–3 (fail-closed config, HA fencing, Prometheus histograms, CAS integrity, and MicroVM entropy), Candidate S Phases 1–4 (NVML GPU SKU sensing + universal best-fit routing, `gpu-<sku>` / `policy-*` / `node-<id>` overrides, atomic `gpu-count-N` pinning + audited CDI hooks, and opt-in cloud GPU bursting), and Candidate T Phases 1–4 (GitLab/Bitbucket GPU parity, opt-in cloud-init bootstrap, HTTP HA with audited console, and live status arrays + lease-aware failover), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
+> **Status**: Installable release v2.28.0 (`./install.sh`, `runner start`) with Candidate V Phases 1–4 (multi-backend persistent machines: guest PTY + container lifecycle, `machine` CLI + MCP runtime parity, and enterprise command execution). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), Candidate R Waves 1–3 (fail-closed config, HA fencing, Prometheus histograms, CAS integrity, and MicroVM entropy), Candidate S Phases 1–4 (NVML GPU SKU sensing + universal best-fit routing, `gpu-<sku>` / `policy-*` / `node-<id>` overrides, atomic `gpu-count-N` pinning + audited CDI hooks, and opt-in cloud GPU bursting), Candidate T Phases 1–4 (GitLab/Bitbucket GPU parity, opt-in cloud-init bootstrap, HTTP HA with audited console, and live status arrays + lease-aware failover), and Candidate U Phases 1–5 (persistent machine slots + live microVM forking, `runner machine` CLI + frozen MCP tools, multi-tenant control plane, and universal PCI/DRM GPU discovery), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
 > **Target Audience**: Autonomous AI Coding Agents (Codex CLI, Antigravity, Muse CLI, Claude Code), Solo Developers, and Teams with Workstations, Spare PCs, Connected Peers, and Cloud Credits.
 
 ---
@@ -235,7 +235,7 @@ Existing self-hosted runners fail at this because:
 
 Prerequisites: Linux kernel ≥ 5.8 with cgroups v2 (`/sys/fs/cgroup/cgroup.controllers`), Apple Silicon macOS (see [`docs/macos.md`](docs/macos.md)), or Windows via WSL2 (see [`docs/windows.md`](docs/windows.md)).
 
-Zero-dependency install (downloads the prebuilt v2.27.0 binary with SHA-256 verification — no Rust toolchain needed):
+Zero-dependency install (downloads the prebuilt v2.28.0 binary with SHA-256 verification — no Rust toolchain needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/runnerhq/runner/main/install.sh | sh
@@ -272,7 +272,7 @@ runner top
 ```
 
 ```text
-runner top v2.27.0  (q quit, live cadence)
+runner top v2.28.0  (q quit, live cadence)
 CPU  [##----------------------]   7.4% some avg10
 MEM  [#-----------------------]   2.4% some avg10
 IO   [#-----------------------]   6.2% full avg10
@@ -401,7 +401,7 @@ curl -s localhost:8080/health | python3 -m json.tool
 ```
 
 ```json
-{"status": "healthy", "version": "2.27.0", "governor": "normal",
+{"status": "healthy", "version": "2.28.0", "governor": "normal",
  "psi": {"cpu": 5.3, "memory": 0.6, "io": 6.9}, "cloud_nodes_active": 0}
 ```
 
@@ -489,7 +489,7 @@ max_monthly_spend = 0     # USD ceiling; 0 disables cloud bursting
 # enabled = false              # true = render cloud-init user-data on every provision
 # coordinator_url = "coord.example:8443"  # join-announce endpoint (host:port)
 # coordinator_pubkey = "..."   # coordinator WireGuard public key (base64)
-# # release_version = "2.27.0" # pinned release (unset = this version)
+# # release_version = "2.28.0" # pinned release (unset = this version)
 # # idle_shutdown_mins = 5     # idle minutes before the worker exits
 # # extra_labels = []          # extra node labels (validated, recorded)
 
