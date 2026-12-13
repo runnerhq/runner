@@ -22,6 +22,12 @@ use runner_core::pidfile::{
 };
 use runner_core::status::status_report;
 
+// Main-thread stack for the CLI on every target. Windows defaults the OS
+// main thread to 1 MiB while the dispatch future below is large, so the
+// entrypoint spawns a named thread with this size (matching the 8 MiB
+// Linux/macOS default) instead of running on the OS main thread.
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "runner",
@@ -2328,13 +2334,38 @@ fn resolve_console_token(flag: Option<String>, env: Option<String>, generated: S
     generated
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Thin synchronous entrypoint: run the whole CLI on an explicit
+    // 8 MiB thread (plus 8 MiB worker stacks) so the large dispatch
+    // future never sits on Windows' 1 MiB OS main-thread stack.
+    // Exit-code, error, and panic semantics match `#[tokio::main]`.
+    let child = std::thread::Builder::new()
+        .name("runner-main".to_string())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(CLI_STACK_BYTES)
+                .build()?;
+            runtime.block_on(Box::pin(async_main()))
+        })
+        .map_err(|e| anyhow::anyhow!("runner: failed to spawn main thread: {e}"))?;
+    match child.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() -> Result<()> {
     // Load ~/.config/runner/env first so every subcommand sees configured
     // secrets without the user sourcing the file in shell.
     let _ = load_env_file();
     let cli = Cli::parse();
     let config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
+    Box::pin(dispatch_command(cli, config)).await
+}
+
+async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
     match cli.command {
         Commands::Init { org, repo, token } => {
             cmd_init(&config, org, repo, token)?;
@@ -2344,6 +2375,7 @@ async fn main() -> Result<()> {
             strict,
             selection_policy,
         } => {
+            Box::pin(async {
             // CLI selection override wins over config; unknown names
             // fail the boot (fail closed, never a silent default).
             let mut config = config;
@@ -2605,11 +2637,15 @@ async fn main() -> Result<()> {
             spawn_power_audit_task(power_watcher.as_ref().map(|w| w.subscribe()));
             run_supervisor(state, power_watcher.as_ref().map(|w| w.subscribe())).await?;
             remove_pidfile(&pid_path);
+            Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
         Commands::Stop { force, .. } => {
             cmd_stop(force)?;
         }
         Commands::Status { format } => {
+            Box::pin(async {
             let report = status_report();
             if format == "json" {
                 // Prefer the daemon's state-enriched report (per-forge
@@ -2666,20 +2702,27 @@ async fn main() -> Result<()> {
                     afk,
                 );
             }
+            Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
         Commands::Mcp { transport, command } => {
-            if let Some(McpCommands::Install { target }) = command {
-                cmd_mcp_install(&target)?;
-                return Ok(());
-            }
-            if transport != "stdio" {
-                anyhow::bail!("unsupported mcp transport {transport:?}: only \"stdio\"");
-            }
-            let state = new_shared_state();
-            state.write().await.seed_from_config(&config);
-            let agent = Arc::new(runner_cli::agent::CliAgentTools::new(config.clone()));
-            let server = McpServer::new(ToolContext::new(state, config).with_agent(agent));
-            server.serve_stdio().await?;
+            Box::pin(async {
+                if let Some(McpCommands::Install { target }) = command {
+                    cmd_mcp_install(&target)?;
+                    return Ok(());
+                }
+                if transport != "stdio" {
+                    anyhow::bail!("unsupported mcp transport {transport:?}: only \"stdio\"");
+                }
+                let state = new_shared_state();
+                state.write().await.seed_from_config(&config);
+                let agent = Arc::new(runner_cli::agent::CliAgentTools::new(config.clone()));
+                let server = McpServer::new(ToolContext::new(state, config).with_agent(agent));
+                server.serve_stdio().await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
         Commands::Server {
             listen,
@@ -2687,60 +2730,68 @@ async fn main() -> Result<()> {
             client_id,
             client_secret,
         } => {
-            use runner_enterprise::control_plane::auth::{OidcConfig, OidcManager, SessionStore};
-            use runner_enterprise::control_plane::fleet::FleetRegistry;
-            use runner_enterprise::control_plane::server::{serve_on, AppState};
-            let oidc = match (oidc_issuer, client_id, client_secret) {
-                (Some(issuer), Some(id), Some(secret)) => {
-                    eprintln!("runner: OIDC SSO enabled (issuer {issuer})");
-                    Some(OidcManager::new(OidcConfig {
-                        issuer_url: issuer.clone(),
-                        client_id: id,
-                        client_secret: secret,
-                        redirect_uri: format!("http://{listen}/auth/callback"),
-                    }))
+            Box::pin(async {
+                use runner_enterprise::control_plane::auth::{
+                    OidcConfig, OidcManager, SessionStore,
+                };
+                use runner_enterprise::control_plane::fleet::FleetRegistry;
+                use runner_enterprise::control_plane::server::{serve_on, AppState};
+                let oidc = match (oidc_issuer, client_id, client_secret) {
+                    (Some(issuer), Some(id), Some(secret)) => {
+                        eprintln!("runner: OIDC SSO enabled (issuer {issuer})");
+                        Some(OidcManager::new(OidcConfig {
+                            issuer_url: issuer.clone(),
+                            client_id: id,
+                            client_secret: secret,
+                            redirect_uri: format!("http://{listen}/auth/callback"),
+                        }))
+                    }
+                    (None, None, None) => {
+                        eprintln!("runner: OIDC disabled; fleet API only");
+                        None
+                    }
+                    _ => anyhow::bail!(
+                        "OIDC needs all of --oidc-issuer, --client-id, --client-secret"
+                    ),
+                };
+                if runner_core::config::is_strict(false, &config) {
+                    runner_enterprise::ha::validate_ha_strict(&config.ha)
+                        .map_err(anyhow::Error::msg)?;
                 }
-                (None, None, None) => {
-                    eprintln!("runner: OIDC disabled; fleet API only");
-                    None
-                }
-                _ => anyhow::bail!("OIDC needs all of --oidc-issuer, --client-id, --client-secret"),
-            };
-            if runner_core::config::is_strict(false, &config) {
-                runner_enterprise::ha::validate_ha_strict(&config.ha)
-                    .map_err(anyhow::Error::msg)?;
-            }
-            let state = AppState::new(
-                FleetRegistry::new()
-                    .with_max_nodes(runner_enterprise::license::license_max_nodes()),
-                SessionStore::new(std::time::Duration::from_secs(3600)),
-                oidc,
-                None,
-                config.sandbox.container.cache_dir.clone(),
-                None,
-            )
-            .with_prometheus(config.telemetry.prometheus_enabled)
-            .with_ha(
-                runner_enterprise::ha::coordinator_from_config(&config)
-                    .map_err(anyhow::Error::msg)?,
-            )
-            .with_chargeback(
-                runner_enterprise::policy::default_policy_path(),
-                runner_enterprise::spend::default_chargeback_path(),
-            );
-            if state.ha.enabled() {
-                runner_enterprise::ha::spawn_ha_loop(
-                    state.ha.clone(),
-                    state.fleet.clone(),
-                    config.ha.standby_url.clone(),
-                    runner_core::config::ha_replication_token(&config.ha),
-                    config.security.air_gapped,
+                let state = AppState::new(
+                    FleetRegistry::new()
+                        .with_max_nodes(runner_enterprise::license::license_max_nodes()),
+                    SessionStore::new(std::time::Duration::from_secs(3600)),
+                    oidc,
                     None,
+                    config.sandbox.container.cache_dir.clone(),
+                    None,
+                )
+                .with_prometheus(config.telemetry.prometheus_enabled)
+                .with_ha(
+                    runner_enterprise::ha::coordinator_from_config(&config)
+                        .map_err(anyhow::Error::msg)?,
+                )
+                .with_chargeback(
+                    runner_enterprise::policy::default_policy_path(),
+                    runner_enterprise::spend::default_chargeback_path(),
                 );
-            }
-            let listener = tokio::net::TcpListener::bind(&listen).await?;
-            eprintln!("runner: control plane listening on {listen}");
-            serve_on(listener, state).await?;
+                if state.ha.enabled() {
+                    runner_enterprise::ha::spawn_ha_loop(
+                        state.ha.clone(),
+                        state.fleet.clone(),
+                        config.ha.standby_url.clone(),
+                        runner_core::config::ha_replication_token(&config.ha),
+                        config.security.air_gapped,
+                        None,
+                    );
+                }
+                let listener = tokio::net::TcpListener::bind(&listen).await?;
+                eprintln!("runner: control plane listening on {listen}");
+                serve_on(listener, state).await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
         Commands::Dashboard {
             listen,
@@ -2748,88 +2799,98 @@ async fn main() -> Result<()> {
             no_open,
             token,
         } => {
-            use runner_cli::commands::auth::open_browser;
-            use runner_enterprise::control_plane::auth::{random_hex, SessionStore};
-            use runner_enterprise::control_plane::fleet::FleetRegistry;
-            use runner_enterprise::control_plane::server::{serve_on, AppState};
-            let addr = resolve_dashboard_addr(&listen, port)?;
-            // Single-user local console: no OIDC. The bearer is
-            // caller-supplied or fresh per run (never empty).
-            let token = resolve_console_token(
-                token,
-                std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
-                random_hex(16),
-            );
-            if runner_core::config::is_strict(false, &config) {
-                runner_enterprise::ha::validate_ha_strict(&config.ha)
-                    .map_err(anyhow::Error::msg)?;
-            }
-            let state = AppState::new(
-                FleetRegistry::new()
-                    .with_max_nodes(runner_enterprise::license::license_max_nodes()),
-                SessionStore::new(std::time::Duration::from_secs(3600)),
-                None,
-                Some(token.clone()),
-                config.sandbox.container.cache_dir.clone(),
-                None,
-            )
-            .with_prometheus(config.telemetry.prometheus_enabled)
-            .with_ha(
-                runner_enterprise::ha::coordinator_from_config(&config)
-                    .map_err(anyhow::Error::msg)?,
-            )
-            .with_chargeback(
-                runner_enterprise::policy::default_policy_path(),
-                runner_enterprise::spend::default_chargeback_path(),
-            );
-            if state.ha.enabled() {
-                runner_enterprise::ha::spawn_ha_loop(
-                    state.ha.clone(),
-                    state.fleet.clone(),
-                    config.ha.standby_url.clone(),
-                    runner_core::config::ha_replication_token(&config.ha),
-                    config.security.air_gapped,
-                    None,
+            Box::pin(async {
+                use runner_cli::commands::auth::open_browser;
+                use runner_enterprise::control_plane::auth::{random_hex, SessionStore};
+                use runner_enterprise::control_plane::fleet::FleetRegistry;
+                use runner_enterprise::control_plane::server::{serve_on, AppState};
+                let addr = resolve_dashboard_addr(&listen, port)?;
+                // Single-user local console: no OIDC. The bearer is
+                // caller-supplied or fresh per run (never empty).
+                let token = resolve_console_token(
+                    token,
+                    std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
+                    random_hex(16),
                 );
-            }
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            // Advertise the bound address (not the requested one),
-            // so `--port 0` opens the OS-assigned port.
-            let bound = listener.local_addr()?;
-            let url = format!("http://{bound}/");
-            eprintln!("runner: dashboard listening on {bound}");
-            eprintln!("runner: console bearer token: {token}");
-            if !no_open {
-                // Detached: browser exit waits must never delay
-                // serving (dropping the handle keeps it running).
-                tokio::task::spawn_blocking(move || {
-                    if open_browser(&url).is_err() {
-                        eprintln!("runner: could not open a browser; visit {url}");
-                    }
-                });
-            }
-            serve_on(listener, state).await?;
+                if runner_core::config::is_strict(false, &config) {
+                    runner_enterprise::ha::validate_ha_strict(&config.ha)
+                        .map_err(anyhow::Error::msg)?;
+                }
+                let state = AppState::new(
+                    FleetRegistry::new()
+                        .with_max_nodes(runner_enterprise::license::license_max_nodes()),
+                    SessionStore::new(std::time::Duration::from_secs(3600)),
+                    None,
+                    Some(token.clone()),
+                    config.sandbox.container.cache_dir.clone(),
+                    None,
+                )
+                .with_prometheus(config.telemetry.prometheus_enabled)
+                .with_ha(
+                    runner_enterprise::ha::coordinator_from_config(&config)
+                        .map_err(anyhow::Error::msg)?,
+                )
+                .with_chargeback(
+                    runner_enterprise::policy::default_policy_path(),
+                    runner_enterprise::spend::default_chargeback_path(),
+                );
+                if state.ha.enabled() {
+                    runner_enterprise::ha::spawn_ha_loop(
+                        state.ha.clone(),
+                        state.fleet.clone(),
+                        config.ha.standby_url.clone(),
+                        runner_core::config::ha_replication_token(&config.ha),
+                        config.security.air_gapped,
+                        None,
+                    );
+                }
+                let listener = tokio::net::TcpListener::bind(&addr).await?;
+                // Advertise the bound address (not the requested one),
+                // so `--port 0` opens the OS-assigned port.
+                let bound = listener.local_addr()?;
+                let url = format!("http://{bound}/");
+                eprintln!("runner: dashboard listening on {bound}");
+                eprintln!("runner: console bearer token: {token}");
+                if !no_open {
+                    // Detached: browser exit waits must never delay
+                    // serving (dropping the handle keeps it running).
+                    tokio::task::spawn_blocking(move || {
+                        if open_browser(&url).is_err() {
+                            eprintln!("runner: could not open a browser; visit {url}");
+                        }
+                    });
+                }
+                serve_on(listener, state).await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
-        Commands::Mesh { command } => match command {
-            MeshCommands::Invite {
-                role,
-                max_cores,
-                max_ram,
-                ttl,
-                name,
-            } => {
-                cmd_mesh_invite(&role, max_cores, &max_ram, &ttl, &name)?;
-            }
-            MeshCommands::List { format, lan } => {
-                cmd_mesh_list(&format, lan).await?;
-            }
-        },
+        Commands::Mesh { command } => {
+            Box::pin(async {
+                match command {
+                    MeshCommands::Invite {
+                        role,
+                        max_cores,
+                        max_ram,
+                        ttl,
+                        name,
+                    } => {
+                        cmd_mesh_invite(&role, max_cores, &max_ram, &ttl, &name)?;
+                    }
+                    MeshCommands::List { format, lan } => {
+                        cmd_mesh_list(&format, lan).await?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
         Commands::Join {
             token,
             coordinator,
             coordinator_pubkey,
         } => {
-            cmd_join(&token, &coordinator, &coordinator_pubkey).await?;
+            Box::pin(cmd_join(&token, &coordinator, &coordinator_pubkey)).await?;
         }
         Commands::Service { command } => match command {
             ServiceCommands::Install => runner_cli::service::install()?,
@@ -2838,24 +2899,32 @@ async fn main() -> Result<()> {
             ServiceCommands::Start => runner_cli::service::start()?,
             ServiceCommands::Uninstall => runner_cli::service::uninstall()?,
         },
-        Commands::Auth { command } => match command {
-            AuthCommands::Github { token } => cmd_auth_github(token)?,
-            AuthCommands::Gitlab { token } => cmd_auth_gitlab(token)?,
-            AuthCommands::Bitbucket {
-                client_id,
-                client_secret,
-            } => cmd_auth_bitbucket(client_id, client_secret)?,
-            AuthCommands::Status => cmd_auth_status()?,
-            AuthCommands::Login {
-                forge,
-                url,
-                no_browser,
-            } => {
-                cmd_auth_login(&config, &forge, url.as_deref(), no_browser).await?;
-            }
-            AuthCommands::Logout { forge } => cmd_auth_logout(forge.as_deref())?,
-            AuthCommands::GitCredential { operation } => cmd_auth_git_credential(&operation)?,
-        },
+        Commands::Auth { command } => {
+            Box::pin(async {
+                match command {
+                    AuthCommands::Github { token } => cmd_auth_github(token)?,
+                    AuthCommands::Gitlab { token } => cmd_auth_gitlab(token)?,
+                    AuthCommands::Bitbucket {
+                        client_id,
+                        client_secret,
+                    } => cmd_auth_bitbucket(client_id, client_secret)?,
+                    AuthCommands::Status => cmd_auth_status()?,
+                    AuthCommands::Login {
+                        forge,
+                        url,
+                        no_browser,
+                    } => {
+                        cmd_auth_login(&config, &forge, url.as_deref(), no_browser).await?;
+                    }
+                    AuthCommands::Logout { forge } => cmd_auth_logout(forge.as_deref())?,
+                    AuthCommands::GitCredential { operation } => {
+                        cmd_auth_git_credential(&operation)?
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
         Commands::Audit { command } => match command {
             AuditCommands::Verify { file } => cmd_audit_verify(file)?,
             AuditCommands::Export { file, format, out } => cmd_audit_export(file, &format, out)?,
@@ -2910,7 +2979,12 @@ async fn main() -> Result<()> {
             suite,
             format,
             out,
-        } => cmd_bench(iterations, warmup, soak_secs, &suite, &format, out).await?,
+        } => {
+            Box::pin(cmd_bench(
+                iterations, warmup, soak_secs, &suite, &format, out,
+            ))
+            .await?
+        }
         Commands::Policy { command } => match command {
             PolicyCommands::Inspect => cmd_policy_inspect(&config)?,
             PolicyCommands::Chargeback {
@@ -2922,13 +2996,18 @@ async fn main() -> Result<()> {
             } => cmd_policy_chargeback(tenant, &format, month, policy, ledger)?,
         },
         Commands::Top { interval_ms, once } => {
-            runner_cli::top::run(&resolve_sock_path(), interval_ms, once).await?;
+            Box::pin(runner_cli::top::run(
+                &resolve_sock_path(),
+                interval_ms,
+                once,
+            ))
+            .await?;
         }
         Commands::Listen { port, secret } => {
-            cmd_listen(port, secret).await?;
+            Box::pin(cmd_listen(port, secret)).await?;
         }
         Commands::Throttle { level, duration } => {
-            cmd_throttle(&level, duration).await?;
+            Box::pin(cmd_throttle(&level, duration)).await?;
         }
         Commands::Doctor {
             enterprise,
@@ -2936,13 +3015,19 @@ async fn main() -> Result<()> {
             format,
             strict,
         } => {
-            cmd_doctor(&config, enterprise, egress, &format, strict).await?;
+            Box::pin(cmd_doctor(&config, enterprise, egress, &format, strict)).await?;
         }
-        Commands::Provider { command } => match command {
-            ProviderCommands::Test { provider } => {
-                cmd_provider_test(&provider, &config).await?;
-            }
-        },
+        Commands::Provider { command } => {
+            Box::pin(async {
+                match command {
+                    ProviderCommands::Test { provider } => {
+                        cmd_provider_test(&provider, &config).await?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
         Commands::Hook { command } => match command {
             HookCommands::Install { cmd } => {
                 cmd_hook_install(cmd.as_deref())?;
@@ -2951,50 +3036,74 @@ async fn main() -> Result<()> {
                 cmd_hook_uninstall()?;
             }
         },
-        Commands::Cloud { command } => match command {
-            CloudCommands::List { format } => {
-                cmd_cloud_list(&format).await?;
-            }
-            CloudCommands::Terminate { instance_id } => {
-                cmd_cloud_terminate(&instance_id).await?;
-            }
-            CloudCommands::Purge => {
-                cmd_cloud_purge().await?;
-            }
-        },
-        Commands::Cache { command } => match command {
-            CacheCommands::Stats { format } => {
-                cmd_cache_stats(&format).await?;
-            }
-            CacheCommands::Clear { all, older_than } => {
-                cmd_cache_clear(all, older_than).await?;
-            }
-            CacheCommands::Peers { format } => {
-                cmd_cache_peers(&format).await?;
-            }
-        },
-        Commands::Swarm { command } => match command {
-            SwarmCommands::List { format } => {
-                cmd_swarm_list(&format).await?;
-            }
-            SwarmCommands::Kill { swarm_id } => {
-                cmd_swarm_kill(&swarm_id).await?;
-            }
-        },
-        Commands::Image { command } => match command {
-            ImageCommands::Pull { image } => {
-                cmd_image_pull(&config, &image).await?;
-            }
-            ImageCommands::List { format } => {
-                cmd_image_list(&config, &format)?;
-            }
-            ImageCommands::Prune { dry_run } => {
-                cmd_image_prune(&config, dry_run)?;
-            }
-            ImageCommands::Rm { image, force } => {
-                cmd_image_rm(&config, &image, force)?;
-            }
-        },
+        Commands::Cloud { command } => {
+            Box::pin(async {
+                match command {
+                    CloudCommands::List { format } => {
+                        cmd_cloud_list(&format).await?;
+                    }
+                    CloudCommands::Terminate { instance_id } => {
+                        cmd_cloud_terminate(&instance_id).await?;
+                    }
+                    CloudCommands::Purge => {
+                        cmd_cloud_purge().await?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
+        Commands::Cache { command } => {
+            Box::pin(async {
+                match command {
+                    CacheCommands::Stats { format } => {
+                        cmd_cache_stats(&format).await?;
+                    }
+                    CacheCommands::Clear { all, older_than } => {
+                        cmd_cache_clear(all, older_than).await?;
+                    }
+                    CacheCommands::Peers { format } => {
+                        cmd_cache_peers(&format).await?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
+        Commands::Swarm { command } => {
+            Box::pin(async {
+                match command {
+                    SwarmCommands::List { format } => {
+                        cmd_swarm_list(&format).await?;
+                    }
+                    SwarmCommands::Kill { swarm_id } => {
+                        cmd_swarm_kill(&swarm_id).await?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
+        Commands::Image { command } => {
+            Box::pin(async {
+                match command {
+                    ImageCommands::Pull { image } => {
+                        cmd_image_pull(&config, &image).await?;
+                    }
+                    ImageCommands::List { format } => {
+                        cmd_image_list(&config, &format)?;
+                    }
+                    ImageCommands::Prune { dry_run } => {
+                        cmd_image_prune(&config, dry_run)?;
+                    }
+                    ImageCommands::Rm { image, force } => {
+                        cmd_image_rm(&config, &image, force)?;
+                    }
+                };
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        }
         Commands::Snapshot { command } => match command {
             SnapshotCommands::Create { name } => {
                 cmd_snapshot_create(&name)?;
@@ -3024,6 +3133,7 @@ async fn main() -> Result<()> {
             gpu_sku,
             gpu_count,
         } => {
+            Box::pin(async {
             let timeout = std::time::Duration::from_secs(timeout_mins.max(1) * 60);
             let strict = runner_core::config::is_strict(strict, &config);
             let tier = match runner_sandbox::driver::SandboxDriver::from_name(&driver) {
@@ -3069,7 +3179,7 @@ async fn main() -> Result<()> {
             };
             if tier == runner_sandbox::driver::SandboxDriver::MicroVm {
                 cmd_exec_microvm(&config, &command, timeout, strict).await;
-                return Ok(());
+                return Ok::<(), anyhow::Error>(());
             }
             if tier == runner_sandbox::driver::SandboxDriver::Container {
                 cmd_exec_container(
@@ -3086,7 +3196,7 @@ async fn main() -> Result<()> {
                     },
                 )
                 .await;
-                return Ok(());
+                return Ok::<(), anyhow::Error>(());
             }
             match runner_providers::providers::local::execute_local_sandboxed_with_env(
                 &command,
@@ -3103,6 +3213,8 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
+            })
+            .await?;
         }
     }
     Ok(())
@@ -3112,6 +3224,29 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn cli_main_thread_stack_is_eight_mib() {
+        assert_eq!(CLI_STACK_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn dispatch_future_stays_far_below_windows_main_stack() {
+        // Every heavy arm is heap-boxed, so the dispatcher future itself
+        // must stay tiny; a future subcommand added without boxing trips
+        // this bound instead of overflowing Windows' 1 MiB main thread.
+        let cli = Cli {
+            command: Commands::Status {
+                format: String::new(),
+            },
+        };
+        let future = dispatch_command(cli, RunnerConfig::default());
+        let size = std::mem::size_of_val(&future);
+        assert!(
+            size <= 64 * 1024,
+            "dispatch future too large for the 1 MiB Windows main thread: {size} bytes"
+        );
+    }
 
     #[test]
     fn container_flags_are_rejected_off_the_container_driver() {
