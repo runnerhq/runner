@@ -8,6 +8,42 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.27.0] - 2026-12-13
+
+Candidate U, Phases 1–5: persistent machines, multi-tenant
+control plane, and universal GPU.
+
+- Part 1 (Phases 1–2): persistent named `MachineStore` slots
+  with monotonic `vsock_cid`, Firecracker mid-run live fork
+  (`live_fork_snapshot`, guaranteed source resume, fresh
+  CSPRNG + hostname), `RootMode`
+  (`unprivileged`/`userns-root`/`guest-root`), `WorkloadProfile`
+  (`agent-workspace`, `cuda-dev`, `llm-inference`,
+  `media-pipeline`, `nested-docker`), and opt-in
+  `runner-guest-agent --persistent` service supervisor loop.
+- Phase 3: `runner machine` CLI
+  (`create`/`fork`/`exec`/`start`/`pause`/`resume`/`stop`/`rm`/`ls`/`inspect`/`attach`),
+  `AgentHarnessPreset` (`claude-code`, `codex`, `opencode`,
+  `muse-cli`), `machines` doctor check, daemon IPC `machine_*`
+  handlers, 4 frozen MCP `machine_*` tools (`20` tools total),
+  locked schema/CLI-JSON docs, plus the Windows 8 MiB
+  dispatcher stack headroom fix (`72033f4`).
+- Phase 4: multi-tenant control plane (`TenantStore` with
+  SHA-256 hashed API keys, constant-time compare, single-use
+  expiring enrollment tokens, atomic store-locked tenant quota
+  + fork profile checks), RBAC/HA-fenced tenant & machine
+  endpoints, SSE non-secret projection, and role-gated
+  dashboard panels.
+- Phase 5: universal PCI/DRM GPU discovery
+  (`DeviceId::Generic` for Intel + future `pci-<hex>` vendors,
+  `mem_info_vram_*` + Intel `lmem_total`/`lmem_used` sysfs
+  fallback, `ONEAPI_DEVICE_SELECTOR` + `ZE_AFFINITY_MASK`),
+  expanded GPU SKUs (`gb200`, `mi325x`, `max-1550`,
+  `generic-<vendor>`), and validated vendor-agnostic CDI kind
+  matching (`<vendor>/(gpu|mig|accel)` +
+  `gpu.intel.com/{i915,xe}` in deterministic scan order while
+  preserving fail-closed node/mount/env/hook gates).
+
 ## [2.26.0] - 2026-12-12
 
 Candidate T, Phases 1–4: multi-forge GPU parity and cloud

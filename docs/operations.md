@@ -32,7 +32,7 @@ Windows, no admin:
 ```powershell
 irm https://raw.githubusercontent.com/runnerhq/runner/main/install.ps1 | iex
 # or pin a release:
-.\install.ps1 -Version v2.26.0
+.\install.ps1 -Version v2.27.0
 ```
 
 `-Version` accepts `vX.Y.Z` or `X.Y.Z`. The script checks the published

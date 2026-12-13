@@ -18,13 +18,13 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through T shipped through v2.26.0):
+Milestone progression (Candidates L through U shipped through v2.27.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
   -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
-  -> v2.26.0 (Candidate T)
+  -> v2.26.0 (Candidate T) -> v2.27.0 (Candidate U)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -132,12 +132,13 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Shipped (v2.26.0 and prior)
+## Shipped (v2.27.0 and prior)
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. Candidate R (`v2.24.0`) shipped in Waves 1–3 below.
 Candidate S (`v2.25.0`, Phases 1–4) shipped in the v2.25.0 tag.
 Candidate T (`v2.26.0`, Phases 1–4) shipped in the v2.26.0 tag.
+Candidate U (v2.27.0, Phases 1–5) shipped in the v2.27.0 tag.
 Historical notes through v2.16.1 stay in the section above.
 
 ### Candidate L — Fortress Runner (v2.17.0 work)
@@ -293,12 +294,13 @@ Historical notes through v2.16.1 stay in the section above.
   failure, and published `runner bench` baselines
   (`docs/BENCHMARKS.md`).
 
-## Flagship Horizon — shipped through v2.26.0
+## Flagship Horizon — shipped through v2.27.0
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. Candidate R (`v2.24.0`, Waves 1–3), Candidate S
-(`v2.25.0`, Phases 1–4), and Candidate T (`v2.26.0`, Phases 1–4)
-shipped on top of that tag. macOS
+(`v2.25.0`, Phases 1–4), Candidate T (`v2.26.0`, Phases 1–4),
+and Candidate U (v2.27.0, Phases 1–5) shipped on top of that
+tag. macOS
 `Virtualization.framework` guests stay parked under CI nested-virt.
 
 ## Shipped in v2.25.0: Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
@@ -353,9 +355,9 @@ Shipped (Phases 1–4) in the v2.25.0 tag.
   (`RouteDecision::CloudGpu`; cheapest sufficient shape under
   best-fit/local-first, KVM jobs still wait).
 
-## Candidate U — Persistent Machines, Tenant Control Plane & Generic GPU (unreleased)
+## Shipped in v2.27.0: Candidate U — Persistent Machines, Tenant Control Plane & Universal GPU
 
-Implemented on `main`, unreleased (no tag yet).
+Shipped (Phases 1–5) in the v2.27.0 tag.
 
 - **Part 1** (`c3c7b1f`, `b964c64`): persistent named
   sandboxes, live microVM forking, workload profiles; closure
@@ -366,13 +368,14 @@ Implemented on `main`, unreleased (no tag yet).
   + MCP machine tools (`machine_*`), schema/docs lockstep.
 - **Phase 4**: multi-tenant control plane (`TenantStore` with
   strict slugs, hashed API keys, single-use enrollment tokens,
-  quotas/profile gates), tenant machine routes, role-gated
-  dashboard sections.
+  atomic store-locked tenant quota + fork profile checks),
+  tenant machine routes, role-gated dashboard sections.
 - **Phase 5**: generic PCI GPU discovery (Intel + future
   vendors via DRM class/vendor ids, `gpu-generic-<vendor>`
-  pins, `ONEAPI_DEVICE_SELECTOR` placement, `intel.com/gpu`
-  CDI kind), expanded GPU SKU coverage (`gb200`, `mi325x`,
-  `max-1550`).
+  pins, `ONEAPI_DEVICE_SELECTOR` + `ZE_AFFINITY_MASK`
+  placement, `lmem_total` sysfs fallback, vendor-agnostic CDI
+  (`<vendor>/(gpu|mig|accel)` + `gpu.intel.com/{i915,xe}`)),
+  expanded GPU SKU coverage (`gb200`, `mi325x`, `max-1550`).
 
 ## Shipped in v2.26.0: Candidate T — Multi-Forge GPU Parity & Cloud Auto-Join
 
