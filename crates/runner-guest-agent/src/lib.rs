@@ -1396,6 +1396,16 @@ fn reap_orphaned_children() -> usize {
     0
 }
 
+/// Reap reparented zombie grandchildren only when running as PID 1
+/// (init inside a MicroVM): host/CI unit tests run with `pid != 1`,
+/// where `waitpid(-1, WNOHANG)` cannot reap orphans and would
+/// instead steal sibling test threads' child processes.
+fn reap_orphaned_children_if_init() {
+    if std::process::id() == 1 {
+        reap_orphaned_children();
+    }
+}
+
 /// Serve sequential `keep_alive` command sessions on one stream
 /// without powering off between calls: read, serve, repeat while
 /// the served request set `keep_alive`, stopping at the first
@@ -1431,7 +1441,7 @@ pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + CloneStream +
                 .map(|s| s.statuses())
                 .unwrap_or_default();
             serve_status_query(&mut **reader.get_mut(), &statuses)?;
-            reap_orphaned_children();
+            reap_orphaned_children_if_init();
             if !keep_alive {
                 break;
             }
@@ -1439,7 +1449,7 @@ pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + CloneStream +
         }
         let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
         serve_request(&mut **reader.get_mut(), request, false, pending)?;
-        reap_orphaned_children();
+        reap_orphaned_children_if_init();
         if !keep_alive {
             break;
         }
@@ -1868,6 +1878,37 @@ mod tests {
             assert!(Instant::now() < deadline, "zombie was never reaped");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    // Outside PID 1 the gated sweep is a no-op: a finished child
+    // stays waitable through its own handle (never stolen via
+    // `waitpid(-1)`), which is what keeps sibling test threads'
+    // `try_wait`/`wait` accounting intact.
+    #[cfg(unix)]
+    #[test]
+    fn gated_sweep_leaves_sibling_children_waitable() {
+        if std::process::id() == 1 {
+            return;
+        }
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "child never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        reap_orphaned_children_if_init();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "child wait failed: {status:?}");
     }
 
     // PTY dims are bounded 1..=512 on both axes; zero and oversize
