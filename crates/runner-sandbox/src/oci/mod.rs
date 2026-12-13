@@ -890,11 +890,11 @@ fn host_env() -> Vec<String> {
         .collect()
 }
 
-/// Runtime CLI argv for one bundle: standalone runtimes share the
-/// `run --bundle <dir> <id>` shape (unknown override binaries are
-/// assumed compatible); engine CLIs (`podman`/`docker`) manage their
-/// own storage and fail closed with a deferral diagnostic.
-fn runtime_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, String> {
+/// Engine-stem gate: `podman`/`docker` manage their own image
+/// storage and are never dispatched as OCI runtimes (ephemeral or
+/// persistent); standalone runtimes (`crun`/`runc`/`youki`, plus
+/// unknown overrides assumed compatible) pass.
+fn refuse_engine_runtime(runtime: &Path) -> Result<(), String> {
     if let Some(stem) = runtime.file_stem().and_then(|stem| stem.to_str()) {
         if stem == "podman" || stem == "docker" {
             return Err(format!(
@@ -902,6 +902,15 @@ fn runtime_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, 
             ));
         }
     }
+    Ok(())
+}
+
+/// Runtime CLI argv for one bundle: standalone runtimes share the
+/// `run --bundle <dir> <id>` shape (unknown override binaries are
+/// assumed compatible); engine CLIs (`podman`/`docker`) manage their
+/// own storage and fail closed with a deferral diagnostic.
+fn runtime_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
     Ok(vec![
         runtime.display().to_string(),
         "run".to_string(),
@@ -3599,6 +3608,423 @@ async fn execute_container_captured_in(
     outcome
 }
 
+/// Detached machine-container start timeout: `run --detach` returns
+/// once the init process forks, so a stall is a broken runtime.
+const PERSISTENT_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Service scratch tmpfs cap per mount (`/run`, `/tmp`) on
+/// service-enabled machine containers.
+const SERVICE_TMPFS_MB: usize = 64;
+/// Exit code reported when a persistent exec times out (the
+/// `timeout(1)` convention; `timed_out` disambiguates).
+const EXEC_TIMEOUT_CODE: i32 = 124;
+
+/// OCI/runc-safe container id for a machine slot:
+/// `runner-mach-<name>`. Machine names are already charset-pinned
+/// by `validate_machine_name`, so the prefix keeps the id a single
+/// safe segment.
+pub fn machine_container_id(name: &str) -> Result<String, String> {
+    runner_core::fs::machine::validate_machine_name(name)?;
+    Ok(format!("runner-mach-{name}"))
+}
+
+/// A persistent-container id is a single non-empty segment without
+/// path separators (argv carries it to the runtime; no shell).
+fn validate_persistent_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return Err(format!("invalid persistent container id {id:?}"));
+    }
+    Ok(())
+}
+
+/// `run --detach` argv for a persistent bundle (runc/crun/youki all
+/// accept `--detach --bundle <dir> <id>`).
+fn persistent_run_argv(runtime: &Path, bundle: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "run".to_string(),
+        "--detach".to_string(),
+        "--bundle".to_string(),
+        bundle.display().to_string(),
+        id.to_string(),
+    ])
+}
+
+/// `exec` argv: optional `--cwd`, `-t` for PTY callers, `--env`
+/// pairs (runc/crun/youki all accept repeatable `--env`), then the
+/// container id and command.
+fn persistent_exec_argv(
+    runtime: &Path,
+    id: &str,
+    cwd: Option<&str>,
+    tty: bool,
+    env: &[String],
+    argv: &[String],
+) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    if argv.is_empty() {
+        return Err("no command to execute".to_string());
+    }
+    for pair in env {
+        validate_exec_env_pair(pair)?;
+    }
+    let mut out = vec![runtime.display().to_string(), "exec".to_string()];
+    if let Some(cwd) = cwd {
+        out.push("--cwd".to_string());
+        out.push(cwd.to_string());
+    }
+    if tty {
+        out.push("-t".to_string());
+    }
+    for pair in env {
+        out.push("--env".to_string());
+        out.push(pair.clone());
+    }
+    out.push(id.to_string());
+    out.extend(argv.iter().cloned());
+    Ok(out)
+}
+
+/// One `KEY=value` exec env pair: shell-safe key charset, no NUL or
+/// newline anywhere (values ride a single argv element).
+fn validate_exec_env_pair(pair: &str) -> Result<(), String> {
+    let (key, value) = pair
+        .split_once('=')
+        .ok_or_else(|| format!("container exec env must be KEY=value, got {pair:?}"))?;
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return Err(format!("container exec env has a bad key: {pair:?}")),
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("container exec env has a bad key: {pair:?}"));
+    }
+    if value.contains('\0') || value.contains('\n') {
+        return Err(format!("container exec env value has a NUL/newline: {key}"));
+    }
+    Ok(())
+}
+
+fn persistent_pause_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "pause".to_string(),
+        id.to_string(),
+    ])
+}
+
+fn persistent_resume_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "resume".to_string(),
+        id.to_string(),
+    ])
+}
+
+fn persistent_kill_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "kill".to_string(),
+        id.to_string(),
+        "KILL".to_string(),
+    ])
+}
+
+fn persistent_delete_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "delete".to_string(),
+        "--force".to_string(),
+        id.to_string(),
+    ])
+}
+
+/// Run a short runtime control command (`pause`/`resume`/`kill`/
+/// `delete`): bounded wait, non-zero exits fail with the stderr tail.
+async fn run_runtime_control(argv: &[String], what: &str) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn OCI runtime for {what}: {e}"))?;
+    let output = tokio::time::timeout(TEARDOWN_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| format!("OCI runtime {what} timed out"))?
+        .map_err(|e| format!("OCI runtime {what} wait failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "OCI runtime {what} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Persistent machine-container bundle inputs. The bundle lives in
+/// the machine slot (`bundle_dir`, never scrubbed on start
+/// failure — the slot owns it); `rootfs_dir` is the slot's
+/// writable rootfs and `workspace_host` bind-mounts at
+/// `/workspace`.
+#[derive(Debug, Clone)]
+pub struct PersistentContainerSpec {
+    pub bundle_dir: PathBuf,
+    pub rootfs_dir: PathBuf,
+    pub workspace_host: PathBuf,
+    pub env: Vec<String>,
+    pub entrypoint: Vec<String>,
+    pub userns_root: Option<(u32, u32, u32)>,
+    pub services_enabled: bool,
+    pub gpus: Vec<String>,
+    pub strict_devices: bool,
+    pub cdi_dirs: Option<Vec<PathBuf>>,
+    pub limits: Option<(u64, u64)>,
+    pub no_network: bool,
+}
+
+/// Write `config.json` for a persistent machine container and
+/// launch its long-lived entrypoint detached. Start failure rolls
+/// the container back (`delete --force`, best-effort); the slot
+/// bundle on disk is left for inspection.
+pub async fn start_persistent_container(
+    runtime: &Path,
+    id: &str,
+    spec: &PersistentContainerSpec,
+) -> Result<(), String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    if spec.entrypoint.is_empty() {
+        return Err("persistent container needs an idle entrypoint".to_string());
+    }
+    let mut bundle = OciBundleSpec::new(spec.entrypoint.clone(), spec.env.clone())
+        .with_pids_limit(DEFAULT_CONTAINER_PIDS_MAX)?;
+    let mounts = validate_volumes_bounded(vec![OciVolume {
+        source: spec.workspace_host.clone(),
+        destination: OCI_WORKDIR.to_string(),
+        readonly: false,
+    }])
+    .await?;
+    bundle.mounts.extend(mounts);
+    bundle = bundle.with_writable_persistent_rootfs(&spec.rootfs_dir)?;
+    if let Some((uid, gid, count)) = spec.userns_root {
+        bundle = bundle.with_userns_root_mapping(uid, gid, count)?;
+    }
+    if spec.services_enabled {
+        bundle = bundle.with_service_runtime_mounts(SERVICE_TMPFS_MB)?;
+    }
+    // CDI GPUs resolve through the ephemeral launch path so device
+    // verification, hooks, and env merge cannot drift.
+    let devices = resolve_launch_devices(&ContainerLaunch {
+        gpus: spec.gpus.clone(),
+        strict_devices: spec.strict_devices,
+        cdi_dirs: spec.cdi_dirs.clone(),
+        ..ContainerLaunch::default()
+    })?;
+    if !devices.devices.is_empty() {
+        bundle = bundle.with_devices(&devices.devices, "rwm")?;
+    }
+    bundle.mounts.extend(devices.mounts);
+    bundle = bundle.with_hooks(&devices.hooks)?;
+    merge_env_once(&mut bundle.process.env, devices.env)?;
+    if let Some((cpu_weight, memory_max)) = spec.limits {
+        bundle = bundle.with_limits(cpu_weight, memory_max)?;
+    }
+    bundle = bundle.with_offline_network(spec.no_network);
+    create_owned_dir(&spec.bundle_dir).map_err(|e| {
+        format!(
+            "cannot stage persistent bundle {}: {e}",
+            spec.bundle_dir.display()
+        )
+    })?;
+    let config = bundle
+        .to_json()
+        .and_then(|json| serde_json::to_string_pretty(&json).map_err(|e| e.to_string()))
+        .map_err(|e| format!("cannot encode persistent bundle spec: {e}"))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(spec.bundle_dir.join("config.json"))
+            .map_err(|e| {
+                format!(
+                    "cannot write persistent bundle config {}: {e}",
+                    spec.bundle_dir.display()
+                )
+            })?;
+        file.write_all(config.as_bytes()).map_err(|e| {
+            format!(
+                "cannot write persistent bundle config {}: {e}",
+                spec.bundle_dir.display()
+            )
+        })?;
+    }
+    let argv = persistent_run_argv(runtime, &spec.bundle_dir, id)?;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn OCI runtime for start: {e}"))?;
+    let output = tokio::time::timeout(PERSISTENT_START_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "persistent container start timed out".to_string())?
+        .map_err(|e| format!("persistent container start wait failed: {e}"))?;
+    if !output.status.success() {
+        let diagnostic = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Roll back a half-started container; the slot bundle stays
+        // for inspection.
+        if let Ok(delete) = persistent_delete_argv(runtime, id) {
+            let _ = run_runtime_control(&delete, "rollback delete").await;
+        }
+        return Err(format!("persistent container start failed: {diagnostic}"));
+    }
+    Ok(())
+}
+
+/// Options for one command inside a persistent container.
+#[derive(Debug, Clone)]
+pub struct PersistentExecOptions {
+    /// In-container working directory (`--cwd`).
+    pub cwd: Option<String>,
+    /// Allocate a TTY (`-t`) for PTY callers.
+    pub tty: bool,
+    /// Extra `KEY=value` pairs (`--env`).
+    pub env: Vec<String>,
+    pub timeout: std::time::Duration,
+}
+
+/// Captured result of one persistent-container exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentExecOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Run one command in a persistent container: captured stdio,
+/// bounded wait, timeout kills the exec process (never the
+/// container) and reports `timed_out` with code 124.
+pub async fn exec_in_persistent_container(
+    runtime: &Path,
+    id: &str,
+    argv: &[String],
+    opts: &PersistentExecOptions,
+) -> Result<PersistentExecOutput, String> {
+    let argv = persistent_exec_argv(runtime, id, opts.cwd.as_deref(), opts.tty, &opts.env, argv)?;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn OCI runtime for exec: {e}"))?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err("container exec stdio pipes unavailable".to_string());
+    };
+    let out_collect = tokio::spawn(collect_capped(out, CAPTURE_CAP_BYTES));
+    let err_collect = tokio::spawn(collect_capped(err, CAPTURE_CAP_BYTES));
+    let status = match tokio::time::timeout(opts.timeout, child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(e)) => {
+            let _ = tokio::join!(out_collect, err_collect);
+            return Err(format!("container exec wait failed: {e}"));
+        }
+        Err(_) => {
+            kill_exec_tree(&mut child).await;
+            None
+        }
+    };
+    let (stdout, stderr) = tokio::join!(out_collect, err_collect);
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
+    match status {
+        Some(status) => Ok(PersistentExecOutput {
+            code: status.code().unwrap_or(1),
+            stdout,
+            stderr,
+            timed_out: false,
+        }),
+        None => Ok(PersistentExecOutput {
+            code: EXEC_TIMEOUT_CODE,
+            stdout,
+            stderr,
+            timed_out: true,
+        }),
+    }
+}
+
+/// Kill one timed-out `exec` client: the exec child runs in its
+/// own fresh process group, so group signals stop at the exec tree
+/// and never touch the container (no runtime `kill` here — that
+/// would SIGKILL the container itself).
+async fn kill_exec_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if child.id().is_some() && !matches!(child.try_wait(), Ok(Some(_))) {
+            if let Some(pid) = child.id() {
+                let group = nix::unistd::Pid::from_raw(-(pid as i32));
+                let _ = nix::sys::signal::kill(group, nix::sys::signal::Signal::SIGTERM);
+                if tokio::time::timeout(TIMEOUT_GRACE, child.wait())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = nix::sys::signal::kill(group, nix::sys::signal::Signal::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Freeze a persistent container (`pause`).
+pub async fn pause_persistent_container(runtime: &Path, id: &str) -> Result<(), String> {
+    let argv = persistent_pause_argv(runtime, id)?;
+    run_runtime_control(&argv, "pause").await
+}
+
+/// Thaw a persistent container (`resume`).
+pub async fn resume_persistent_container(runtime: &Path, id: &str) -> Result<(), String> {
+    let argv = persistent_resume_argv(runtime, id)?;
+    run_runtime_control(&argv, "resume").await
+}
+
+/// Stop a persistent container: `kill KILL` (best-effort — the
+/// container may already be dead) then `delete --force`.
+pub async fn stop_persistent_container(runtime: &Path, id: &str) -> Result<(), String> {
+    if let Ok(kill) = persistent_kill_argv(runtime, id) {
+        let _ = run_runtime_control(&kill, "kill").await;
+    }
+    let delete = persistent_delete_argv(runtime, id)?;
+    run_runtime_control(&delete, "delete").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4376,6 +4802,333 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("engine"), "{err}");
         assert_parent_empty(&parent);
+    }
+
+    #[test]
+    fn machine_container_id_prefixes_valid_names() {
+        assert_eq!(machine_container_id("web").unwrap(), "runner-mach-web");
+        assert_eq!(
+            machine_container_id("a.b_c-9").unwrap(),
+            "runner-mach-a.b_c-9"
+        );
+        for bad in ["", ".", "..", "a/b", "a\\b", "-lead", "has space"] {
+            assert!(machine_container_id(bad).is_err(), "name {bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn persistent_argv_shapes_and_engine_refusal() {
+        let runtime = Path::new("/bin/runc");
+        let bundle = Path::new("/slot/bundle");
+        assert_eq!(
+            persistent_run_argv(runtime, bundle, "runner-mach-web").unwrap(),
+            vec![
+                "/bin/runc",
+                "run",
+                "--detach",
+                "--bundle",
+                "/slot/bundle",
+                "runner-mach-web"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+        let argv = persistent_exec_argv(
+            runtime,
+            "runner-mach-web",
+            Some("/workspace/sub"),
+            true,
+            &["A=b".to_string()],
+            &["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "/bin/runc",
+                "exec",
+                "--cwd",
+                "/workspace/sub",
+                "-t",
+                "--env",
+                "A=b",
+                "runner-mach-web",
+                "sh",
+                "-c",
+                "echo hi",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+        // Minimal exec omits cwd/tty/env flags.
+        let argv =
+            persistent_exec_argv(runtime, "id", None, false, &[], &["true".to_string()]).unwrap();
+        assert_eq!(
+            argv[1..4],
+            vec!["exec".to_string(), "id".to_string(), "true".to_string()]
+        );
+        assert_eq!(
+            persistent_pause_argv(runtime, "id").unwrap()[1..],
+            vec!["pause".to_string(), "id".to_string()]
+        );
+        assert_eq!(
+            persistent_resume_argv(runtime, "id").unwrap()[1..],
+            vec!["resume".to_string(), "id".to_string()]
+        );
+        assert_eq!(
+            persistent_kill_argv(runtime, "id").unwrap()[1..],
+            vec!["kill".to_string(), "id".to_string(), "KILL".to_string()]
+        );
+        assert_eq!(
+            persistent_delete_argv(runtime, "id").unwrap()[1..],
+            vec![
+                "delete".to_string(),
+                "--force".to_string(),
+                "id".to_string()
+            ]
+        );
+        // Engines refuse fail-closed on every builder.
+        for engine in [Path::new("docker"), Path::new("/usr/bin/podman")] {
+            assert!(persistent_run_argv(engine, bundle, "id")
+                .unwrap_err()
+                .contains("engine"));
+            assert!(
+                persistent_exec_argv(engine, "id", None, false, &[], &["t".to_string()])
+                    .unwrap_err()
+                    .contains("engine")
+            );
+            assert!(persistent_pause_argv(engine, "id")
+                .unwrap_err()
+                .contains("engine"));
+            assert!(persistent_resume_argv(engine, "id")
+                .unwrap_err()
+                .contains("engine"));
+            assert!(persistent_kill_argv(engine, "id")
+                .unwrap_err()
+                .contains("engine"));
+            assert!(persistent_delete_argv(engine, "id")
+                .unwrap_err()
+                .contains("engine"));
+        }
+        // Bad ids, empty commands, and malformed env refuse.
+        assert!(persistent_run_argv(runtime, bundle, "../x").is_err());
+        assert!(persistent_pause_argv(runtime, "").is_err());
+        assert!(persistent_exec_argv(runtime, "id", None, false, &[], &[]).is_err());
+        for bad_env in ["NOEQUALS", "9BAD=x", "HAS SPACE=x", "A=b\nc"] {
+            assert!(
+                persistent_exec_argv(
+                    runtime,
+                    "id",
+                    None,
+                    false,
+                    &[bad_env.to_string()],
+                    &["t".to_string()]
+                )
+                .is_err(),
+                "env {bad_env:?} must fail"
+            );
+        }
+    }
+
+    /// Recording fake runtime: appends one `---` marker plus one line
+    /// per argv element to `<script-dir>/calls`, then runs `tail`.
+    #[cfg(unix)]
+    fn recording_runtime(dir: &Path, name: &str, tail: &str) -> PathBuf {
+        shim_script(
+            dir,
+            name,
+            &format!(
+                "LOG=\"$(dirname \"$0\")/calls\"\necho '---' >> \"$LOG\"\nprintf '%s\\n' \"$@\" >> \"$LOG\"\n{tail}"
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    fn recorded_calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn persistent_spec(dir: &Path) -> PersistentContainerSpec {
+        let rootfs = dir.join("rootfs");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        PersistentContainerSpec {
+            bundle_dir: dir.join("bundle"),
+            rootfs_dir: rootfs,
+            workspace_host: workspace,
+            env: vec!["MACHINE_ENV=1".to_string()],
+            entrypoint: vec!["sleep".to_string(), "infinity".to_string()],
+            userns_root: None,
+            services_enabled: true,
+            gpus: Vec::new(),
+            strict_devices: false,
+            cdi_dirs: None,
+            limits: Some((100, 512 * 1024 * 1024)),
+            no_network: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_writes_bundle_and_runs_detached() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-start").unwrap();
+        let runtime = recording_runtime(dir.path(), "runc", "exit 0");
+        let spec = persistent_spec(dir.path());
+        start_persistent_container(&runtime, "runner-mach-web", &spec)
+            .await
+            .unwrap();
+        let config = std::fs::read_to_string(spec.bundle_dir.join("config.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(parsed["process"]["args"][0], "sleep");
+        assert_eq!(parsed["process"]["args"][1], "infinity");
+        assert_eq!(parsed["root"]["readonly"], false);
+        let mounts = parsed["mounts"].as_array().unwrap();
+        assert!(mounts
+            .iter()
+            .any(|mount| mount["destination"] == "/workspace"));
+        assert!(mounts.iter().any(|mount| mount["destination"] == "/run"));
+        assert_eq!(parsed["linux"]["resources"]["cpu"]["weight"], 100);
+        let calls = recorded_calls(dir.path());
+        assert_eq!(calls[0], "---");
+        assert_eq!(calls[1], "run");
+        assert_eq!(calls[2], "--detach");
+        assert_eq!(calls[3], "--bundle");
+        assert_eq!(calls[5], "runner-mach-web");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_failure_rolls_back_with_delete() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-fail").unwrap();
+        let runtime = recording_runtime(dir.path(), "runc", "echo boom >&2\nexit 1");
+        let spec = persistent_spec(dir.path());
+        let err = start_persistent_container(&runtime, "runner-mach-web", &spec)
+            .await
+            .unwrap_err();
+        assert!(err.contains("start failed"), "{err}");
+        assert!(err.contains("boom"), "{err}");
+        // Rollback ran `delete --force` after the failed start, and
+        // the slot bundle stays on disk for inspection.
+        let calls = recorded_calls(dir.path());
+        assert!(calls.contains(&"delete".to_string()));
+        assert!(calls.contains(&"--force".to_string()));
+        assert!(spec.bundle_dir.join("config.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_refuses_engine_runtime_without_side_effects() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-engine").unwrap();
+        let docker = fake_runtime(dir.path(), "docker");
+        let spec = persistent_spec(dir.path());
+        let err = start_persistent_container(&docker, "runner-mach-web", &spec)
+            .await
+            .unwrap_err();
+        assert!(err.contains("engine"), "{err}");
+        assert!(!spec.bundle_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_captures_output_exit_code_and_flags() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-exec").unwrap();
+        let runtime = recording_runtime(
+            dir.path(),
+            "runc",
+            "echo shim-out\necho shim-err >&2\nexit 3",
+        );
+        let out = exec_in_persistent_container(
+            &runtime,
+            "runner-mach-web",
+            &["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+            &PersistentExecOptions {
+                cwd: Some("/workspace/sub".to_string()),
+                tty: true,
+                env: vec!["A=b".to_string()],
+                timeout: std::time::Duration::from_secs(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.code, 3);
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout, b"shim-out\n");
+        assert_eq!(out.stderr, b"shim-err\n");
+        let calls = recorded_calls(dir.path());
+        assert_eq!(
+            calls,
+            vec![
+                "---",
+                "exec",
+                "--cwd",
+                "/workspace/sub",
+                "-t",
+                "--env",
+                "A=b",
+                "runner-mach-web",
+                "sh",
+                "-c",
+                "echo hi",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_timeout_reports_timed_out() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-timeout").unwrap();
+        let runtime = shim_script(dir.path(), "runc", "sleep 30");
+        let out = exec_in_persistent_container(
+            &runtime,
+            "runner-mach-web",
+            &["true".to_string()],
+            &PersistentExecOptions {
+                cwd: None,
+                tty: false,
+                env: Vec::new(),
+                timeout: std::time::Duration::from_secs(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.code, 124);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pause_resume_stop_thread_control_argv() {
+        let dir = runner_core::test_support::TempDir::new("oci-persist-ctl").unwrap();
+        let runtime = recording_runtime(dir.path(), "runc", "exit 0");
+        pause_persistent_container(&runtime, "runner-mach-web")
+            .await
+            .unwrap();
+        resume_persistent_container(&runtime, "runner-mach-web")
+            .await
+            .unwrap();
+        stop_persistent_container(&runtime, "runner-mach-web")
+            .await
+            .unwrap();
+        let calls = recorded_calls(dir.path());
+        let verbs: Vec<&str> = calls
+            .iter()
+            .filter(|line| ["pause", "resume", "kill", "delete"].contains(&line.as_str()))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(verbs, vec!["pause", "resume", "kill", "delete"]);
+        assert!(calls.contains(&"KILL".to_string()));
+        assert!(calls.contains(&"--force".to_string()));
     }
 
     #[tokio::test]

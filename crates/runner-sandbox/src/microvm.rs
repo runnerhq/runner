@@ -1075,6 +1075,8 @@ async fn capture_into(
         return Err(err);
     }
     let request = runner_guest_agent::ExecRequest {
+        pty: None,
+        stdin_b64: None,
         argv: vec![runner_guest_agent::SNAPSHOT_WARMUP_SENTINEL.to_string()],
         cwd: "/".to_string(),
         env: Vec::new(),

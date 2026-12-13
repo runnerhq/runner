@@ -21,6 +21,8 @@ fn b64(data: &[u8]) -> String {
 
 fn request() -> ExecRequest {
     ExecRequest {
+        pty: None,
+        stdin_b64: None,
         argv: vec!["echo".to_string(), "hi".to_string()],
         cwd: "/".to_string(),
         env: Vec::new(),
@@ -201,6 +203,8 @@ fn run_agent_against(argv: Vec<String>, timeout_secs: u64) -> (Vec<u8>, Vec<u8>,
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let req = ExecRequest {
+        pty: None,
+        stdin_b64: None,
         argv,
         cwd: "/tmp".to_string(),
         env: vec![("RUNNER_TIER".to_string(), "microvm".to_string())],

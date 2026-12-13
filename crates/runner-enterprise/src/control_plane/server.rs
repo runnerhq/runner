@@ -48,6 +48,10 @@ pub struct AppState {
     /// Machine store dir override (defaults to
     /// [`runner_core::fs::machine::resolve_machine_dir`]).
     pub machines_dir: Option<PathBuf>,
+    /// Full `[sandbox.machines]` operator config. `None` keeps the
+    /// historical default caps; `Some` propagates allowlists and
+    /// limits into every machine route.
+    pub machines_config: Option<runner_core::config::SandboxMachinesConfig>,
 }
 
 impl AppState {
@@ -74,6 +78,7 @@ impl AppState {
             chargeback_ledger: None,
             tenant_file: None,
             machines_dir: None,
+            machines_config: None,
         }
     }
 
@@ -84,6 +89,11 @@ impl AppState {
 
     pub fn with_machines_dir(mut self, path: PathBuf) -> Self {
         self.machines_dir = Some(path);
+        self
+    }
+
+    pub fn with_machines_config(mut self, cfg: runner_core::config::SandboxMachinesConfig) -> Self {
+        self.machines_config = Some(cfg);
         self
     }
 
@@ -1850,13 +1860,16 @@ fn control_tenant_store(state: &AppState) -> Result<super::tenants::TenantStore,
     super::tenants::TenantStore::open(path)
 }
 
-/// Machine settings for this server: default caps, optional dir
+/// Machine settings for this server: the operator's
+/// `machines_config` when present (with `machines_dir` overriding
+/// `.dir` when set), else default caps with the optional dir
 /// override (explicit dir wins, else `RUNNER_MACHINE_DIR`/XDG).
 fn control_machines_config(state: &AppState) -> runner_core::config::SandboxMachinesConfig {
-    runner_core::config::SandboxMachinesConfig {
-        dir: state.machines_dir.clone(),
-        ..runner_core::config::SandboxMachinesConfig::default()
+    let mut cfg = state.machines_config.clone().unwrap_or_default();
+    if state.machines_dir.is_some() {
+        cfg.dir = state.machines_dir.clone();
     }
+    cfg
 }
 
 /// Open the machine store for this server.
@@ -3005,6 +3018,88 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn machines_config_propagates_allowlists_and_caps() {
+        use super::CreateMachineBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-machines-cfg").unwrap();
+        let plain = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let plain_operator = session_token(&plain, &["ops"]).await;
+        let nested_body = |name: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some("microvm".to_string()),
+            profile: Some("nested-docker".to_string()),
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        // Default config: nested-docker is not allowlisted.
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(plain.clone()),
+                bearer(&plain_operator),
+                axum::Json(nested_body("nope")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        // Operator config propagates: the same create succeeds, and
+        // the custom max_machines cap binds the second create.
+        let cfg = runner_core::config::SandboxMachinesConfig {
+            allow_services: true,
+            allow_nested_docker: true,
+            max_machines: 1,
+            ..runner_core::config::SandboxMachinesConfig::default()
+        };
+        let state =
+            test_state(dir.path(), crate::ha::HaCoordinator::disabled()).with_machines_config(cfg);
+        let operator = session_token(&state, &["ops"]).await;
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::Json(nested_body("dock")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        // `machines_dir` still overrides `.dir`: the slot landed in
+        // the test store, not the operator config's unset dir.
+        assert!(dir.path().join("machines").join("dock").is_dir());
+        let plain_body = |name: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some("process".to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&operator),
+                axum::Json(plain_body("second")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("capacity"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

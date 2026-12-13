@@ -547,7 +547,7 @@ async fn expired_token_closes_the_session() {
     let relay = RelayServer::spawn("127.0.0.1:0".parse().unwrap(), authority(), tx)
         .await
         .unwrap();
-    let token = invite_token(&authority(), 1, "eve");
+    let token = invite_token(&authority(), 2, "eve");
     let url = format!("http://{}{RELAY_PATH}", relay.local_addr());
     let http = http();
     let session = encode_session_id(&[3u8; 32]);
@@ -556,7 +556,7 @@ async fn expired_token_closes_the_session() {
         reqwest::StatusCode::OK
     );
     assert_eq!(relay.session_count(), 1);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         post_relay(&http, &url, &token, &session, 2, Vec::new()).await,
         reqwest::StatusCode::UNAUTHORIZED

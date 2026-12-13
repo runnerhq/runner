@@ -7,14 +7,18 @@
 //! staging dirs are rolled back on any failure; only
 //! [`MachineStore::commit_fork`] publishes a slot.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use runner_core::config::SandboxMachinesConfig;
 use runner_core::fs::cow::cow_clone_tree;
 use runner_core::fs::machine::{
-    resolve_machine_dir, MachineBackend, MachineRecord, MachineState, MachineStore, NewMachineSpec,
+    check_control_transition, resolve_machine_dir, validate_machine_exec, MachineBackend,
+    MachineControlAction, MachineRecord, MachineState, MachineStore, NewMachineSpec,
     MACHINE_BUNDLE_SUBDIR, MACHINE_WORKSPACE_SUBDIR,
 };
+use runner_guest_agent::PtySpec;
 
 use crate::microvm::{FirecrackerClient, MicroVmConfig, MicroVmSupervisor, RELATIVE_ROOTFS};
 use crate::profiles::{resolve_profile, AgentHarnessPreset};
@@ -113,7 +117,6 @@ pub fn build_create_spec(
     machines: &SandboxMachinesConfig,
 ) -> Result<NewMachineSpec, String> {
     use runner_core::fs::machine::{validate_machine_name, WorkloadProfile};
-    use std::collections::HashMap;
 
     validate_machine_name(name)?;
     let backend = resolve_backend(opts.backend, &machines.default_backend)?;
@@ -393,6 +396,490 @@ impl MachineRuntime {
             instance_hostname: fork_name.to_string(),
         })
     }
+
+    /// Run one command inside a machine slot and capture the result.
+    ///
+    /// Process machines execute confined to `<slot>/workspace` with
+    /// the record env merged under the caller's env. Container and
+    /// MicroVM machines must be `Running`: container execs ride the
+    /// persistent container, microvm execs dispatch over vsock to
+    /// the guest agent (carrying the record env, `pty`, and profile
+    /// services when the record and operator config both allow
+    /// them). Offline supervisors fail closed with an actionable
+    /// error, never a faked success.
+    pub async fn exec_in_machine(
+        &self,
+        name: &str,
+        opts: &MachineExecOptions,
+    ) -> Result<MachineExecOutput, String> {
+        validate_machine_exec(opts.timeout.as_secs(), &opts.argv)?;
+        let record = self.store.load_machine(name)?;
+        match record.backend {
+            MachineBackend::Process => self.exec_in_process(&record, opts).await,
+            MachineBackend::Container => self.exec_in_container(&record, opts).await,
+            MachineBackend::Microvm => self.exec_in_microvm(&record, opts).await,
+        }
+    }
+
+    async fn exec_in_process(
+        &self,
+        record: &MachineRecord,
+        opts: &MachineExecOptions,
+    ) -> Result<MachineExecOutput, String> {
+        if opts.pty.is_some() {
+            return Err("process-tier exec captures pipes and cannot allocate a pty".to_string());
+        }
+        let workspace = self.slot_path(&record.name).join(MACHINE_WORKSPACE_SUBDIR);
+        let cwd = resolve_confined_cwd(&workspace, opts.cwd.as_deref())?;
+        let env = sanitize_exec_env(&record.env, &opts.env)?;
+        let mut cmd = tokio::process::Command::new(&opts.argv[0]);
+        cmd.args(&opts.argv[1..])
+            .current_dir(&cwd)
+            .envs(env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("machine {:?} exec spawn failed: {e}", record.name))?;
+        match tokio::time::timeout(opts.timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(MachineExecOutput {
+                code: output.status.code().unwrap_or(1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                timed_out: false,
+            }),
+            Ok(Err(e)) => Err(format!("machine {:?} exec wait failed: {e}", record.name)),
+            // Timeout drops the `wait_with_output` future, whose
+            // owned child kills itself via `kill_on_drop(true)`;
+            // partial output is discarded with it.
+            Err(_) => Ok(MachineExecOutput {
+                code: EXEC_TIMEOUT_CODE,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: true,
+            }),
+        }
+    }
+
+    async fn exec_in_container(
+        &self,
+        record: &MachineRecord,
+        opts: &MachineExecOptions,
+    ) -> Result<MachineExecOutput, String> {
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for exec",
+                record.name, record.state
+            ));
+        }
+        let workspace = self.slot_path(&record.name).join(MACHINE_WORKSPACE_SUBDIR);
+        let host_cwd = resolve_confined_cwd(&workspace, opts.cwd.as_deref())?;
+        // The slot workspace bind-mounts at /workspace, so the
+        // confined host path maps onto the same relative suffix
+        // inside the container.
+        let guest_cwd = match host_cwd.strip_prefix(&workspace) {
+            Ok(rel) if rel.as_os_str().is_empty() => crate::oci::OCI_WORKDIR.to_string(),
+            Ok(rel) => format!("{}/{}", crate::oci::OCI_WORKDIR, rel.to_string_lossy()),
+            Err(_) => {
+                return Err(format!(
+                    "machine {:?} exec cwd escapes the workspace",
+                    record.name
+                ));
+            }
+        };
+        if let Some(pty) = &opts.pty {
+            // Dims are validated fail-closed; the runtime sizes the
+            // exec tty itself (`exec` has no size flags).
+            runner_guest_agent::validate_pty_spec(pty)?;
+        }
+        let env = sanitize_exec_env(&record.env, &opts.env)?;
+        let runtime = crate::oci::probe_oci_runtime(None)?;
+        let id = crate::oci::machine_container_id(&record.name)?;
+        let out = crate::oci::exec_in_persistent_container(
+            &runtime,
+            &id,
+            &opts.argv,
+            &crate::oci::PersistentExecOptions {
+                cwd: Some(guest_cwd),
+                tty: opts.pty.is_some(),
+                env: env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect(),
+                timeout: opts.timeout,
+            },
+        )
+        .await?;
+        Ok(MachineExecOutput {
+            code: out.code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            timed_out: out.timed_out,
+        })
+    }
+
+    async fn exec_in_microvm(
+        &self,
+        record: &MachineRecord,
+        opts: &MachineExecOptions,
+    ) -> Result<MachineExecOutput, String> {
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for exec",
+                record.name, record.state
+            ));
+        }
+        if opts.cwd.is_some() {
+            // The guest has no host-workspace mount contract in Part
+            // 1, so a host-relative cwd would silently land in the
+            // wrong tree: refuse rather than misplace the command.
+            return Err("microvm exec does not take a host-relative cwd".to_string());
+        }
+        if let Some(pty) = &opts.pty {
+            runner_guest_agent::validate_pty_spec(pty)?;
+        }
+        let vsock_uds = self
+            .slot_path(&record.name)
+            .join(MACHINE_RUN_SUBDIR)
+            .join(MACHINE_VSOCK_UDS);
+        if !vsock_uds.exists() {
+            return Err(format!(
+                "machine {:?} supervisor socket is offline ({} is missing); start the machine before exec",
+                record.name,
+                vsock_uds.display()
+            ));
+        }
+        let env = sanitize_exec_env(&record.env, &opts.env)?;
+        let services = self.profile_service_units(record)?;
+        let request = runner_guest_agent::ExecRequest {
+            pty: opts.pty,
+            stdin_b64: None,
+            argv: opts.argv.clone(),
+            cwd: "/".to_string(),
+            env,
+            timeout_secs: opts.timeout.as_secs().max(1),
+            entropy_seed_b64: None,
+            instance_hostname: None,
+            keep_alive: None,
+            services,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        match crate::vsock::dispatch(&vsock_uds, &request, opts.timeout, &mut stdout, &mut stderr)
+            .await
+        {
+            Ok(code) => Ok(MachineExecOutput {
+                code,
+                stdout,
+                stderr,
+                timed_out: false,
+            }),
+            // Our own vsock timeout texts ("timed out ...") surface
+            // as a timed-out capture with partial output; every
+            // other dispatch failure is a hard error.
+            Err(error) if error.contains("timed out") => Ok(MachineExecOutput {
+                code: EXEC_TIMEOUT_CODE,
+                stdout,
+                stderr,
+                timed_out: true,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Profile service units for a microvm exec request: only when
+    /// the record enables services AND the operator config allows
+    /// them; anything else (including a profile that resolves to no
+    /// units) yields an empty vec, never an error.
+    fn profile_service_units(
+        &self,
+        record: &MachineRecord,
+    ) -> Result<Vec<runner_guest_agent::GuestServiceUnit>, String> {
+        if !(record.services_enabled && self.config.allow_services) {
+            return Ok(Vec::new());
+        }
+        let resolved = crate::profiles::resolve_profile(
+            record.profile,
+            record.backend,
+            &self.config,
+            record.gpu_count,
+            record.gpu_sku.as_deref(),
+        )?;
+        Ok(resolved
+            .services
+            .iter()
+            .map(|unit| runner_guest_agent::GuestServiceUnit {
+                name: unit.name.clone(),
+                argv: unit.argv.clone(),
+                cwd: unit.cwd.clone(),
+                restart_on_exit: unit.restart_on_exit,
+            })
+            .collect())
+    }
+
+    /// Drive a lifecycle transition, bridging the store state with
+    /// the real container runtime for pause/resume/stop. Process
+    /// and MicroVM backends, `Start` (no Part 1 starter), and
+    /// containers without a discoverable runtime (unit tests)
+    /// update metadata only; a discovered runtime whose control
+    /// call fails propagates the error with no state change.
+    pub async fn control_persistent_machine(
+        &self,
+        name: &str,
+        action: MachineControlAction,
+    ) -> Result<MachineRecord, String> {
+        self.control_persistent_machine_with_probe(name, action, &|| {
+            crate::oci::probe_oci_runtime(None)
+        })
+        .await
+    }
+
+    async fn control_persistent_machine_with_probe(
+        &self,
+        name: &str,
+        action: MachineControlAction,
+        probe_runtime: &dyn Fn() -> Result<PathBuf, String>,
+    ) -> Result<MachineRecord, String> {
+        let record = self.store.load_machine(name)?;
+        if action == MachineControlAction::Remove {
+            if record.backend == MachineBackend::Container
+                && matches!(record.state, MachineState::Running | MachineState::Paused)
+            {
+                // Best-effort stop first so `rm` never orphans a
+                // live container; a failed stop fails the remove.
+                if let Ok(runtime) = probe_runtime() {
+                    crate::oci::stop_persistent_container(
+                        &runtime,
+                        &crate::oci::machine_container_id(&record.name)?,
+                    )
+                    .await?;
+                }
+            }
+            self.store.remove_machine(name)?;
+            return Ok(record);
+        }
+        let target = check_control_transition(record.state, action)?;
+        if record.backend == MachineBackend::Container
+            && !matches!(action, MachineControlAction::Start)
+        {
+            if let Ok(runtime) = probe_runtime() {
+                let id = crate::oci::machine_container_id(&record.name)?;
+                match action {
+                    MachineControlAction::Pause => {
+                        crate::oci::pause_persistent_container(&runtime, &id).await?;
+                    }
+                    MachineControlAction::Resume => {
+                        crate::oci::resume_persistent_container(&runtime, &id).await?;
+                    }
+                    MachineControlAction::Stop => {
+                        crate::oci::stop_persistent_container(&runtime, &id).await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.store.update_state(name, target)
+    }
+}
+
+/// Exit code for a timed-out machine exec (the `timeout(1)`
+/// convention; `timed_out` disambiguates from exit 124).
+const EXEC_TIMEOUT_CODE: i32 = 124;
+
+/// One command to run inside a machine slot.
+#[derive(Debug, Clone)]
+pub struct MachineExecOptions {
+    pub argv: Vec<String>,
+    /// Workspace-relative working directory (`None` is the
+    /// workspace root). Refused when absolute or escaping.
+    pub cwd: Option<String>,
+    /// Caller env overlaid on the record env (caller wins).
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+    /// Request a PTY (microvm guest PTY, container `-t`); the
+    /// process tier refuses PTY execs fail-closed.
+    pub pty: Option<PtySpec>,
+}
+
+/// Captured result of one machine exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineExecOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Resolve an exec cwd inside `workspace`: `None` is the workspace
+/// root; `Some` must be workspace-relative (absolute paths and
+/// `..` escapes refuse fail-closed). Every path from the resolved
+/// cwd up through the workspace must exist as a non-symlink
+/// directory, so a swapped symlink can never redirect the command.
+pub fn resolve_confined_cwd(workspace: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
+    let mut resolved = workspace.to_path_buf();
+    if let Some(cwd) = cwd {
+        if cwd.trim().is_empty() {
+            return Err("machine exec cwd must not be blank".to_string());
+        }
+        let requested = Path::new(cwd);
+        if requested.is_absolute() {
+            return Err(format!(
+                "machine exec cwd must be workspace-relative, got {cwd:?}"
+            ));
+        }
+        for component in requested.components() {
+            match component {
+                std::path::Component::Normal(part) => resolved.push(part),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                    // `pop` past the workspace root leaves a prefix
+                    // outside it; the ladder below re-verifies.
+                    if resolved != *workspace && !resolved.starts_with(workspace) {
+                        return Err(format!("machine exec cwd escapes the workspace: {cwd:?}"));
+                    }
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    return Err(format!(
+                        "machine exec cwd must be workspace-relative, got {cwd:?}"
+                    ));
+                }
+            }
+        }
+    }
+    // Non-symlink directory ladder from the cwd up to the workspace.
+    let mut cursor = resolved.as_path();
+    loop {
+        let meta = std::fs::symlink_metadata(cursor)
+            .map_err(|e| format!("machine exec cwd is not usable ({}): {e}", cursor.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "machine exec cwd must not cross a symlink: {}",
+                cursor.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "machine exec cwd is not a directory: {}",
+                cursor.display()
+            ));
+        }
+        if cursor == workspace {
+            break;
+        }
+        cursor = cursor.parent().ok_or_else(|| {
+            format!(
+                "machine exec cwd escapes the workspace: {}",
+                resolved.display()
+            )
+        })?;
+        if cursor != workspace && !cursor.starts_with(workspace) {
+            return Err(format!(
+                "machine exec cwd escapes the workspace: {}",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Merge record env under caller env (caller wins) and validate
+/// every pair: keys must be non-empty without `=`/NUL (a `Command`
+/// env key with either panics), values must not carry NUL.
+pub fn sanitize_exec_env(
+    record_env: &HashMap<String, String>,
+    extra: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let mut merged: HashMap<String, String> = record_env.clone();
+    for (key, value) in extra {
+        merged.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &merged {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(format!("machine exec env has a bad key: {key:?}"));
+        }
+        if value.contains('\0') {
+            return Err(format!("machine exec env value has a NUL: {key}"));
+        }
+    }
+    let mut out: Vec<(String, String)> = merged.into_iter().collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Clamp PTY dimensions into the guest-accepted `1..=512` range
+/// (pure; Part 2 host attach sizes its PTY through this).
+pub fn clamp_pty_size(cols: u16, rows: u16) -> PtySpec {
+    PtySpec {
+        cols: cols.clamp(1, 512),
+        rows: rows.clamp(1, 512),
+    }
+}
+
+/// RAII host terminal guard: saves the termios of `fd` on creation
+/// and restores it on drop, so a PTY session that puts the host
+/// terminal raw can never leak the raw mode.
+#[cfg(unix)]
+pub struct PtyTermiosGuard {
+    fd: std::os::unix::io::RawFd,
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl PtyTermiosGuard {
+    pub fn new(fd: std::os::unix::io::RawFd) -> Result<Self, String> {
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(format!(
+                "pty termios save failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { fd, saved })
+    }
+
+    /// Put the terminal raw (no echo, no line discipline).
+    pub fn make_raw(&self) -> Result<(), String> {
+        let mut raw = self.saved;
+        unsafe { libc::cfmakeraw(&mut raw) };
+        if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(format!(
+                "pty termios raw failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PtyTermiosGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+/// Windows has no POSIX termios; the guard always fails closed.
+#[cfg(windows)]
+pub struct PtyTermiosGuard {
+    _private: (),
+}
+
+#[cfg(windows)]
+impl PtyTermiosGuard {
+    pub fn new(_fd: i32) -> Result<Self, String> {
+        Err("pty termios guard is unsupported on Windows".to_string())
+    }
+
+    pub fn make_raw(&self) -> Result<(), String> {
+        Err("pty termios guard is unsupported on Windows".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -546,5 +1033,394 @@ mod tests {
             .err()
             .expect("boot without artifacts must fail");
         assert!(err.contains("fresh created fork"), "{err}");
+    }
+
+    #[test]
+    fn clamp_pty_size_bounds_dims() {
+        assert_eq!(clamp_pty_size(0, 0), PtySpec { cols: 1, rows: 1 });
+        assert_eq!(clamp_pty_size(80, 24), PtySpec { cols: 80, rows: 24 });
+        assert_eq!(
+            clamp_pty_size(9999, u16::MAX),
+            PtySpec {
+                cols: 512,
+                rows: 512
+            }
+        );
+    }
+
+    // Guard restores the saved termios on drop: raw mode never leaks
+    // past the guard. Skips when pty allocation is disallowed.
+    #[cfg(unix)]
+    #[test]
+    fn pty_termios_guard_restores_mode() {
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master < 0 {
+            eprintln!("skipping pty guard test: posix_openpt disallowed");
+            return;
+        }
+        struct CloseOnDrop(std::os::unix::io::RawFd);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+        let _closer = CloseOnDrop(master);
+        if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
+            eprintln!("skipping pty guard test: grantpt/unlockpt disallowed");
+            return;
+        }
+        let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(master, &mut before) }, 0);
+        {
+            let guard = PtyTermiosGuard::new(master).unwrap();
+            guard.make_raw().unwrap();
+            let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(master, &mut raw) }, 0);
+            assert_eq!(raw.c_lflag & libc::ICANON, 0, "raw must clear ICANON");
+        }
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(master, &mut after) }, 0);
+        assert_eq!(after.c_iflag, before.c_iflag);
+        assert_eq!(after.c_oflag, before.c_oflag);
+        assert_eq!(after.c_lflag, before.c_lflag);
+        assert!(PtyTermiosGuard::new(-1).is_err());
+    }
+
+    #[test]
+    fn resolve_confined_cwd_pins_workspace() {
+        let dir = runner_core::test_support::TempDir::new("rt-cwd").unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        assert_eq!(resolve_confined_cwd(&workspace, None).unwrap(), workspace);
+        assert_eq!(
+            resolve_confined_cwd(&workspace, Some("sub")).unwrap(),
+            workspace.join("sub")
+        );
+        assert_eq!(
+            resolve_confined_cwd(&workspace, Some("sub/./..")).unwrap(),
+            workspace
+        );
+        for bad in ["", "   ", "..", "../..", "sub/../../..", "/abs", "/"] {
+            assert!(
+                resolve_confined_cwd(&workspace, Some(bad)).is_err(),
+                "cwd {bad:?} must fail"
+            );
+        }
+        assert!(resolve_confined_cwd(&workspace, Some("missing")).is_err());
+        std::fs::write(workspace.join("file.txt"), "x").unwrap();
+        assert!(resolve_confined_cwd(&workspace, Some("file.txt")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_confined_cwd_refuses_symlinks() {
+        let dir = runner_core::test_support::TempDir::new("rt-cwd-link").unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink("/tmp", workspace.join("evil")).unwrap();
+        let err = resolve_confined_cwd(&workspace, Some("evil")).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn sanitize_exec_env_merges_and_validates() {
+        let record = HashMap::from([
+            ("KEEP".to_string(), "record".to_string()),
+            ("SHARED".to_string(), "record".to_string()),
+        ]);
+        let merged = sanitize_exec_env(
+            &record,
+            &[
+                ("SHARED".to_string(), "caller".to_string()),
+                ("ADD".to_string(), "new".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                ("ADD".to_string(), "new".to_string()),
+                ("KEEP".to_string(), "record".to_string()),
+                ("SHARED".to_string(), "caller".to_string()),
+            ]
+        );
+        for bad_key in ["", "HAS=EQUALS", "has\0nul"] {
+            assert!(
+                sanitize_exec_env(&record, &[(bad_key.to_string(), "v".to_string())]).is_err(),
+                "key {bad_key:?} must fail"
+            );
+        }
+        assert!(sanitize_exec_env(&record, &[("OK".to_string(), "has\0nul".to_string())]).is_err());
+    }
+
+    fn exec_opts(argv: Vec<&str>) -> MachineExecOptions {
+        MachineExecOptions {
+            argv: argv.into_iter().map(str::to_string).collect(),
+            cwd: None,
+            env: Vec::new(),
+            timeout: Duration::from_secs(10),
+            pty: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_process_confines_cwd_and_merges_env() {
+        let (_dir, runtime) = runtime("rt-exec-proc");
+        let mut spec = NewMachineSpec::named(
+            "proc",
+            MachineBackend::Process,
+            WorkloadProfile::AgentWorkspace,
+        );
+        spec.env.insert("KEEP".to_string(), "record".to_string());
+        spec.env.insert("SHARED".to_string(), "record".to_string());
+        runtime.create_machine(&spec).unwrap();
+        let workspace = runtime.slot_path("proc").join("workspace");
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        let out = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    argv: vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "pwd; echo $KEEP-$SHARED-$ADD".to_string(),
+                    ],
+                    cwd: Some("sub".to_string()),
+                    env: vec![
+                        ("SHARED".to_string(), "caller".to_string()),
+                        ("ADD".to_string(), "new".to_string()),
+                    ],
+                    timeout: Duration::from_secs(10),
+                    pty: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+        assert!(!out.timed_out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("workspace/sub"), "{text}");
+        assert!(text.contains("record-caller-new"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_process_timeout_reports_timed_out() {
+        let (_dir, runtime) = runtime("rt-exec-timeout");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let out = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+                    timeout: Duration::from_secs(1),
+                    ..exec_opts(Vec::new())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.code, 124);
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_offline_machines_fail_closed() {
+        let (_dir, runtime) = runtime("rt-exec-refuse");
+        for (name, backend) in [
+            ("ctr", MachineBackend::Container),
+            ("vm", MachineBackend::Microvm),
+        ] {
+            runtime
+                .create_machine(&NewMachineSpec::named(
+                    name,
+                    backend,
+                    WorkloadProfile::AgentWorkspace,
+                ))
+                .unwrap();
+            // Created (never running): refused before any runtime
+            // probe or socket touch.
+            let err = runtime
+                .exec_in_machine(name, &exec_opts(vec!["true"]))
+                .await
+                .unwrap_err();
+            assert!(err.contains("need running"), "{err}");
+        }
+        // Running microvm without a supervisor socket: actionable
+        // offline error, never a faked success.
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        let err = runtime
+            .exec_in_machine("vm", &exec_opts(vec!["true"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        // Host-relative cwd has no guest mapping: refused.
+        let err = runtime
+            .exec_in_machine(
+                "vm",
+                &MachineExecOptions {
+                    cwd: Some("sub".to_string()),
+                    ..exec_opts(vec!["true"])
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("host-relative cwd"), "{err}");
+        // Request validation runs before the backend dispatch.
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let err = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    timeout: Duration::from_secs(0),
+                    ..exec_opts(vec!["true"])
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("timeout_secs"), "{err}");
+        let err = runtime
+            .exec_in_machine("proc", &exec_opts(Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("empty argv"), "{err}");
+        // The process tier cannot back a PTY with captured pipes.
+        let err = runtime
+            .exec_in_machine(
+                "proc",
+                &MachineExecOptions {
+                    pty: Some(PtySpec { cols: 80, rows: 24 }),
+                    ..exec_opts(vec!["true"])
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("pty"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn control_metadata_only_without_runtime() {
+        use runner_core::fs::machine::MachineControlAction;
+        let (_dir, runtime) = runtime("rt-ctl-meta");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "ctr",
+                MachineBackend::Container,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        // No discoverable runtime (unit-test env): metadata-only
+        // transitions, never a spawn.
+        let no_runtime = || Err::<PathBuf, String>("no runtime".to_string());
+        let record = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Start, &no_runtime)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        let record = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Stop, &no_runtime)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Stopped);
+        // Illegal transitions still fail closed on the metadata path.
+        let err = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Pause, &no_runtime)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot pause"), "{err}");
+        // Process control is always metadata-only.
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let record = runtime
+            .control_persistent_machine("proc", MachineControlAction::Start)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        // Remove deletes the slot.
+        runtime
+            .control_persistent_machine("proc", MachineControlAction::Remove)
+            .await
+            .unwrap();
+        assert!(runtime.store().load_machine("proc").is_err());
+    }
+
+    // A live fake runtime receives the pause call; a failing one
+    // propagates with no state change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_container_bridges_live_runtime() {
+        use runner_core::fs::machine::MachineControlAction;
+        let dir = runner_core::test_support::TempDir::new("rt-ctl-live").unwrap();
+        let shim = dir.path().join("runc");
+        let calls_path = dir.path().join("calls");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                calls_path.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = SandboxMachinesConfig {
+            dir: Some(dir.path().join("machines")),
+            ..SandboxMachinesConfig::default()
+        };
+        let runtime = MachineRuntime::open(&config).unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "ctr",
+                MachineBackend::Container,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        runtime
+            .store()
+            .update_state("ctr", MachineState::Running)
+            .unwrap();
+        let probe = || Ok::<PathBuf, String>(shim.clone());
+        let record = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Pause, &probe)
+            .await
+            .unwrap();
+        assert_eq!(record.state, MachineState::Paused);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("pause runner-mach-ctr"), "{calls}");
+        // Failing runtime: error propagates, state untouched.
+        std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+        let err = runtime
+            .control_persistent_machine_with_probe("ctr", MachineControlAction::Resume, &probe)
+            .await
+            .unwrap_err();
+        assert!(err.contains("resume"), "{err}");
+        assert_eq!(
+            runtime.store().load_machine("ctr").unwrap().state,
+            MachineState::Paused
+        );
     }
 }

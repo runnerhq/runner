@@ -307,6 +307,45 @@ fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
+/// True when `pid` names a live process. Only a definitive miss
+/// proves death; every ambiguous error (notably `EPERM`, an
+/// exists-but-unowned pid) counts as alive so reconciliation never
+/// stops a live machine's record on a permission artifact.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 performs no delivery; it only error-checks.
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    !matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(code) if code == libc::ESRCH
+    )
+}
+
+/// Windows liveness via a query-limited handle: only
+/// `ERROR_INVALID_PARAMETER` (no such pid) proves death; access
+/// denials and other failures count as alive.
+#[cfg(windows)]
+fn pid_is_live(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    true
+}
+
 /// Atomic JSON write (staging file + rename). `meta.json` holds no
 /// secrets, so default file permissions apply.
 fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
@@ -543,6 +582,33 @@ impl MachineStore {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Reconcile a `Running` slot against OS process liveness:
+    /// when `pid > 0` and the pid is dead, transition to `Stopped`
+    /// with `pid = 0` under the store lock. Slots with `pid == 0`
+    /// (metadata-only state, never a live supervisor) and live pids
+    /// are returned untouched, so store-only unit tests using bare
+    /// state transitions never break.
+    pub fn reconcile_pid_liveness(&self, name: &str) -> Result<MachineRecord, String> {
+        let record = self.load_machine(name)?;
+        if record.state != MachineState::Running || record.pid == 0 || pid_is_live(record.pid) {
+            return Ok(record);
+        }
+        let _lock = self.lock_store()?;
+        let slot = self.slot_path(name)?;
+        refuse_symlink(&slot, "machine slot")?;
+        // Re-verify under the lock: a concurrent starter may have
+        // revived the slot after the unlocked check.
+        let mut record = self.load_machine(name)?;
+        if record.state != MachineState::Running || record.pid == 0 || pid_is_live(record.pid) {
+            return Ok(record);
+        }
+        record.state = MachineState::Stopped;
+        record.pid = 0;
+        record.updated_secs = now_secs();
+        self.write_record(&slot, &record)?;
+        Ok(record)
     }
 
     /// Transition one machine's state (bumps `updated_secs`).
@@ -1145,5 +1211,61 @@ mod tests {
         assert!(validate_machine_exec(0, &argv).is_err());
         assert!(validate_machine_exec(30, &[]).is_err());
         assert!(validate_machine_exec(30, &["  ".to_string()]).is_err());
+    }
+
+    fn set_pid(store: &MachineStore, name: &str, pid: u32) {
+        let slot = store.slot_path(name).unwrap();
+        let mut record = store.load_machine(name).unwrap();
+        record.pid = pid;
+        store.write_record(&slot, &record).unwrap();
+    }
+
+    #[test]
+    fn reconcile_pid_liveness_transitions_dead_pids_only() {
+        let (_dir, store) = store("machine-reconcile");
+        store
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        store.update_state("vm", MachineState::Running).unwrap();
+        // Metadata-only Running (pid 0): untouched.
+        let record = store.reconcile_pid_liveness("vm").unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        assert_eq!(record.pid, 0);
+        // Live pid (our own): untouched.
+        set_pid(&store, "vm", std::process::id());
+        let record = store.reconcile_pid_liveness("vm").unwrap();
+        assert_eq!(record.state, MachineState::Running);
+        assert_eq!(record.pid, std::process::id());
+        // Dead pid (a reaped child, deterministically gone):
+        // Running -> Stopped with the pid cleared.
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        // Paranoia: never reconcile our own recycled pid.
+        assert_ne!(dead, std::process::id());
+        set_pid(&store, "vm", dead);
+        let record = store.reconcile_pid_liveness("vm").unwrap();
+        assert_eq!(record.state, MachineState::Stopped);
+        assert_eq!(record.pid, 0);
+        // Stopped slots never revive through reconciliation.
+        set_pid(&store, "vm", std::process::id());
+        let record = store.reconcile_pid_liveness("vm").unwrap();
+        assert_eq!(record.state, MachineState::Stopped);
+    }
+
+    #[test]
+    fn pid_probe_sees_self_and_rejects_zero() {
+        assert!(pid_is_live(std::process::id()));
+        assert!(!pid_is_live(0));
     }
 }

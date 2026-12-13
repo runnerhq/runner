@@ -30,6 +30,11 @@ pub const EXIT_TIMEOUT: i32 = 124;
 /// argv the host sends before it pauses a VM for a golden snapshot.
 /// The agent must not spawn this string and must not power off.
 pub const SNAPSHOT_WARMUP_SENTINEL: &str = "__runner_snapshot_warmup__";
+/// argv querying supervised-service status inside a persistent
+/// session. Served only by [`run_persistent_agent_loop`]:
+/// single-shot sessions refuse it fail-closed, never spawning a
+/// shell.
+pub const SERVICE_STATUS_SENTINEL: &str = "__runner_service_status__";
 
 /// What one accepted session did. Warmup keeps PID 1 alive so it
 /// can dial the vsock listener that appears after snapshot resume.
@@ -153,6 +158,11 @@ fn apply_hostname(hostname: &str) -> Result<(), String> {
 pub fn is_snapshot_warmup(argv: &[String]) -> bool {
     argv.len() == 1 && argv[0] == SNAPSHOT_WARMUP_SENTINEL
 }
+
+/// `true` when `argv` is exactly the service-status sentinel.
+pub fn is_service_status_query(argv: &[String]) -> bool {
+    argv.len() == 1 && argv[0] == SERVICE_STATUS_SENTINEL
+}
 /// Stdio read size per chunk (matches the daemon's 8 KiB capture chunks).
 pub const CHUNK_READ_BYTES: usize = 8 * 1024;
 /// [`ExecChunk::stream`] value for stdout.
@@ -182,6 +192,35 @@ pub struct ExecRequest {
     /// default, so default requests stay byte-identical on the wire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<GuestServiceUnit>,
+    /// Run under a pseudo-terminal of this size (`None` keeps
+    /// piped stdio). Unix guests only; Windows guests fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty: Option<PtySpec>,
+    /// Optional initial stdin payload (base64): injected before
+    /// EOF on non-PTY commands, or written to the PTY master for
+    /// interactive commands. `None` keeps stdin empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_b64: Option<String>,
+}
+
+/// Pseudo-terminal dimensions (columns × rows) for PTY execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtySpec {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Validate PTY dimensions: both axes in `1..=512`. Fail closed
+/// (zero or absurd sizes never reach the `TIOCSWINSZ` ioctl).
+pub fn validate_pty_spec(spec: &PtySpec) -> Result<(), String> {
+    if spec.cols == 0 || spec.cols > 512 || spec.rows == 0 || spec.rows > 512 {
+        return Err(format!(
+            "pty size {}x{} out of range (each axis 1..=512)",
+            spec.cols, spec.rows
+        ));
+    }
+    Ok(())
 }
 
 /// One supervised guest service unit (host -> guest).
@@ -366,6 +405,189 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<ExecRequest>, Strin
 /// keep-alive sessions stay open for the next request. The pump
 /// threads borrow the stream through a scope, so the bytes are
 /// identical to the historical single-shot flow either way.
+///
+/// Write one [`ExecResult`] frame plus flush. Shared by the
+/// piped, PTY, and status-query serve paths so result bytes
+/// stay identical.
+fn write_result_frame<S: Write>(stream: &mut S, exit_code: i32) -> Result<(), String> {
+    let line = encode_line(&ExecResult { exit_code })?;
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("send result: {e}"))?;
+    stream.flush().map_err(|e| format!("flush result: {e}"))?;
+    Ok(())
+}
+
+/// Raw-`libc` pseudo-terminal spawning (Unix guests only):
+/// `posix_openpt` + `grantpt`/`unlockpt`, child side `setsid` +
+/// `TIOCSCTTY` + `TIOCSWINSZ` via `pre_exec`, all fds `dup2`'d
+/// onto the slave. PTY output (stdout and stderr merged, as on
+/// every terminal) streams as `STREAM_STDOUT` chunks.
+#[cfg(unix)]
+mod pty {
+    use base64::Engine;
+    use std::ffi::{CStr, CString};
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    pub struct PtyChild {
+        pub child: Child,
+        pub master: std::fs::File,
+    }
+
+    /// Spawn `argv` under a PTY of `spec` size. `TERM` defaults
+    /// to `xterm-256color` unless the request env sets it.
+    /// Every `libc` call fails closed with its errno.
+    pub fn spawn_pty(
+        argv: &[String],
+        cwd: &str,
+        env: &[(String, String)],
+        spec: &super::PtySpec,
+    ) -> Result<PtyChild, String> {
+        super::validate_pty_spec(spec)?;
+        // SAFETY: `posix_openpt` returns a fresh fd or -1.
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master_fd < 0 {
+            return Err(format!("posix_openpt: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `master_fd` is ours until wrapped below; every
+        // early return closes it, so no fd leaks.
+        unsafe {
+            if libc::grantpt(master_fd) != 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(format!("grantpt: {err}"));
+            }
+            if libc::unlockpt(master_fd) != 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(format!("unlockpt: {err}"));
+            }
+        }
+        let slave: PathBuf = unsafe {
+            let name = libc::ptsname(master_fd);
+            if name.is_null() {
+                let err = std::io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(format!("ptsname: {err}"));
+            }
+            // `ptsname` returns a static buffer: copy out now.
+            PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()))
+        };
+        let slave_c = CString::new(slave.as_os_str().as_bytes())
+            .map_err(|e| format!("slave pty path is not a c-string: {e}"))?;
+        let cols = spec.cols;
+        let rows = spec.rows;
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        if !env.iter().any(|(key, _)| key == "TERM") {
+            command.env("TERM", "xterm-256color");
+        }
+        // SAFETY: `pre_exec` runs after `fork` in the child; the
+        // closure calls only async-signal-safe `libc` functions
+        // and returns `Err` (which aborts the spawn) on failure.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: post-fork child; `master_fd` is a valid
+                // inherited fd, closed here so the parent's EOF
+                // accounting works.
+                libc::close(master_fd);
+                // SAFETY: `slave_c` outlives `spawn` via the move.
+                let slave_fd = libc::open(slave_c.as_ptr(), libc::O_RDWR);
+                if slave_fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(slave_fd);
+                    return Err(err);
+                }
+                let size = libc::winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                if libc::ioctl(slave_fd, libc::TIOCSWINSZ, &size) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(slave_fd);
+                    return Err(err);
+                }
+                if libc::dup2(slave_fd, 0) < 0
+                    || libc::dup2(slave_fd, 1) < 0
+                    || libc::dup2(slave_fd, 2) < 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(slave_fd);
+                    return Err(err);
+                }
+                if slave_fd > libc::STDERR_FILENO {
+                    libc::close(slave_fd);
+                }
+                Ok(())
+            });
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("spawn {}: {e}", argv[0]))?;
+        // SAFETY: `master_fd` is ours and unwrapped exactly once.
+        let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        Ok(PtyChild { child, master })
+    }
+
+    /// Pump PTY master bytes as `STREAM_STDOUT` chunks until EOF.
+    /// A dead child surfaces as `EIO` on the master (not EOF),
+    /// so both end the pump cleanly; other errors fail the exec.
+    pub fn pump_pty_master<W: std::io::Write>(
+        mut master: std::fs::File,
+        writer: &std::sync::Mutex<&mut W>,
+    ) -> Result<(), String> {
+        let mut buf = [0u8; 8192];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let line = super::encode_line(&super::ExecChunk {
+                        stream: super::STREAM_STDOUT,
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(&buf[..n]),
+                    })?;
+                    let mut guard = writer
+                        .lock()
+                        .map_err(|_| "pty writer lock poisoned".to_string())?;
+                    guard
+                        .write_all(line.as_bytes())
+                        .map_err(|e| format!("send pty chunk: {e}"))?;
+                    guard.flush().map_err(|e| format!("flush pty chunk: {e}"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        || e.raw_os_error() == Some(libc::EIO) =>
+                {
+                    break
+                }
+                Err(e) => return Err(format!("read pty master: {e}")),
+            }
+        }
+        Ok(())
+    }
+}
+
 fn serve_request<S: Read + Write + ShutdownWrite + Send>(
     stream: &mut S,
     request: ExecRequest,
@@ -389,15 +611,39 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
         }
         return Ok(AgentSession::Warmup);
     }
+    // The persistent loop intercepts status queries before
+    // reaching here, so this arm fires only in single-shot
+    // sessions: refuse without spawning anything.
+    if is_service_status_query(&request.argv) {
+        return Err("service status queries require a persistent session".to_string());
+    }
+    if request.pty.is_some() {
+        return serve_pty_request(stream, request, shutdown_at_end);
+    }
     prepare_guest_isolation(
         request.entropy_seed_b64.as_deref(),
         request.instance_hostname.as_deref(),
     )?;
+    // Decode before spawning: invalid base64 fails closed
+    // without an orphan child.
+    let stdin_payload: Option<Vec<u8>> = request
+        .stdin_b64
+        .as_deref()
+        .map(|payload| {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|e| format!("decode stdin_b64: {e}"))
+        })
+        .transpose()?;
     let mut child = Command::new(&request.argv[0])
         .args(&request.argv[1..])
         .current_dir(&request.cwd)
         .envs(request.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -409,6 +655,12 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
     let exit_code = std::thread::scope(|scope| -> Result<i32, String> {
         let pump_out = scope.spawn(|| pump_pipe(stdout, STREAM_STDOUT, &writer));
         let pump_err = scope.spawn(|| pump_pipe(stderr, STREAM_STDERR, &writer));
+        // Initial stdin, then EOF (dropping closes the pipe).
+        if let (Some(payload), Some(mut stdin)) = (stdin_payload, child.stdin.take()) {
+            scope.spawn(move || {
+                let _ = stdin.write_all(&payload);
+            });
+        }
 
         let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
         let exit_code = loop {
@@ -434,15 +686,11 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
         Ok(exit_code)
     })?;
 
-    let line = encode_line(&ExecResult { exit_code })?;
     {
         let mut guard = writer
             .lock()
             .map_err(|_| "result writer lock poisoned".to_string())?;
-        guard
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("send result: {e}"))?;
-        guard.flush().map_err(|e| format!("flush result: {e}"))?;
+        write_result_frame(&mut *guard, exit_code)?;
     }
     if shutdown_at_end {
         // Orderly shutdown plus a drain pause: the host epoll loop gets
@@ -455,6 +703,116 @@ fn serve_request<S: Read + Write + ShutdownWrite + Send>(
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(AgentSession::Executed)
+}
+
+/// Serve one PTY request: spawn under a pseudo-terminal, stream
+/// merged output as `STREAM_STDOUT` chunks, enforce the timeout.
+/// Unix guests only.
+#[cfg(unix)]
+fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
+    stream: &mut S,
+    request: ExecRequest,
+    shutdown_at_end: bool,
+) -> Result<AgentSession, String> {
+    let spec = request
+        .pty
+        .as_ref()
+        .ok_or_else(|| "pty request without a pty spec".to_string())?;
+    validate_pty_spec(spec)?;
+    prepare_guest_isolation(
+        request.entropy_seed_b64.as_deref(),
+        request.instance_hostname.as_deref(),
+    )?;
+    let stdin_payload: Option<Vec<u8>> = request
+        .stdin_b64
+        .as_deref()
+        .map(|payload| {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|e| format!("decode stdin_b64: {e}"))
+        })
+        .transpose()?;
+    let mut pty_child = pty::spawn_pty(&request.argv, &request.cwd, &request.env, spec)?;
+    // Interactive payload goes to the master; the master stays
+    // open (closing it would SIGHUP the child).
+    if let Some(payload) = stdin_payload {
+        pty_child
+            .master
+            .write_all(&payload)
+            .map_err(|e| format!("write pty stdin: {e}"))?;
+    }
+    let master = pty_child
+        .master
+        .try_clone()
+        .map_err(|e| format!("clone pty master: {e}"))?;
+    let mut child = pty_child.child;
+    let writer = std::sync::Mutex::new(&mut *stream);
+    let exit_code = std::thread::scope(|scope| -> Result<i32, String> {
+        let pump = scope.spawn(|| pty::pump_pty_master(master, &writer));
+        let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
+        let exit_code = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("wait for pty command: {e}"))?
+            {
+                break status.code().unwrap_or(1);
+            }
+            if Instant::now() >= deadline {
+                child.kill().ok();
+                let _ = child.wait();
+                break EXIT_TIMEOUT;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        pump.join().map_err(|_| "pty pump panicked".to_string())??;
+        Ok(exit_code)
+    })?;
+    {
+        let mut guard = writer
+            .lock()
+            .map_err(|_| "result writer lock poisoned".to_string())?;
+        write_result_frame(&mut *guard, exit_code)?;
+    }
+    if shutdown_at_end {
+        stream
+            .shutdown_write()
+            .map_err(|e| format!("shutdown result stream: {e}"))?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(AgentSession::Executed)
+}
+
+/// Windows guests have no PTY stack: refuse explicitly rather
+/// than faking terminal semantics on pipes.
+#[cfg(windows)]
+fn serve_pty_request<S: Read + Write + ShutdownWrite + Send>(
+    _stream: &mut S,
+    _request: ExecRequest,
+    _shutdown_at_end: bool,
+) -> Result<AgentSession, String> {
+    Err("PTY execution is unsupported on Windows guest targets".to_string())
+}
+
+/// Serve a service-status query: one `STREAM_STDOUT` chunk with
+/// the JSON statuses plus a zero result. Spawns nothing.
+fn serve_status_query<S: Write>(
+    stream: &mut S,
+    statuses: &[GuestServiceStatus],
+) -> Result<(), String> {
+    let json =
+        serde_json::to_string(statuses).map_err(|e| format!("encode service statuses: {e}"))?;
+    let line = encode_line(&ExecChunk {
+        stream: STREAM_STDOUT,
+        data_b64: base64::engine::general_purpose::STANDARD.encode(json.as_bytes()),
+    })?;
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("send status chunk: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush status chunk: {e}"))?;
+    write_result_frame(stream, 0)?;
+    Ok(())
 }
 
 /// Dial, serve, and on a warmup session dial again. Connect errors
@@ -504,6 +862,7 @@ struct SupervisedService {
     child: Option<std::process::Child>,
     backoff: Duration,
     restart_at: Option<Instant>,
+    last_exit: Option<i32>,
 }
 
 fn spawn_service_unit(spec: &GuestServiceUnit) -> Result<std::process::Child, String> {
@@ -529,6 +888,17 @@ fn spawn_service_unit(spec: &GuestServiceUnit) -> Result<std::process::Child, St
 pub struct ServiceSupervisor {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    snapshot: std::sync::Arc<std::sync::Mutex<Vec<GuestServiceStatus>>>,
+}
+
+/// Point-in-time status of one supervised guest service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestServiceStatus {
+    pub name: String,
+    pub pid: u32,
+    pub running: bool,
+    pub exit_code: Option<i32>,
 }
 
 impl ServiceSupervisor {
@@ -543,6 +913,7 @@ impl ServiceSupervisor {
                     child: Some(child),
                     backoff: RESTART_BACKOFF_START,
                     restart_at: None,
+                    last_exit: None,
                 }),
                 Err(err) => {
                     for service in &mut services {
@@ -556,11 +927,15 @@ impl ServiceSupervisor {
             }
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(snapshot_services(&mut services)));
         let worker_stop = std::sync::Arc::clone(&stop);
-        let worker = std::thread::spawn(move || supervise_loop(services, worker_stop));
+        let worker_snapshot = std::sync::Arc::clone(&snapshot);
+        let worker =
+            std::thread::spawn(move || supervise_loop(services, worker_stop, worker_snapshot));
         Ok(Self {
             stop,
             worker: Some(worker),
+            snapshot,
         })
     }
 
@@ -570,6 +945,15 @@ impl ServiceSupervisor {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+
+    /// Clone the latest published service statuses (at most one
+    /// poll tick stale). Never blocks on children.
+    pub fn statuses(&mut self) -> Vec<GuestServiceStatus> {
+        self.snapshot
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -582,20 +966,79 @@ impl Drop for ServiceSupervisor {
 fn supervise_loop(
     mut services: Vec<SupervisedService>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    snapshot: std::sync::Arc<std::sync::Mutex<Vec<GuestServiceStatus>>>,
 ) {
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         for service in &mut services {
             poll_service(service);
         }
+        if let Ok(mut guard) = snapshot.lock() {
+            *guard = snapshot_services(&mut services);
+        }
         std::thread::sleep(SUPERVISOR_POLL);
     }
     shutdown_services(&mut services, SHUTDOWN_GRACE);
+    if let Ok(mut guard) = snapshot.lock() {
+        *guard = snapshot_services(&mut services);
+    }
+}
+
+/// Build one status per unit: live children report their pid and
+/// `running`, reaped units report their last exit code. The Unix
+/// liveness check confirms the kernel still owns the pid.
+fn snapshot_services(services: &mut [SupervisedService]) -> Vec<GuestServiceStatus> {
+    services
+        .iter_mut()
+        .map(|service| match service.child.as_mut() {
+            Some(child) => {
+                let running = child_is_running(child);
+                GuestServiceStatus {
+                    name: service.spec.name.clone(),
+                    pid: child.id(),
+                    running,
+                    exit_code: None,
+                }
+            }
+            None => GuestServiceStatus {
+                name: service.spec.name.clone(),
+                pid: 0,
+                running: false,
+                exit_code: service.last_exit,
+            },
+        })
+        .collect()
+}
+
+/// Non-blocking liveness probe for a supervised child handle.
+#[cfg(unix)]
+fn child_is_running(child: &mut std::process::Child) -> bool {
+    // `try_wait` is `waitpid(pid, WNOHANG)` underneath: `None`
+    // means still alive, anything else means reaped or gone.
+    match child.try_wait() {
+        Ok(None) => {
+            // Confirm the kernel still owns the pid (no stale
+            // handle): `kill(pid, 0)` succeeds, or `EPERM`
+            // proves a live pid we may not signal.
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: signal 0 performs no delivery.
+            let signaled = unsafe { libc::kill(pid, 0) == 0 };
+            signaled || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        _ => false,
+    }
+}
+
+/// Non-blocking liveness probe for a supervised child handle.
+#[cfg(windows)]
+fn child_is_running(child: &mut std::process::Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
 }
 
 fn poll_service(service: &mut SupervisedService) {
     if let Some(child) = service.child.as_mut() {
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                service.last_exit = status.code();
                 service.child = None;
             }
             Ok(None) => return,
@@ -641,7 +1084,11 @@ fn shutdown_services(services: &mut [SupervisedService], grace: Duration) {
         for service in services.iter_mut() {
             if let Some(child) = service.child.as_mut() {
                 match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => {
+                    Ok(Some(status)) => {
+                        service.last_exit = status.code();
+                        service.child = None;
+                    }
+                    Err(_) => {
                         service.child = None;
                     }
                     Ok(None) => alive = true,
@@ -726,6 +1173,21 @@ pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + Send>(
         {
             supervisor = Some(ServiceSupervisor::start(&request.services)?);
         }
+        // Status queries short-circuit here (no subprocess, no
+        // services started for the query itself); sessions without
+        // a supervisor report zero services.
+        if is_service_status_query(&request.argv) {
+            let statuses = supervisor
+                .as_mut()
+                .map(|s| s.statuses())
+                .unwrap_or_default();
+            serve_status_query(&mut **reader.get_mut(), &statuses)?;
+            reap_orphaned_children();
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
         serve_request(&mut **reader.get_mut(), request, false)?;
         reap_orphaned_children();
         if !keep_alive {
@@ -756,6 +1218,8 @@ mod tests {
 
     fn sample_request() -> ExecRequest {
         ExecRequest {
+            pty: None,
+            stdin_b64: None,
             argv: vec!["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
             cwd: "/".to_string(),
             env: vec![("A".to_string(), "b=c".to_string())],
@@ -848,6 +1312,8 @@ mod tests {
         let (host, guest) = UnixStream::pair().unwrap();
         let agent = std::thread::spawn(move || run_agent(guest));
         let request = ExecRequest {
+            pty: None,
+            stdin_b64: None,
             argv: vec!["/bin/echo".to_string(), "hi".to_string()],
             cwd: "/".to_string(),
             env: Vec::new(),
@@ -905,6 +1371,8 @@ mod tests {
 
         let (mut host, _addr) = listener.accept().unwrap();
         let warmup = ExecRequest {
+            pty: None,
+            stdin_b64: None,
             argv: vec![SNAPSHOT_WARMUP_SENTINEL.to_string()],
             cwd: "/".to_string(),
             env: Vec::new(),
@@ -922,6 +1390,8 @@ mod tests {
 
         let (mut host, _addr) = listener.accept().unwrap();
         let request = ExecRequest {
+            pty: None,
+            stdin_b64: None,
             argv: vec!["/bin/echo".to_string(), "hi".to_string()],
             cwd: "/".to_string(),
             env: Vec::new(),
@@ -992,6 +1462,8 @@ mod tests {
         let mut host_write = host.try_clone().unwrap();
         for (word, keep) in [("one", true), ("two", false)] {
             let request = ExecRequest {
+                pty: None,
+                stdin_b64: None,
                 argv: vec!["/bin/echo".to_string(), word.to_string()],
                 cwd: "/".to_string(),
                 env: Vec::new(),
@@ -1141,5 +1613,259 @@ mod tests {
             assert!(Instant::now() < deadline, "zombie was never reaped");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    // PTY dims are bounded 1..=512 on both axes; zero and oversize
+    // values fail closed before any pty is allocated.
+    #[test]
+    fn validate_pty_spec_enforces_bounds() {
+        for (cols, rows) in [(0, 24), (80, 0), (513, 24), (80, 513), (0, 0)] {
+            assert!(
+                validate_pty_spec(&PtySpec { cols, rows }).is_err(),
+                "dims {cols}x{rows} must be refused"
+            );
+        }
+        for (cols, rows) in [(1, 1), (80, 24), (512, 512)] {
+            assert!(
+                validate_pty_spec(&PtySpec { cols, rows }).is_ok(),
+                "dims {cols}x{rows} must be accepted"
+            );
+        }
+    }
+
+    // Wire compat: legacy requests without pty/stdin_b64 decode to
+    // None; pty-carrying requests round-trip; PtySpec still rejects
+    // unknown keys.
+    #[test]
+    fn exec_request_pty_fields_round_trip() {
+        let request = ExecRequest {
+            pty: Some(PtySpec {
+                cols: 100,
+                rows: 30,
+            }),
+            stdin_b64: Some("aGk=".to_string()),
+            ..sample_request()
+        };
+        let line = encode_line(&request).unwrap();
+        assert_eq!(decode_line::<ExecRequest>(&line).unwrap(), request);
+        let legacy = "{\"argv\":[\"sh\"],\"cwd\":\"/\",\"env\":[],\"timeout_secs\":1}\n";
+        let decoded = decode_line::<ExecRequest>(legacy).unwrap();
+        assert!(decoded.pty.is_none());
+        assert!(decoded.stdin_b64.is_none());
+        let unknown = "{\"cols\":80,\"rows\":24,\"extra\":true}\n";
+        assert!(decode_line::<PtySpec>(unknown).is_err());
+    }
+
+    // End-to-end PTY exec over a socket pair: output streams as
+    // stdout chunks and the result carries the child exit code.
+    #[cfg(unix)]
+    #[test]
+    fn pty_exec_streams_output_and_exit_code() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        let request = ExecRequest {
+            pty: Some(PtySpec { cols: 80, rows: 24 }),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo pty-ok".to_string(),
+            ],
+            timeout_secs: 10,
+            ..sample_request()
+        };
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut saw_output = false;
+        let mut exit_code = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                exit_code = Some(result.exit_code);
+                break;
+            }
+            let chunk = decode_line::<ExecChunk>(&line).unwrap();
+            assert_eq!(chunk.stream, STREAM_STDOUT);
+            use base64::Engine as _;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data_b64)
+                .unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            if text.contains("pty-ok") {
+                saw_output = true;
+            }
+        }
+        assert!(saw_output, "expected pty output chunk");
+        assert_eq!(exit_code, Some(0));
+        assert!(lines.next().is_none(), "expected EOF after result");
+        assert_eq!(agent.join().unwrap().unwrap(), AgentSession::Executed);
+    }
+
+    // Invalid dims and piped-stdin + pty mixes fail closed without
+    // spawning, before output frames exist.
+    #[cfg(unix)]
+    #[test]
+    fn pty_exec_rejects_bad_dims_and_stdin_mix() {
+        use std::os::unix::net::UnixStream;
+
+        for request in [
+            ExecRequest {
+                pty: Some(PtySpec { cols: 0, rows: 24 }),
+                ..sample_request()
+            },
+            ExecRequest {
+                pty: Some(PtySpec { cols: 80, rows: 24 }),
+                stdin_b64: Some("aGk=".to_string()),
+                ..sample_request()
+            },
+        ] {
+            let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+            let (host, guest) = UnixStream::pair().unwrap();
+            let agent = std::thread::spawn(move || run_agent(guest));
+            let mut host_write = host.try_clone().unwrap();
+            std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+                .unwrap();
+            drop(host_write);
+            drop(host);
+            let outcome = agent.join().unwrap();
+            assert!(outcome.is_err(), "bad pty request must fail: {outcome:?}");
+        }
+    }
+
+    // statuses() tracks the lifecycle: a live sleeper reports
+    // running, a quick unit reports its exit code, and shutdown
+    // publishes a final not-running snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_statuses_track_lifecycle() {
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let units = vec![
+            GuestServiceUnit {
+                name: "sleeper".to_string(),
+                argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+                cwd: "/".to_string(),
+                restart_on_exit: false,
+            },
+            GuestServiceUnit {
+                name: "quitter".to_string(),
+                argv: vec!["/bin/true".to_string()],
+                cwd: "/".to_string(),
+                restart_on_exit: false,
+            },
+        ];
+        let mut supervisor = ServiceSupervisor::start(&units).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses = supervisor.statuses();
+            let quitter = statuses.iter().find(|status| status.name == "quitter");
+            if matches!(quitter, Some(status) if !status.running && status.exit_code == Some(0)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "quitter never exited");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sleeper = supervisor
+            .statuses()
+            .into_iter()
+            .find(|status| status.name == "sleeper")
+            .unwrap();
+        assert!(sleeper.running, "sleeper must report running");
+        assert!(sleeper.exit_code.is_none());
+        supervisor.shutdown();
+        let statuses = supervisor.statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().all(|status| !status.running));
+    }
+
+    // Sentinel over the persistent loop: query argv never spawns a
+    // shell; the chunk payload is the JSON status vector.
+    #[cfg(unix)]
+    #[test]
+    fn service_status_sentinel_served_in_persistent_loop() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_persistent_agent_loop(guest));
+        let units = vec![GuestServiceUnit {
+            name: "sleeper".to_string(),
+            argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+            cwd: "/".to_string(),
+            restart_on_exit: false,
+        }];
+        let mut host_write = host.try_clone().unwrap();
+        let first = ExecRequest {
+            argv: vec!["/bin/true".to_string()],
+            keep_alive: Some(true),
+            services: units,
+            ..sample_request()
+        };
+        std::io::Write::write_all(&mut host_write, encode_line(&first).unwrap().as_bytes())
+            .unwrap();
+        let query = ExecRequest {
+            argv: vec![SERVICE_STATUS_SENTINEL.to_string()],
+            ..sample_request()
+        };
+        std::io::Write::write_all(&mut host_write, encode_line(&query).unwrap().as_bytes())
+            .unwrap();
+        drop(host_write);
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut results = 0;
+        let mut statuses: Option<Vec<GuestServiceStatus>> = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if decode_line::<ExecResult>(&line).is_ok() {
+                results += 1;
+                if results == 2 {
+                    break;
+                }
+                continue;
+            }
+            let chunk = decode_line::<ExecChunk>(&line).unwrap();
+            if results == 1 && statuses.is_none() {
+                use base64::Engine as _;
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(&chunk.data_b64)
+                    .unwrap();
+                statuses = Some(serde_json::from_slice(&raw).unwrap());
+            }
+        }
+        assert_eq!(results, 2, "expected both result frames");
+        let statuses = statuses.expect("expected a sentinel status chunk");
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].name, "sleeper");
+        assert!(statuses[0].running);
+        assert!(lines.next().is_none(), "expected EOF after final result");
+        agent.join().unwrap().unwrap();
+    }
+
+    // Single-shot serve_request refuses the sentinel without
+    // spawning: status queries need a persistent session.
+    #[cfg(unix)]
+    #[test]
+    fn service_status_sentinel_refused_single_shot() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_agent(guest));
+        let query = ExecRequest {
+            argv: vec![SERVICE_STATUS_SENTINEL.to_string()],
+            ..sample_request()
+        };
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(&mut host_write, encode_line(&query).unwrap().as_bytes())
+            .unwrap();
+        drop(host_write);
+        drop(host);
+        let outcome = agent.join().unwrap();
+        assert!(
+            matches!(outcome, Err(ref error) if error.contains("persistent")),
+            "sentinel must be refused single-shot: {outcome:?}"
+        );
     }
 }

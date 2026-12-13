@@ -48,6 +48,8 @@ fn guest_binary_serves_one_uds_session() {
         instance_hostname: None,
         keep_alive: None,
         services: Vec::new(),
+        pty: None,
+        stdin_b64: None,
     };
     writer
         .write_all(encode_line(&request).unwrap().as_bytes())

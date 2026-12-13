@@ -286,6 +286,8 @@ async fn dispatch_command(
 ) -> Result<i32, String> {
     let (entropy_seed_b64, instance_hostname) = fresh_vm_identity();
     let request = runner_guest_agent::ExecRequest {
+        pty: None,
+        stdin_b64: None,
         argv: command.to_vec(),
         cwd: "/".to_string(),
         env: if inherit_env {
