@@ -1932,6 +1932,19 @@ async fn machine_caller(
     }
 }
 
+/// Snake-case profile name for tenant allowlist checks
+/// (`WorkloadProfile` serializes `snake_case`; unknown shapes
+/// fail closed downstream since they never match).
+fn profile_snake(profile: runner_core::fs::machine::WorkloadProfile) -> String {
+    serde_json::to_value(profile)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| serde::de::Error::custom("profile not a string"))
+        })
+        .unwrap_or_default()
+}
+
 /// Refuse tenant-scoped callers touching another tenant's (or an
 /// unscoped) machine. Session callers pass through. Returns the
 /// denial response when refused, `None` when allowed.
@@ -2234,21 +2247,20 @@ async fn create_machine_route(
         Ok(runtime) => runtime,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    if let Some(tenant) = caller.tenant_scope() {
+    // Fail-fast pre-checks; the store commit re-enforces the cap
+    // atomically, so concurrent creates can never slip past.
+    let tenant_quota: Option<usize> = if let Some(tenant) = caller.tenant_scope() {
         let store = match control_tenant_store(&state) {
             Ok(store) => store,
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
-        let profile_snake = serde_json::to_value(spec.profile)
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| serde::de::Error::custom("profile not a string"))
-            })
-            .unwrap_or_default();
-        if let Err(e) = store.check_profile(tenant, &profile_snake) {
+        if let Err(e) = store.check_profile(tenant, &profile_snake(spec.profile)) {
             return api_error(StatusCode::FORBIDDEN, e);
         }
+        let tenant_record = match store.load_tenant(tenant) {
+            Ok(record) => record,
+            Err(e) => return api_error(StatusCode::FORBIDDEN, e),
+        };
         let current = runtime
             .store()
             .count_for_tenant(tenant)
@@ -2257,8 +2269,11 @@ async fn create_machine_route(
             return api_error(StatusCode::FORBIDDEN, e);
         }
         spec.tenant_id = Some(tenant.to_string());
-    }
-    match runtime.create_machine(&spec) {
+        Some(tenant_record.max_machines as usize)
+    } else {
+        None
+    };
+    match runtime.create_machine_with_quota(&spec, tenant_quota) {
         Ok(record) => {
             audit_mutation(
                 state.audit_log.as_ref(),
@@ -2272,6 +2287,7 @@ async fn create_machine_route(
             )
                 .into_response()
         }
+        Err(e) if e.contains("machine quota reached") => api_error(StatusCode::FORBIDDEN, e),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -2311,10 +2327,20 @@ async fn fork_machine_route(
     if let Some(response) = check_tenant_ownership(&caller, &parent) {
         return response;
     }
-    if let Some(tenant) = caller.tenant_scope() {
+    // Fail-fast pre-checks; the store commit re-enforces the cap
+    // atomically. The fork inherits the parent's profile, so a
+    // profile revoked after the parent was created still refuses.
+    let tenant_quota: Option<usize> = if let Some(tenant) = caller.tenant_scope() {
         let store = match control_tenant_store(&state) {
             Ok(store) => store,
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if let Err(e) = store.check_profile(tenant, &profile_snake(parent.profile)) {
+            return api_error(StatusCode::FORBIDDEN, e);
+        }
+        let tenant_record = match store.load_tenant(tenant) {
+            Ok(record) => record,
+            Err(e) => return api_error(StatusCode::FORBIDDEN, e),
         };
         let current = runtime
             .store()
@@ -2323,8 +2349,14 @@ async fn fork_machine_route(
         if let Err(e) = store.check_quota(tenant, current) {
             return api_error(StatusCode::FORBIDDEN, e);
         }
-    }
-    match runtime.fork_machine(&name, &body.fork_name).await {
+        Some(tenant_record.max_machines as usize)
+    } else {
+        None
+    };
+    match runtime
+        .fork_machine_with_quota(&name, &body.fork_name, tenant_quota)
+        .await
+    {
         Ok(record) => {
             audit_mutation(
                 state.audit_log.as_ref(),
@@ -2342,6 +2374,7 @@ async fn fork_machine_route(
             )
                 .into_response()
         }
+        Err(e) if e.contains("machine quota reached") => api_error(StatusCode::FORBIDDEN, e),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -2972,6 +3005,129 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn tenant_machine_quota_is_atomic_and_fork_checks_profile() {
+        use super::CreateMachineBody;
+        use super::ForkMachineBody;
+
+        let dir = runner_core::test_support::TempDir::new("srv-quota-race").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let mut tenants =
+            super::super::tenants::TenantStore::open(dir.path().join("tenants.json")).unwrap();
+        let (_, tenant_key) = tenants
+            .create_tenant("acme", "Acme", 2, vec!["agent_workspace".to_string()])
+            .unwrap();
+
+        let create_body = |name: &str| CreateMachineBody {
+            name: name.to_string(),
+            backend: Some("process".to_string()),
+            profile: None,
+            agent: None,
+            root: None,
+            gpu_count: None,
+            gpu_sku: None,
+            vcpus: None,
+            mem_mib: None,
+            services: None,
+        };
+        // Seed one slot; one quota unit remains.
+        let (status, body) = response_json(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::Json(create_body("q1")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+
+        // Concurrent creates race the last unit: exactly one wins
+        // and the loser gets 403 (the atomic commit closes the
+        // check-then-act race the pre-check cannot see).
+        let (first, second) = tokio::join!(
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::Json(create_body("q2")),
+            ),
+            super::create_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::Json(create_body("q3")),
+            ),
+        );
+        let (status_a, body_a) = response_json(first).await;
+        let (status_b, body_b) = response_json(second).await;
+        let mut statuses = [status_a, status_b];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [
+                axum::http::StatusCode::CREATED,
+                axum::http::StatusCode::FORBIDDEN
+            ],
+            "{body_a} {body_b}"
+        );
+        let denied = if status_a == axum::http::StatusCode::FORBIDDEN {
+            &body_a
+        } else {
+            &body_b
+        };
+        assert!(
+            denied["error"].as_str().unwrap().contains("quota"),
+            "{denied}"
+        );
+        // Zero leaked slots: the loser left nothing behind.
+        let (status, body) = response_json(
+            super::list_machines(axum::extract::State(state.clone()), bearer(&tenant_key)).await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 2);
+
+        // Forks count too: at-cap tenants cannot fork either.
+        let (status, body) = response_json(
+            super::fork_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("q1".to_string()),
+                axum::Json(ForkMachineBody {
+                    fork_name: "q1-fork".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
+
+        // A profile revoked after the parent was created still
+        // refuses the fork (routes re-open the store per call).
+        let tenant_file = dir.path().join("tenants.json");
+        let raw = std::fs::read_to_string(&tenant_file).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        json["tenants"]["acme"]["allowed_profiles"] = serde_json::json!(["gpu_build"]);
+        std::fs::write(&tenant_file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let (status, body) = response_json(
+            super::fork_machine_route(
+                axum::extract::State(state.clone()),
+                bearer(&tenant_key),
+                axum::extract::Path("q1".to_string()),
+                axum::Json(ForkMachineBody {
+                    fork_name: "q1-fork2".to_string(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("profile"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

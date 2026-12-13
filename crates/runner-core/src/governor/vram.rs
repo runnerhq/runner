@@ -530,13 +530,16 @@ impl HostCapabilities {
     /// Child env pinning a job to its picked devices: CUDA picks
     /// emit `CUDA_DEVICE_ORDER` + `CUDA_VISIBLE_DEVICES` indices,
     /// ROCm picks emit `ROCR_VISIBLE_DEVICES` ordinals resolved
-    /// against this host's `rocm_ordinals` table. Shared picks and
-    /// empty input emit nothing (CPU/KVM jobs never constrain
-    /// devices); unresolvable cards skip.
+    /// against this host's `rocm_ordinals` table, generic picks
+    /// emit `ONEAPI_DEVICE_SELECTOR=level_zero:<ords>` (plus
+    /// `ZE_AFFINITY_MASK=<ords>` when an Intel card is picked).
+    /// Shared picks and empty input emit nothing (CPU/KVM jobs
+    /// never constrain devices); unresolvable cards skip.
     pub fn placement_env(&self, picks: &[DevicePick]) -> Vec<(String, String)> {
         let mut cuda: Vec<String> = Vec::new();
         let mut rocm: Vec<String> = Vec::new();
         let mut oneapi: Vec<String> = Vec::new();
+        let mut affinity: Vec<String> = Vec::new();
         for pick in picks {
             match &pick.device_id {
                 DeviceId::Cuda(index) => cuda.push(index.to_string()),
@@ -545,9 +548,12 @@ impl HostCapabilities {
                         rocm.push(ordinal.to_string());
                     }
                 }
-                id @ DeviceId::Generic { .. } => {
+                id @ DeviceId::Generic { vendor, .. } => {
                     if let Some(ordinal) = self.generic_ordinal(id) {
                         oneapi.push(ordinal.to_string());
+                        if vendor == "intel" {
+                            affinity.push(ordinal.to_string());
+                        }
                     }
                 }
                 DeviceId::Shared => {}
@@ -566,6 +572,9 @@ impl HostCapabilities {
                 "ONEAPI_DEVICE_SELECTOR".to_string(),
                 format!("level_zero:{}", oneapi.join(",")),
             ));
+        }
+        if !affinity.is_empty() {
+            env.push(("ZE_AFFINITY_MASK".to_string(), affinity.join(",")));
         }
         env
     }
@@ -1171,8 +1180,9 @@ fn is_display_class(class_id: &str) -> bool {
 /// for vendors the NVML/amdgpu sensors do not own (Intel plus
 /// future PCI GPUs). NVIDIA/AMD cards skip (owned by the
 /// cuda/rocm sensors — never double-counted); non-display
-/// classes and malformed ids skip. Sysfs VRAM fills totals when
-/// exposed, else the card registers presence (`total_mb == 0`,
+/// classes and malformed ids skip. Sysfs VRAM (`mem_info_vram_*`,
+/// falling back to Intel `lmem_total`/`lmem_used`) fills totals
+/// when exposed, else the card registers presence (`total_mb == 0`,
 /// visible in inventory, never VRAM-schedulable). Hermetic over
 /// `root` (`/sys/class/drm` in production; fake roots in
 /// tests). Sorted by [`device_sort_key`] (vendor, card).
@@ -1199,6 +1209,10 @@ fn probe_generic_drm(root: &Path) -> Vec<VramSample> {
             if vendor == "nvidia" || vendor == "amd" {
                 continue;
             }
+            // Intel kernel nodes expose `lmem_total`/`lmem_used`
+            // instead of the amdgpu `mem_info_vram_*` ABI; try
+            // both, with `lmem_used` optional (total-known /
+            // free-unknown). Absent totals stay presence-only.
             let (total_mb, free_mb) = match (
                 read_sysfs_u64(&device.join("mem_info_vram_total")),
                 read_sysfs_u64(&device.join("mem_info_vram_used")),
@@ -1207,7 +1221,16 @@ fn probe_generic_drm(root: &Path) -> Vec<VramSample> {
                     total_b / 1024 / 1024,
                     Some(total_b.saturating_sub(used_b) / 1024 / 1024),
                 ),
-                _ => (0, None),
+                _ => match (
+                    read_sysfs_u64(&device.join("lmem_total")),
+                    read_sysfs_u64(&device.join("lmem_used")),
+                ) {
+                    (Some(total_b), used_b) => (
+                        total_b / 1024 / 1024,
+                        used_b.map(|used| total_b.saturating_sub(used) / 1024 / 1024),
+                    ),
+                    _ => (0, None),
+                },
             };
             devices.push(VramSample {
                 id: DeviceId::Generic {
@@ -2152,9 +2175,11 @@ mod tests {
         }
     }
 
-    /// Build one fake PCI DRM card with class/vendor ids and
-    /// optional `mem_info_vram_*` meminfo (absent files model
-    /// presence-only cards: detected, never VRAM-schedulable).
+    /// Build one fake PCI DRM card with class/vendor ids,
+    /// optional `mem_info_vram_*` meminfo, and optional Intel
+    /// `lmem_total`/`lmem_used` (`lmem_used` itself optional:
+    /// total-known/free-unknown). Absent files model
+    /// presence-only cards: detected, never VRAM-schedulable.
     /// Sysfs values carry trailing newlines, like the kernel.
     #[cfg(target_os = "linux")]
     fn fake_pci_card(
@@ -2163,6 +2188,7 @@ mod tests {
         class: &str,
         vendor: &str,
         meminfo: Option<(u64, u64)>,
+        lmem: Option<(u64, Option<u64>)>,
     ) {
         let device = root.join(name).join("device");
         std::fs::create_dir_all(&device).unwrap();
@@ -2171,6 +2197,12 @@ mod tests {
         if let Some((total, used)) = meminfo {
             std::fs::write(device.join("mem_info_vram_total"), format!("{total}\n")).unwrap();
             std::fs::write(device.join("mem_info_vram_used"), format!("{used}\n")).unwrap();
+        }
+        if let Some((total, used)) = lmem {
+            std::fs::write(device.join("lmem_total"), format!("{total}\n")).unwrap();
+            if let Some(used) = used {
+                std::fs::write(device.join("lmem_used"), format!("{used}\n")).unwrap();
+            }
         }
     }
 
@@ -3470,23 +3502,25 @@ drm-memory-vram:\t2 GiB
             "0x030000",
             "0x8086",
             Some((16 << 30, 4 << 30)),
+            None,
         );
         // NVIDIA + AMD display cards: owned by the cuda/rocm
         // sensors, never double-counted here (`nvidia_drm`
         // exposes no meminfo files on real hardware).
-        fake_pci_card(dir.path(), "card1", "0x030200", "0x10de", None);
+        fake_pci_card(dir.path(), "card1", "0x030200", "0x10de", None, None);
         fake_pci_card(
             dir.path(),
             "card2",
             "0x030000",
             "0x1002",
             Some((24 << 30, 2 << 30)),
+            None,
         );
         // Audio-class function, malformed vendor, and a
         // presence-only card (no meminfo files).
-        fake_pci_card(dir.path(), "card3", "0x040300", "0x8086", None);
-        fake_pci_card(dir.path(), "card4", "0x030000", "bogus", None);
-        fake_pci_card(dir.path(), "card5", "0x030000", "0x8086", None);
+        fake_pci_card(dir.path(), "card3", "0x040300", "0x8086", None, None);
+        fake_pci_card(dir.path(), "card4", "0x030000", "bogus", None, None);
+        fake_pci_card(dir.path(), "card5", "0x030000", "0x8086", None, None);
         // Unknown-but-valid vendor gets a `pci-<hex>` slug.
         fake_pci_card(
             dir.path(),
@@ -3494,6 +3528,33 @@ drm-memory-vram:\t2 GiB
             "0x030000",
             "0x1af4",
             Some((4 << 30, 0)),
+            None,
+        );
+        // Intel `lmem` ABI: full pair, total-only, and a card
+        // exposing both ABIs at once (`mem_info` wins).
+        fake_pci_card(
+            dir.path(),
+            "card7",
+            "0x030000",
+            "0x8086",
+            None,
+            Some((32 << 30, Some(8 << 30))),
+        );
+        fake_pci_card(
+            dir.path(),
+            "card8",
+            "0x030000",
+            "0x8086",
+            None,
+            Some((16 << 30, None)),
+        );
+        fake_pci_card(
+            dir.path(),
+            "card9",
+            "0x030000",
+            "0x8086",
+            Some((8 << 30, 1 << 30)),
+            Some((64 << 30, Some(0))),
         );
 
         let generic = probe_generic_drm(dir.path());
@@ -3518,6 +3579,39 @@ drm-memory-vram:\t2 GiB
                     },
                     total_mb: 0,
                     free_mb: None,
+                    product_name: None,
+                    gpu_sku: Some("generic-intel".to_string()),
+                    compute_cap: None,
+                },
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "intel".to_string(),
+                        card: "card7".to_string(),
+                    },
+                    total_mb: 32768,
+                    free_mb: Some(24576),
+                    product_name: None,
+                    gpu_sku: Some("generic-intel".to_string()),
+                    compute_cap: None,
+                },
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "intel".to_string(),
+                        card: "card8".to_string(),
+                    },
+                    total_mb: 16384,
+                    free_mb: None,
+                    product_name: None,
+                    gpu_sku: Some("generic-intel".to_string()),
+                    compute_cap: None,
+                },
+                VramSample {
+                    id: DeviceId::Generic {
+                        vendor: "intel".to_string(),
+                        card: "card9".to_string(),
+                    },
+                    total_mb: 8192,
+                    free_mb: Some(7168),
                     product_name: None,
                     gpu_sku: Some("generic-intel".to_string()),
                     compute_cap: None,
@@ -3595,14 +3689,18 @@ drm-memory-vram:\t2 GiB
             Some("generic-intel"),
         );
         assert_eq!(picks.len(), 1);
-        // Placement pins the generic ordinal via Level Zero.
+        // Placement pins the generic ordinal via Level Zero,
+        // plus the Intel affinity mask.
         let env = caps.placement_env(&picks);
         assert_eq!(
             env,
-            vec![(
-                "ONEAPI_DEVICE_SELECTOR".to_string(),
-                "level_zero:0".to_string()
-            )]
+            vec![
+                (
+                    "ONEAPI_DEVICE_SELECTOR".to_string(),
+                    "level_zero:0".to_string()
+                ),
+                ("ZE_AFFINITY_MASK".to_string(), "0".to_string()),
+            ]
         );
         // Inventory counts and advertises generic cards.
         assert_eq!(caps.gpu_count(), 2);
@@ -3645,6 +3743,34 @@ drm-memory-vram:\t2 GiB
             .is_empty());
         // Presence still counts (the card backs zero-floor jobs).
         assert_eq!(caps.gpu_count(), 1);
+    }
+
+    #[test]
+    fn non_intel_generic_picks_skip_affinity_mask() {
+        let caps = HostCapabilities {
+            generic_devices: vec![VramSample {
+                id: DeviceId::Generic {
+                    vendor: "pci-1af4".to_string(),
+                    card: "card0".to_string(),
+                },
+                total_mb: 4096,
+                free_mb: Some(4096),
+                product_name: None,
+                gpu_sku: Some("generic-pci-1af4".to_string()),
+                compute_cap: None,
+            }],
+            ..HostCapabilities::default()
+        };
+        let picks = caps.pick_devices(&["gpu".to_string()], 1024);
+        assert_eq!(picks.len(), 1);
+        // Level-Zero selector only: the affinity mask is Intel's.
+        assert_eq!(
+            caps.placement_env(&picks),
+            vec![(
+                "ONEAPI_DEVICE_SELECTOR".to_string(),
+                "level_zero:0".to_string()
+            )]
+        );
     }
 
     #[test]

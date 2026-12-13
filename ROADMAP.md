@@ -24,7 +24,7 @@ Milestone progression (Candidates L through T shipped through v2.26.0):
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
   -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
-  -> v2.26.0 (Candidate T, planned)
+  -> v2.26.0 (Candidate T)
 ```
 
 ## Shipped (v2.16.1 and prior)

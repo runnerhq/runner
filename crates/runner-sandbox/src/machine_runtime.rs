@@ -203,7 +203,18 @@ impl MachineRuntime {
 
     /// Create a root machine slot.
     pub fn create_machine(&self, spec: &NewMachineSpec) -> Result<MachineRecord, String> {
-        self.store.create_machine(spec)
+        self.create_machine_with_quota(spec, None)
+    }
+
+    /// [`Self::create_machine`] with an optional tenant machine
+    /// cap enforced atomically inside the store commit.
+    pub fn create_machine_with_quota(
+        &self,
+        spec: &NewMachineSpec,
+        tenant_max_machines: Option<usize>,
+    ) -> Result<MachineRecord, String> {
+        self.store
+            .create_machine_with_quota(spec, tenant_max_machines)
     }
 
     fn slot_path(&self, name: &str) -> PathBuf {
@@ -225,6 +236,18 @@ impl MachineRuntime {
         parent: &str,
         fork_name: &str,
     ) -> Result<MachineRecord, String> {
+        self.fork_machine_with_quota(parent, fork_name, None).await
+    }
+
+    /// [`Self::fork_machine`] with an optional tenant machine cap
+    /// enforced atomically inside the store commit (the fork
+    /// counts against the parent's tenant).
+    pub async fn fork_machine_with_quota(
+        &self,
+        parent: &str,
+        fork_name: &str,
+        tenant_max_machines: Option<usize>,
+    ) -> Result<MachineRecord, String> {
         // Preflight before touching the filesystem or the source VM:
         // a bad plan (notably a traversal fork_name) must fail with
         // zero staging dirs, zero hydration, and zero pause calls.
@@ -239,7 +262,12 @@ impl MachineRuntime {
         std::fs::create_dir_all(&staging).map_err(|e| format!("create fork staging: {e}"))?;
         match self.fork_into_staging(&parent_record, &staging).await {
             Ok(()) => {
-                let committed = self.store.commit_fork(&staging, fork_name, parent);
+                let committed = self.store.commit_fork_with_quota(
+                    &staging,
+                    fork_name,
+                    parent,
+                    tenant_max_machines,
+                );
                 if committed.is_err() {
                     let _ = std::fs::remove_dir_all(&staging);
                 }

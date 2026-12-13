@@ -414,6 +414,20 @@ impl MachineStore {
     /// Create a root (`fork_generation: 0`) machine slot with a fresh
     /// `vsock_cid`, empty workspace, and `Created` state.
     pub fn create_machine(&self, spec: &NewMachineSpec) -> Result<MachineRecord, String> {
+        self.create_machine_with_quota(spec, None)
+    }
+
+    /// [`Self::create_machine`] with an optional tenant machine cap
+    /// enforced atomically under the store lock: when both
+    /// `spec.tenant_id` and `tenant_max_machines` are set and the
+    /// tenant already holds that many slots, fail closed before
+    /// writing anything (no check-then-act race with concurrent
+    /// creates).
+    pub fn create_machine_with_quota(
+        &self,
+        spec: &NewMachineSpec,
+        tenant_max_machines: Option<usize>,
+    ) -> Result<MachineRecord, String> {
         let _lock = self.lock_store()?;
         let slot = self.slot_path(&spec.name)?;
         refuse_symlink(&slot, "machine slot")?;
@@ -425,6 +439,14 @@ impl MachineStore {
                 "machine capacity reached (max_machines {})",
                 self.max_machines
             ));
+        }
+        if let (Some(tenant), Some(max)) = (spec.tenant_id.as_deref(), tenant_max_machines) {
+            let current = self.count_for_tenant_locked(tenant)?;
+            if current >= max {
+                return Err(format!(
+                    "tenant '{tenant}' machine quota reached (max_machines {max})"
+                ));
+            }
         }
         let cid = self.allocate_vsock_cid_locked()?;
         let now = now_secs();
@@ -480,6 +502,13 @@ impl MachineStore {
     /// Count live slots attributed to one tenant slug. Used for
     /// control-plane quota checks.
     pub fn count_for_tenant(&self, tenant_id: &str) -> Result<usize, String> {
+        self.count_for_tenant_locked(tenant_id)
+    }
+
+    /// [`Self::count_for_tenant`] for callers already holding the
+    /// store lock (no inner lock: a single lock means no lock
+    /// ordering to deadlock).
+    fn count_for_tenant_locked(&self, tenant_id: &str) -> Result<usize, String> {
         Ok(self
             .list_machines()?
             .iter()
@@ -610,10 +639,34 @@ impl MachineStore {
         fork_name: &str,
         parent: &str,
     ) -> Result<MachineRecord, String> {
+        self.commit_fork_with_quota(staging, fork_name, parent, None)
+    }
+
+    /// [`Self::commit_fork`] with an optional tenant machine cap
+    /// enforced atomically under the store lock (the fork inherits
+    /// the parent's `tenant_id`, so the cap counts the parent's
+    /// tenant): at-cap tenants fail closed before the slot is
+    /// written or published.
+    pub fn commit_fork_with_quota(
+        &self,
+        staging: &Path,
+        fork_name: &str,
+        parent: &str,
+        tenant_max_machines: Option<usize>,
+    ) -> Result<MachineRecord, String> {
         // Authoritative under the store lock: the preflight in
         // `fork_machine` is fail-fast only.
         let _lock = self.lock_store()?;
         let parent_record = self.validate_fork_plan(parent, fork_name)?;
+        if let (Some(tenant), Some(max)) = (parent_record.tenant_id.as_deref(), tenant_max_machines)
+        {
+            let current = self.count_for_tenant_locked(tenant)?;
+            if current >= max {
+                return Err(format!(
+                    "tenant '{tenant}' machine quota reached (max_machines {max})"
+                ));
+            }
+        }
         // Validated above: the increment cannot overflow.
         let generation = parent_record.fork_generation + 1;
         let slot = self.root.join(fork_name);
