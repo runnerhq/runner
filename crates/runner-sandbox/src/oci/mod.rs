@@ -4581,6 +4581,31 @@ mod tests {
         );
     }
 
+    // Off Unix there are no device nodes to verify: strict CDI
+    // `deviceNodes` resolution fails closed with the unix-only
+    // refusal (never a silent unisolated launch).
+    #[test]
+    #[cfg(not(unix))]
+    fn resolve_launch_devices_refuses_device_nodes_off_unix() {
+        let dir = runner_core::test_support::TempDir::new("oci-cdi-nounix").unwrap();
+        std::fs::write(
+            dir.path().join("nvidia.json"),
+            r#"{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu",
+                "devices": [{"name": "0", "containerEdits": {"deviceNodes": [
+                    {"path": "/dev/nvidia0", "hostPath": "/dev/null",
+                     "type": "c", "major": 1, "minor": 3}]}}]}"#,
+        )
+        .unwrap();
+        let launch = ContainerLaunch {
+            gpus: vec!["nvidia.com/gpu=0".to_string()],
+            strict_devices: true,
+            cdi_dirs: Some(vec![dir.path().to_path_buf()]),
+            ..ContainerLaunch::default()
+        };
+        let err = resolve_launch_devices(&launch).unwrap_err();
+        assert!(err.contains("requires unix (rdev)"), "{err}");
+    }
+
     #[test]
     fn resolve_launch_devices_refuses_ld_preload_in_any_mode() {
         let dir = runner_core::test_support::TempDir::new("oci-cdi-preload").unwrap();
@@ -4606,6 +4631,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resolve_launch_devices_refreshes_strict_from_host() {
         // Strict refresh re-stats the recorded HOST node, not
         // the container path: passes on GPU-less hosts where a

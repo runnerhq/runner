@@ -2378,6 +2378,7 @@ mod tests {
         assert!(err.contains("bad-mig.json"), "{err}");
     }
 
+    #[cfg(unix)]
     fn refresh_entry(path: &str, host: Option<&str>, device_type: &str) -> OciLinuxDevice {
         OciLinuxDevice {
             path: path.to_string(),
@@ -2392,6 +2393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn refresh_cdi_devices_reads_live_numbers_from_host() {
         // Stale recorded numbers (195:0) refresh to the live
         // host node (/dev/null = 1:3); the container path and
@@ -2410,6 +2412,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn refresh_cdi_devices_fails_closed() {
         let dir = runner_core::test_support::TempDir::new("cdi-refresh").unwrap();
         let regular = dir.path().join("plain");
@@ -2444,6 +2447,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn selection_records_host_path_and_omits_it_from_bundle_json() {
         let spec = parse_cdi_spec_bytes(
             std::path::Path::new("nvidia.json"),
@@ -2460,5 +2464,31 @@ mod tests {
         let json = serde_json::to_value(&selection.devices[0]).unwrap();
         assert!(json.get("host_path").is_none(), "{json}");
         assert_eq!(json.get("path").unwrap(), "/dev/nvidia0");
+    }
+
+    // Cross-platform coverage for the parts that do not need live
+    // device nodes: the serde omission holds everywhere, and off
+    // Unix the refresh refuses cleanly (device verification is
+    // unix-only by design).
+    #[test]
+    fn host_path_is_omitted_from_bundle_json_and_refused_off_unix() {
+        let device = OciLinuxDevice {
+            path: "/dev/nvidia0".to_string(),
+            device_type: "c".to_string(),
+            major: 195,
+            minor: 0,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            host_path: Some("/dev/null".to_string()),
+        };
+        let json = serde_json::to_value(&device).unwrap();
+        assert!(json.get("host_path").is_none(), "{json}");
+        assert_eq!(json.get("path").unwrap(), "/dev/nvidia0");
+        #[cfg(not(unix))]
+        {
+            let err = refresh_cdi_devices(std::slice::from_ref(&device)).unwrap_err();
+            assert!(err.contains("requires unix (rdev)"), "{err}");
+        }
     }
 }
