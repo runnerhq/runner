@@ -326,13 +326,20 @@ fn pid_is_live(pid: u32) -> bool {
     )
 }
 
-/// Windows liveness via a query-limited handle: only
-/// `ERROR_INVALID_PARAMETER` (no such pid) proves death; access
-/// denials and other failures count as alive.
+/// Windows liveness via a query-limited handle plus an exit-code
+/// check: `OpenProcess` alone succeeds on an exited process while
+/// any `HANDLE` to it stays open, so only
+/// `ERROR_INVALID_PARAMETER` (no such pid) or a proven non-`STILL_ACTIVE`
+/// exit code proves death; access denials, `STILL_ACTIVE`, and
+/// ambiguous query errors count as alive.
 #[cfg(windows)]
 fn pid_is_live(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     if pid == 0 {
         return false;
     }
@@ -340,10 +347,12 @@ fn pid_is_live(pid: u32) -> bool {
     if handle.is_null() {
         return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
     }
+    let mut exit_code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     unsafe {
         CloseHandle(handle);
     }
-    true
+    !(ok != 0 && exit_code != STILL_ACTIVE as u32)
 }
 
 /// Atomic JSON write (staging file + rename). `meta.json` holds no
@@ -1242,15 +1251,20 @@ mod tests {
         assert_eq!(record.pid, std::process::id());
         // Dead pid (a reaped child, deterministically gone):
         // Running -> Stopped with the pid cleared.
-        #[cfg(unix)]
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // The `Child` drops at the end of this block so no open
+        // `HANDLE` keeps the exited process queryable on Windows.
+        let dead = {
+            #[cfg(unix)]
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            #[cfg(windows)]
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            pid
+        };
         // Paranoia: never reconcile our own recycled pid.
         assert_ne!(dead, std::process::id());
         set_pid(&store, "vm", dead);
