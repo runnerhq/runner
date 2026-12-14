@@ -220,6 +220,15 @@ enum Commands {
         /// Treat sandbox-guardrail warnings as fatal errors
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// Print the storage health report as JSON instead of checks
+        #[arg(long, default_value_t = false)]
+        storage_json: bool,
+    },
+    /// Probe host memory telemetry and placement tier
+    MemoryProbe {
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
     },
     /// Provider credential and connectivity checks
     Provider {
@@ -628,6 +637,19 @@ enum MachineCommands {
     Rm {
         /// Machine name
         name: String,
+    },
+    /// Forward a loopback TCP port into a running microvm
+    Port {
+        /// Machine name
+        name: String,
+        /// Loopback TCP port to listen on
+        local_port: u16,
+        /// Guest-side target port (validated nonzero; the UDS leg
+        /// always terminates at the guest agent channel)
+        guest_port: u16,
+        /// Bind address (loopback only; off-host binds refuse)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
     },
     /// Attach to a running machine (endpoints or interactive shell)
     Attach {
@@ -1825,15 +1847,96 @@ fn cmd_mcp_install(target: &str) -> Result<()> {
 }
 
 /// `runner doctor`: print the readiness report; exit 1 on any failure.
+/// Render one memory-probe text report (pure, for tests).
+fn render_memory_probe_text(
+    telemetry: &runner_core::governor::memory::MemoryTelemetry,
+    tier: runner_core::governor::memory::MemoryTier,
+) -> String {
+    use runner_core::governor::memory::MemoryTelemetry;
+    let MemoryTelemetry {
+        total_mb,
+        available_mb,
+        swap,
+        numa,
+        ecc_available,
+        psi_some_avg10,
+        ..
+    } = telemetry;
+    let commit_pct = runner_core::governor::memory::commit_pct_used(*total_mb, *available_mb);
+    let psi = psi_some_avg10.map_or("n/a".to_string(), |value| format!("{value:.2}"));
+    format!(
+        "memory: {total_mb} MB total, {available_mb} MB available \
+         ({commit_pct}% committed), tier {}\n\
+         swap: {} MB total, {} MB free, zram [{}], zswap {}\n\
+         numa: {} nodes, ecc: {}, psi_some_avg10: {psi}\n",
+        tier.name(),
+        swap.swap_total_mb,
+        swap.swap_free_mb,
+        swap.zram_devices.join(", "),
+        if swap.zswap_enabled { "on" } else { "off" },
+        numa.len(),
+        if *ecc_available { "yes" } else { "no" },
+    )
+}
+
+/// Render one memory-probe JSON report, pretty (pure, for tests).
+fn render_memory_probe_json(
+    telemetry: &runner_core::governor::memory::MemoryTelemetry,
+    tier: runner_core::governor::memory::MemoryTier,
+) -> String {
+    let commit_pct =
+        runner_core::governor::memory::commit_pct_used(telemetry.total_mb, telemetry.available_mb);
+    let value = serde_json::json!({
+        "tier": tier.name(),
+        "total_mb": telemetry.total_mb,
+        "available_mb": telemetry.available_mb,
+        "free_mb": telemetry.free_mb,
+        "commit_pct": commit_pct,
+        "swap_total_mb": telemetry.swap.swap_total_mb,
+        "swap_free_mb": telemetry.swap.swap_free_mb,
+        "zram_devices": telemetry.swap.zram_devices,
+        "zswap_enabled": telemetry.swap.zswap_enabled,
+        "numa_nodes": telemetry.numa.len(),
+        "ecc_available": telemetry.ecc_available,
+        "psi_some_avg10": telemetry.psi_some_avg10,
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `runner memory-probe`: host memory telemetry plus the
+/// deterministic fleet placement tier, as text or JSON.
+async fn cmd_memory_probe(format: &str) -> Result<()> {
+    use runner_core::governor::memory::{classify_memory_tier, detect_memory_telemetry};
+
+    let telemetry = detect_memory_telemetry();
+    let tier = classify_memory_tier(&telemetry);
+    match format.trim().to_ascii_lowercase().as_str() {
+        "text" => print!("{}", render_memory_probe_text(&telemetry, tier)),
+        "json" => println!("{}", render_memory_probe_json(&telemetry, tier)),
+        other => anyhow::bail!("unsupported memory-probe format {other:?}: want text|json"),
+    }
+    Ok(())
+}
+
 async fn cmd_doctor(
     config: &RunnerConfig,
     enterprise: bool,
     egress: bool,
     format: &str,
     strict: bool,
+    storage_json: bool,
 ) -> Result<()> {
     use runner_cli::doctor::{apply_strict, overall_ok, render_json, render_text, run_all};
 
+    if storage_json {
+        use runner_cli::doctor::{collect_storage_report, render_storage_json};
+        let report = collect_storage_report(config);
+        println!("{}", render_storage_json(&report));
+        if report.healthy {
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
     let strict = runner_core::config::is_strict(strict, config);
     if strict {
         eprintln!("[runner doctor] strict mode active: warnings treated as fatal errors");
@@ -2257,6 +2360,87 @@ async fn cmd_machine_control(config: &RunnerConfig, name: &str, action: &str) ->
         print!("{}", render_control_text(name, from, updated.state));
     }
     Ok(())
+}
+
+/// `runner machine port`: forward one loopback TCP port into a
+/// running microvm's guest agent channel until Ctrl-C. RBAC
+/// posture: the bind is loopback-only (never exposed off-host),
+/// the machine must be a running microvm with an online
+/// supervisor, and every leg refuses fail-closed.
+async fn cmd_machine_port(
+    config: &RunnerConfig,
+    name: &str,
+    local_port: u16,
+    guest_port: u16,
+    bind: &str,
+) -> Result<()> {
+    use runner_cli::commands::machine::{open_machine_runtime, validate_port_forward_request};
+
+    let addr = validate_port_forward_request(bind, local_port, guest_port, false)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let runtime = open_machine_runtime(config).map_err(|e| anyhow::anyhow!(e))?;
+    let vsock_uds = runtime
+        .microvm_port_parts(name)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    drive_port_forward(&addr, name, guest_port, &vsock_uds).await
+}
+
+/// Accept loop for one forward: each TCP connection gets one
+/// guest session (the guest dials per connection, mirroring
+/// attach). Ctrl-C closes the listener and returns.
+#[cfg(unix)]
+async fn drive_port_forward(
+    addr: &std::net::SocketAddr,
+    name: &str,
+    guest_port: u16,
+    vsock_uds: &std::path::Path,
+) -> Result<()> {
+    use runner_sandbox::vsock::VsockSession;
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("machine port bind {addr}: {e}"))?;
+    println!("forwarding {addr} -> machine {name:?} guest port {guest_port} (Ctrl-C to stop)");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("machine port forward stopped");
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted
+                    .map_err(|e| anyhow::anyhow!("machine port accept: {e}"))?;
+                let uds = vsock_uds.to_path_buf();
+                tokio::spawn(async move {
+                    match VsockSession::connect(&uds, std::time::Duration::from_secs(30)).await {
+                        Ok(mut session) => {
+                            match session.proxy(stream).await {
+                                Ok((from_guest, to_guest)) => eprintln!(
+                                    "machine port {peer} closed ({from_guest}B down, {to_guest}B up)"
+                                ),
+                                Err(err) => eprintln!("machine port {peer} proxy error: {err}"),
+                            }
+                            let _ = session.close().await;
+                        }
+                        Err(err) => {
+                            eprintln!("machine port {peer} needs a guest dial: {err}");
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// No vsock/UDS transport off Unix: refuse without binding.
+#[cfg(not(unix))]
+async fn drive_port_forward(
+    _addr: &std::net::SocketAddr,
+    _name: &str,
+    _guest_port: u16,
+    _vsock_uds: &std::path::Path,
+) -> Result<()> {
+    anyhow::bail!("unsupported on Windows: vsock transport")
 }
 
 /// `runner machine ls`: list machine slots.
@@ -3633,8 +3817,20 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             egress,
             format,
             strict,
+            storage_json,
         } => {
-            Box::pin(cmd_doctor(&config, enterprise, egress, &format, strict)).await?;
+            Box::pin(cmd_doctor(
+                &config,
+                enterprise,
+                egress,
+                &format,
+                strict,
+                storage_json,
+            ))
+            .await?;
+        }
+        Commands::MemoryProbe { format } => {
+            Box::pin(cmd_memory_probe(&format)).await?;
         }
         Commands::Provider { command } => {
             Box::pin(async {
@@ -3792,6 +3988,14 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     }
                     MachineCommands::Rm { name } => {
                         cmd_machine_control(&config, &name, "rm").await?;
+                    }
+                    MachineCommands::Port {
+                        name,
+                        local_port,
+                        guest_port,
+                        bind,
+                    } => {
+                        cmd_machine_port(&config, &name, local_port, guest_port, &bind).await?;
                     }
                     MachineCommands::Attach {
                         name,
@@ -4331,6 +4535,213 @@ mod tests {
                 },
             }
         ));
+    }
+
+    #[test]
+    fn machine_port_flags_parse_with_loopback_default() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "runner",
+            "machine",
+            "port",
+            "vm",
+            "8080",
+            "80",
+            "--bind",
+            "127.0.0.2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Machine {
+                command: MachineCommands::Port {
+                    local_port: 8080,
+                    guest_port: 80,
+                    ..
+                },
+            }
+        ));
+        if let Commands::Machine {
+            command: MachineCommands::Port { bind, .. },
+        } = cli.command
+        {
+            assert_eq!(bind, "127.0.0.2");
+        } else {
+            panic!("must parse as machine port");
+        }
+        // The bind defaults to loopback (never off-host).
+        let cli = Cli::try_parse_from(["runner", "machine", "port", "vm", "8080", "80"]).unwrap();
+        if let Commands::Machine {
+            command: MachineCommands::Port { bind, .. },
+        } = cli.command
+        {
+            assert_eq!(bind, "127.0.0.1");
+        } else {
+            panic!("must parse as machine port");
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_port_refuses_before_binding() {
+        let dir = runner_core::test_support::TempDir::new("cli-port").unwrap();
+        let mut config = RunnerConfig::default();
+        config.sandbox.machines.dir = Some(dir.path().join("machines"));
+        // Bad binds refuse before the runtime is consulted.
+        let err = cmd_machine_port(&config, "vm", 8080, 80, "0.0.0.0")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err:?}");
+        let err = cmd_machine_port(&config, "vm", 8080, 0, "127.0.0.1")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("guest port"), "{err:?}");
+        // Unknown machines refuse before anything binds.
+        let err = cmd_machine_port(&config, "ghost", 8080, 80, "127.0.0.1")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ghost"), "{err:?}");
+    }
+
+    /// End-to-end loopback forward: one TCP client through the
+    /// driver into one guest session, echoing both ways. The
+    /// driver task is aborted (its Ctrl-C arm is the only other
+    /// exit, and tests cannot press keys).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn machine_port_forwards_tcp_to_guest_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let dir = runner_core::test_support::TempDir::new("cli-port-fwd").unwrap();
+        let uds = dir.path().join("v.sock");
+        let driver_uds = uds.clone();
+        let driver =
+            tokio::spawn(async move { drive_port_forward(&addr, "vm", 80, &driver_uds).await });
+        let mut client = None;
+        for _ in 0..200 {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => {
+                    client = Some(stream);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+        let mut client = client.expect("driver must listen");
+        // Fake guest: dial the session socket and echo 4 bytes.
+        let guest = tokio::spawn(async move {
+            let path = runner_sandbox::vsock::guest_listen_path(&uds);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let stream = loop {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "driver never bound the session socket"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
+            };
+            let (mut read, mut write) = stream.into_split();
+            let mut word = [0u8; 4];
+            read.read_exact(&mut word).await.unwrap();
+            assert_eq!(&word, b"ping");
+            write.write_all(&word).await.unwrap();
+            write.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            read.read_to_end(&mut rest).await.unwrap();
+        });
+        client.write_all(b"ping").await.unwrap();
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ping");
+        client.shutdown().await.unwrap();
+        guest.await.unwrap();
+        driver.abort();
+    }
+
+    #[test]
+    fn memory_probe_flags_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["runner", "memory-probe"]).unwrap();
+        assert!(matches!(cli.command, Commands::MemoryProbe { .. }));
+        let cli = Cli::try_parse_from(["runner", "memory-probe", "--format", "json"]).unwrap();
+        if let Commands::MemoryProbe { format } = cli.command {
+            assert_eq!(format, "json");
+        } else {
+            panic!("must parse as memory-probe");
+        }
+    }
+
+    #[test]
+    fn doctor_storage_json_flag_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["runner", "doctor", "--storage-json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Doctor {
+                storage_json: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["runner", "doctor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Doctor {
+                storage_json: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn memory_probe_renders_text_and_json() {
+        use runner_core::governor::memory::{
+            classify_memory_tier, MemoryTelemetry, MemoryTier, SwapZramInfo,
+        };
+        let telemetry = MemoryTelemetry {
+            total_mb: 16000,
+            available_mb: 12000,
+            free_mb: 8000,
+            swap: SwapZramInfo {
+                swap_total_mb: 2048,
+                swap_free_mb: 2048,
+                ..SwapZramInfo::default()
+            },
+            ecc_available: true,
+            psi_some_avg10: Some(1.5),
+            ..MemoryTelemetry::default()
+        };
+        let tier = classify_memory_tier(&telemetry);
+        assert_eq!(tier, MemoryTier::Balanced);
+        let text = render_memory_probe_text(&telemetry, tier);
+        assert!(text.contains("16000 MB total"), "{text}");
+        assert!(text.contains("tier balanced"), "{text}");
+        assert!(text.contains("25% committed"), "{text}");
+        assert!(text.contains("psi_some_avg10: 1.50"), "{text}");
+        let json = render_memory_probe_json(&telemetry, tier);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["tier"], "balanced");
+        assert_eq!(value["total_mb"], 16000);
+        assert_eq!(value["commit_pct"], 25);
+        assert_eq!(value["numa_nodes"], 0);
+        assert_eq!(value["ecc_available"], true);
+        // Zero-total telemetry degrades without dividing by zero.
+        let empty = MemoryTelemetry::default();
+        let text = render_memory_probe_text(&empty, MemoryTier::Constrained);
+        assert!(text.contains("0% committed"), "{text}");
+        let json = render_memory_probe_json(&empty, MemoryTier::Constrained);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["commit_pct"], 0);
+    }
+
+    #[tokio::test]
+    async fn memory_probe_rejects_unknown_format() {
+        let err = cmd_memory_probe("yaml").await.unwrap_err();
+        assert!(err.to_string().contains("want text|json"), "{err:?}");
     }
 
     #[test]

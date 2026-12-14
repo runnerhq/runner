@@ -290,6 +290,17 @@ pub fn snapshot_create_payload(snapshot_path: &Path, mem_file_path: &Path) -> se
     })
 }
 
+/// Snapshot memory backend for `PUT /snapshot/load`: a per-VM
+/// file copy, or a lazily served `userfaultfd` handler UDS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemBackend<'a> {
+    /// `backend_type: "File"` at a per-VM `vm.mem` copy.
+    File(&'a Path),
+    /// `backend_type: "Uffd"` at a handler UDS (see
+    /// [`UFFD_HANDSHAKE_MAGIC`]).
+    Uffd(&'a Path),
+}
+
 /// `PUT /snapshot/load` payload. `mem_backend` is a file copy of the
 /// golden memory image. `vsock_override` points at this job's UDS.
 /// There is no `drive_overrides` field in SnapshotLoadParams.
@@ -310,6 +321,149 @@ pub fn snapshot_load_payload(
             "uds_path": vsock_uds_path.to_string_lossy(),
         },
     })
+}
+
+/// `PUT /snapshot/load` payload with a lazily served memory
+/// backend: `backend_type: "Uffd"` at `handler_uds_path`, where
+/// the handshake server passes page faults. No `vm.mem` copy is
+/// staged. There is no `drive_overrides` field in
+/// SnapshotLoadParams.
+pub fn snapshot_load_payload_uffd(
+    snapshot_path: &Path,
+    handler_uds_path: &Path,
+    vsock_uds_path: &Path,
+    resume_vm: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_path": snapshot_path.to_string_lossy(),
+        "mem_backend": {
+            "backend_path": handler_uds_path.to_string_lossy(),
+            "backend_type": "Uffd",
+        },
+        "resume_vm": resume_vm,
+        "vsock_override": {
+            "uds_path": vsock_uds_path.to_string_lossy(),
+        },
+    })
+}
+
+/// How long a restore waits for the resumed guest to dial its
+/// reseed session. Generous: slow resumes still reseed, while a
+/// dead guest fails the restore (instead of failing a later,
+/// longer exec wait).
+pub const POST_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fresh VM-generation id: 16 CSRNG bytes as lowercase
+/// `8-4-4-4-12` hex. Every snapshot restore and every live fork
+/// mints one (a new generation); it travels in the reseed frame
+/// and the fork artifacts for lineage correlation.
+pub fn fresh_vmgenid() -> String {
+    use rand::RngCore;
+    let mut id = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Fresh resume reseed: a 32-byte CSRNG seed (heap-boxed and
+/// `WIPEONFORK`-marked before filling, so forked children never
+/// inherit guest entropy) plus the host resume clock and a
+/// fresh [`fresh_vmgenid`] generation id.
+pub fn fresh_post_resume() -> runner_guest_agent::PostResume {
+    use rand::RngCore;
+    let mut seed = Box::new([0u8; 32]);
+    // SAFETY: heap allocation, exact length, writable.
+    unsafe { mark_wipe_on_fork(seed.as_mut_ptr(), seed.len()) };
+    rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
+    let encoded =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, seed.as_slice());
+    let resumed_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    runner_guest_agent::PostResume {
+        kind: runner_guest_agent::POST_RESUME_KIND.to_string(),
+        entropy_seed_b64: encoded,
+        resumed_at_unix,
+        vmgenid: Some(fresh_vmgenid()),
+    }
+}
+
+/// Best-effort OOM protection for this process: write `score`
+/// to `/proc/self/oom_score_adj`. `EPERM`/`EACCES` (locked-down
+/// containers) are ignored — the launch proceeds unprotected
+/// rather than failing a diagnostic. Out-of-range scores fail
+/// closed. No-op off Linux.
+pub fn set_oom_score_adj(score: i32) -> Result<(), String> {
+    set_oom_score_adj_inner(None, score)
+}
+
+/// Best-effort OOM protection for `pid` (the Firecracker child):
+/// same policy as [`set_oom_score_adj`], plus a raced child exit
+/// (`NotFound`) is ignored — there is nothing to protect.
+pub fn set_oom_score_adj_for_pid(pid: u32, score: i32) -> Result<(), String> {
+    set_oom_score_adj_inner(Some(pid), score)
+}
+
+#[cfg(target_os = "linux")]
+fn set_oom_score_adj_inner(target: Option<u32>, score: i32) -> Result<(), String> {
+    if !(-1000..=1000).contains(&score) {
+        return Err(format!("oom_score_adj {score} out of range -1000..=1000"));
+    }
+    let path = match target {
+        Some(pid) => format!("/proc/{pid}/oom_score_adj"),
+        None => "/proc/self/oom_score_adj".to_string(),
+    };
+    match std::fs::write(&path, score.to_string()) {
+        Ok(()) => Ok(()),
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Ok(()),
+            std::io::ErrorKind::NotFound if target.is_some() => Ok(()),
+            _ => Err(format!("oom_score_adj {path}: {err}")),
+        },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_oom_score_adj_inner(_target: Option<u32>, score: i32) -> Result<(), String> {
+    // Same fail-closed range everywhere; the write is Linux-only.
+    if !(-1000..=1000).contains(&score) {
+        return Err(format!("oom_score_adj {score} out of range -1000..=1000"));
+    }
+    Ok(())
+}
+
+/// Mark `[ptr, ptr + len)` wipe-on-fork (`MADV_WIPEONFORK`):
+/// forked children see zeros instead of inherited secrets.
+/// Best-effort (old kernels `EINVAL`, ignored); no-op off
+/// Linux, where the advice does not exist.
+///
+/// # Safety
+/// `ptr` must be valid and writable for `len` bytes. Null and
+/// empty ranges return without a syscall.
+pub unsafe fn mark_wipe_on_fork(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: upheld by the caller contract; the kernel
+        // validates the range and failures are ignored.
+        unsafe {
+            libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WIPEONFORK);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ptr, len);
+    }
 }
 
 /// Relative rootfs name inside a per-VM run directory.
@@ -467,6 +621,24 @@ impl FirecrackerClient {
         .await
     }
 
+    /// Load a full snapshot with lazily served memory
+    /// (`backend_type: "Uffd"` at `handler_uds_path`): no
+    /// `vm.mem` copy is staged; the handshake server faults
+    /// pages in from the golden backing.
+    pub async fn load_snapshot_uffd(
+        &self,
+        snapshot_path: &Path,
+        handler_uds_path: &Path,
+        vsock_uds_path: &Path,
+        resume_vm: bool,
+    ) -> Result<(), String> {
+        self.put(
+            "/snapshot/load",
+            &snapshot_load_payload_uffd(snapshot_path, handler_uds_path, vsock_uds_path, resume_vm),
+        )
+        .await
+    }
+
     /// Pause a running VM (`PATCH /vm { "state": "Paused" }`).
     pub async fn pause(&self) -> Result<(), String> {
         self.patch_vm_state("Paused").await
@@ -512,6 +684,9 @@ impl FirecrackerClient {
             snapshot_path: staging_dir.join("snapshot.json"),
             mem_path: staging_dir.join("vm.mem"),
             rootfs_path: src_rootfs.map(|_| staging_dir.join(RELATIVE_ROOTFS)),
+            // A live fork is a new VM generation: mint its
+            // correlation id with the artifacts.
+            vmgenid: Some(fresh_vmgenid()),
         };
         let copy_result = (|| -> Result<(), String> {
             materialize_private_file(&capture_snapshot, &artifacts.snapshot_path)?;
@@ -551,6 +726,9 @@ pub struct ForkSnapshotArtifacts {
     pub mem_path: PathBuf,
     /// Present exactly when the fork carries its own rootfs copy.
     pub rootfs_path: Option<PathBuf>,
+    /// VM-generation correlation id minted with the fork (see
+    /// [`fresh_vmgenid`]); `None` for legacy artifact sets.
+    pub vmgenid: Option<String>,
 }
 
 /// Bound for one API response read (local UDS; milliseconds normally).
@@ -687,6 +865,1126 @@ pub fn probe_kvm() -> bool {
         .write(true)
         .open(path)
         .is_ok()
+}
+
+/// MicroVM hypervisor backend selected for a launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HypervisorBackend {
+    /// Firecracker over `/dev/kvm` (needs [`VmCapabilities::kvm`]).
+    Firecracker,
+    /// No hypervisor: microVM launches fail closed before spawn.
+    #[default]
+    Disabled,
+}
+
+/// Host virtualization capabilities for Tier-1 launches. Every
+/// leg fails open to `false` off Linux or without the device —
+/// probes never error, launches decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmCapabilities {
+    /// `/dev/kvm` opens read/write ([`probe_kvm`]).
+    pub kvm: bool,
+    /// A `userfaultfd` object can be created (lazy snapshots).
+    pub userfaultfd: bool,
+    /// `memfd_create` succeeds (anonymous snapshot backing).
+    pub memfd: bool,
+    /// The guest VMGenID device is expected (host correlation
+    /// metadata; recorded, not emulated).
+    pub vmgenid: bool,
+}
+
+/// Probe host virtualization capabilities. Linux tests each leg
+/// live; other platforms report all `false` without errors.
+pub fn probe_vm_capabilities() -> VmCapabilities {
+    #[cfg(target_os = "linux")]
+    {
+        VmCapabilities {
+            kvm: probe_kvm(),
+            userfaultfd: probe_userfaultfd(),
+            memfd: probe_memfd(),
+            // Firecracker exposes no VMGenID device; the host
+            // mints correlation ids (see `fresh_vmgenid`) that
+            // travel in the reseed frame and fork artifacts.
+            vmgenid: false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        VmCapabilities::default()
+    }
+}
+
+/// True when a `userfaultfd` object can be created
+/// (`SYS_userfaultfd`, `O_CLOEXEC`). `EPERM` (locked-down
+/// `unprivileged_userfaultfd`) and `ENOSYS` (old kernels) both
+/// report incapable — the lazy loader maps them to its
+/// [`LazyMemPolicy`] fallback instead.
+#[cfg(target_os = "linux")]
+pub fn probe_userfaultfd() -> bool {
+    // SAFETY: direct syscall, no retained state; the fd (if any)
+    // closes immediately.
+    let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC as libc::c_long) };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: freshly returned owned fd.
+    unsafe { libc::close(fd as libc::c_int) };
+    true
+}
+
+/// No `userfaultfd` off Linux; always degrade.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_userfaultfd() -> bool {
+    false
+}
+
+/// True when `memfd_create` succeeds. Linux-only; elsewhere false.
+#[cfg(target_os = "linux")]
+fn probe_memfd() -> bool {
+    use std::ffi::CString;
+    let name = CString::new("runner-probe").expect("static name");
+    // SAFETY: valid name pointer, close-on-exec anonymous file.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr() as libc::c_long,
+            libc::MFD_CLOEXEC as libc::c_long,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: freshly returned owned fd.
+    unsafe { libc::close(fd as libc::c_int) };
+    true
+}
+
+/// Lazy snapshot-memory policy for [`open_restored_vm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LazyMemPolicy {
+    /// Copy the golden `vm.mem` (historical behavior).
+    #[default]
+    Disabled,
+    /// Serve lazily over `userfaultfd` when setup succeeds;
+    /// fall back to the standard CoW `vm.mem` mapping on
+    /// `EPERM`/`ENOSYS` (recording `fallback_reason`).
+    PreferUffd,
+    /// Serve lazily or refuse the restore fail-closed.
+    RequireUffd,
+}
+
+/// Fault statistics from one lazy-memory handler.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UffdStats {
+    /// Pages served from golden backing (`UFFDIO_COPY`).
+    pub faults_served: u64,
+    /// Zero pages served (`UFFDIO_ZEROPAGE`).
+    pub zeropages_served: u64,
+    /// Bytes mapped into the faulting region so far.
+    pub bytes_mapped: u64,
+    /// Why lazy setup fell back (or refused), if it did.
+    pub fallback_reason: Option<String>,
+    /// Last handler error, if the thread stopped early.
+    pub error: Option<String>,
+}
+
+/// One served guest-memory region: fault addresses in
+/// `[guest_base, guest_base + len)` map to
+/// `backing[file_offset + (addr - guest_base) ..]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UffdRegion {
+    /// Fault-address base (host virtual, in the faulting mm).
+    pub guest_base: u64,
+    /// Byte offset into the golden backing file.
+    pub file_offset: u64,
+    /// Region length in bytes.
+    pub len: u64,
+}
+
+/// Magic heading every UFFD handler handshake (`"RUFFD001"`).
+/// Runner-local fd-passing convention: the faulting side
+/// connects to the handler UDS, passes its `userfaultfd` fd via
+/// `SCM_RIGHTS`, and sends `magic + region-count + regions`
+/// (all little-endian `u64`). Verify byte-compatibility
+/// against a live Firecracker `Uffd` backend before relying on
+/// cross-process restores; the in-process loader and the
+/// synthetic-peer tests below prove the mechanism, not the
+/// vendor handshake.
+pub const UFFD_HANDSHAKE_MAGIC: u64 = 0x3130_3044_4646_5552;
+/// Cap on regions per handshake (bounds the header parse).
+pub const UFFD_HANDSHAKE_MAX_REGIONS: u64 = 16;
+
+/// Parse a handshake header: `magic + count + count * {base,
+/// offset, len}`. The `backing_len` bound keeps sparse tails
+/// out of cross-process restores — guest RAM must be fully
+/// backed, never silently zero-filled (the in-process mapping
+/// documents its own sparse-tail rule separately).
+pub fn parse_uffd_handshake(data: &[u8], backing_len: u64) -> Result<Vec<UffdRegion>, String> {
+    if data.len() < 16 {
+        return Err(format!(
+            "uffd handshake carries {} bytes, need a 16-byte header",
+            data.len()
+        ));
+    }
+    let magic = u64::from_le_bytes(data[0..8].try_into().expect("sliced"));
+    if magic != UFFD_HANDSHAKE_MAGIC {
+        return Err("uffd handshake has a bad magic".to_string());
+    }
+    let count = u64::from_le_bytes(data[8..16].try_into().expect("sliced"));
+    if count == 0 || count > UFFD_HANDSHAKE_MAX_REGIONS {
+        return Err(format!(
+            "uffd handshake wants {count} regions (1..={})",
+            UFFD_HANDSHAKE_MAX_REGIONS
+        ));
+    }
+    let want = 16usize + count as usize * 24;
+    if data.len() != want {
+        return Err(format!(
+            "uffd handshake carries {} bytes for {count} regions, need {want}",
+            data.len()
+        ));
+    }
+    let mut regions = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let off = 16 + i * 24;
+        let load = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("sliced"));
+        let region = UffdRegion {
+            guest_base: load(off),
+            file_offset: load(off + 8),
+            len: load(off + 16),
+        };
+        if region.len == 0 {
+            return Err(format!("uffd region {i} has zero length"));
+        }
+        region
+            .guest_base
+            .checked_add(region.len)
+            .ok_or_else(|| format!("uffd region {i} address range overflows"))?;
+        let end = region
+            .file_offset
+            .checked_add(region.len)
+            .ok_or_else(|| format!("uffd region {i} file range overflows"))?;
+        if end > backing_len {
+            return Err(format!(
+                "uffd region {i} reaches past the {backing_len}-byte backing"
+            ));
+        }
+        regions.push(region);
+    }
+    Ok(regions)
+}
+
+/// Outcome of [`prepare_lazy_mem`]: a live mapping when lazy
+/// setup won, plus the stats (which carry `fallback_reason` on
+/// eager fallback so callers can log why).
+#[derive(Debug)]
+pub struct LazyMemSetup {
+    pub mapping: Option<LazyMemMapping>,
+    pub stats: UffdStats,
+}
+
+/// Lazy-mapping setup failure: capability gaps fall back under
+/// [`LazyMemPolicy::PreferUffd`], everything else fails closed.
+#[derive(Debug)]
+enum LazyMemError {
+    /// Kernel facility missing (`EPERM`/`ENOSYS`, old kernels).
+    Incapable(String),
+    /// Bad inputs or host resources: never silently eager.
+    /// Only the Linux UFFD backend constructs it; the
+    /// non-Linux stub only reports [`LazyMemError::Incapable`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Fatal(String),
+}
+
+/// Prepare lazy snapshot memory under `policy`: `Disabled`
+/// stays eager; `PreferUffd` serves lazily when setup succeeds
+/// and falls back to the standard CoW `vm.mem` mapping on
+/// capability gaps (recording `fallback_reason`); `RequireUffd`
+/// refuses the restore fail-closed instead of falling back.
+pub fn prepare_lazy_mem(
+    backing_file: &Path,
+    len: u64,
+    policy: LazyMemPolicy,
+) -> Result<LazyMemSetup, String> {
+    if len == 0 {
+        return Err("lazy memory needs a nonzero length".to_string());
+    }
+    if policy == LazyMemPolicy::Disabled {
+        return Ok(LazyMemSetup {
+            mapping: None,
+            stats: UffdStats::default(),
+        });
+    }
+    match try_spawn_lazy_mapping(backing_file, len) {
+        Ok(mapping) => {
+            let stats = mapping.stats();
+            Ok(LazyMemSetup {
+                mapping: Some(mapping),
+                stats,
+            })
+        }
+        Err(LazyMemError::Incapable(reason)) => {
+            if policy == LazyMemPolicy::RequireUffd {
+                return Err(format!("lazy memory required but unavailable: {reason}"));
+            }
+            Ok(LazyMemSetup {
+                mapping: None,
+                stats: UffdStats {
+                    fallback_reason: Some(reason),
+                    ..UffdStats::default()
+                },
+            })
+        }
+        Err(LazyMemError::Fatal(err)) => Err(err),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_spawn_lazy_mapping(_backing_file: &Path, _len: u64) -> Result<LazyMemMapping, LazyMemError> {
+    Err(LazyMemError::Incapable(
+        "userfaultfd needs Linux".to_string(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn try_spawn_lazy_mapping(backing_file: &Path, len: u64) -> Result<LazyMemMapping, LazyMemError> {
+    uffd_impl::try_spawn_mapping(backing_file, len)
+}
+
+/// In-process lazy snapshot memory: an anonymous `memfd_create`
+/// file, `MAP_SHARED` into this process, registered with
+/// `userfaultfd` (`UFFDIO_API` + `UFFDIO_REGISTER`), with a
+/// background thread serving page faults from the golden
+/// backing (`UFFDIO_COPY`) or zeros (`UFFDIO_ZEROPAGE`).
+/// Dropping stops the thread, unmaps, and closes both fds.
+///
+/// Sparse-tail rule: reads past the golden backing serve as
+/// zeros, so [`prepare_lazy_mem`] refuses lengths beyond the
+/// backing fail-closed — only a sub-page rounding sliver may
+/// zero-fill, never a truncated snapshot.
+#[derive(Debug)]
+pub struct LazyMemMapping {
+    #[cfg(target_os = "linux")]
+    inner: Box<uffd_impl::Mapping>,
+    #[cfg(not(target_os = "linux"))]
+    _private: (),
+}
+
+impl LazyMemMapping {
+    /// Current fault statistics (cheap clone under a
+    /// poison-tolerant lock).
+    pub fn stats(&self) -> UffdStats {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.stats()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            UffdStats::default()
+        }
+    }
+
+    /// Base address of the served region.
+    pub fn base_addr(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.base_addr()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// Served length in bytes (page-rounded).
+    pub fn len(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.len()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// True when the region serves nothing (only the shell).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Linux `userfaultfd` engine. Every `unsafe` block names its
+/// invariant; every kernel failure maps to [`LazyMemError`] (or
+/// a fail-closed serve error) — the policy layer above decides
+/// fallback vs refusal.
+#[cfg(target_os = "linux")]
+mod uffd_impl {
+    use super::{LazyMemError, LazyMemMapping, UffdRegion, UffdStats};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    const UFFD_API: u64 = 0xAA;
+    const UFFDIO_REGISTER_MODE_MISSING: u64 = 0x01;
+    const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+    /// `UFFDIO_REGISTER | UFFDIO_COPY | UFFDIO_ZEROPAGE` ioctl bits.
+    const UFFD_REQUIRED_IOCTLS: u64 = (1 << 0) | (1 << 3) | (1 << 4);
+    /// Serve granularity ceiling per fault (one host page).
+    const POLL_TIMEOUT_MS: libc::c_int = 100;
+
+    /// `_IOWR(0xAA, nr, size)` for `userfaultfd` ioctls.
+    const fn uffd_iowr(nr: u64, size: usize) -> libc::c_ulong {
+        ((3u64 << 30) | ((size as u64) << 16) | (0xAA << 8) | nr) as libc::c_ulong
+    }
+
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UffdioRange {
+        start: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioRegister {
+        range: UffdioRange,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioCopy {
+        dst: u64,
+        src: u64,
+        len: u64,
+        mode: u64,
+        copy: i64,
+    }
+
+    #[repr(C)]
+    struct UffdioZeropage {
+        range: UffdioRange,
+        mode: u64,
+        zeropage: i64,
+    }
+
+    pub(super) fn host_page_size() -> Result<u64, LazyMemError> {
+        // SAFETY: pure sysconf query.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return Err(LazyMemError::Fatal(
+                "sysconf(_SC_PAGESIZE) failed".to_string(),
+            ));
+        }
+        Ok(page as u64)
+    }
+
+    fn errno_name(errno: i32) -> String {
+        if errno == libc::EPERM {
+            "EPERM".to_string()
+        } else if errno == libc::ENOSYS {
+            "ENOSYS".to_string()
+        } else {
+            format!("errno {errno}")
+        }
+    }
+
+    fn lock_stats(stats: &Mutex<UffdStats>) -> std::sync::MutexGuard<'_, UffdStats> {
+        stats.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Read-only private mapping of the golden backing file.
+    /// `Send + Sync`: the bytes are never mutated through this
+    /// handle (the kernel writes fault copies elsewhere).
+    #[derive(Debug)]
+    pub(super) struct MmapReadOnly {
+        ptr: *mut u8,
+        len: usize,
+        _file: std::fs::File,
+    }
+
+    // SAFETY: read-only mapping; no mutation through `ptr`.
+    unsafe impl Send for MmapReadOnly {}
+    // SAFETY: read-only mapping; no mutation through `ptr`.
+    unsafe impl Sync for MmapReadOnly {}
+
+    impl MmapReadOnly {
+        pub(super) fn open(path: &std::path::Path) -> Result<Self, String> {
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("lazy backing {}: {e}", path.display()))?;
+            let len = file
+                .metadata()
+                .map_err(|e| format!("lazy backing {}: {e}", path.display()))?
+                .len();
+            if len == 0 {
+                return Err(format!("lazy backing {} is empty", path.display()));
+            }
+            if len > isize::MAX as u64 {
+                return Err(format!(
+                    "lazy backing {} is too large ({len} bytes)",
+                    path.display()
+                ));
+            }
+            // SAFETY:live borrowed fd, private read-only mapping.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!(
+                    "lazy backing {}: mmap: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self {
+                ptr: ptr as *mut u8,
+                len: len as usize,
+                _file: file,
+            })
+        }
+
+        pub(super) fn len(&self) -> u64 {
+            self.len as u64
+        }
+
+        /// Whole backing as a byte slice.
+        ///
+        /// # Safety
+        /// The mapping outlives the borrow (owned `File` + `Drop`
+        /// unmap); callers must bound reads by [`len`](Self::len).
+        unsafe fn as_slice(&self) -> &[u8] {
+            // SAFETY: upheld by the caller bound.
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+
+    impl Drop for MmapReadOnly {
+        fn drop(&mut self) {
+            // SAFETY: the exact range this handle mapped.
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        }
+    }
+
+    /// Create a `userfaultfd` object. `EPERM`/`ENOSYS` report
+    /// incapability (policy fallback); any other errno fails
+    /// closed — an unexpected error must not silently degrade.
+    pub(super) fn uffd_create() -> Result<OwnedFd, LazyMemError> {
+        // SAFETY: direct syscall; the fd (if any) is owned below.
+        let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC as libc::c_long) };
+        if fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let reason = format!("userfaultfd: {}", errno_name(errno));
+            if errno == libc::EPERM || errno == libc::ENOSYS {
+                return Err(LazyMemError::Incapable(reason));
+            }
+            return Err(LazyMemError::Fatal(reason));
+        }
+        // SAFETY: freshly returned owned fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+
+    /// Run the `UFFDIO_API` handshake and require the
+    /// register/copy/zeropage ioctls. Failures mean the kernel
+    /// cannot serve — incapability, not a host fault.
+    pub(super) fn uffd_api(uffd: &OwnedFd) -> Result<(), LazyMemError> {
+        let mut api = UffdioApi {
+            api: UFFD_API,
+            features: 0,
+            ioctls: 0,
+        };
+        // SAFETY: valid uffd fd, valid out-struct.
+        let rc = unsafe {
+            libc::ioctl(
+                uffd.as_raw_fd(),
+                uffd_iowr(0x3F, std::mem::size_of::<UffdioApi>()),
+                &mut api,
+            )
+        };
+        if rc != 0 {
+            return Err(LazyMemError::Incapable(format!(
+                "UFFDIO_API: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if api.ioctls & UFFD_REQUIRED_IOCTLS != UFFD_REQUIRED_IOCTLS {
+            return Err(LazyMemError::Incapable(
+                "kernel lacks UFFDIO_REGISTER/COPY/ZEROPAGE".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register `[start, start + len)` for missing-page faults.
+    /// Failures (unaligned ranges, wrong mm state) report
+    /// incapability: the kernel refused to serve this mapping.
+    pub(super) fn uffd_register(uffd: &OwnedFd, start: u64, len: u64) -> Result<(), LazyMemError> {
+        let mut reg = UffdioRegister {
+            range: UffdioRange { start, len },
+            mode: UFFDIO_REGISTER_MODE_MISSING,
+            ioctls: 0,
+        };
+        // SAFETY: valid uffd fd, valid register struct.
+        let rc = unsafe {
+            libc::ioctl(
+                uffd.as_raw_fd(),
+                uffd_iowr(0x00, std::mem::size_of::<UffdioRegister>()),
+                &mut reg,
+            )
+        };
+        if rc != 0 {
+            return Err(LazyMemError::Incapable(format!(
+                "UFFDIO_REGISTER: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Serve one faulting page: `UFFDIO_COPY` from `src` (which
+    /// must hold `page` readable bytes) or `UFFDIO_ZEROPAGE`
+    /// when `src` is `None`. Short copies fail closed.
+    fn uffd_serve_page(
+        uffd: libc::c_int,
+        dst_page: u64,
+        src: Option<*const u8>,
+        page: u64,
+    ) -> Result<bool, String> {
+        if let Some(src) = src {
+            let mut copy = UffdioCopy {
+                dst: dst_page,
+                src: src as u64,
+                len: page,
+                mode: 0,
+                copy: 0,
+            };
+            // SAFETY: valid uffd fd; `src` holds `page` bytes
+            // (upheld by the caller bounds); `dst_page` lies in
+            // a registered range.
+            let rc = unsafe {
+                libc::ioctl(
+                    uffd,
+                    uffd_iowr(0x03, std::mem::size_of::<UffdioCopy>()),
+                    &mut copy,
+                )
+            };
+            if rc != 0 || copy.copy != page as i64 {
+                return Err(format!("UFFDIO_COPY: {}", std::io::Error::last_os_error()));
+            }
+            return Ok(true);
+        }
+        let mut zero = UffdioZeropage {
+            range: UffdioRange {
+                start: dst_page,
+                len: page,
+            },
+            mode: 0,
+            zeropage: 0,
+        };
+        // SAFETY: valid uffd fd; `dst_page` lies in a registered range.
+        let rc = unsafe {
+            libc::ioctl(
+                uffd,
+                uffd_iowr(0x04, std::mem::size_of::<UffdioZeropage>()),
+                &mut zero,
+            )
+        };
+        if rc != 0 || zero.zeropage != page as i64 {
+            return Err(format!(
+                "UFFDIO_ZEROPAGE: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Fault-handler loop shared by the in-process mapping and
+    /// the cross-process handshake server: poll the uffd fd,
+    /// map each fault address into `regions`, and serve one
+    /// page per fault from `backing` (zero-filling only the
+    /// agreed sparse tail). Faults outside every region, short
+    /// reads, and unexpected events fail closed.
+    pub(super) fn serve_uffd_fd(
+        uffd: libc::c_int,
+        regions: &[UffdRegion],
+        backing: &MmapReadOnly,
+        stats: &Mutex<UffdStats>,
+        stop: &AtomicBool,
+        page: u64,
+    ) -> Result<(), String> {
+        // Region bases must be page-aligned or the aligned-down
+        // fault page could precede the region (underflow).
+        for (i, region) in regions.iter().enumerate() {
+            if region.guest_base % page != 0 {
+                return Err(format!("uffd region {i} base is not page-aligned"));
+            }
+        }
+        let backing_len = backing.len();
+        // SAFETY: reads below stay within `backing_len`.
+        let bytes = unsafe { backing.as_slice() };
+        let mut msg = [0u8; 32];
+        while !stop.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: uffd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid one-entry poll set.
+            let ready = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+            if ready < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(format!("uffd poll: {}", errno_name(errno)));
+            }
+            if ready == 0 {
+                continue;
+            }
+            // SAFETY: valid fd, valid 32-byte buffer.
+            let n = unsafe { libc::read(uffd, msg.as_mut_ptr() as *mut libc::c_void, 32) };
+            if n < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR || errno == libc::EAGAIN {
+                    continue;
+                }
+                return Err(format!("uffd read: {}", errno_name(errno)));
+            }
+            if n != 32 {
+                return Err(format!("uffd short message ({n} bytes)"));
+            }
+            if msg[0] != UFFD_EVENT_PAGEFAULT {
+                return Err(format!("unexpected uffd event {:#x}", msg[0]));
+            }
+            let addr = u64::from_le_bytes(msg[16..24].try_into().expect("sliced"));
+            let region = regions
+                .iter()
+                .find(|r| addr >= r.guest_base && addr.wrapping_sub(r.guest_base) < r.len)
+                .ok_or_else(|| format!("uffd fault {addr:#x} is outside served regions"))?;
+            let fault_page = addr & !(page - 1);
+            let page_off = fault_page - region.guest_base + region.file_offset;
+            // Full page inside the backing: all-zero pages
+            // take `UFFDIO_ZEROPAGE` (golden images are full of
+            // them), the rest copy straight from the mapping.
+            // Partial/overhanging tails stage through a zeroed
+            // page so no uninitialized bytes ever reach the
+            // guest, with the same zero fast path.
+            let mut stage = Vec::new();
+            let src = if page_off + page <= backing_len {
+                let window = &bytes[page_off as usize..(page_off + page) as usize];
+                if window.iter().all(|byte| *byte == 0) {
+                    None
+                } else {
+                    // SAFETY: `page_off + page <= backing_len`.
+                    Some(unsafe { bytes.as_ptr().add(page_off as usize) })
+                }
+            } else if page_off < backing_len {
+                stage.resize(page as usize, 0u8);
+                let have = (backing_len - page_off) as usize;
+                stage[..have].copy_from_slice(&bytes[page_off as usize..]);
+                if stage.iter().all(|byte| *byte == 0) {
+                    None
+                } else {
+                    Some(stage.as_ptr())
+                }
+            } else {
+                None
+            };
+            let copied = uffd_serve_page(uffd, fault_page, src, page)?;
+            let mut stats = lock_stats(stats);
+            if copied {
+                stats.faults_served += 1;
+            } else {
+                stats.zeropages_served += 1;
+            }
+            stats.bytes_mapped += page;
+        }
+        Ok(())
+    }
+
+    /// Live in-process lazy mapping: the memfd file, the shared
+    /// mapping, the uffd object, and the serving thread. Drop
+    /// order stops the thread first so no fault outlives the
+    /// unmap (a fault after unmap would be a use-after-free).
+    #[derive(Debug)]
+    pub(super) struct Mapping {
+        base: u64,
+        len: u64,
+        map_ptr: *mut u8,
+        _memfd: OwnedFd,
+        _uffd: OwnedFd,
+        stop: Arc<AtomicBool>,
+        stats: Arc<Mutex<UffdStats>>,
+        thread: Option<JoinHandle<()>>,
+        _backing: Arc<MmapReadOnly>,
+    }
+
+    // SAFETY: the mapping/thread/stats move as one unit; the raw
+    // pointer is only dereferenced by the faulting process.
+    unsafe impl Send for Mapping {}
+
+    impl Mapping {
+        pub(super) fn stats(&self) -> UffdStats {
+            lock_stats(&self.stats).clone()
+        }
+
+        pub(super) fn base_addr(&self) -> u64 {
+            self.base
+        }
+
+        pub(super) fn len(&self) -> u64 {
+            self.len
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            // SAFETY: the exact range this handle mapped; the
+            // serving thread is gone so no fault can race it.
+            unsafe { libc::munmap(self.map_ptr as *mut libc::c_void, self.len as usize) };
+        }
+    }
+
+    fn memfd_create(name: &std::ffi::CStr) -> Result<OwnedFd, String> {
+        // SAFETY: valid name pointer, close-on-exec anonymous file.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr() as libc::c_long,
+                libc::MFD_CLOEXEC as libc::c_long,
+            )
+        };
+        if fd < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: freshly returned owned fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+
+    /// Build the in-process lazy mapping: capability checks
+    /// (`userfaultfd` + `UFFDIO_API`) run before any resource is
+    /// committed, so their failures leave nothing to clean up.
+    pub(super) fn try_spawn_mapping(
+        backing_file: &std::path::Path,
+        len: u64,
+    ) -> Result<LazyMemMapping, LazyMemError> {
+        let backing = Arc::new(MmapReadOnly::open(backing_file).map_err(LazyMemError::Fatal)?);
+        if len > backing.len() {
+            return Err(LazyMemError::Fatal(format!(
+                "lazy length {len} exceeds the {}-byte golden backing",
+                backing.len()
+            )));
+        }
+        let page = host_page_size()?;
+        let map_len = len.next_multiple_of(page);
+        let uffd = uffd_create()?;
+        uffd_api(&uffd)?;
+        let name = std::ffi::CString::new("runner-uffd").expect("static name");
+        let memfd = memfd_create(&name).map_err(LazyMemError::Fatal)?;
+        // SAFETY: valid owned fd, non-negative length.
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), map_len as libc::off_t) } != 0 {
+            return Err(LazyMemError::Fatal(format!(
+                "memfd ftruncate: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: valid fd/length; shared so the kernel faults
+        // (not present pages) reach the handler.
+        let map_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                memfd.as_raw_fd(),
+                0,
+            )
+        };
+        if map_ptr == libc::MAP_FAILED {
+            return Err(LazyMemError::Fatal(format!(
+                "memfd mmap: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let base = map_ptr as u64;
+        uffd_register(&uffd, base, map_len)?;
+        let thread_uffd = uffd
+            .try_clone()
+            .map_err(|e| LazyMemError::Fatal(format!("uffd dup: {e}")))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(UffdStats::default()));
+        let regions = vec![UffdRegion {
+            guest_base: base,
+            file_offset: 0,
+            len: map_len,
+        }];
+        let thread_backing = Arc::clone(&backing);
+        let thread_stats = Arc::clone(&stats);
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("runner-uffd".to_string())
+            .spawn(move || {
+                let raw = thread_uffd.as_raw_fd();
+                if let Err(err) = serve_uffd_fd(
+                    raw,
+                    &regions,
+                    &thread_backing,
+                    &thread_stats,
+                    &thread_stop,
+                    page,
+                ) {
+                    lock_stats(&thread_stats).error = Some(err);
+                }
+            })
+            .map_err(|e| {
+                // SAFETY: exact range just mapped; no thread serves it.
+                unsafe { libc::munmap(map_ptr, map_len as usize) };
+                LazyMemError::Fatal(format!("uffd handler spawn: {e}"))
+            })?;
+        Ok(LazyMemMapping {
+            inner: Box::new(Mapping {
+                base,
+                len: map_len,
+                map_ptr: map_ptr as *mut u8,
+                _memfd: memfd,
+                _uffd: uffd,
+                stop,
+                stats,
+                thread: Some(thread),
+                _backing: backing,
+            }),
+        })
+    }
+
+    /// One-shot cross-process UFFD handler: binds `uds_path`,
+    /// accepts a single fd-passing handshake (see
+    /// [`super::UFFD_HANDSHAKE_MAGIC`]), serves its faults from
+    /// the golden backing, and exits. Dropping stops a pending
+    /// accept and removes the socket.
+    pub(super) struct HandshakeServer {
+        path: std::path::PathBuf,
+        stop: Arc<AtomicBool>,
+        stats: Arc<Mutex<UffdStats>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl HandshakeServer {
+        pub(super) fn stats(&self) -> UffdStats {
+            lock_stats(&self.stats).clone()
+        }
+    }
+
+    impl Drop for HandshakeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Budget for one handshake accept + fd/region transfer.
+    const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub(super) fn spawn_handshake_server(
+        uds_path: &std::path::Path,
+        backing_file: &std::path::Path,
+    ) -> Result<HandshakeServer, String> {
+        let backing = Arc::new(MmapReadOnly::open(backing_file)?);
+        let page = host_page_size().map_err(|e| match e {
+            LazyMemError::Incapable(reason) | LazyMemError::Fatal(reason) => reason,
+        })?;
+        let listener = std::os::unix::net::UnixListener::bind(uds_path)
+            .map_err(|e| format!("uffd handshake bind {}: {e}", uds_path.display()))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("uffd handshake nonblocking: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(UffdStats::default()));
+        let thread_stats = Arc::clone(&stats);
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("runner-uffd-handshake".to_string())
+            .spawn(move || {
+                if let Err(err) =
+                    serve_handshake_once(&listener, &backing, &thread_stats, &thread_stop, page)
+                {
+                    lock_stats(&thread_stats).error = Some(err);
+                }
+            })
+            .map_err(|e| format!("uffd handshake spawn: {e}"))?;
+        Ok(HandshakeServer {
+            path: uds_path.to_path_buf(),
+            stop,
+            stats,
+            thread: Some(thread),
+        })
+    }
+
+    /// Accept one connection and serve its handshake. Any
+    /// failure fails the restore closed (recorded in stats):
+    /// half-served guest memory is worse than none.
+    fn serve_handshake_once(
+        listener: &std::os::unix::net::UnixListener,
+        backing: &MmapReadOnly,
+        stats: &Mutex<UffdStats>,
+        stop: &AtomicBool,
+        page: u64,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let stream = loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("uffd handshake stopped".to_string());
+            }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("uffd handshake accept timed out".to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("uffd handshake accept: {e}")),
+            }
+        };
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("uffd handshake stream: {e}"))?;
+        let (uffd, regions) = recv_handshake_fd(&stream, backing.len())?;
+        // `recv_handshake_fd` guarantees full backing coverage,
+        // so the serve loop only sees in-range faults.
+        serve_uffd_fd(uffd.as_raw_fd(), &regions, backing, stats, stop, page)
+    }
+
+    /// Receive one fd plus the region header over `stream`
+    /// (nonblocking, poll-bounded by [`HANDSHAKE_TIMEOUT`]).
+    /// Control and data may split across `recvmsg` calls; the fd
+    /// is harvested whenever its control message lands.
+    fn recv_handshake_fd(
+        stream: &std::os::unix::net::UnixStream,
+        backing_len: u64,
+    ) -> Result<(OwnedFd, Vec<UffdRegion>), String> {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut data = Vec::new();
+        let mut got_fd: Option<OwnedFd> = None;
+        // Ancillary room for one fd (16 used on 64-bit).
+        let mut control = [0u8; 64];
+        while std::time::Instant::now() < deadline {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid one-entry poll set.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
+            if ready < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(format!("uffd handshake poll: {}", errno_name(errno)));
+            }
+            if ready == 0 {
+                continue;
+            }
+            let mut payload = [0u8; 1024];
+            let mut iov = libc::iovec {
+                iov_base: payload.as_mut_ptr() as *mut libc::c_void,
+                iov_len: payload.len(),
+            };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+            hdr.msg_controllen = control.len();
+            // SAFETY: valid stream fd, valid iovec + control space.
+            let n = unsafe { libc::recvmsg(fd, &mut hdr, 0) };
+            if n < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR || errno == libc::EAGAIN {
+                    continue;
+                }
+                return Err(format!("uffd handshake recv: {}", errno_name(errno)));
+            }
+            if n == 0 {
+                return Err("uffd handshake peer closed".to_string());
+            }
+            data.extend_from_slice(&payload[..n as usize]);
+            if got_fd.is_none() {
+                // SAFETY: `hdr` just came back from `recvmsg`.
+                let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&hdr) };
+                while !cmsg.is_null() {
+                    // SAFETY: `cmsg` walks kernel-written control data.
+                    let (level, ctype, clen) = unsafe {
+                        (
+                            (*cmsg).cmsg_level,
+                            (*cmsg).cmsg_type,
+                            (*cmsg).cmsg_len as usize,
+                        )
+                    };
+                    if level == libc::SOL_SOCKET
+                        && ctype == libc::SCM_RIGHTS
+                        && clen
+                            >= unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) }
+                                as usize
+                    {
+                        // SAFETY: length-checked above; aligned copy.
+                        let raw = unsafe {
+                            let src = libc::CMSG_DATA(cmsg) as *const libc::c_int;
+                            std::ptr::read_unaligned(src)
+                        };
+                        if raw >= 0 {
+                            // SAFETY: fd just received via SCM_RIGHTS.
+                            got_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+                        }
+                        break;
+                    }
+                    // SAFETY: same walk as above.
+                    cmsg = unsafe { libc::CMSG_NXTHDR(&hdr, cmsg) };
+                }
+            }
+            if data.len() > 16 + super::UFFD_HANDSHAKE_MAX_REGIONS as usize * 24 {
+                return Err("uffd handshake header too large".to_string());
+            }
+            if data.len() >= 16 {
+                let count = u64::from_le_bytes(data[8..16].try_into().expect("sliced"));
+                if count == 0 || count > super::UFFD_HANDSHAKE_MAX_REGIONS {
+                    return Err(format!(
+                        "uffd handshake wants {count} regions (1..={})",
+                        super::UFFD_HANDSHAKE_MAX_REGIONS
+                    ));
+                }
+                let want = 16 + count as usize * 24;
+                if data.len() >= want {
+                    let regions = super::parse_uffd_handshake(&data[..want], backing_len)?;
+                    let fd = got_fd.ok_or_else(|| "uffd handshake carried no fd".to_string())?;
+                    return Ok((fd, regions));
+                }
+            }
+        }
+        Err("uffd handshake timed out".to_string())
+    }
 }
 
 /// Wait for a UDS path to accept connections (readiness polling).
@@ -865,6 +2163,10 @@ pub struct MicroVmSupervisor {
     /// child cwd exactly like `run_dir` but never deleted, since
     /// the slot outlives the supervisor.
     persistent_dir: Option<PathBuf>,
+    /// Lazy-memory handshake server for `Uffd` restores (Linux):
+    /// held for the VM's lifetime so faults keep serving.
+    #[cfg(target_os = "linux")]
+    uffd_server: Option<uffd_impl::HandshakeServer>,
 }
 
 impl MicroVmSupervisor {
@@ -874,6 +2176,8 @@ impl MicroVmSupervisor {
             child: None,
             run_dir: None,
             persistent_dir: None,
+            #[cfg(target_os = "linux")]
+            uffd_server: None,
         }
     }
 
@@ -894,6 +2198,19 @@ impl MicroVmSupervisor {
 
     pub fn client(&self) -> FirecrackerClient {
         FirecrackerClient::new(self.config.socket_path.clone())
+    }
+
+    /// Lazy-memory fault statistics for a `Uffd` restore (`None`
+    /// for file-backed restores and off Linux).
+    pub fn uffd_stats(&self) -> Option<UffdStats> {
+        #[cfg(target_os = "linux")]
+        {
+            self.uffd_server.as_ref().map(|server| server.stats())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     /// Launch Firecracker, wait for the API socket, and configure
@@ -949,6 +2266,48 @@ impl MicroVmSupervisor {
         mem_file_path: &Path,
         vsock_uds_path: &Path,
     ) -> Result<(), String> {
+        self.launch_restored_inner(
+            firecracker_bin,
+            snapshot_path,
+            &MemBackend::File(mem_file_path),
+            vsock_uds_path,
+        )
+        .await
+    }
+
+    /// Restore with lazily served memory (`backend_type: "Uffd"`):
+    /// `server` is held for the VM's lifetime on success (and
+    /// dropped, removing its socket, on failure). Linux only.
+    #[cfg(target_os = "linux")]
+    async fn launch_restored_uffd(
+        &mut self,
+        firecracker_bin: &Path,
+        snapshot_path: &Path,
+        handler_uds_path: &Path,
+        vsock_uds_path: &Path,
+        server: uffd_impl::HandshakeServer,
+    ) -> Result<(), String> {
+        let outcome = self
+            .launch_restored_inner(
+                firecracker_bin,
+                snapshot_path,
+                &MemBackend::Uffd(handler_uds_path),
+                vsock_uds_path,
+            )
+            .await;
+        if outcome.is_ok() {
+            self.uffd_server = Some(server);
+        }
+        outcome
+    }
+
+    async fn launch_restored_inner(
+        &mut self,
+        firecracker_bin: &Path,
+        snapshot_path: &Path,
+        backend: &MemBackend<'_>,
+        vsock_uds_path: &Path,
+    ) -> Result<(), String> {
         validate_pre_spawn(&self.config, false)?;
         if !probe_kvm() {
             return Err("/dev/kvm unavailable: Tier-1 microVMs need KVM".to_string());
@@ -974,9 +2333,31 @@ impl MicroVmSupervisor {
                 ));
             }
         }
-        self.client()
-            .load_snapshot(snapshot_path, mem_file_path, vsock_uds_path, true)
-            .await?;
+        match backend {
+            MemBackend::File(mem_file_path) => {
+                self.client()
+                    .load_snapshot(snapshot_path, mem_file_path, vsock_uds_path, true)
+                    .await?;
+            }
+            MemBackend::Uffd(handler_uds_path) => {
+                self.client()
+                    .load_snapshot_uffd(snapshot_path, handler_uds_path, vsock_uds_path, true)
+                    .await?;
+            }
+        }
+        // Every restore is a new VM generation: reseed the guest
+        // CRNG before any user command runs. The dial mirrors the
+        // exec path's assumption (a resumed golden agent redials),
+        // and a reseed failure reaps the child fail-closed —
+        // unreseeded clones must never serve.
+        let resume = fresh_post_resume();
+        if let Err(err) =
+            crate::vsock::send_post_resume(vsock_uds_path, &resume, POST_RESUME_TIMEOUT).await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("post_resume reseed: {err}"));
+        }
         self.child = Some(child);
         Ok(())
     }
@@ -1009,7 +2390,14 @@ impl MicroVmSupervisor {
         } else if let Some(dir) = &self.persistent_dir {
             cmd.current_dir(dir);
         }
-        cmd.spawn().map_err(|e| format!("firecracker spawn: {e}"))
+        let child = cmd.spawn().map_err(|e| format!("firecracker spawn: {e}"))?;
+        // Best-effort OOM shield for the VMM: the kernel must
+        // rather kill a runaway guest payload than the
+        // hypervisor holding the vsock channel.
+        if let Some(pid) = child.id() {
+            let _ = set_oom_score_adj_for_pid(pid, -1000);
+        }
+        Ok(child)
     }
 
     /// Graceful stop (CtrlAltDel + SIGKILL fallback) and socket cleanup.
@@ -1364,6 +2752,36 @@ pub async fn open_restored_vm(
     kernel: &Path,
     firecracker_bin: &Path,
 ) -> Result<(MicroVmSupervisor, PathBuf), String> {
+    // Eager `vm.mem` copies until a live Firecracker `Uffd`
+    // backend verifies the handshake byte-compatibility (see
+    // `UFFD_HANDSHAKE_MAGIC`).
+    open_restored_vm_with_policy(cache, key, kernel, firecracker_bin, LazyMemPolicy::Disabled).await
+}
+
+/// Restore a golden snapshot under `policy`: `Disabled` copies
+/// the golden `vm.mem` (historical behavior); `PreferUffd`
+/// serves it lazily when the handshake server starts and falls
+/// back to the copy otherwise; `RequireUffd` refuses the
+/// restore fail-closed instead of falling back.
+pub async fn open_restored_vm_with_policy(
+    cache: &MicrovmSnapshotCache,
+    key: &str,
+    kernel: &Path,
+    firecracker_bin: &Path,
+    policy: LazyMemPolicy,
+) -> Result<(MicroVmSupervisor, PathBuf), String> {
+    // Fail fast before touching the cache: a required facility
+    // that cannot exist here refuses immediately.
+    #[cfg(target_os = "linux")]
+    if policy == LazyMemPolicy::RequireUffd && !probe_userfaultfd() {
+        return Err(
+            "lazy memory required but unavailable: userfaultfd cannot be created".to_string(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    if policy == LazyMemPolicy::RequireUffd {
+        return Err("lazy memory required but unavailable: userfaultfd needs Linux".to_string());
+    }
     let runs = cache.root().join(".runs");
     let run = match VmRunDir::create_in(&runs) {
         Ok(dir) => dir,
@@ -1377,7 +2795,6 @@ pub async fn open_restored_vm(
     let vsock = run.path().join(RELATIVE_VSOCK);
     let cow = probe_dest_cow(run.path());
     materialize_private_file_with(&cache.rootfs_file(key)?, &rootfs, cow.as_ref())?;
-    materialize_private_file_with(&cache.mem_file(key)?, &mem, cow.as_ref())?;
     let config = MicroVmConfig::new(
         run.path().join("api.sock"),
         kernel.to_path_buf(),
@@ -1385,6 +2802,41 @@ pub async fn open_restored_vm(
         PathBuf::from(RELATIVE_VSOCK),
     );
     let mut supervisor = MicroVmSupervisor::new(config).with_run_dir(run);
+    // Lazy attempt (Linux): no `vm.mem` copy is staged — the
+    // server faults pages straight from the golden backing.
+    #[cfg(target_os = "linux")]
+    if policy != LazyMemPolicy::Disabled {
+        let handshake = supervisor
+            .run_dir
+            .as_ref()
+            .map(|dir| dir.path().join("uffd.sock"))
+            .expect("run dir just attached");
+        match uffd_impl::spawn_handshake_server(&handshake, &cache.mem_file(key)?) {
+            Ok(server) => {
+                let snapshot = cache.snapshot_file(key)?;
+                if let Err(err) = supervisor
+                    .launch_restored_uffd(firecracker_bin, &snapshot, &handshake, &vsock, server)
+                    .await
+                {
+                    supervisor.shutdown().await;
+                    return Err(err);
+                }
+                return Ok((supervisor, vsock));
+            }
+            Err(err) => {
+                if policy == LazyMemPolicy::RequireUffd {
+                    supervisor.shutdown().await;
+                    return Err(format!("lazy memory required but unavailable: {err}"));
+                }
+                eprintln!("runner: uffd restore unavailable ({err}); using CoW vm.mem");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if policy != LazyMemPolicy::Disabled {
+        eprintln!("runner: uffd restore unavailable (userfaultfd needs Linux); using CoW vm.mem");
+    }
+    materialize_private_file_with(&cache.mem_file(key)?, &mem, cow.as_ref())?;
     if let Err(err) = supervisor
         .launch_restored(firecracker_bin, &cache.snapshot_file(key)?, &mem, &vsock)
         .await
@@ -1431,6 +2883,456 @@ mod tests {
         assert_eq!(loaded["mem_backend"]["backend_path"], "/run/vm.mem");
         assert_eq!(loaded["vsock_override"]["uds_path"], "/run/v.sock");
         assert!(loaded.get("drive_overrides").is_none());
+    }
+
+    #[test]
+    fn uffd_payload_shape_matches_firecracker_api() {
+        let loaded = snapshot_load_payload_uffd(
+            Path::new("/snap/vm.json"),
+            Path::new("/run/uffd.sock"),
+            Path::new("/run/v.sock"),
+            true,
+        );
+        assert_eq!(loaded["resume_vm"], true);
+        assert_eq!(loaded["mem_backend"]["backend_type"], "Uffd");
+        assert_eq!(loaded["mem_backend"]["backend_path"], "/run/uffd.sock");
+        assert_eq!(loaded["vsock_override"]["uds_path"], "/run/v.sock");
+        assert!(loaded.get("drive_overrides").is_none());
+        assert!(matches!(
+            MemBackend::File(Path::new("/run/vm.mem")),
+            MemBackend::File(_)
+        ));
+    }
+
+    #[test]
+    fn vm_capabilities_probe_consistently_without_panic() {
+        let caps = probe_vm_capabilities();
+        assert_eq!(caps.kvm, probe_kvm());
+        assert_eq!(caps.userfaultfd, probe_userfaultfd());
+        assert!(!caps.vmgenid);
+        assert_eq!(HypervisorBackend::default(), HypervisorBackend::Disabled);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(caps, VmCapabilities::default());
+    }
+
+    #[test]
+    fn fresh_vmgenid_and_resume_have_valid_shapes() {
+        let first = fresh_vmgenid();
+        let second = fresh_vmgenid();
+        assert_ne!(first, second);
+        runner_guest_agent::validate_vmgenid(&first).unwrap();
+        assert_eq!(first.len(), 36);
+        let resume = fresh_post_resume();
+        assert_eq!(resume.kind, runner_guest_agent::POST_RESUME_KIND);
+        assert!(resume.resumed_at_unix > 0);
+        let seed = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &resume.entropy_seed_b64,
+        )
+        .unwrap();
+        assert_eq!(seed.len(), 32);
+        runner_guest_agent::validate_vmgenid(resume.vmgenid.as_deref().unwrap()).unwrap();
+        let line = runner_guest_agent::encode_line(&resume).unwrap();
+        assert!(runner_guest_agent::is_post_resume_hello(&line));
+        assert_eq!(
+            runner_guest_agent::decode_post_resume(&line).unwrap(),
+            resume
+        );
+    }
+
+    #[test]
+    fn oom_score_adj_policy_is_best_effort_with_range_gate() {
+        assert!(set_oom_score_adj(0).is_ok());
+        assert!(set_oom_score_adj(1001).is_err());
+        assert!(set_oom_score_adj(-1001).is_err());
+        // A dead pid has nothing to protect (NotFound ignored).
+        assert!(set_oom_score_adj_for_pid(u32::MAX, 0).is_ok());
+        assert!(set_oom_score_adj_for_pid(u32::MAX, 1001).is_err());
+    }
+
+    #[test]
+    fn wipe_on_fork_marks_without_clobbering() {
+        let mut secret = vec![0x5Au8; 64];
+        // SAFETY: heap allocation, exact length, writable.
+        unsafe { mark_wipe_on_fork(secret.as_mut_ptr(), secret.len()) };
+        assert!(secret.iter().all(|byte| *byte == 0x5A));
+        // SAFETY: null/empty ranges return without a syscall.
+        unsafe { mark_wipe_on_fork(std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn fork_artifacts_carry_optional_vmgenid() {
+        let legacy = ForkSnapshotArtifacts {
+            snapshot_path: PathBuf::from("s"),
+            mem_path: PathBuf::from("m"),
+            rootfs_path: None,
+            vmgenid: None,
+        };
+        let minted = ForkSnapshotArtifacts {
+            vmgenid: Some(fresh_vmgenid()),
+            ..legacy.clone()
+        };
+        assert_ne!(legacy, minted);
+        assert!(format!("{minted:?}").contains("vmgenid"));
+    }
+
+    fn handshake_header(regions: &[(u64, u64, u64)]) -> Vec<u8> {
+        let mut header = Vec::new();
+        header.extend_from_slice(&UFFD_HANDSHAKE_MAGIC.to_le_bytes());
+        header.extend_from_slice(&(regions.len() as u64).to_le_bytes());
+        for (base, offset, len) in regions {
+            header.extend_from_slice(&base.to_le_bytes());
+            header.extend_from_slice(&offset.to_le_bytes());
+            header.extend_from_slice(&len.to_le_bytes());
+        }
+        header
+    }
+
+    #[test]
+    fn uffd_handshake_parse_table() {
+        let one = handshake_header(&[(0x1000, 0, 0x2000)]);
+        let regions = parse_uffd_handshake(&one, 0x2000).unwrap();
+        assert_eq!(
+            regions,
+            vec![UffdRegion {
+                guest_base: 0x1000,
+                file_offset: 0,
+                len: 0x2000,
+            }]
+        );
+        let two = handshake_header(&[(0x1000, 0, 0x1000), (0x3000, 0x1000, 0x1000)]);
+        assert_eq!(parse_uffd_handshake(&two, 0x2000).unwrap().len(), 2);
+        // Short header.
+        assert!(parse_uffd_handshake(&[0u8; 15], 0x2000).is_err());
+        // Bad magic.
+        let mut bad_magic = one.clone();
+        bad_magic[0] ^= 0xff;
+        let err = parse_uffd_handshake(&bad_magic, 0x2000).unwrap_err();
+        assert!(err.contains("magic"), "{err}");
+        // Zero and over-max counts.
+        let err = parse_uffd_handshake(&handshake_header(&[]), 0x2000).unwrap_err();
+        assert!(err.contains("regions"), "{err}");
+        let many = vec![(0x1000u64, 0u64, 0x1000u64); 17];
+        let err = parse_uffd_handshake(&handshake_header(&many), 0x100000).unwrap_err();
+        assert!(err.contains("regions"), "{err}");
+        // Truncated region.
+        let mut short = one.clone();
+        short.truncate(one.len() - 1);
+        assert!(parse_uffd_handshake(&short, 0x2000).is_err());
+        // Trailing bytes.
+        let mut long = one.clone();
+        long.push(0);
+        assert!(parse_uffd_handshake(&long, 0x2000).is_err());
+        // Zero length, address overflow, file overrun.
+        assert!(parse_uffd_handshake(&handshake_header(&[(0x1000, 0, 0)]), 0x2000).is_err());
+        let err = parse_uffd_handshake(&handshake_header(&[(u64::MAX, 0, 2)]), 0x2000).unwrap_err();
+        assert!(err.contains("overflows"), "{err}");
+        let err = parse_uffd_handshake(&handshake_header(&[(0x1000, 0x1000, 0x2000)]), 0x2000)
+            .unwrap_err();
+        assert!(err.contains("past"), "{err}");
+    }
+
+    fn golden_backing(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn prepare_lazy_mem_policy_table() {
+        let dir = runner_core::test_support::TempDir::new("uffd-policy").unwrap();
+        let backing = golden_backing(dir.path(), "golden.mem", &[0xABu8; 8192]);
+        // Disabled never touches the kernel (missing backings
+        // included — eagerness is the caller's path to fail).
+        let setup = prepare_lazy_mem(&backing, 8192, LazyMemPolicy::Disabled).unwrap();
+        assert!(setup.mapping.is_none());
+        assert_eq!(setup.stats, UffdStats::default());
+        // Zero lengths fail closed under every policy; missing
+        // and oversize backings fail closed under the lazy ones.
+        for policy in [
+            LazyMemPolicy::Disabled,
+            LazyMemPolicy::PreferUffd,
+            LazyMemPolicy::RequireUffd,
+        ] {
+            assert!(prepare_lazy_mem(&backing, 0, policy).is_err());
+        }
+        for policy in [LazyMemPolicy::PreferUffd, LazyMemPolicy::RequireUffd] {
+            let missing = dir.path().join("absent.mem");
+            let err = prepare_lazy_mem(&missing, 8192, policy).unwrap_err();
+            assert!(err.contains("lazy backing"), "{err}");
+            let err = prepare_lazy_mem(&backing, 8193, policy).unwrap_err();
+            assert!(err.contains("exceeds"), "{err}");
+        }
+        // PreferUffd: lazy wins on capable hosts, eager-with-a-
+        // reason everywhere else. Either outcome is asserted.
+        let setup = prepare_lazy_mem(&backing, 8192, LazyMemPolicy::PreferUffd).unwrap();
+        if setup.mapping.is_none() {
+            let reason = setup.stats.fallback_reason.as_deref().unwrap_or_default();
+            let lowered = reason.to_ascii_lowercase();
+            assert!(
+                lowered.contains("userfaultfd")
+                    || lowered.contains("eperm")
+                    || lowered.contains("enosys")
+                    || lowered.contains("linux"),
+                "{reason}"
+            );
+        }
+        // RequireUffd without the facility refuses (missing
+        // backing refuses regardless of host capability).
+        let missing = dir.path().join("absent.mem");
+        assert!(prepare_lazy_mem(&missing, 8192, LazyMemPolicy::RequireUffd).is_err());
+        match prepare_lazy_mem(&backing, 8192, LazyMemPolicy::RequireUffd) {
+            Ok(_) => assert!(probe_userfaultfd(), "lazy without the facility?"),
+            Err(err) => assert!(err.contains("required but unavailable"), "{err}"),
+        }
+    }
+
+    /// Live fault serving: two patterned pages copy, one zero
+    /// page zero-fills, and the sub-page tail reads zeros. On
+    /// hosts without `userfaultfd` the fallback reason is
+    /// asserted instead of serving.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lazy_mapping_serves_faults_live() {
+        let dir = runner_core::test_support::TempDir::new("uffd-live").unwrap();
+        let page = uffd_impl::host_page_size().unwrap() as usize;
+        let mut golden = vec![0u8; 2 * page + 100];
+        for (i, byte) in golden[..page].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        // Second page stays all zeros (the ZEROPAGE path); the
+        // partial tail carries a nonzero marker.
+        golden[2 * page] = 0x42;
+        let backing = golden_backing(dir.path(), "golden.mem", &golden);
+        let setup =
+            prepare_lazy_mem(&backing, golden.len() as u64, LazyMemPolicy::PreferUffd).unwrap();
+        let Some(mapping) = setup.mapping else {
+            let reason = setup.stats.fallback_reason.as_deref().unwrap_or_default();
+            let lowered = reason.to_ascii_lowercase();
+            assert!(
+                lowered.contains("userfaultfd")
+                    || lowered.contains("eperm")
+                    || lowered.contains("enosys"),
+                "incapable hosts must say why: {reason}"
+            );
+            return;
+        };
+        assert_eq!(mapping.len(), (3 * page) as u64);
+        let base = mapping.base_addr();
+        // SAFETY: the mapping serves `[base, base + len)`; reads
+        // block until the handler serves each fault.
+        let byte_at =
+            |off: usize| unsafe { std::ptr::read_volatile((base + off as u64) as *const u8) };
+        for i in 0..page {
+            assert_eq!(byte_at(i), (i % 251) as u8, "page 0 offset {i}");
+        }
+        for i in 0..page {
+            assert_eq!(byte_at(page + i), 0, "zero page offset {i}");
+        }
+        assert_eq!(byte_at(2 * page), 0x42);
+        for i in 1..100 {
+            assert_eq!(byte_at(2 * page + i), 0);
+        }
+        // The rounding sliver past EOF reads zeros too.
+        assert_eq!(byte_at(2 * page + 100), 0);
+        let stats = mapping.stats();
+        assert_eq!(stats.faults_served, 2, "{stats:?}");
+        assert_eq!(stats.zeropages_served, 1, "{stats:?}");
+        assert_eq!(stats.bytes_mapped, (3 * page) as u64, "{stats:?}");
+        assert!(stats.error.is_none(), "{stats:?}");
+    }
+
+    /// Pass `fd` plus `header` over `stream` in one `sendmsg`
+    /// (the synthetic peer side of the handshake convention).
+    #[cfg(target_os = "linux")]
+    fn send_handshake_fd(
+        stream: &std::os::unix::net::UnixStream,
+        fd: std::os::fd::RawFd,
+        header: &[u8],
+    ) {
+        use std::os::fd::AsRawFd;
+        let mut iov = libc::iovec {
+            iov_base: header.as_ptr() as *mut libc::c_void,
+            iov_len: header.len(),
+        };
+        let mut control = [0u8; 64];
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        hdr.msg_controllen = control.len();
+        // SAFETY: valid control space for one fd.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&hdr) };
+        assert!(!cmsg.is_null());
+        // SAFETY: `cmsg` points into the 64-byte control space.
+        unsafe {
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
+            let dst = libc::CMSG_DATA(cmsg) as *mut libc::c_int;
+            std::ptr::write_unaligned(dst, fd as libc::c_int);
+            hdr.msg_controllen = (*cmsg).cmsg_len;
+        }
+        // SAFETY: valid stream fd, valid iovec + control message.
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &hdr, 0) };
+        assert_eq!(n as usize, header.len());
+    }
+
+    /// End-to-end handshake: a synthetic peer registers its own
+    /// anonymous mapping, passes the uffd fd, faults, and reads
+    /// golden bytes back. Incapable hosts assert the reason.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handshake_server_serves_synthetic_peer() {
+        use std::os::fd::AsRawFd;
+        let dir = runner_core::test_support::TempDir::new("uffd-peer").unwrap();
+        let page = uffd_impl::host_page_size().unwrap() as usize;
+        let mut golden = vec![0u8; 2 * page];
+        for (i, byte) in golden.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let backing = golden_backing(dir.path(), "golden.mem", &golden);
+        let sock = dir.path().join("uffd.sock");
+        let server = uffd_impl::spawn_handshake_server(&sock, &backing).unwrap();
+        // The peer owns an unserved uffd over anonymous memory.
+        let peer_uffd = match uffd_impl::uffd_create() {
+            Ok(uffd) => uffd,
+            Err(_) => {
+                assert!(
+                    !probe_userfaultfd(),
+                    "uffd_create failed on a capable host?"
+                );
+                drop(server);
+                assert!(!sock.exists(), "server must remove its socket");
+                return;
+            }
+        };
+        uffd_impl::uffd_api(&peer_uffd).unwrap();
+        // SAFETY: anonymous private mapping, checked below.
+        let peer_map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                golden.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(peer_map, libc::MAP_FAILED);
+        let peer_base = peer_map as u64;
+        uffd_impl::uffd_register(&peer_uffd, peer_base, golden.len() as u64).unwrap();
+        let stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        send_handshake_fd(
+            &stream,
+            peer_uffd.as_raw_fd(),
+            &handshake_header(&[(peer_base, 0, golden.len() as u64)]),
+        );
+        // SAFETY: faulting reads block until the server serves.
+        for (i, want) in golden.iter().enumerate().step_by(977) {
+            let got = unsafe { std::ptr::read_volatile((peer_base + i as u64) as *const u8) };
+            assert_eq!(got, *want, "peer offset {i}");
+        }
+        // The counters land asynchronously; the bytes above are
+        // the real assertion (they cannot arrive unserved).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stats = server.stats();
+            assert!(stats.error.is_none(), "{stats:?}");
+            if stats.faults_served >= 2 {
+                assert_eq!(stats.bytes_mapped, (2 * page) as u64, "{stats:?}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server never served: {stats:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(peer_uffd);
+        // SAFETY: the exact range mapped above.
+        unsafe { libc::munmap(peer_map, golden.len()) };
+        drop(server);
+        assert!(!sock.exists(), "server must remove its socket");
+    }
+
+    /// Bad magic and fd-less handshakes fail closed in
+    /// `stats.error` (and the socket still cleans up).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handshake_rejects_bad_magic_and_missing_fd() {
+        use std::io::Write;
+        let dir = runner_core::test_support::TempDir::new("uffd-reject").unwrap();
+        let backing = golden_backing(dir.path(), "golden.mem", &[0xABu8; 8192]);
+        for (tag, header, needle) in [
+            (
+                "magic",
+                {
+                    let mut header = handshake_header(&[(0x1000, 0, 0x1000)]);
+                    header[0] ^= 0xff;
+                    header
+                },
+                "magic",
+            ),
+            ("no-fd", handshake_header(&[(0x1000, 0, 0x1000)]), "no fd"),
+        ] {
+            let sock = dir.path().join(format!("uffd-{tag}.sock"));
+            let server = uffd_impl::spawn_handshake_server(&sock, &backing).unwrap();
+            let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            stream.write_all(&header).unwrap();
+            stream.flush().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let stats = server.stats();
+                if let Some(err) = stats.error.as_deref() {
+                    assert!(err.contains(needle), "{tag}: {err}");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{tag}: server never refused: {stats:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(server);
+            assert!(!sock.exists(), "{tag}: socket must be removed");
+        }
+    }
+
+    /// Policy routing without KVM: `RequireUffd` refuses fast
+    /// where the facility cannot exist, while `PreferUffd` and
+    /// `Disabled` proceed down the eager path (which then fails
+    /// on the missing cache slot, before any launch).
+    #[tokio::test]
+    async fn with_policy_routes_without_kvm() {
+        let dir = runner_core::test_support::TempDir::new("uffd-route").unwrap();
+        let cache = MicrovmSnapshotCache::new(dir.path().to_path_buf());
+        let key = "ab".repeat(32);
+        let kernel = dir.path().join("vmlinux");
+        let bin = dir.path().join("firecracker");
+        let err =
+            open_restored_vm_with_policy(&cache, &key, &kernel, &bin, LazyMemPolicy::RequireUffd)
+                .await
+                .err()
+                .expect("restore without cache or facility must fail");
+        #[cfg(target_os = "linux")]
+        if probe_userfaultfd() {
+            // Capable host: the fail-fast passes, then the
+            // missing cache slot fails the rootfs stage before
+            // any lazy attempt runs.
+            assert!(err.contains("microvm copy"), "{err}");
+        } else {
+            assert!(err.contains("required but unavailable"), "{err}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(err.contains("needs Linux"), "{err}");
+        for policy in [LazyMemPolicy::PreferUffd, LazyMemPolicy::Disabled] {
+            let err = open_restored_vm_with_policy(&cache, &key, &kernel, &bin, policy)
+                .await
+                .err()
+                .expect("restore without cache must fail");
+            assert!(err.contains("microvm copy"), "{policy:?}: {err}");
+        }
     }
 
     #[test]

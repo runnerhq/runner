@@ -187,6 +187,90 @@ where
         .map_err(|_| format!("vsock dispatch timed out after {}s", timeout.as_secs()))?
 }
 
+/// Send one snapshot-resume reseed on its own guest session and
+/// wait for the `0` ack. `timeout` bounds both the guest dial
+/// wait and the ack. The guest must ack with no output chunks:
+/// anything else (chunks, nonzero, EOF, oversize) fails closed —
+/// a reseed that cannot be confirmed must never silently
+/// precede user commands. The socket file is removed on every
+/// path, mirroring [`dispatch`].
+#[cfg(unix)]
+pub async fn send_post_resume(
+    uds_path: &Path,
+    resume: &runner_guest_agent::PostResume,
+    timeout: Duration,
+) -> Result<(), String> {
+    let listen_path = guest_listen_path(uds_path);
+    let outcome = send_post_resume_inner(&listen_path, resume, timeout).await;
+    let _ = std::fs::remove_file(&listen_path);
+    outcome
+}
+
+/// Windows has no vsock/UDS transport; reseeds fail loudly.
+#[cfg(windows)]
+pub async fn send_post_resume(
+    _uds_path: &Path,
+    _resume: &runner_guest_agent::PostResume,
+    _timeout: Duration,
+) -> Result<(), String> {
+    eprintln!("[runner] unsupported on Windows: vsock transport");
+    Err("unsupported on Windows: vsock transport".to_string())
+}
+
+#[cfg(unix)]
+async fn send_post_resume_inner(
+    listen_path: &Path,
+    resume: &runner_guest_agent::PostResume,
+    timeout: Duration,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let _ = std::fs::remove_file(listen_path);
+    let listener = tokio::net::UnixListener::bind(listen_path)
+        .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+    let (stream, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| {
+            format!(
+                "vsock reseed timed out after {}s waiting for the guest",
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("accept guest connection: {e}"))?;
+    let (reader, mut writer) = stream.into_split();
+    let line = runner_guest_agent::encode_line(resume)?;
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("send post_resume: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("send post_resume: {e}"))?;
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let ack = async {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|e| format!("read reseed ack: {e}"))?
+            .ok_or_else(|| "guest disconnected before the reseed ack".to_string())?;
+        if line.len() > MAX_LINE_BYTES {
+            return Err("guest sent an oversized protocol line".to_string());
+        }
+        let result: ExecResult =
+            decode_line(&line).map_err(|e| format!("guest reseed ack error: {e}"))?;
+        if result.exit_code != 0 {
+            return Err(format!(
+                "guest refused the reseed (exit {})",
+                result.exit_code
+            ));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(timeout, ack)
+        .await
+        .map_err(|_| format!("vsock reseed timed out after {}s", timeout.as_secs()))?
+}
+
 /// One persistent guest connection serving sequential commands.
 ///
 /// `connect` binds `guest_listen_path(uds_path)` and accepts the
@@ -342,6 +426,61 @@ impl VsockSession {
         self.reader.take();
         let _ = std::fs::remove_file(&self.listen_path);
         Ok(())
+    }
+
+    /// Proxy raw bytes between the guest stream and one peer
+    /// (a loopback TCP connection for `runner machine port`)
+    /// until both directions reach EOF. The peer speaks the
+    /// agent session protocol: bytes are relayed verbatim,
+    /// never framed or interpreted here. Each finished
+    /// direction shuts its writer down so EOF propagates and
+    /// the other direction drains instead of hanging. Returns
+    /// `(from_guest, to_guest)` byte counts. The session's
+    /// stream is consumed (a second call fails closed); the
+    /// socket file still drops via [`close`](Self::close).
+    pub async fn proxy<S>(&mut self, peer: S) -> Result<(u64, u64), String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        // Borrow-check first so a half-closed session errors
+        // without eating the remaining half.
+        self.halves()?;
+        let mut reader = self.reader.take().expect("halves checked");
+        let mut writer = self.writer.take().expect("halves checked");
+        let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        // Each direction shuts its sink down at source EOF so
+        // FINs propagate instead of hanging the other copy.
+        let up = async move {
+            let bytes = tokio::io::copy(&mut peer_read, &mut writer).await?;
+            writer.shutdown().await?;
+            std::io::Result::Ok(bytes)
+        };
+        let down = async move {
+            let bytes = tokio::io::copy(&mut reader, &mut peer_write).await?;
+            peer_write.shutdown().await?;
+            std::io::Result::Ok(bytes)
+        };
+        let mut up = Box::pin(up);
+        let mut down = Box::pin(down);
+        let (mut up_done, mut down_done) = (false, false);
+        let (mut up_bytes, mut down_bytes) = (0u64, 0u64);
+        loop {
+            tokio::select! {
+                result = &mut up, if !up_done => {
+                    up_bytes = result.map_err(|e| format!("proxy to guest: {e}"))?;
+                    up_done = true;
+                }
+                result = &mut down, if !down_done => {
+                    down_bytes = result.map_err(|e| format!("proxy from guest: {e}"))?;
+                    down_done = true;
+                }
+            }
+            if up_done && down_done {
+                break;
+            }
+        }
+        Ok((down_bytes, up_bytes))
     }
 
     fn halves(
@@ -632,6 +771,14 @@ impl VsockSession {
     }
 
     pub async fn close(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn proxy<S>(&mut self, _peer: S) -> Result<(u64, u64), String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        eprintln!("[runner] unsupported on Windows: vsock transport");
         Err("unsupported on Windows: vsock transport".to_string())
     }
 }
@@ -1543,6 +1690,155 @@ mod tests {
             assert!(msg.contains("no command"), "error: {msg}");
         }
         assert!(!path.exists());
+    }
+
+    fn sample_resume() -> runner_guest_agent::PostResume {
+        runner_guest_agent::PostResume {
+            kind: runner_guest_agent::POST_RESUME_KIND.to_string(),
+            entropy_seed_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            resumed_at_unix: 1_700_000_000,
+            vmgenid: None,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_listen(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "listener never bound");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // Reseed roundtrip against a fake guest: the frame carries
+    // the seed, the `0` ack lands, and the socket file is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_resume_roundtrip_acks_and_cleans_up() {
+        use std::io::{BufRead, Write};
+        let dir = runner_core::test_support::TempDir::new("vsock-reseed").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let listen_path = guest_listen_path(&path);
+        let send_path = path.clone();
+        let send = tokio::spawn(async move {
+            send_post_resume(&send_path, &sample_resume(), Duration::from_secs(10)).await
+        });
+        wait_for_listen(&listen_path).await;
+        let dial_path = listen_path.clone();
+        let guest = std::thread::spawn(move || {
+            let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let resume: runner_guest_agent::PostResume = serde_json::from_str(&line).unwrap();
+            assert_eq!(resume.kind, runner_guest_agent::POST_RESUME_KIND);
+            assert_eq!(resume.entropy_seed_b64, sample_resume().entropy_seed_b64);
+            let ack = runner_guest_agent::encode_line(&ExecResult { exit_code: 0 }).unwrap();
+            (&stream).write_all(ack.as_bytes()).unwrap();
+        });
+        send.await.unwrap().unwrap();
+        guest.join().unwrap();
+        assert!(!listen_path.exists(), "reseed must remove its socket");
+    }
+
+    // The reseed ack is strict: guest output before the result
+    // frame, or a nonzero ack, fails the reseed closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_resume_refuses_chunks_and_nonzero_acks() {
+        use std::io::Write;
+        for (tag, first_line) in [
+            (
+                "chunk",
+                runner_guest_agent::encode_line(&ExecChunk {
+                    stream: STREAM_STDOUT,
+                    data_b64: "aGk=".to_string(),
+                })
+                .unwrap(),
+            ),
+            (
+                "nonzero",
+                runner_guest_agent::encode_line(&ExecResult { exit_code: 3 }).unwrap(),
+            ),
+        ] {
+            let dir =
+                runner_core::test_support::TempDir::new(&format!("vsock-reseed-{tag}")).unwrap();
+            let path = dir.path().join("vsock.sock");
+            let listen_path = guest_listen_path(&path);
+            let send_path = path.clone();
+            let send = tokio::spawn(async move {
+                send_post_resume(&send_path, &sample_resume(), Duration::from_secs(10)).await
+            });
+            wait_for_listen(&listen_path).await;
+            let dial_path = listen_path.clone();
+            let guest = std::thread::spawn(move || {
+                let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+                (&stream).write_all(first_line.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            });
+            let err = send.await.unwrap().unwrap_err();
+            if tag == "chunk" {
+                assert!(err.contains("ack"), "{tag}: {err}");
+            } else {
+                assert!(err.contains("refused"), "{tag}: {err}");
+            }
+            guest.join().unwrap();
+            assert!(!listen_path.exists(), "{tag}: socket must be removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_resume_times_out_without_guest() {
+        let dir = runner_core::test_support::TempDir::new("vsock-reseed-absent").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let err = send_post_resume(&path, &sample_resume(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        if cfg!(windows) {
+            assert!(err.contains("unsupported on Windows"), "{err}");
+        } else {
+            assert!(err.contains("timed out"), "{err}");
+        }
+    }
+
+    // Byte proxy against an echo guest: both directions relay
+    // verbatim, FINs propagate, counts are exact.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_relays_bytes_both_ways_with_counts() {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = runner_core::test_support::TempDir::new("vsock-proxy").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let listen_path = guest_listen_path(&path);
+        let connect_path = path.clone();
+        let dialed = tokio::spawn(async move {
+            VsockSession::connect(&connect_path, Duration::from_secs(10)).await
+        });
+        wait_for_listen(&listen_path).await;
+        let dial_path = listen_path.clone();
+        let guest = std::thread::spawn(move || {
+            let mut stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            let mut word = [0u8; 4];
+            std::io::Read::read_exact(&mut stream, &mut word).unwrap();
+            assert_eq!(&word, b"ping");
+            stream.write_all(&word).unwrap();
+            stream.flush().unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty());
+        });
+        let mut session = dialed.await.unwrap().unwrap();
+        let (mut client, server) = tokio::io::duplex(1024);
+        let proxied = tokio::spawn(async move { session.proxy(server).await });
+        client.write_all(b"ping").await.unwrap();
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ping");
+        client.shutdown().await.unwrap();
+        let (from_guest, to_guest) = proxied.await.unwrap().unwrap();
+        assert_eq!((from_guest, to_guest), (4, 4));
+        guest.join().unwrap();
     }
 
     // Persistent session against a fake guest: two sequential

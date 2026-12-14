@@ -45,6 +45,9 @@ pub const SERVICE_STATUS_SENTINEL: &str = "__runner_service_status__";
 pub enum AgentSession {
     /// Sentinel served. The caller dials again.
     Warmup,
+    /// A resume reseed was applied. The caller dials again for
+    /// the first user command.
+    Reseeded,
     /// A real command finished.
     Executed,
     /// A mux client detached. Panes survive in the process broker;
@@ -289,6 +292,93 @@ pub struct PtyInput {
 /// Largest decoded stdin payload accepted in one [`PtyInput`]
 /// frame (256 KiB, mirroring the host's max protocol line).
 pub const PTY_INPUT_MAX_BYTES: usize = 256 * 1024;
+
+/// Session-line discriminator for snapshot-resume reseeds.
+pub const POST_RESUME_KIND: &str = "post_resume";
+/// Largest reseed line accepted off the wire (the payload is a
+/// seed plus a clock plus an optional id; anything larger is a
+/// runaway or hostile host).
+pub const POST_RESUME_MAX: usize = 4096;
+
+/// Snapshot-resume reseed (host -> guest): fresh guest entropy
+/// plus the host resume clock, sent on its own session before
+/// the first user command. The optional `vmgenid` is
+/// host-side correlation metadata (validated for shape here,
+/// recorded in the host's fork artifacts); the guest applies
+/// the seed through [`prepare_guest_isolation`] and acks with an
+/// [`ExecResult`] `0`, spawning nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostResume {
+    pub kind: String,
+    pub entropy_seed_b64: String,
+    pub resumed_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmgenid: Option<String>,
+}
+
+/// Whether a session line opens a reseed (checked BEFORE
+/// [`ExecRequest`] decoding, mirroring [`mux::is_mux_hello`]):
+/// valid JSON carrying `"kind":"post_resume"`. Legacy request
+/// lines never match, so they decode exactly as before.
+pub fn is_post_resume_hello(line: &str) -> bool {
+    if line.len() > POST_RESUME_MAX || !line.contains(POST_RESUME_KIND) {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(map)) => {
+            matches!(map.get("kind"), Some(serde_json::Value::String(kind)) if kind == POST_RESUME_KIND)
+        }
+        _ => false,
+    }
+}
+
+/// VMGenID correlation shape: `1..=64` ASCII id characters
+/// (UUIDs, hex tokens). Fail closed on anything else.
+pub fn validate_vmgenid(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("vmgenid must be 1..=64 characters".to_string());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("vmgenid must be ASCII alphanumeric, '-' or '_'".to_string());
+    }
+    Ok(())
+}
+
+/// Decode and validate a reseed line (see
+/// [`is_post_resume_hello`]): bounded length, exact kind, a
+/// non-empty seed (byte length enforced at apply time by
+/// [`prepare_guest_isolation`]), a nonzero resume clock, and a
+/// well-formed optional `vmgenid`.
+pub fn decode_post_resume(line: &str) -> Result<PostResume, String> {
+    if line.len() > POST_RESUME_MAX {
+        return Err(format!(
+            "post_resume carries {} bytes (max {POST_RESUME_MAX})",
+            line.len()
+        ));
+    }
+    let resume: PostResume =
+        serde_json::from_str(line).map_err(|e| format!("decode post_resume: {e}"))?;
+    if resume.kind != POST_RESUME_KIND {
+        return Err(format!(
+            "post_resume kind {:?} is not {POST_RESUME_KIND:?}",
+            resume.kind
+        ));
+    }
+    if resume.entropy_seed_b64.trim().is_empty() {
+        return Err("post_resume carries an empty entropy seed".to_string());
+    }
+    if resume.resumed_at_unix == 0 {
+        return Err("post_resume carries a zero resume clock".to_string());
+    }
+    if let Some(id) = resume.vmgenid.as_deref() {
+        validate_vmgenid(id)?;
+    }
+    Ok(resume)
+}
 /// Largest raw input line read off the wire (512 KiB: twice the
 /// biggest legitimate base64 frame, bounding pre-decode
 /// buffering against runaway guests).
@@ -441,10 +531,30 @@ impl CloneStream for std::os::unix::net::UnixStream {
     }
 }
 
+/// Serve one reseed frame: credit the seed to the guest CRNG
+/// (hostname untouched), ack `0`, and shut the write side down
+/// for single-shot sessions. Spawns nothing; any seed failure
+/// fails closed before the ack.
+fn serve_post_resume<S: Write + ShutdownWrite>(
+    stream: &mut S,
+    resume: &PostResume,
+    shutdown_at_end: bool,
+) -> Result<(), String> {
+    prepare_guest_isolation(Some(resume.entropy_seed_b64.as_str()), None)?;
+    write_result_frame(stream, 0)?;
+    if shutdown_at_end {
+        stream
+            .shutdown_write()
+            .map_err(|e| format!("shutdown reseed stream: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Serve one exec session on an established stream: read the request, run
 /// it, stream chunks, send the result. Blocking; call on a thread.
-/// A mux hello on the first line takes over the stream instead
-/// (the exec path below it stays byte-identical).
+/// A mux hello on the first line takes over the stream instead,
+/// and a reseed frame applies entropy and acks without spawning
+/// (the exec path below stays byte-identical).
 pub fn run_agent<S>(mut stream: S) -> Result<AgentSession, String>
 where
     S: Read + Write + ShutdownWrite + CloneStream + Send + mux::ShutdownBoth + 'static,
@@ -458,6 +568,11 @@ where
             drop(reader);
             mux::serve_mux_session(stream, &hello, pending)?;
             Ok(AgentSession::MuxDetached)
+        }
+        SessionHello::PostResume(resume) => {
+            drop(reader);
+            serve_post_resume(&mut stream, &resume, true)?;
+            Ok(AgentSession::Reseeded)
         }
         SessionHello::Exec(request) => {
             let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
@@ -482,24 +597,30 @@ fn read_raw_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     Ok(Some(line))
 }
 
-/// A session's first line: a legacy exec request, or a mux hello
-/// taking over the stream with the binary protocol.
+/// A session's first line: a legacy exec request, a mux hello
+/// taking over the stream with the binary protocol, or a
+/// snapshot-resume reseed.
 enum SessionHello {
     Exec(ExecRequest),
     Mux(mux::MuxHello),
+    PostResume(PostResume),
 }
 
-/// Read one session line, dispatching mux hellos BEFORE
-/// [`ExecRequest`] decoding (a hello would fail the request's
-/// `deny_unknown_fields`, so the check must come first). Legacy
-/// request lines never match [`mux::is_mux_hello`], so they decode
-/// exactly as before — byte-identical callers included.
+/// Read one session line, dispatching mux hellos and reseed
+/// frames BEFORE [`ExecRequest`] decoding (either would fail
+/// the request's `deny_unknown_fields`, so the checks must come
+/// first). Legacy request lines never match
+/// [`mux::is_mux_hello`] or [`is_post_resume_hello`], so they
+/// decode exactly as before — byte-identical callers included.
 fn read_session_hello<R: BufRead>(reader: &mut R) -> Result<Option<SessionHello>, String> {
     let Some(line) = read_raw_line(reader)? else {
         return Ok(None);
     };
     if mux::is_mux_hello(&line) {
         return mux::decode_mux_hello(&line).map(|hello| Some(SessionHello::Mux(hello)));
+    }
+    if is_post_resume_hello(&line) {
+        return decode_post_resume(&line).map(|resume| Some(SessionHello::PostResume(resume)));
     }
     decode_line(&line).map(|request| Some(SessionHello::Exec(request)))
 }
@@ -1125,6 +1246,11 @@ where
                     AgentSession::Warmup => {
                         deadline = Instant::now() + Duration::from_secs(5);
                     }
+                    // The host reseeds before the first user
+                    // command: dial again for the real request.
+                    AgentSession::Reseeded => {
+                        deadline = Instant::now() + Duration::from_secs(5);
+                    }
                     // Mux panes survive in the process broker: dial
                     // again for the next client, like warmup.
                     AgentSession::MuxDetached => {
@@ -1486,6 +1612,14 @@ where
                 reap_orphaned_children_if_init();
                 return Ok(());
             }
+            SessionHello::PostResume(resume) => {
+                // A reseed mid-session applies entropy, acks, and
+                // serves the next line: it never ends the session
+                // and never touches `keep_alive`.
+                serve_post_resume(&mut **reader.get_mut(), &resume, false)?;
+                reap_orphaned_children_if_init();
+                continue;
+            }
             SessionHello::Exec(request) => request,
         };
         if request.argv.is_empty() {
@@ -1745,6 +1879,164 @@ mod tests {
         assert!(saw_result);
         agent.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_resume() -> PostResume {
+        PostResume {
+            kind: POST_RESUME_KIND.to_string(),
+            entropy_seed_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            resumed_at_unix: 1_700_000_000,
+            vmgenid: Some("01234567-89ab-cdef-0123-456789abcdef".to_string()),
+        }
+    }
+
+    #[test]
+    fn post_resume_hello_detected_before_exec_decode() {
+        let line = encode_line(&sample_resume()).unwrap();
+        assert!(is_post_resume_hello(&line));
+        // A legacy request mentioning the kind in argv still
+        // decodes as an exec: no `kind` field, no reseed.
+        let mut request = sample_request();
+        request.argv.push("post_resume".to_string());
+        let exec_line = encode_line(&request).unwrap();
+        assert!(!is_post_resume_hello(&exec_line));
+        assert!(!is_post_resume_hello("{\"kind\":\"exec\"}"));
+        assert!(!is_post_resume_hello("not json"));
+        assert!(!is_post_resume_hello(&"x".repeat(POST_RESUME_MAX + 1)));
+    }
+
+    #[test]
+    fn post_resume_decode_validates_seed_clock_and_vmgenid() {
+        let line = encode_line(&sample_resume()).unwrap();
+        assert_eq!(decode_post_resume(&line).unwrap(), sample_resume());
+        let bad_kind = serde_json::json!({
+            "kind": "resume",
+            "entropy_seed_b64": sample_resume().entropy_seed_b64,
+            "resumed_at_unix": 1u64,
+        });
+        assert!(decode_post_resume(&bad_kind.to_string()).is_err());
+        let empty_seed = serde_json::json!({
+            "kind": POST_RESUME_KIND,
+            "entropy_seed_b64": "  ",
+            "resumed_at_unix": 1u64,
+        });
+        let err = decode_post_resume(&empty_seed.to_string()).unwrap_err();
+        assert!(err.contains("seed"), "{err}");
+        let zero_clock = serde_json::json!({
+            "kind": POST_RESUME_KIND,
+            "entropy_seed_b64": sample_resume().entropy_seed_b64,
+            "resumed_at_unix": 0u64,
+        });
+        let err = decode_post_resume(&zero_clock.to_string()).unwrap_err();
+        assert!(err.contains("clock"), "{err}");
+        let bad_id = serde_json::json!({
+            "kind": POST_RESUME_KIND,
+            "entropy_seed_b64": sample_resume().entropy_seed_b64,
+            "resumed_at_unix": 1u64,
+            "vmgenid": "not an id!",
+        });
+        let err = decode_post_resume(&bad_id.to_string()).unwrap_err();
+        assert!(err.contains("vmgenid"), "{err}");
+        assert!(validate_vmgenid("01234567-89ab-cdef-0123-456789abcdef").is_ok());
+        assert!(validate_vmgenid("").is_err());
+        assert!(validate_vmgenid(&"a".repeat(65)).is_err());
+        let oversize = format!(
+            "{{\"kind\":{POST_RESUME_KIND:?},\"entropy_seed_b64\":{:?},\"resumed_at_unix\":1}}",
+            "A".repeat(POST_RESUME_MAX)
+        );
+        assert!(!is_post_resume_hello(&oversize));
+        assert!(decode_post_resume(&oversize).is_err());
+    }
+
+    /// Reseed acks `0` with no chunks, then the redialed session
+    /// runs a real command. This is the snapshot resume shape:
+    /// reseed before the first user command.
+    #[cfg(unix)]
+    #[test]
+    fn reseed_then_exec_over_loopback() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "runner-reseed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let dial = path.clone();
+        let agent = std::thread::spawn(move || run_until_executed(|| UnixStream::connect(&dial)));
+
+        let (mut host, _addr) = listener.accept().unwrap();
+        std::io::Write::write_all(&mut host, encode_line(&sample_resume()).unwrap().as_bytes())
+            .unwrap();
+        let mut lines = std::io::BufReader::new(host).lines();
+        let result = decode_line::<ExecResult>(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert!(lines.next().is_none(), "reseed must EOF without chunks");
+
+        let (mut host, _addr) = listener.accept().unwrap();
+        let mut request = sample_request();
+        request.argv = vec!["/bin/echo".to_string(), "hi".to_string()];
+        request.env = Vec::new();
+        std::io::Write::write_all(&mut host, encode_line(&request).unwrap().as_bytes()).unwrap();
+        let mut lines = std::io::BufReader::new(host).lines();
+        let mut saw_result = false;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                assert_eq!(result.exit_code, 0);
+                saw_result = true;
+                break;
+            }
+        }
+        assert!(saw_result);
+        agent.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reseed inside a persistent session applies, acks, and
+    /// keeps serving: the next line still runs.
+    #[cfg(unix)]
+    #[test]
+    fn persistent_loop_serves_reseed_then_exec() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_persistent_agent_loop(guest));
+        let mut host_write = host.try_clone().unwrap();
+        std::io::Write::write_all(
+            &mut host_write,
+            encode_line(&sample_resume()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let mut lines = std::io::BufReader::new(host);
+        let mut ack = String::new();
+        std::io::BufRead::read_line(&mut lines, &mut ack).unwrap();
+        let result = decode_line::<ExecResult>(&ack).unwrap();
+        assert_eq!(result.exit_code, 0);
+        let mut request = sample_request();
+        request.argv = vec!["/bin/echo".to_string(), "hi".to_string()];
+        request.env = Vec::new();
+        std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
+            .unwrap();
+        let mut saw_result = false;
+        for line in lines.by_ref().lines() {
+            let line = line.unwrap();
+            if let Ok(result) = decode_line::<ExecResult>(&line) {
+                assert_eq!(result.exit_code, 0);
+                saw_result = true;
+                break;
+            }
+        }
+        assert!(saw_result);
+        agent.join().unwrap().unwrap();
     }
 
     #[test]

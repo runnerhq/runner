@@ -302,6 +302,81 @@ pub fn host_confinement(sandboxed: bool) -> Confinement {
     }
 }
 
+/// Host network-confinement capabilities: what
+/// [`crate::network::resolve_network_policy`] may select. Probed
+/// live, never cached, so privilege changes are never stale.
+/// Off-platform legs report `false` without errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostCaps {
+    /// Linux network-namespace confinement available.
+    pub netns: bool,
+    /// `nftables` tables can be created (privileged probe).
+    pub nftables: bool,
+    /// cgroup/eBPF socket-filter attachment available.
+    pub cgroup_ebpf: bool,
+    /// macOS Seatbelt profiles apply to children.
+    pub seatbelt: bool,
+    /// Windows Filtering Platform engine opens.
+    pub wfp: bool,
+    /// UDS-backed vsock mux transport available.
+    pub vsock_mux: bool,
+}
+
+/// Probe host confinement capabilities. The `nftables`, Seatbelt,
+/// and WFP legs run their real facility probes (a process spawn
+/// or engine open); the rest are platform/static signals. Every
+/// leg fails open to `false` — resolution decides strictness.
+pub fn probe_host_caps() -> HostCaps {
+    HostCaps {
+        netns: probe_netns(),
+        nftables: probe_nftables(),
+        cgroup_ebpf: crate::ebpf::probe_ebpf(),
+        seatbelt: probe_seatbelt_cap(),
+        wfp: probe_wfp_cap(),
+        vsock_mux: cfg!(unix),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_netns() -> bool {
+    std::path::Path::new("/proc/self/ns/net").exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_netns() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn probe_nftables() -> bool {
+    crate::ebpf::nft::probe_nft_egress()
+}
+
+#[cfg(not(unix))]
+fn probe_nftables() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn probe_seatbelt_cap() -> bool {
+    crate::seatbelt::probe_seatbelt()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_seatbelt_cap() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn probe_wfp_cap() -> bool {
+    crate::wfp::WfpEngineSession::open().is_ok()
+}
+
+#[cfg(not(windows))]
+fn probe_wfp_cap() -> bool {
+    false
+}
+
 /// Prove the program enforces before any job runs: each canary must
 /// produce its contract verdict, or acquisition fails closed.
 #[cfg(not(windows))]
@@ -359,6 +434,42 @@ fn canary_v6(first_dst_byte: u8, proto: u8, dport: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_caps_probe_platform_legs_honestly() {
+        let caps = probe_host_caps();
+        // Static legs: exact platform truth, no probing.
+        assert_eq!(caps.vsock_mux, cfg!(unix));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            caps.netns,
+            std::path::Path::new("/proc/self/ns/net").exists()
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(!caps.netns);
+        #[cfg(not(target_os = "macos"))]
+        assert!(!caps.seatbelt);
+        #[cfg(not(windows))]
+        assert!(!caps.wfp);
+        #[cfg(not(unix))]
+        assert!(!caps.nftables);
+        // Live legs agree with their own probes.
+        assert_eq!(caps.cgroup_ebpf, crate::ebpf::probe_ebpf());
+        #[cfg(unix)]
+        assert_eq!(caps.nftables, crate::ebpf::nft::probe_nft_egress());
+        // The default is total incapability (fail-closed tests).
+        assert_eq!(
+            HostCaps::default(),
+            HostCaps {
+                netns: false,
+                nftables: false,
+                cgroup_ebpf: false,
+                seatbelt: false,
+                wfp: false,
+                vsock_mux: false,
+            }
+        );
+    }
 
     #[test]
     fn acquire_disabled_bypasses() {

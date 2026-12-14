@@ -575,6 +575,57 @@ pub fn sandbox_egress_rules() -> Vec<WfpFilterRule> {
     ]
 }
 
+/// Offline ruleset: explicit `0.0.0.0/0` + `::/0` blocks at
+/// top weight plus the default drops, with no permit rules at
+/// all — nothing outbound matches anything but a block.
+pub fn offline_egress_rules() -> Vec<WfpFilterRule> {
+    vec![
+        WfpFilterRule {
+            name: "runner: offline block v4",
+            layer: WfpLayer::AleAuthConnectV4,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V4 { addr: 0, mask: 0 }),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: offline block v6",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V6 {
+                addr: [0u8; 16],
+                mask: [0u8; 16],
+            }),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: default drop v4",
+            layer: WfpLayer::AleAuthConnectV4,
+            action: WfpAction::Block,
+            weight: WEIGHT_DEFAULT_DROP,
+            address: None,
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: default drop v6",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_DEFAULT_DROP,
+            address: None,
+            port: None,
+            app: None,
+            package: None,
+        },
+    ]
+}
+
 /// Build the sandbox egress ruleset scoped to one application
 /// image: the same 15 rules, each carrying the app-identity
 /// condition. Connections from other images match nothing and fall
@@ -644,6 +695,33 @@ mod tests {
 
     fn v6(text: &str) -> IpAddr {
         IpAddr::V6(Ipv6Addr::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn offline_rules_block_everything_outbound() {
+        let rules = offline_egress_rules();
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().all(|rule| rule.action == WfpAction::Block));
+        // Public DNS/HTTPS canaries the filtered set permits.
+        for (ip, protocol, port) in [
+            (v4("1.1.1.1"), WfpProtocol::Udp, 53),
+            (v4("1.1.1.1"), WfpProtocol::Tcp, 443),
+            (v6("2606:4700:4700::1111"), WfpProtocol::Tcp, 443),
+            (v4("10.0.0.1"), WfpProtocol::Tcp, 443),
+        ] {
+            assert_eq!(
+                arbitrate(&rules, ip, protocol, port, None),
+                WfpAction::Block,
+                "{ip} {protocol:?}:{port}"
+            );
+        }
+        // The filtered set still permits the public canaries
+        // (the offline constructor changed nothing shared).
+        let filtered = sandbox_egress_rules();
+        assert_eq!(
+            arbitrate(&filtered, v4("1.1.1.1"), WfpProtocol::Tcp, 443, None),
+            WfpAction::Permit
+        );
     }
 
     #[test]

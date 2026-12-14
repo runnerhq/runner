@@ -83,6 +83,30 @@ pub enum MemoryTier {
     Constrained,
 }
 
+impl MemoryTier {
+    /// Stable lowercase name for CLI text, JSON legs, and fleet
+    /// placement labels (`high-bandwidth`, `balanced`,
+    /// `latency-sensitive`, `constrained`).
+    pub fn name(self) -> &'static str {
+        match self {
+            MemoryTier::HighBandwidth => "high-bandwidth",
+            MemoryTier::Balanced => "balanced",
+            MemoryTier::LatencySensitive => "latency-sensitive",
+            MemoryTier::Constrained => "constrained",
+        }
+    }
+}
+
+/// Committed share of `total_mb` (`0..=100`, saturating; zero
+/// totals report zero instead of dividing by zero).
+pub fn commit_pct_used(total_mb: u64, available_mb: u64) -> u64 {
+    total_mb
+        .saturating_sub(available_mb)
+        .saturating_mul(100)
+        .checked_div(total_mb)
+        .unwrap_or(0)
+}
+
 /// Whole-host memory telemetry. All sizes in MiB; every field
 /// fails open to zero/empty/false when its source is unreadable.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -580,5 +604,21 @@ mod tests {
             ..healthy.clone()
         };
         assert_eq!(classify_memory_tier(&tight), MemoryTier::Constrained);
+    }
+
+    #[test]
+    fn tier_names_are_stable_labels() {
+        assert_eq!(MemoryTier::HighBandwidth.name(), "high-bandwidth");
+        assert_eq!(MemoryTier::Balanced.name(), "balanced");
+        assert_eq!(MemoryTier::LatencySensitive.name(), "latency-sensitive");
+        assert_eq!(MemoryTier::Constrained.name(), "constrained");
+    }
+
+    #[test]
+    fn commit_pct_saturates_and_skips_zero_totals() {
+        assert_eq!(commit_pct_used(16000, 12000), 25);
+        assert_eq!(commit_pct_used(0, 0), 0);
+        assert_eq!(commit_pct_used(100, 200), 0);
+        assert_eq!(commit_pct_used(1_000_000, 0), 100);
     }
 }

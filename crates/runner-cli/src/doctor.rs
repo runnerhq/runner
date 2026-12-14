@@ -1061,6 +1061,298 @@ fn check_cow_storage(config: &runner_core::config::RunnerConfig) -> Check {
     })
 }
 
+/// Storage health report for `runner doctor --storage-json`:
+/// the cache volume's filesystem, CoW capability, dirent-type
+/// support, space pressure, WSL cross-mount risk, and block
+/// traits, plus the verdict. A standalone JSON shape — the
+/// checks JSON (`["checks", "ok"]`) stays byte-identical.
+#[derive(Debug, Clone)]
+pub struct StorageHealthReport {
+    pub cache_dir: std::path::PathBuf,
+    pub filesystem: String,
+    pub cow_native: bool,
+    pub cow_detail: String,
+    pub d_type_supported: Option<bool>,
+    pub volume_used_pct: Option<u32>,
+    pub volume_free_bytes: Option<u64>,
+    pub wsl_cross_mount_warning: Option<String>,
+    pub nvme_backed: Option<bool>,
+    pub rotational: Option<bool>,
+    pub healthy: bool,
+    pub reasons: Vec<String>,
+}
+
+/// Facts feeding [`classify_storage_health`] (pure for tests).
+#[derive(Debug, Clone)]
+pub struct StorageHealthFacts {
+    pub filesystem: String,
+    pub cow_native: bool,
+    pub d_type_supported: Option<bool>,
+    pub volume_used_pct: Option<u32>,
+    pub wsl_cross_mount_warning: Option<String>,
+}
+
+/// Classify storage health: WSL cross-mounts, missing dirent
+/// types, and ≥95% full volumes fail (exit 1); unknown
+/// filesystems and copy fallbacks are notes (the volume still
+/// works, just slower or blinder).
+pub fn classify_storage_health(facts: &StorageHealthFacts) -> (bool, Vec<String>) {
+    let mut healthy = true;
+    let mut reasons = Vec::new();
+    if let Some(warning) = facts.wsl_cross_mount_warning.as_deref() {
+        healthy = false;
+        reasons.push(warning.to_string());
+    }
+    if facts.d_type_supported == Some(false) {
+        healthy = false;
+        reasons.push(
+            "directory entries lack types (d_type unsupported): overlay-style checkouts may misbehave"
+                .to_string(),
+        );
+    }
+    if let Some(pct) = facts.volume_used_pct {
+        if pct >= 95 {
+            healthy = false;
+            reasons.push(format!(
+                "cache volume is {pct}% full: garbage-collect or grow it before jobs fail on ENOSPC"
+            ));
+        }
+    }
+    if facts.filesystem.starts_with("unknown") {
+        reasons.push(
+            "filesystem type is unknown: CoW and dirent probes ran blind; verify manually"
+                .to_string(),
+        );
+    }
+    if !facts.cow_native {
+        reasons.push(
+            "no native block cloning: snapshots fall back to plain copies (slower, not broken)"
+                .to_string(),
+        );
+    }
+    (healthy, reasons)
+}
+
+/// Collect the storage health report for the configured cache
+/// dir. Every leg fails open to unknown except the verdict
+/// inputs, which only fire on proven signals.
+pub fn collect_storage_report(config: &runner_core::config::RunnerConfig) -> StorageHealthReport {
+    use runner_core::fs::cow::{filesystem_type, probe_cow_capability, CowCapability};
+    use runner_sandbox::oci::cache::LayerCache;
+    use runner_sandbox::oci::gc::sense_volume;
+
+    let dir = config
+        .sandbox
+        .container
+        .cache_dir
+        .clone()
+        .unwrap_or_else(LayerCache::default_dir);
+    // Fresh installs have no cache dir yet; create it so probes
+    // test the real volume (mirrors `check_cow_storage`).
+    let _ = std::fs::create_dir_all(&dir);
+    let filesystem = filesystem_type(&dir);
+    let (cow_native, cow_detail) = match probe_cow_capability(&dir) {
+        Ok(CowCapability::Native) => (true, "native block cloning".to_string()),
+        Ok(CowCapability::Unsupported { reason }) => (false, format!("copy fallback: {reason}")),
+        Err(e) => (false, format!("unprobed: {e}")),
+    };
+    let (volume_used_pct, volume_free_bytes) = match sense_volume(&dir) {
+        Ok(metrics) => (
+            Some((metrics.used_pct().round() as u32).min(100)),
+            Some(metrics.free_bytes),
+        ),
+        Err(_) => (None, None),
+    };
+    let wsl_cross_mount_warning = wsl_cross_mount_warning(
+        &dir,
+        &std::fs::read_to_string("/proc/version").unwrap_or_default(),
+        std::env::var("WSL_DISTRO_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .as_deref(),
+    );
+    let (nvme_backed, rotational) = probe_block_traits(&dir);
+    let facts = StorageHealthFacts {
+        filesystem: filesystem.clone(),
+        cow_native,
+        d_type_supported: probe_dirent_type_supported(&dir),
+        volume_used_pct,
+        wsl_cross_mount_warning: wsl_cross_mount_warning.clone(),
+    };
+    let (healthy, reasons) = classify_storage_health(&facts);
+    StorageHealthReport {
+        cache_dir: dir,
+        filesystem,
+        cow_native,
+        cow_detail,
+        d_type_supported: facts.d_type_supported,
+        volume_used_pct,
+        volume_free_bytes,
+        wsl_cross_mount_warning,
+        nvme_backed,
+        rotational,
+        healthy,
+        reasons,
+    }
+}
+
+/// Render the storage report as pretty JSON with stable keys.
+pub fn render_storage_json(report: &StorageHealthReport) -> String {
+    let value = serde_json::json!({
+        "cache_dir": report.cache_dir.to_string_lossy(),
+        "filesystem": report.filesystem,
+        "cow_native": report.cow_native,
+        "cow_detail": report.cow_detail,
+        "d_type_supported": report.d_type_supported,
+        "volume_used_pct": report.volume_used_pct,
+        "volume_free_bytes": report.volume_free_bytes,
+        "wsl_cross_mount_warning": report.wsl_cross_mount_warning,
+        "nvme_backed": report.nvme_backed,
+        "rotational": report.rotational,
+        "healthy": report.healthy,
+        "reasons": report.reasons,
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Warn when the cache sits on a WSL `/mnt/` cross-mount (pure
+/// for tests): 9P round-trips make cache-heavy jobs crawl.
+fn wsl_cross_mount_warning(
+    cache_dir: &std::path::Path,
+    proc_version: &str,
+    distro: Option<&str>,
+) -> Option<String> {
+    use std::path::Component;
+    let lowered = proc_version.to_ascii_lowercase();
+    let wsl = distro.is_some() || lowered.contains("microsoft") || lowered.contains("wsl");
+    if !wsl {
+        return None;
+    }
+    let mut components = cache_dir.components();
+    let under_mnt = matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(name)) if name == "mnt");
+    if !under_mnt {
+        return None;
+    }
+    Some(format!(
+        "cache dir {} sits on a WSL /mnt/ cross-mount: file latency is severe there; move it under the Linux filesystem",
+        cache_dir.display()
+    ))
+}
+
+/// Probe dirent-type support with raw `getdents64`: any entry
+/// with `DT_UNKNOWN` proves the filesystem hides types
+/// (`Some(false)`); fully typed entries prove support. Empty
+/// reads and syscall failures answer unknown (`None`), never a
+/// verdict — only a proven signal may fail the report.
+/// Linux-only: off Linux there is no dirent-type concept to
+/// probe, so the answer is always unknown.
+#[cfg(target_os = "linux")]
+fn probe_dirent_type_supported(dir: &std::path::Path) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::open(dir).ok()?;
+    let fd = file.as_raw_fd();
+    let mut buf = [0u8; 8192];
+    let mut saw_any = false;
+    loop {
+        // SAFETY: valid fd, valid buffer, direct syscall.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                fd as libc::c_long,
+                buf.as_mut_ptr() as libc::c_long,
+                buf.len() as libc::c_long,
+            )
+        };
+        if n < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        // `linux_dirent64`: d_ino u64, d_off i64, d_reclen u16
+        // at 16, d_type u8 at 18.
+        let mut off = 0usize;
+        while off + 19 <= n as usize {
+            let reclen = u16::from_ne_bytes(buf[off + 16..off + 18].try_into().ok()?) as usize;
+            if reclen == 0 {
+                break;
+            }
+            saw_any = true;
+            if buf[off + 18] == libc::DT_UNKNOWN {
+                return Some(false);
+            }
+            off += reclen;
+        }
+    }
+    if saw_any {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_dirent_type_supported(_dir: &std::path::Path) -> Option<bool> {
+    None
+}
+
+/// Block traits for the volume holding `path`: NVMe-backed and
+/// rotational, each unknown (`None`) when sysfs cannot prove
+/// it. Linux-only; elsewhere always unknown.
+#[cfg(target_os = "linux")]
+fn probe_block_traits(path: &std::path::Path) -> (Option<bool>, Option<bool>) {
+    use std::os::unix::fs::MetadataExt;
+    let dev = match std::fs::metadata(path) {
+        Ok(meta) => meta.dev(),
+        Err(_) => return (None, None),
+    };
+    block_traits_for_device(
+        std::path::Path::new("/sys"),
+        libc::major(dev),
+        libc::minor(dev),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_block_traits(_path: &std::path::Path) -> (Option<bool>, Option<bool>) {
+    (None, None)
+}
+
+/// Resolve `major:minor` under `sys_root` to its disk and read
+/// `queue/rotational`: the disk name decides NVMe (`nvme*`),
+/// the queue file decides rotation. Any miss answers unknown.
+#[cfg(target_os = "linux")]
+fn block_traits_for_device(
+    sys_root: &std::path::Path,
+    major: u32,
+    minor: u32,
+) -> (Option<bool>, Option<bool>) {
+    let link = sys_root.join(format!("dev/block/{major}:{minor}"));
+    let canonical = match std::fs::canonicalize(&link) {
+        Ok(path) => path,
+        Err(_) => return (None, None),
+    };
+    for ancestor in canonical.ancestors() {
+        let queue = ancestor.join("queue/rotational");
+        if queue.is_file() {
+            let name = ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let rotational = std::fs::read_to_string(&queue)
+                .ok()
+                .map(|text| text.trim() != "0");
+            return (Some(name.starts_with("nvme")), rotational);
+        }
+    }
+    (None, None)
+}
+
 /// Facts feeding the `machines` verdict (pure for tests).
 struct MachineFacts {
     enabled: bool,
@@ -2563,6 +2855,161 @@ mod tests {
         });
         assert!(matches!(blind.status, Status::Warn));
         assert!(blind.detail.contains("unprobed"), "{}", blind.detail);
+    }
+
+    fn storage_facts() -> StorageHealthFacts {
+        StorageHealthFacts {
+            filesystem: "ext".to_string(),
+            cow_native: true,
+            d_type_supported: Some(true),
+            volume_used_pct: Some(40),
+            wsl_cross_mount_warning: None,
+        }
+    }
+
+    #[test]
+    fn storage_health_classify_table() {
+        let (healthy, reasons) = classify_storage_health(&storage_facts());
+        assert!(healthy);
+        assert!(reasons.is_empty());
+        // Proven killers fail; notes never do.
+        let (healthy, reasons) = classify_storage_health(&StorageHealthFacts {
+            wsl_cross_mount_warning: Some("cross-mount".to_string()),
+            ..storage_facts()
+        });
+        assert!(!healthy);
+        assert_eq!(reasons, vec!["cross-mount".to_string()]);
+        let (healthy, reasons) = classify_storage_health(&StorageHealthFacts {
+            d_type_supported: Some(false),
+            ..storage_facts()
+        });
+        assert!(!healthy);
+        assert!(reasons.iter().any(|r| r.contains("d_type")), "{reasons:?}");
+        let (healthy, _) = classify_storage_health(&StorageHealthFacts {
+            d_type_supported: None,
+            ..storage_facts()
+        });
+        assert!(healthy);
+        for (pct, want_healthy) in [(94, true), (95, false), (100, false)] {
+            let (healthy, reasons) = classify_storage_health(&StorageHealthFacts {
+                volume_used_pct: Some(pct),
+                ..storage_facts()
+            });
+            assert_eq!(healthy, want_healthy, "pct={pct}");
+            assert_eq!(reasons.is_empty(), want_healthy, "pct={pct}");
+        }
+        let (healthy, reasons) = classify_storage_health(&StorageHealthFacts {
+            filesystem: "unknown(0x1234)".to_string(),
+            cow_native: false,
+            ..storage_facts()
+        });
+        assert!(healthy);
+        assert_eq!(reasons.len(), 2);
+    }
+
+    #[test]
+    fn wsl_cross_mount_warning_table() {
+        use std::path::Path;
+        let mnt = Path::new("/mnt/c/cache");
+        let home = Path::new("/home/user/.cache/runner");
+        // Native Linux never warns, even under /mnt.
+        assert!(wsl_cross_mount_warning(mnt, "Linux version 6.8", None).is_none());
+        // WSL under the Linux filesystem never warns.
+        assert!(wsl_cross_mount_warning(
+            home,
+            "Linux version 5.15.0-microsoft-standard-WSL2",
+            Some("Ubuntu"),
+        )
+        .is_none());
+        // Either WSL signal plus /mnt/ warns.
+        for (version, distro) in [
+            ("Linux version 5.15.0-microsoft-standard-WSL2", None),
+            ("Linux version 6.6", Some("Debian")),
+        ] {
+            let warning = wsl_cross_mount_warning(mnt, version, distro).unwrap();
+            assert!(warning.contains("/mnt/"), "{warning}");
+            assert!(warning.contains("cross-mount"), "{warning}");
+        }
+        // Bare /mnt (no subdir) still matches the prefix rule.
+        assert!(wsl_cross_mount_warning(Path::new("/mnt"), "microsoft", None,).is_some());
+    }
+
+    #[test]
+    fn dirent_probe_answers_on_real_dirs() {
+        let dir = runner_core::test_support::TempDir::new("doctor-dtype").unwrap();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe_dirent_type_supported(dir.path()), Some(true));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(probe_dirent_type_supported(dir.path()), None);
+        // Missing dirs answer unknown, never false.
+        assert_ne!(
+            probe_dirent_type_supported(&dir.path().join("absent")),
+            Some(false)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_traits_resolve_nvme_and_spinners() {
+        use std::os::unix::fs::symlink;
+        let dir = runner_core::test_support::TempDir::new("doctor-block").unwrap();
+        let sys = dir.path().join("sys");
+        // Fake `nvme0n1` (SSD) and `sda` (spinner) with a
+        // partition each: the walk must climb to the disk.
+        for (disk, rotational) in [("nvme0n1", "0"), ("sda", "1")] {
+            let queue = sys.join(format!("devices/pci/block/{disk}/queue"));
+            std::fs::create_dir_all(&queue).unwrap();
+            std::fs::write(queue.join("rotational"), format!("{rotational}\n")).unwrap();
+        }
+        let dev_block = sys.join("dev/block");
+        std::fs::create_dir_all(&dev_block).unwrap();
+        symlink("../../devices/pci/block/nvme0n1", dev_block.join("259:0")).unwrap();
+        std::fs::create_dir_all(sys.join("devices/pci/block/sda/sda1")).unwrap();
+        symlink("../../devices/pci/block/sda/sda1", dev_block.join("8:1")).unwrap();
+        assert_eq!(
+            block_traits_for_device(&sys, 259, 0),
+            (Some(true), Some(false))
+        );
+        assert_eq!(
+            block_traits_for_device(&sys, 8, 1),
+            (Some(false), Some(true))
+        );
+        // Missing links and queue files answer unknown.
+        assert_eq!(block_traits_for_device(&sys, 7, 7), (None, None));
+        // The live probe never panics; missing paths answer unknown.
+        let _ = probe_block_traits(dir.path());
+        assert_eq!(probe_block_traits(&dir.path().join("absent")), (None, None));
+    }
+
+    #[test]
+    fn storage_report_collects_and_renders_stable_keys() {
+        let dir = runner_core::test_support::TempDir::new("doctor-storage").unwrap();
+        let mut config = runner_core::config::RunnerConfig::default();
+        config.sandbox.container.cache_dir = Some(dir.path().join("cache"));
+        let report = collect_storage_report(&config);
+        assert_eq!(report.cache_dir, dir.path().join("cache"));
+        assert!(!report.filesystem.is_empty());
+        assert!(!report.cow_detail.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&render_storage_json(&report)).unwrap();
+        for key in [
+            "cache_dir",
+            "filesystem",
+            "cow_native",
+            "cow_detail",
+            "d_type_supported",
+            "volume_used_pct",
+            "volume_free_bytes",
+            "wsl_cross_mount_warning",
+            "nvme_backed",
+            "rotational",
+            "healthy",
+            "reasons",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(value["healthy"], serde_json::Value::Bool(report.healthy));
     }
 
     #[test]

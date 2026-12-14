@@ -208,7 +208,73 @@ async fn dashboard_routes_serve_embedded_html() {
         // Cloud badge mount point + live binding.
         assert!(body.contains("id=\"cloud\""), "{path}");
         assert!(body.contains("cloud_nodes_active"), "{path}");
+        // Hardware + HA live panels and bindings.
+        assert!(body.contains("Host Hardware"), "{path}");
+        assert!(body.contains("id=\"hardware\""), "{path}");
+        assert!(body.contains("renderHardware(evt.hardware)"), "{path}");
+        assert!(
+            body.contains("Memory (total / tier / commit / platform)"),
+            "{path}"
+        );
+        assert!(body.contains("HA Lease"), "{path}");
+        assert!(body.contains("id=\"ha\""), "{path}");
+        assert!(body.contains("renderHa(evt.ha)"), "{path}");
     }
+}
+
+#[tokio::test]
+async fn hardware_route_serves_memory_storage_and_vm_caps() {
+    let (base, viewer, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let http = reqwest::Client::new();
+    let body: serde_json::Value = http
+        .get(format!("{base}/api/v1/hardware"))
+        .bearer_auth(&viewer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for key in [
+        "total_mb",
+        "swap_total_mb",
+        "numa_nodes",
+        "tier",
+        "commit_pct",
+        "psi_some_avg10",
+        "commit_charge_mb",
+        "commit_limit_mb",
+        "memory_pressure",
+    ] {
+        assert!(body["memory"].get(key).is_some(), "{body}");
+    }
+    assert!(body["storage"].get("filesystem").is_some(), "{body}");
+    assert!(body["storage"].get("cow_native").is_some(), "{body}");
+    for key in ["kvm", "userfaultfd", "ebpf", "seatbelt", "wfp"] {
+        assert!(body["vm_caps"].get(key).is_some(), "{body}");
+    }
+    // Untouched legs still ride along.
+    assert!(body.get("compute_units").is_some(), "{body}");
+    assert!(body["slices"].get("xe_vf").is_some(), "{body}");
+}
+
+#[tokio::test]
+async fn ha_status_reports_fence_term_deadline_and_backend() {
+    let (base, viewer, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let http = reqwest::Client::new();
+    let body: serde_json::Value = http
+        .get(format!("{base}/api/v1/ha/status"))
+        .bearer_auth(&viewer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body["fence_term"].is_null(), "{body}");
+    assert_eq!(body["local_deadline_active"], false);
+    assert_eq!(body["backend_kind"], "memory");
+    assert!(body.get("term").is_some(), "{body}");
 }
 
 /// App with minted per-role sessions and a caller-chosen HA

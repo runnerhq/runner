@@ -39,11 +39,11 @@ pub mod types;
 pub use engine::{plan_conditions, WfpConditionPlan, WfpEngineSession};
 
 pub use types::{
-    arbitrate, arbitrate_package, parse_v4_cidr, parse_v6_cidr, sandbox_egress_rules,
-    sandbox_egress_rules_for_package, sandbox_egress_rules_scoped, v4_prefix_mask, v6_prefix_mask,
-    WfpAction, WfpAddressCondition, WfpAppId, WfpFilterRule, WfpLayer, WfpPackageId,
-    WfpPortCondition, WfpProtocol, WfpSession, SESSION_DESCRIPTION, SESSION_NAME,
-    WEIGHT_BLOCK_PRIVATE, WEIGHT_DEFAULT_DROP, WEIGHT_PERMIT_ALLOWLIST,
+    arbitrate, arbitrate_package, offline_egress_rules, parse_v4_cidr, parse_v6_cidr,
+    sandbox_egress_rules, sandbox_egress_rules_for_package, sandbox_egress_rules_scoped,
+    v4_prefix_mask, v6_prefix_mask, WfpAction, WfpAddressCondition, WfpAppId, WfpFilterRule,
+    WfpLayer, WfpPackageId, WfpPortCondition, WfpProtocol, WfpSession, SESSION_DESCRIPTION,
+    SESSION_NAME, WEIGHT_BLOCK_PRIVATE, WEIGHT_DEFAULT_DROP, WEIGHT_PERMIT_ALLOWLIST,
 };
 
 /// `#[cfg(windows)]` mappings from the portable contract to real WFP

@@ -705,6 +705,81 @@ fn hardware_summary() -> serde_json::Value {
             "amd_partition": slices.amd_partition,
             "xe_vf": slices.xe_vf,
         },
+        "memory": memory_hardware_leg(),
+        "storage": storage_hardware_leg(),
+        "vm_caps": vm_caps_hardware_leg(),
+    })
+}
+
+/// Host memory leg: capacity, swap, NUMA count, placement
+/// tier, commit pressure, and PSI — plus the platform
+/// commit-charge reader on Windows and the pressure band on
+/// macOS. Every probe fails open; the leg never errors. The
+/// platform keys are always present (`null` where the
+/// platform does not apply) so stream consumers see one
+/// uniform shape.
+fn memory_hardware_leg() -> serde_json::Value {
+    use runner_core::governor::memory::{
+        classify_memory_tier, commit_pct_used, detect_memory_telemetry,
+    };
+    let telemetry = detect_memory_telemetry();
+    let commit_pct = commit_pct_used(telemetry.total_mb, telemetry.available_mb);
+    #[cfg(windows)]
+    let (commit_charge_mb, commit_limit_mb) =
+        match runner_core::governor::windows::read_commit_charge() {
+            Ok(charge) => (
+                serde_json::json!(charge.commit_total_mb),
+                serde_json::json!(charge.commit_limit_mb),
+            ),
+            Err(_) => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+    #[cfg(not(windows))]
+    let (commit_charge_mb, commit_limit_mb) = (serde_json::Value::Null, serde_json::Value::Null);
+    #[cfg(target_os = "macos")]
+    let memory_pressure = serde_json::json!(format!(
+        "{:?}",
+        runner_core::governor::darwin::read_mac_memory_pressure()
+    )
+    .to_ascii_lowercase());
+    #[cfg(not(target_os = "macos"))]
+    let memory_pressure = serde_json::Value::Null;
+    serde_json::json!({
+        "total_mb": telemetry.total_mb,
+        "swap_total_mb": telemetry.swap.swap_total_mb,
+        "numa_nodes": telemetry.numa.len(),
+        "tier": classify_memory_tier(&telemetry).name(),
+        "commit_pct": commit_pct,
+        "psi_some_avg10": telemetry.psi_some_avg10,
+        "commit_charge_mb": commit_charge_mb,
+        "commit_limit_mb": commit_limit_mb,
+        "memory_pressure": memory_pressure,
+    })
+}
+
+/// Cache-volume storage leg: filesystem label plus native-CoW
+/// capability (probed on the default cache dir; a missing dir
+/// reports non-native, never errors).
+fn storage_hardware_leg() -> serde_json::Value {
+    use runner_core::fs::cow::{filesystem_type, probe_cow_capability, CowCapability};
+    let dir = runner_sandbox::oci::cache::LayerCache::default_dir();
+    let cow_native = matches!(probe_cow_capability(&dir), Ok(CowCapability::Native));
+    serde_json::json!({
+        "filesystem": filesystem_type(&dir),
+        "cow_native": cow_native,
+    })
+}
+
+/// Virtualization-capability leg: live KVM / userfaultfd /
+/// eBPF probes plus the Seatbelt (macOS) and WFP (Windows)
+/// platform signals. The static legs report platform
+/// availability, not a live apply test.
+fn vm_caps_hardware_leg() -> serde_json::Value {
+    serde_json::json!({
+        "kvm": runner_sandbox::microvm::probe_kvm(),
+        "userfaultfd": runner_sandbox::microvm::probe_userfaultfd(),
+        "ebpf": runner_sandbox::ebpf::probe_ebpf(),
+        "seatbelt": cfg!(target_os = "macos"),
+        "wfp": cfg!(windows),
     })
 }
 
@@ -763,6 +838,7 @@ struct FleetAdditives {
     machines: serde_json::Value,
     tenants: serde_json::Value,
     hardware: serde_json::Value,
+    ha: serde_json::Value,
 }
 
 /// Sanitized machine summary for the stream (no env, no paths).
@@ -871,6 +947,7 @@ async fn fleet_additives(snapshot: &Option<serde_json::Value>, state: &AppState)
         machines,
         tenants,
         hardware: hardware_summary(),
+        ha: state.ha.status(),
     }
 }
 
@@ -976,6 +1053,7 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
         "machines": fleet.machines,
         "tenants": fleet.tenants,
         "hardware": fleet.hardware,
+        "ha": fleet.ha,
     })
 }
 
@@ -3844,6 +3922,17 @@ mod tests {
             "{summary}"
         );
         assert!(summary["slices"].get("xe_vf").is_some(), "{summary}");
+        for key in ["memory", "storage", "vm_caps"] {
+            assert!(summary.get(key).is_some(), "{summary}");
+        }
+        for key in ["total_mb", "swap_total_mb", "numa_nodes", "tier"] {
+            assert!(summary["memory"].get(key).is_some(), "{summary}");
+        }
+        assert!(summary["storage"].get("filesystem").is_some(), "{summary}");
+        assert!(summary["storage"].get("cow_native").is_some(), "{summary}");
+        for key in ["kvm", "userfaultfd", "ebpf", "seatbelt", "wfp"] {
+            assert!(summary["vm_caps"].get(key).is_some(), "{summary}");
+        }
         let raw = serde_json::to_string(&summary).unwrap();
         for banned in [
             "api_key",
@@ -3878,6 +3967,9 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert!(body.get("compute_units").is_some(), "{body}");
         assert!(body["slices"].get("xe_vf").is_some(), "{body}");
+        assert!(body["memory"].get("tier").is_some(), "{body}");
+        assert!(body["storage"].get("filesystem").is_some(), "{body}");
+        assert!(body["vm_caps"].get("kvm").is_some(), "{body}");
     }
 
     #[tokio::test]
@@ -3895,6 +3987,20 @@ mod tests {
             "{}",
             fleet.hardware
         );
+        assert!(
+            fleet.hardware["memory"].get("tier").is_some(),
+            "{}",
+            fleet.hardware
+        );
+        // The HA leg rides alongside with its status keys.
+        for key in [
+            "term",
+            "fence_term",
+            "local_deadline_active",
+            "backend_kind",
+        ] {
+            assert!(fleet.ha.get(key).is_some(), "{}", fleet.ha);
+        }
     }
 
     #[test]
@@ -3904,6 +4010,24 @@ mod tests {
             "Host Hardware",
             "id=\"hardware\"",
             "renderHardware(evt.hardware)",
+            "Memory (total / tier / commit / platform)",
+            "Storage (fs / cow)",
+            "VM caps",
+        ] {
+            assert!(html.contains(needle), "dashboard missing {needle}");
+        }
+    }
+
+    #[test]
+    fn dashboard_renders_ha_panel() {
+        let html = super::DASHBOARD_HTML;
+        for needle in [
+            "HA Lease",
+            "id=\"ha\"",
+            "renderHa(evt.ha)",
+            "Fence term",
+            "Deadline active",
+            "backend_kind",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }

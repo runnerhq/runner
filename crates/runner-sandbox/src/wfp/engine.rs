@@ -514,6 +514,37 @@ mod tests {
     }
 
     #[test]
+    fn offline_rules_lower_to_block_all_plans() {
+        use crate::wfp::types::offline_egress_rules;
+        let rules = offline_egress_rules();
+        assert_eq!(rules.len(), 4);
+        let mut total = 0;
+        for rule in &rules {
+            let plans = plan_conditions(rule);
+            total += plans.len();
+            match rule.address {
+                Some(WfpAddressCondition::V4 { addr, mask }) => {
+                    assert_eq!((addr, mask), (0, 0));
+                    assert_eq!(plans.len(), 1);
+                }
+                Some(WfpAddressCondition::V6 { addr, mask }) => {
+                    assert_eq!(addr, [0u8; 16]);
+                    assert_eq!(mask, [0u8; 16]);
+                    assert_eq!(
+                        plans,
+                        vec![WfpConditionPlan::RemoteAddressV6 {
+                            addr: [0u8; 16],
+                            prefix_len: 0,
+                        }]
+                    );
+                }
+                None => assert!(plans.is_empty()),
+            }
+        }
+        assert_eq!(total, 2);
+    }
+
+    #[test]
     fn v6_address_plan_carries_prefix_len() {
         let v6_block = sandbox_egress_rules()
             .into_iter()

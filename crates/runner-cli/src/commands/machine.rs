@@ -22,6 +22,52 @@ pub use runner_sandbox::machine_runtime::{
 /// Default `machine exec` timeout when `--timeout-secs` is omitted.
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
 
+/// Validate a `machine port` forward request fail-closed: the
+/// bind must be loopback (`127.0.0.1` / `::1`, plus any
+/// `127.0.0.0/8` or `::ffff:127.0.0.0/104` loopback alias)
+/// unless `allow_non_loopback` is explicitly set, and the guest
+/// port must be nonzero. Returns the loopback socket to bind.
+/// Hostnames refuse — only IP literals bind, so a resolver can
+/// never smuggle a LAN address in.
+pub fn validate_port_forward_request(
+    bind: &str,
+    local_port: u16,
+    guest_port: u16,
+    allow_non_loopback: bool,
+) -> Result<std::net::SocketAddr, String> {
+    use std::net::IpAddr;
+    use std::str::FromStr;
+    if guest_port == 0 {
+        return Err("machine port needs a nonzero guest port".to_string());
+    }
+    if local_port == 0 {
+        return Err("machine port needs a nonzero local port".to_string());
+    }
+    let ip = IpAddr::from_str(bind.trim())
+        .map_err(|_| format!("machine port --bind must be an IP literal, got {bind:?}"))?;
+    if !allow_non_loopback && !is_loopback_ip(ip) {
+        return Err(format!(
+            "machine port --bind {bind:?} is not loopback; refusing to expose the guest channel off-host"
+        ));
+    }
+    Ok(std::net::SocketAddr::new(ip, local_port))
+}
+
+/// Loopback test covering `127.0.0.0/8`, `::1`, and the
+/// IPv4-mapped loopback range.
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
 /// Open the machine runtime from `[sandbox.machines]`.
 pub fn open_machine_runtime(config: &RunnerConfig) -> Result<MachineRuntime, String> {
     MachineRuntime::open(&config.sandbox.machines)
@@ -637,6 +683,46 @@ mod tests {
             env: HashMap::new(),
             tenant_id: None,
         }
+    }
+
+    #[test]
+    fn port_forward_validation_table() {
+        // Loopback binds pass through with the local port.
+        for bind in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            let addr = validate_port_forward_request(bind, 8080, 80, false).unwrap();
+            assert_eq!(addr.port(), 8080, "{bind}");
+            assert!(addr.ip().is_loopback() || bind.contains("ffff"), "{bind}");
+        }
+        // Non-loopback binds refuse unless explicitly allowed.
+        for bind in [
+            "0.0.0.0",
+            "::",
+            "10.0.0.5",
+            "172.16.0.5",
+            "192.168.1.5",
+            "8.8.8.8",
+            "localhost",
+            "example.com",
+            "",
+        ] {
+            let err = validate_port_forward_request(bind, 8080, 80, false).unwrap_err();
+            assert!(
+                err.contains("loopback") || err.contains("IP literal"),
+                "{bind}: {err}"
+            );
+            // Explicit opt-in admits literals (never hostnames).
+            let open = validate_port_forward_request(bind, 8080, 80, true);
+            if bind.parse::<std::net::IpAddr>().is_ok() {
+                assert!(open.is_ok(), "{bind}");
+            } else {
+                assert!(open.is_err(), "{bind}");
+            }
+        }
+        // Zero ports refuse on both legs.
+        assert!(validate_port_forward_request("127.0.0.1", 8080, 0, false).is_err());
+        assert!(validate_port_forward_request("127.0.0.1", 0, 80, false).is_err());
+        let err = validate_port_forward_request("127.0.0.1", 8080, 0, false).unwrap_err();
+        assert!(err.contains("guest port"), "{err}");
     }
 
     #[test]

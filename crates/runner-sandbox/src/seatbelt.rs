@@ -99,6 +99,19 @@ const MDNS_SOCKETS: [&str; 2] = ["/private/var/run/mDNSResponder", "/var/run/mDN
 ///   `(remote unix-socket (path-literal ...))` and need no file
 ///   rules.
 ///
+/// Outbound network posture for [`build_profile_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatbeltEgress {
+    /// No network rules: outbound stays open (allow-default base).
+    AllowAll,
+    /// DNS + HTTPS + loopback + resolver carve-outs (the shared
+    /// egress contract): the only filtered posture SBPL can draw.
+    DnsHttps,
+    /// `(deny network*)`: total network blackout, loopback and
+    /// Unix sockets included (offline jobs need neither).
+    Offline,
+}
+
 /// `home`/`tmpdir` are parameters (not read here) so the builder
 /// stays pure and deterministic; pass `None` when unavailable and
 /// those rules are omitted. Paths are Seatbelt-escaped (`"`/`\`);
@@ -109,6 +122,27 @@ pub fn build_profile(
     home: Option<&std::path::Path>,
     tmpdir: Option<&std::path::Path>,
     network_egress_filtering: bool,
+) -> String {
+    build_profile_with(
+        workspace,
+        home,
+        tmpdir,
+        if network_egress_filtering {
+            SeatbeltEgress::DnsHttps
+        } else {
+            SeatbeltEgress::AllowAll
+        },
+    )
+}
+
+/// Build the Tier-2 job profile with an explicit egress
+/// posture. [`build_profile`] delegates with the historical
+/// bool mapping, so its bytes stay identical.
+pub fn build_profile_with(
+    workspace: &std::path::Path,
+    home: Option<&std::path::Path>,
+    tmpdir: Option<&std::path::Path>,
+    egress: SeatbeltEgress,
 ) -> String {
     fn esc(path: &std::path::Path) -> String {
         path.to_string_lossy()
@@ -146,26 +180,45 @@ pub fn build_profile(
     ] {
         profile.push_str(&format!("(allow file-read* (subpath \"{dir}\"))\n"));
     }
-    if network_egress_filtering {
-        // Last match wins: the blanket deny goes FIRST, then the
-        // carve-backs. Ports come from the shared network contract.
-        profile.push_str("(deny network-outbound)\n");
-        profile.push_str(&format!(
-            "(allow network-outbound (remote udp \"*:{}\"))\n",
-            super::network::ALLOW_DNS_PORT
-        ));
-        profile.push_str(&format!(
-            "(allow network-outbound (remote tcp \"*:{}\"))\n",
-            super::network::ALLOW_HTTPS_PORT
-        ));
-        profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
-        for socket in MDNS_SOCKETS {
-            profile.push_str(&format!(
-                "(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))\n"
+    profile.push_str(&network_fragment(egress));
+    profile
+}
+
+/// The network leg of a job profile, standalone: empty for
+/// [`SeatbeltEgress::AllowAll`], the DNS/HTTPS contract for
+/// [`SeatbeltEgress::DnsHttps`], `(deny network*)` for
+/// [`SeatbeltEgress::Offline`]. Pure, so policy resolution can
+/// render it without a workspace.
+pub fn network_fragment(egress: SeatbeltEgress) -> String {
+    let mut fragment = String::new();
+    match egress {
+        SeatbeltEgress::AllowAll => {}
+        SeatbeltEgress::DnsHttps => {
+            // Last match wins: the blanket deny goes FIRST, then the
+            // carve-backs. Ports come from the shared network contract.
+            fragment.push_str("(deny network-outbound)\n");
+            fragment.push_str(&format!(
+                "(allow network-outbound (remote udp \"*:{}\"))\n",
+                super::network::ALLOW_DNS_PORT
             ));
+            fragment.push_str(&format!(
+                "(allow network-outbound (remote tcp \"*:{}\"))\n",
+                super::network::ALLOW_HTTPS_PORT
+            ));
+            fragment.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+            for socket in MDNS_SOCKETS {
+                fragment.push_str(&format!(
+                    "(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))\n"
+                ));
+            }
+        }
+        SeatbeltEgress::Offline => {
+            // One rule, no carve-backs: last-match-wins cannot
+            // rescue anything when nothing follows.
+            fragment.push_str("(deny network*)\n");
         }
     }
-    profile
+    fragment
 }
 
 /// True when the current process is already inside a Seatbelt sandbox.
@@ -374,6 +427,30 @@ mod tests {
         assert!(!profile.contains("unix-socket"));
         assert!(!profile.contains("localhost"));
         assert!(!profile.contains("mDNSResponder"));
+    }
+
+    #[test]
+    fn profile_builder_bool_delegates_byte_identically() {
+        let ws = std::path::Path::new("/private/tmp/ws-delegate");
+        let home = std::path::Path::new("/Users/test");
+        assert_eq!(
+            build_profile(ws, Some(home), None, true),
+            build_profile_with(ws, Some(home), None, SeatbeltEgress::DnsHttps)
+        );
+        assert_eq!(
+            build_profile(ws, Some(home), None, false),
+            build_profile_with(ws, Some(home), None, SeatbeltEgress::AllowAll)
+        );
+    }
+
+    #[test]
+    fn profile_builder_offline_denies_all_network() {
+        let ws = std::path::Path::new("/private/tmp/ws-offline");
+        let profile = build_profile_with(ws, None, None, SeatbeltEgress::Offline);
+        assert!(profile.contains("(deny network*)\n"), "{profile}");
+        // No carve-back allows may follow: last match wins would
+        // punch holes in the blackout.
+        assert!(!profile.contains("(allow network"), "{profile}");
     }
 
     // The test runner itself is never sandboxed.

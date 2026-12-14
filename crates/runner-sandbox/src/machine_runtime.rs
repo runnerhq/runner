@@ -326,9 +326,17 @@ impl MachineRuntime {
         } else {
             None
         };
-        FirecrackerClient::new(socket)
+        let artifacts = FirecrackerClient::new(socket)
             .live_fork_snapshot(staging, rootfs_opt)
             .await?;
+        // Lineage attestation: the fork's generation id travels
+        // with the artifacts and the boot-time reseed frame.
+        if let Some(vmgenid) = artifacts.vmgenid.as_deref() {
+            eprintln!(
+                "runner: machine {:?} fork generation {vmgenid}",
+                parent.name
+            );
+        }
         Ok(())
     }
 
@@ -403,6 +411,22 @@ impl MachineRuntime {
         supervisor
             .launch_restored(firecracker_bin, &snapshot, &mem, &vsock_uds)
             .await?;
+        // Isolation attestation: resolve the microVM default
+        // posture (vsock mux, no host bridge) and log the
+        // selected backend. Open mode — an unresolvable host
+        // still boots (the guest has no L3 either way); strict
+        // callers resolve with `strict = true` themselves.
+        match crate::network::resolve_network_policy(
+            &default_microvm_network_profile(),
+            &crate::egress::probe_host_caps(),
+            false,
+        ) {
+            Ok(resolved) => eprintln!(
+                "runner: machine {fork_name:?} network backend={:?} enforced={}",
+                resolved.backend, resolved.enforced
+            ),
+            Err(err) => eprintln!("runner: machine {fork_name:?} network unresolved ({err})"),
+        }
         self.store.update_state(fork_name, MachineState::Running)?;
         Ok(ForkBoot {
             supervisor,
@@ -753,6 +777,38 @@ impl MachineRuntime {
         ))
     }
 
+    /// Resolve the vsock UDS path for a loopback port forward:
+    /// running microvm slot, online supervisor. Unknown
+    /// machines, non-microvm backends, unrunning slots, and
+    /// offline supervisors fail closed without binding anything.
+    pub fn microvm_port_parts(&self, name: &str) -> Result<PathBuf, String> {
+        let record = self.store.load_machine(name)?;
+        if record.backend != MachineBackend::Microvm {
+            return Err(format!(
+                "machine {:?} uses the {:?} backend: port forwarding needs a microvm",
+                record.name, record.backend
+            ));
+        }
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for port forwarding",
+                record.name, record.state
+            ));
+        }
+        let vsock_uds = self
+            .slot_path(&record.name)
+            .join(MACHINE_RUN_SUBDIR)
+            .join(MACHINE_VSOCK_UDS);
+        if !vsock_uds.exists() {
+            return Err(format!(
+                "machine {:?} supervisor socket is offline ({} is missing); start the machine before port forwarding",
+                record.name,
+                vsock_uds.display()
+            ));
+        }
+        Ok(vsock_uds)
+    }
+
     /// Resolve the vsock UDS path plus the mux hello for a
     /// sleep-proof multiplexed attach: running microvm slot, online
     /// supervisor, validated client id and PTY size. Unknown
@@ -1069,6 +1125,15 @@ const EXEC_TIMEOUT_CODE: i32 = 124;
 /// LowPowerEfficiency last. The pick is validated by
 /// [`microvm::validate_vcpu_pins`](crate::microvm::validate_vcpu_pins),
 /// so short topologies and unknown hosts fail closed.
+/// Default network posture for persistent microVM sandboxes:
+/// [`NetworkProfile::PrivateVnet`](crate::network::NetworkProfile)
+/// — the guest gets no L3 interface and no host bridge (the
+/// supervisor configures no TAP device), only the vsock-mux
+/// command channel.
+pub fn default_microvm_network_profile() -> crate::network::NetworkProfile {
+    crate::network::NetworkProfile::PrivateVnet
+}
+
 pub fn select_pinned_cpus(topo: &ExtendedCpuTopology, count: u8) -> Result<Vec<usize>, String> {
     fn rank(class: CoreClass) -> u32 {
         match class {
@@ -1450,6 +1515,25 @@ impl PtyTermiosGuard {
 mod tests {
     use super::*;
     use runner_core::fs::machine::WorkloadProfile;
+
+    #[test]
+    fn microvm_default_network_is_private_vnet() {
+        assert_eq!(
+            default_microvm_network_profile(),
+            crate::network::NetworkProfile::PrivateVnet
+        );
+        // The default resolves to the vsock mux on a mux-capable
+        // host, with no host bridge implied anywhere.
+        let caps = crate::egress::HostCaps {
+            vsock_mux: true,
+            ..crate::egress::HostCaps::default()
+        };
+        let resolved =
+            crate::network::resolve_network_policy(&default_microvm_network_profile(), &caps, true)
+                .unwrap();
+        assert_eq!(resolved.backend, crate::network::NetworkBackend::VsockMux);
+        assert!(resolved.enforced);
+    }
 
     fn runtime(tag: &str) -> (runner_core::test_support::TempDir, MachineRuntime) {
         let dir = runner_core::test_support::TempDir::new(tag).unwrap();
@@ -1925,6 +2009,43 @@ mod tests {
         assert_eq!(request.argv, vec!["/bin/sh".to_string()]);
         assert_eq!(request.pty, Some(pty));
         assert_eq!(request.stream_stdin, Some(true));
+    }
+
+    #[test]
+    fn port_parts_gate_backend_state_and_supervisor() {
+        let (_dir, runtime) = runtime("rt-port-parts");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        assert!(runtime.microvm_port_parts("ghost").is_err());
+        let err = runtime.microvm_port_parts("proc").unwrap_err();
+        assert!(err.contains("needs a microvm"), "{err}");
+        let err = runtime.microvm_port_parts("vm").unwrap_err();
+        assert!(err.contains("need running"), "{err}");
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        let err = runtime.microvm_port_parts("vm").unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        let run = runtime.slot_path("vm").join(MACHINE_RUN_SUBDIR);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(MACHINE_VSOCK_UDS), b"").unwrap();
+        assert_eq!(
+            runtime.microvm_port_parts("vm").unwrap(),
+            run.join(MACHINE_VSOCK_UDS)
+        );
     }
 
     #[test]

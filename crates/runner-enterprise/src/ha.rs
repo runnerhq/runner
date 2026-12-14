@@ -236,6 +236,13 @@ pub trait HaBackend: Send {
         None
     }
 
+    /// Stable backend name for status telemetry (`memory`,
+    /// `file`, `http`). Third-party backends keep `unknown`
+    /// until they name themselves.
+    fn kind(&self) -> &'static str {
+        "unknown"
+    }
+
     /// Cross-process exclusive lock for one read-check-modify-persist.
     /// The default is no lock (in-memory backends have no external writer).
     /// The returned guard must be held across the whole update. Callers
@@ -253,6 +260,10 @@ pub struct MemoryHaBackend {
 }
 
 impl HaBackend for MemoryHaBackend {
+    fn kind(&self) -> &'static str {
+        "memory"
+    }
+
     fn load_lease(&self) -> Result<Option<HaLease>, String> {
         Ok(self.lease.clone())
     }
@@ -320,6 +331,10 @@ impl FileHaBackend {
 }
 
 impl HaBackend for FileHaBackend {
+    fn kind(&self) -> &'static str {
+        "file"
+    }
+
     fn load_lease(&self) -> Result<Option<HaLease>, String> {
         if let Ok(Some(envelope)) = load_json::<HaEnvelope>(&self.path("envelope.json")) {
             return Ok(Some(envelope.lease));
@@ -527,6 +542,10 @@ impl HttpHaBackend {
 }
 
 impl HaBackend for HttpHaBackend {
+    fn kind(&self) -> &'static str {
+        "http"
+    }
+
     fn load_lease(&self) -> Result<Option<HaLease>, String> {
         Ok(Some(self.round_trip(HaHttpOp::Load)?.lease))
     }
@@ -787,6 +806,10 @@ struct HaInner {
     /// every successful self acquire/renew, cleared on
     /// step-down and fencing. Immune to NTP wall-clock jumps.
     local_deadline: Option<std::time::Instant>,
+    /// Term at which this node was last fenced (its lease role
+    /// flipped to `Fenced`); cleared on self acquire. `None`
+    /// when never fenced.
+    fenced_term: Option<u64>,
 }
 
 impl HaCoordinator {
@@ -848,6 +871,7 @@ impl HaCoordinator {
                 ttl_ms,
                 enabled,
                 local_deadline: None,
+                fenced_term: None,
             })),
             watch_tx,
             enabled,
@@ -876,6 +900,7 @@ impl HaCoordinator {
                 ttl_ms,
                 enabled,
                 local_deadline: None,
+                fenced_term: None,
             })),
             watch_tx,
             enabled,
@@ -998,6 +1023,11 @@ impl HaCoordinator {
             "in_flight_jobs": guard.snapshot.in_flight_jobs.len(),
             "peer_leases": guard.snapshot.peer_leases.len(),
             "cooldowns": guard.snapshot.cooldowns.len(),
+            "fence_term": guard.fenced_term,
+            "local_deadline_active": guard
+                .local_deadline
+                .is_some_and(|deadline| deadline > std::time::Instant::now()),
+            "backend_kind": guard.backend.kind(),
         })
     }
 
@@ -1053,6 +1083,8 @@ impl HaCoordinator {
         if !guard.node_id.is_empty() && candidate_id == guard.node_id {
             guard.local_deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms));
+            // Holding again: the old fencing is history.
+            guard.fenced_term = None;
         } else {
             // Transferring the lease away (or an unnamed node):
             // never leave a deadline pointing at the old lease.
@@ -1184,6 +1216,7 @@ impl HaCoordinator {
         if holder_matches && stale && guard.lease.role == HaRole::Active {
             guard.lease.role = HaRole::Fenced;
             guard.local_deadline = None;
+            guard.fenced_term = Some(guard.lease.term);
             let stored = guard.lease.clone();
             if let Err(err) = guard.backend.store_lease(&stored) {
                 return Err(HaReject::Backend(err));
@@ -1729,6 +1762,32 @@ mod tests {
         assert!(ha.validate_fence("a", 1, 1_150).is_err());
         assert!(ha.validate_fence("b", 2, 1_150).is_ok());
         assert!(ha.acquire_or_renew("c", 1_150, 100).is_err());
+    }
+
+    #[test]
+    fn status_reports_fence_term_deadline_and_backend() {
+        let ha = HaCoordinator::memory("a", 60_000);
+        let fresh = ha.status();
+        assert_eq!(fresh["fence_term"], serde_json::Value::Null);
+        assert_eq!(fresh["local_deadline_active"], false);
+        assert_eq!(fresh["backend_kind"], "memory");
+        // Self acquire arms the deadline and clears fencing.
+        ha.acquire_or_renew("a", 1_000, 60_000).unwrap();
+        let held = ha.status();
+        assert_eq!(held["local_deadline_active"], true);
+        assert_eq!(held["fence_term"], serde_json::Value::Null);
+        // A stale self-fence records its term and drops the deadline.
+        let stale = ha.validate_fence("a", 0, 1_050).unwrap_err();
+        assert!(matches!(stale, HaReject::StaleTerm { .. }));
+        let fenced = ha.status();
+        assert_eq!(fenced["fence_term"], 1);
+        assert_eq!(fenced["local_deadline_active"], false);
+        assert_eq!(fenced["role"], "fenced");
+        // Holding again clears the record.
+        ha.acquire_or_renew("a", 2_000, 60_000).unwrap();
+        let healed = ha.status();
+        assert_eq!(healed["fence_term"], serde_json::Value::Null);
+        assert_eq!(healed["local_deadline_active"], true);
     }
 
     #[test]

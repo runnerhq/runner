@@ -307,6 +307,42 @@ Phases 1–4), and Candidate W (v2.29.0, Phases 1–4) shipped
 on top of that tag. macOS
 `Virtualization.framework` guests stay parked under CI nested-virt.
 
+## Unreleased: Candidate X — Lazy MicroVM Snapshots, Zero-Trust Egress & Fleet Telemetry (Phases 1–5, toward v2.30.0)
+
+Unreleased (Parts 1–3 on `main`); `v2.29.0` stays the latest
+shipped release until the dedicated Stage 1–2 release prep.
+
+- **Part 1 — Phases 1–2 (`X1` memory telemetry, `X4` HA
+  coordination)**: host memory telemetry (SMBIOS/DDR
+  generations, swap/zram, NUMA, ECC, PSI, commit charge,
+  deterministic placement tiers), cgroup memory/CPU caps,
+  fencing HA coordinator (memory/file/HTTP backends,
+  etag-conditional object store, split-brain simulator, fence
+  tokens, monotonic renewal deadlines), fleet registry, audit
+  continuity, and OCI env limit plumbing.
+- **Part 2 — Phases 3–4 (`X3` OCI distribution and CoW
+  storage, `X2` sleep-proof PTY broker)**: hardlink-preserving
+  CoW clones, pinned registry client with blocked-IP refusal
+  and validated redirects, resumable downloads, verified
+  unpack, single-flight pulls, `PinLease` GC protection;
+  headless VT, `mux/v1` broker (slots, cursors, writer leases,
+  takeover, replay), in-agent mux dispatch, host ConPTY
+  sessions, reconnecting mux client, and additive
+  `--mux/--pane/--read-only/--takeover` attach flags.
+- **Part 3 — Phase 5 (`X5` lazy snapshots and zero-trust
+  egress, plus `X1`–`X5` integration)**: hypervisor capability
+  probes, in-process `userfaultfd` lazy-memory engine
+  (`memfd` + `MAP_SHARED`, COPY/ZEROPAGE fault serving,
+  fd-passing handshake server, prefer/require policies),
+  OOM/WIPEONFORK hardening, per-restore VM-generation ids with
+  guest `post_resume` reseeds, fail-closed `NetworkProfile`
+  resolution (Offline/Filtered/DomainAllowlist/PrivateVnet
+  across nftables, eBPF, Seatbelt, and WFP), loopback-only
+  `runner machine port` tunnels, `runner memory-probe`,
+  `runner doctor --storage-json`, `/api/v1/hardware` memory/
+  storage/`vm_caps` legs, `ha_status` fence/deadline/backend
+  telemetry with a live dashboard HA panel.
+
 ## Shipped in v2.25.0: Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
 
 Shipped (Phases 1–4) in the v2.25.0 tag.

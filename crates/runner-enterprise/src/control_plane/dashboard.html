@@ -415,6 +415,13 @@ try {
       <tbody id="hardware"><tr><td colspan="2" class="empty">waiting for stream…</td></tr></tbody>
     </table></div>
   </section>
+  <section>
+    <h2>HA Lease <span class="note">(live)</span></h2>
+    <div class="card table-card"><table>
+      <thead><tr><th>Field</th><th>Value</th></tr></thead>
+      <tbody id="ha"><tr><td colspan="2" class="empty">waiting for stream…</td></tr></tbody>
+    </table></div>
+  </section>
   <footer><span>runner fleet console</span><span class="dotsep">single-file air-gapped bundle</span><span class="dotsep">live event stream</span></footer>
 </main>
 <script>
@@ -938,6 +945,35 @@ function renderHardware(hw) {
       " amd=" + (s.amd_partition == null ? 0 : s.amd_partition) +
       " xe_vf=" + (s.xe_vf == null ? 0 : s.xe_vf);
   }
+  function memory(hw) {
+    var m = hw.memory || {};
+    var total = (m.total_mb == null ? "–" : m.total_mb) + " MB";
+    var tier = (m.tier == null ? "–" : m.tier);
+    var commit = (m.commit_pct == null ? "–" : m.commit_pct + "%");
+    var plat = "–";
+    if (m.commit_charge_mb != null) {
+      plat = "charge " + m.commit_charge_mb + "/" + m.commit_limit_mb + " MB";
+    } else if (m.memory_pressure != null) {
+      plat = "pressure " + m.memory_pressure;
+    }
+    return total + " / " + tier + " / " + commit + " committed / " + plat;
+  }
+  function storage(hw) {
+    var s = hw.storage || {};
+    var fs = (s.filesystem == null ? "–" : s.filesystem);
+    var cow = (s.cow_native == null ? "–" : (s.cow_native ? "cow" : "copy"));
+    return fs + " / " + cow;
+  }
+  function vmcaps(hw) {
+    var v = hw.vm_caps || {};
+    var bits = [];
+    if (v.kvm) bits.push("kvm");
+    if (v.userfaultfd) bits.push("uffd");
+    if (v.ebpf) bits.push("ebpf");
+    if (v.seatbelt) bits.push("seatbelt");
+    if (v.wfp) bits.push("wfp");
+    return bits.length ? bits.join("/") : "none";
+  }
   var rows = [
     ["Compute units", hw.compute_units],
     ["CPUs (logical / physical)", (hw.logical_cpus == null ? "–" : hw.logical_cpus) +
@@ -950,6 +986,29 @@ function renderHardware(hw) {
     ["Driver model", hw.driver_model],
     ["UMA wired (MiB)", hw.uma_wired_mib],
     ["Slices", slices(hw)],
+    ["Memory (total / tier / commit / platform)", memory(hw)],
+    ["Storage (fs / cow)", storage(hw)],
+    ["VM caps", vmcaps(hw)],
+  ];
+  tb.innerHTML = rows.map(function (r) {
+    var v = (r[1] == null || r[1] === "") ? "–" : r[1];
+    return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(v) + "</td></tr>";
+  }).join("");
+}
+function renderHa(ha) {
+  var tb = document.getElementById("ha");
+  if (ha == null) {
+    tb.innerHTML = '<tr><td colspan="2" class="empty">control plane unreachable (unobserved)</td></tr>';
+    return;
+  }
+  var rows = [
+    ["Enabled", ha.enabled == null ? null : (ha.enabled ? "yes" : "no")],
+    ["Node", ha.node_id],
+    ["Role", ha.role],
+    ["Term", ha.term],
+    ["Fence term", ha.fence_term],
+    ["Deadline active", ha.local_deadline_active == null ? null : (ha.local_deadline_active ? "yes" : "no")],
+    ["Backend", ha.backend_kind],
   ];
   tb.innerHTML = rows.map(function (r) {
     var v = (r[1] == null || r[1] === "") ? "–" : r[1];
@@ -970,6 +1029,7 @@ function renderTables(evt) {
   renderMachines(evt.machines);
   renderTenants(evt.tenants);
   renderHardware(evt.hardware);
+  renderHa(evt.ha);
   setText("tick", (evt.ts_secs == null)
     ? null : new Date(evt.ts_secs * 1000).toLocaleTimeString());
 }

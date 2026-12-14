@@ -282,6 +282,17 @@ impl EgressFilterProgram {
         Self::default()
     }
 
+    /// Offline posture: no allowed ports (every well-formed
+    /// packet drops at the port check) plus an explicit
+    /// `0.0.0.0/0` block so the intent also reads in the
+    /// rendered program.
+    pub fn offline() -> Self {
+        Self {
+            blocked_v4: vec![(0x0000_0000, 0x0000_0000)],
+            allowed_ports: Vec::new(),
+        }
+    }
+
     /// Generate the complete filter program. Fails closed on an
     /// unknown jump label instead of aborting the daemon.
     pub fn to_instructions(&self) -> Result<Vec<BpfInstruction>, String> {
@@ -1276,6 +1287,46 @@ mod tests {
         pkt[16..20].copy_from_slice(&dst);
         pkt[hlen + 2..hlen + 4].copy_from_slice(&dport.to_be_bytes());
         pkt
+    }
+
+    #[test]
+    fn offline_program_drops_everything() {
+        let program = EgressFilterProgram::offline();
+        assert!(program.allowed_ports.is_empty());
+        // Even the DNS/HTTPS canaries the default program
+        // allows must drop here, on both families.
+        for packet in [
+            v4_packet(5, 17, [1, 1, 1, 1], 53),
+            v4_packet(5, 6, [1, 1, 1, 1], 443),
+            v4_packet(5, 6, [8, 8, 8, 8], 443),
+            v6_packet(
+                [
+                    0x20, 1, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+                ],
+                6,
+                443,
+            ),
+            v6_packet(
+                [
+                    0x20, 1, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+                ],
+                17,
+                53,
+            ),
+        ] {
+            assert_eq!(
+                evaluate_packet(&program, &packet),
+                BpfVerdict::Drop,
+                "{packet:?}"
+            );
+        }
+        // The default program still allows the same canaries
+        // (the offline constructor changed nothing shared).
+        let default = EgressFilterProgram::new();
+        assert_eq!(
+            evaluate_packet(&default, &v4_packet(5, 6, [1, 1, 1, 1], 443)),
+            BpfVerdict::Pass
+        );
     }
 
     #[test]
