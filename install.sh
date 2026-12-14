@@ -6,7 +6,7 @@
 #   ./install.sh --help       show help
 set -eu
 
-VERSION="2.28.0"
+VERSION="2.29.0"
 MIN_KERNEL_MAJOR=5
 MIN_KERNEL_MINOR=8
 

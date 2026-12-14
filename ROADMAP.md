@@ -18,13 +18,14 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through V shipped through v2.28.0):
+Milestone progression (Candidates L through W shipped through v2.29.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.20.0 (Candidate N) -> v2.21.0 (Candidate O) -> v2.22.0 (Candidate P)
   -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
   -> v2.26.0 (Candidate T) -> v2.27.0 (Candidate U) -> v2.28.0 (Candidate V)
+  -> v2.29.0 (Candidate W)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -132,37 +133,7 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
-## Planned (v2.29.0, unreleased — v2.28.0 stays latest release)
-
-### Candidate W — Hardware placement, live attach & enterprise hardware telemetry
-
-- **Phase 1** (`d5130dd`, follow-ups `16ebc4a`, `3342b2b`,
-  `f427047`): extended CPU topology (P/E/LP-E classes, L3/NUMA
-  locality, compute units), GPU slice inventory (MIG/AMD/Xe
-  kinds, best-fit planner with strict gating), `dmem`/cache-QoS
-  sensing, and CDI slice plumbing that refuses device nodes off
-  Unix.
-- **Phase 2** (same commits): lockstep `PtyStream` transport
-  over the guest UDS channel — byte-wise stdin pump, end-marker
-  protocol, opt-in `stream_stdin`, PID-1-gated orphan reaping —
-  with the session left reusable after each result frame.
-- **Phase 3** (unreleased work on `main` past `f427047`):
-  `[sandbox.machines]` CPU-template/pin/strict-slice knobs,
-  deterministic vCPU pin selection, pure GPU-slice planning for
-  slice-constrained launches, OCI cpuset/period bundle keys,
-  post-start cgroup-slice enforcement (cpuset, low-latency
-  `cpu.max`, core-scheduling cookie, `dmem`), and live
-  bidirectional `runner machine attach` for MicroVMs over
-  `PtyStream` with stdin forwarding, chunked output, and
-  `SIGWINCH` resizes.
-- **Phase 4** (same): `runner doctor` hardware-slicing report
-  (topology, cache QoS, `dmem`, driver model, UMA budget, slice
-  counts), fleet `compute_units`/`gpu_slice_count` telemetry, an
-  authenticated `GET /api/v1/hardware` route plus `hardware` leg
-  in `/api/v1/stream`, a live Host Hardware & ComputeUnits
-  dashboard panel, and this roadmap entry.
-
-## Shipped (v2.28.0 and prior)
+## Shipped (v2.29.0 and prior)
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. Candidate R (`v2.24.0`) shipped in Waves 1–3 below.
@@ -170,6 +141,7 @@ Candidate S (`v2.25.0`, Phases 1–4) shipped in the v2.25.0 tag.
 Candidate T (`v2.26.0`, Phases 1–4) shipped in the v2.26.0 tag.
 Candidate U (v2.27.0, Phases 1–5) shipped in the v2.27.0 tag.
 Candidate V (v2.28.0, Phases 1–4) shipped in the v2.28.0 tag.
+Candidate W (v2.29.0, Phases 1–4) shipped in the v2.29.0 tag.
 Historical notes through v2.16.1 stay in the section above.
 
 ### Candidate L — Fortress Runner (v2.17.0 work)
@@ -325,13 +297,14 @@ Historical notes through v2.16.1 stay in the section above.
   failure, and published `runner bench` baselines
   (`docs/BENCHMARKS.md`).
 
-## Flagship Horizon — shipped through v2.28.0
+## Flagship Horizon — shipped through v2.29.0
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. Candidate R (`v2.24.0`, Waves 1–3), Candidate S
 (`v2.25.0`, Phases 1–4), Candidate T (`v2.26.0`, Phases 1–4),
-Candidate U (v2.27.0, Phases 1–5), and Candidate V (v2.28.0,
-Phases 1–4) shipped on top of that tag. macOS
+Candidate U (v2.27.0, Phases 1–5), Candidate V (v2.28.0,
+Phases 1–4), and Candidate W (v2.29.0, Phases 1–4) shipped
+on top of that tag. macOS
 `Virtualization.framework` guests stay parked under CI nested-virt.
 
 ## Shipped in v2.25.0: Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
@@ -407,6 +380,32 @@ Shipped (Phases 1–5) in the v2.27.0 tag.
   placement, `lmem_total` sysfs fallback, vendor-agnostic CDI
   (`<vendor>/(gpu|mig|accel)` + `gpu.intel.com/{i915,xe}`)),
   expanded GPU SKU coverage (`gb200`, `mi325x`, `max-1550`).
+
+## Shipped in v2.29.0: Candidate W — Hardware Placement, Live Attach & Enterprise Hardware Telemetry
+
+Shipped (Phases 1–4, `d5130dd..03eb6da3`) in the v2.29.0 tag.
+
+- **Phase 1**: extended CPU topology (`CoreClass` P/E/LP-E
+  classes, L3/NUMA locality, float-ratio `compute_units`), GPU
+  hardware slice inventory (primary-card DRM filter, MIG/AMD/Xe
+  kinds, `best-fit` planner, strict gating), `dmem`/cache-QoS
+  sensing, and off-Unix CDI device refusal.
+- **Phase 2**: lockstep bidirectional `PtyStream` over the
+  guest UDS channel — byte-wise stdin pump, end-marker session
+  reuse, opt-in `stream_stdin`, PID-1-gated orphan reaping —
+  with pre-spawn MicroVM pin validation.
+- **Phase 3**: `[sandbox.machines]` CPU-template/vCPU-pin/
+  strict-slice knobs, deterministic `select_pinned_cpus`, pure
+  `validate_or_plan_gpu_slice`, OCI cpuset/`period` bundle keys,
+  post-start cgroup placement (cpuset, low-latency `cpu.max`,
+  `PR_SCHED_CORE`, `dmem`), and live streaming MicroVM attach
+  over `PtyStream` with cancellable `FdPollReader` stdin and
+  `SIGWINCH` forwarding.
+- **Phase 4**: `runner doctor` hardware-slicing report, fleet
+  `compute_units`/`gpu_slice_count` telemetry (preserved across
+  HA checkpoints), authenticated `GET /api/v1/hardware` plus
+  the `/api/v1/stream` `"hardware"` leg, and the live Host
+  Hardware & ComputeUnits dashboard panel.
 
 ## Shipped in v2.28.0: Candidate V — Multi-Backend Persistent Machines
 

@@ -8,6 +8,36 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.29.0] - 2026-12-14
+
+Candidate W, Phases 1–4 plus audit closure: hardware-aware
+placement, live MicroVM attach, and enterprise hardware
+telemetry end to end.
+
+- Phase 1: extended CPU topology (`CoreClass` P/E/LP-E split,
+  L3/NUMA locality, float-ratio `compute_units`), GPU hardware
+  slice inventory (`count_gpu_slices_from` with primary-card
+  DRM filter, MIG/AMD/Xe, `best-fit` slice planner, strict
+  gating), `dmem`/cache-QoS sensing, and off-Unix CDI device
+  refusal.
+- Phase 2: lockstep bidirectional `PtyStream` over guest UDS
+  (`stream_stdin`, byte-wise stdin pump, end-marker reuse,
+  PID-1-gated orphan reaping, pre-spawn MicroVM pin validation
+  + reap).
+- Phase 3: `[sandbox.machines]` CPU-template/vCPU-pin/
+  strict-slice knobs (`boot_forked_microvm`),
+  `select_pinned_cpus` & `validate_or_plan_gpu_slice`, OCI
+  cpuset/`period` bundle keys, post-start cgroup placement
+  (`cpuset`, low-latency `10ms` `cpu.max`, `PR_SCHED_CORE`,
+  `dmem`), and live streaming `runner machine attach` for
+  MicroVMs over `PtyStream` + cancellable `FdPollReader` +
+  `SIGWINCH` forwarding.
+- Phase 4: `runner doctor` hardware-slicing report, fleet
+  `compute_units`/`gpu_slice_count` telemetry (preserved across
+  HA `export_snapshot -> restore_snapshot`), authenticated
+  `GET /api/v1/hardware` + `/api/v1/stream` `"hardware"` leg,
+  and live Host Hardware & ComputeUnits dashboard panel.
+
 ## [2.28.0] - 2026-12-14
 
 Candidate V, Phases 1–4: persistent machines go multi-backend end
