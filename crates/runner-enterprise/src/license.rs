@@ -4,6 +4,7 @@
 //! [`DEFAULT_LICENSE_PUBKEY_PEM`] is a public key. Callers and tests
 //! pass their own public PEM, or set `RUNNER_LICENSE_PUBKEY`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,13 @@ pub const DEFAULT_LICENSE_PUBKEY_PEM: &str = "\
 MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
 -----END PUBLIC KEY-----
 ";
+
+/// Tokens larger than this are rejected before any parsing.
+pub const MAX_LICENSE_TOKEN_BYTES: usize = 16_384;
+/// `iat` may lead the clock by this much (clock skew), never more.
+const IAT_FUTURE_SKEW_SECS: u64 = 300;
+/// Offline revocation list: comma/whitespace separated JTIs. No network, ever.
+const REVOKED_JTIS_ENV: &str = "RUNNER_REVOKED_LICENSE_JTIS";
 
 const COMMUNITY_FEATURES: &[&str] = &["local", "mesh"];
 const TEAM_FEATURES: &[&str] = &["chargeback", "policy"];
@@ -65,6 +73,10 @@ pub struct LicenseClaims {
     pub iat: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
 }
 
 /// Where the token was read from.
@@ -133,11 +145,25 @@ pub fn has_feature(status: &LicenseStatus, feature: &str) -> bool {
     status.tier.allows(feature) || status.features.iter().any(|name| name == feature)
 }
 
-/// Verifier holding only a public PEM.
-#[derive(Debug, Clone)]
+/// Verifier holding only public key material. The parsed
+/// `DecodingKey` is cached at construction (never re-parsed per
+/// token); `kid_keys` routes `kid`-tagged tokens to rotated keys.
+#[derive(Clone)]
 pub struct LicenseVerifier {
-    pem: String,
+    key: jsonwebtoken::DecodingKey,
+    kid_keys: HashMap<String, jsonwebtoken::DecodingKey>,
+    revoked_jtis: HashSet<String>,
     override_key: bool,
+}
+
+impl std::fmt::Debug for LicenseVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LicenseVerifier")
+            .field("kid_keys", &self.kid_keys.keys().collect::<Vec<_>>())
+            .field("revoked_jtis", &self.revoked_jtis.len())
+            .field("override_key", &self.override_key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LicenseVerifier {
@@ -146,10 +172,12 @@ impl LicenseVerifier {
         if pem.is_empty() {
             return Err("license public key is empty".to_string());
         }
-        jsonwebtoken::DecodingKey::from_ed_pem(pem.as_bytes())
+        let key = jsonwebtoken::DecodingKey::from_ed_pem(pem.as_bytes())
             .map_err(|err| format!("license public key rejected: {err}"))?;
         Ok(Self {
-            pem: pem.to_string(),
+            key,
+            kid_keys: HashMap::new(),
+            revoked_jtis: HashSet::new(),
             override_key: false,
         })
     }
@@ -161,6 +189,29 @@ impl LicenseVerifier {
     /// Record that this key replaced the built-in license public key.
     pub fn with_pubkey_override(mut self) -> Self {
         self.override_key = true;
+        self
+    }
+
+    /// Pin one `kid` to a public PEM for key rotation. Tokens without
+    /// a `kid` still verify against the primary key.
+    pub fn with_kid_key(mut self, kid: &str, pem: &str) -> Result<Self, String> {
+        let pem = pem.trim();
+        if kid.trim().is_empty() {
+            return Err("license key id is empty".to_string());
+        }
+        let key = jsonwebtoken::DecodingKey::from_ed_pem(pem.as_bytes())
+            .map_err(|err| format!("license kid key rejected: {err}"))?;
+        self.kid_keys.insert(kid.trim().to_string(), key);
+        Ok(self)
+    }
+
+    /// Revoke one `jti` on this verifier (offline; complements the
+    /// `RUNNER_REVOKED_LICENSE_JTIS` environment set).
+    pub fn with_revoked_jti(mut self, jti: &str) -> Self {
+        let jti = jti.trim();
+        if !jti.is_empty() {
+            self.revoked_jtis.insert(jti.to_string());
+        }
         self
     }
 
@@ -183,47 +234,158 @@ impl LicenseVerifier {
     }
 
     /// Verify one token. Failure is a Community status, not a panic.
+    /// Signature first (EdDSA over the compact JWS), then `exp` /
+    /// `nbf` / `iat` / `jti` claims — per RFC 8725, no claim is
+    /// trusted before the signature verifies.
     pub fn verify(&self, token: &str, source: LicenseSource) -> LicenseStatus {
         let token = token.trim();
         if token.is_empty() {
             return LicenseStatus::community(source, "license is empty");
         }
-        let has_exp = match payload_has_exp(token) {
-            Ok(has_exp) => has_exp,
-            Err(note) => return LicenseStatus::community(source, note),
-        };
-        let key = match jsonwebtoken::DecodingKey::from_ed_pem(self.pem.as_bytes()) {
+        if token.len() > MAX_LICENSE_TOKEN_BYTES {
+            return LicenseStatus::community(source, "license token too large");
+        }
+        if token.split('.').count() != 3 {
+            return LicenseStatus::community(source, "license malformed");
+        }
+        let key = match self.key_for(token) {
             Ok(key) => key,
-            Err(err) => {
-                return LicenseStatus::community(
-                    source,
-                    format!("license public key rejected: {err}"),
-                )
-            }
+            Err(note) => return LicenseStatus::community(source, note),
         };
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
         validation.leeway = 0;
+        validation.validate_exp = false;
         validation.validate_nbf = false;
-        if has_exp {
-            validation.validate_exp = true;
-            validation.set_required_spec_claims(&["exp"]);
-        } else {
-            validation.validate_exp = false;
-            validation.set_required_spec_claims(&[] as &[&str]);
+        validation.set_required_spec_claims(&[] as &[&str]);
+        let claims = match jsonwebtoken::decode::<LicenseClaims>(token, key, &validation) {
+            Ok(data) => data.claims,
+            Err(err) => return self.rejected(source, note_for(&err)),
+        };
+        if let Err(note) = check_claims(&claims) {
+            return self.rejected(source, note);
         }
-        match jsonwebtoken::decode::<LicenseClaims>(token, &key, &validation) {
-            Ok(data) => {
-                let mut status = verified_status(data.claims, source);
-                status.pubkey_override = self.override_key;
-                status
-            }
-            Err(err) => {
-                let mut status = LicenseStatus::community(source, note_for(&err));
-                status.pubkey_override = self.override_key;
-                status
-            }
+        if self.revoked(&claims) {
+            return self.rejected(source, "license revoked");
+        }
+        let mut status = verified_status(claims, source);
+        status.pubkey_override = self.override_key;
+        status
+    }
+
+    /// Strict enterprise check: rejects `RUNNER_LICENSE_PUBKEY`
+    /// overrides outright. Community (`local` / `mesh`) is
+    /// unaffected — those features never consult the verifier.
+    pub fn verify_strict(&self, token: &str, source: LicenseSource) -> LicenseStatus {
+        if self.override_key {
+            let mut status = LicenseStatus::community(
+                source,
+                "strict license check rejects a custom public key",
+            );
+            status.pubkey_override = true;
+            return status;
+        }
+        self.verify(token, source)
+    }
+
+    /// Rejected status with token material scrubbed from the note.
+    fn rejected(&self, source: LicenseSource, note: impl Into<String>) -> LicenseStatus {
+        let mut status = LicenseStatus::community(source, scrub_token_text(&note.into()));
+        status.pubkey_override = self.override_key;
+        status
+    }
+
+    /// Signing key for this token: the `kid` keyring entry when the
+    /// header names one, else the primary key.
+    fn key_for(&self, token: &str) -> Result<&jsonwebtoken::DecodingKey, String> {
+        let kid = match jsonwebtoken::decode_header(token) {
+            Ok(header) => header.kid,
+            // Unparseable header: no trustworthy `kid`; fall through
+            // to the primary key so signature verification reports
+            // the precise failure (algorithm/base64/JSON).
+            Err(_) => None,
+        };
+        match kid {
+            None => Ok(&self.key),
+            Some(kid) => self
+                .kid_keys
+                .get(&kid)
+                .ok_or_else(|| "license key id unknown".to_string()),
         }
     }
+
+    /// True when the token's `jti` is revoked on this verifier or in
+    /// the offline environment set.
+    fn revoked(&self, claims: &LicenseClaims) -> bool {
+        claims.jti.as_ref().is_some_and(|jti| {
+            self.revoked_jtis.contains(jti) || global_revoked_jtis().contains(jti)
+        })
+    }
+}
+
+/// Offline revocation set from `RUNNER_REVOKED_LICENSE_JTIS`
+/// (comma/whitespace separated). Read fresh per check so tests and
+/// operators never fight a cache.
+fn global_revoked_jtis() -> HashSet<String> {
+    std::env::var(REVOKED_JTIS_ENV)
+        .unwrap_or_default()
+        .split([',', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|jti| !jti.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Evaluate time/identity claims after the signature has verified:
+/// expiry, not-before, and bounded `iat` clock sanity.
+fn check_claims(claims: &LicenseClaims) -> Result<(), String> {
+    let now = unix_now_secs();
+    if let Some(exp) = claims.exp {
+        if now > exp {
+            return Err("license expired".to_string());
+        }
+    }
+    if let Some(nbf) = claims.nbf {
+        if now < nbf {
+            return Err("license not yet valid".to_string());
+        }
+    }
+    if claims.iat > now.saturating_add(IAT_FUTURE_SKEW_SECS) {
+        return Err("license issued in the future".to_string());
+    }
+    Ok(())
+}
+
+/// Scrub compact-serialization token material (`eyJ…` segments) from
+/// error text so notes never echo a license.
+fn scrub_token_text(note: &str) -> String {
+    let bytes = note.as_bytes();
+    let mut out = String::with_capacity(note.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if note[i..].starts_with("eyJ") {
+            let mut j = i + 3;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'-' | b'_' | b'=' | b'.'))
+            {
+                j += 1;
+            }
+            out.push_str("[redacted]");
+            i = j;
+        } else {
+            let ch = note[i..].chars().next().unwrap_or('\u{FFFD}');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Active license node cap, when a verified token sets `max_nodes`.
@@ -281,34 +443,40 @@ fn note_for(err: &jsonwebtoken::errors::Error) -> String {
     }
 }
 
-fn payload_has_exp(token: &str) -> Result<bool, String> {
-    let mut parts = token.split('.');
-    let _header = parts
-        .next()
-        .ok_or_else(|| "license malformed".to_string())?;
-    let payload = parts
-        .next()
-        .ok_or_else(|| "license malformed".to_string())?;
-    if parts.next().is_none() {
-        return Err("license malformed".to_string());
+/// Read a small file without following a trailing symlink (unix
+/// `O_NOFOLLOW`; plain read on Windows, where the metadata
+/// pre-check is the guard). Bounded to one byte past
+/// [`MAX_LICENSE_TOKEN_BYTES`] so a giant file cannot OOM the
+/// reader — oversize content trips the token cap in [`verify`].
+///
+/// [`verify`]: LicenseVerifier::verify
+fn read_file_no_follow(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const NOFOLLOW: i32 = 0o400_000;
+        #[cfg(not(target_os = "linux"))]
+        const NOFOLLOW: i32 = 0x200;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW)
+            .open(path)?;
+        let mut text = String::new();
+        file.take((MAX_LICENSE_TOKEN_BYTES + 1) as u64)
+            .read_to_string(&mut text)?;
+        Ok(text)
     }
-    let bytes = b64_url_decode(payload).map_err(|_| "license malformed".to_string())?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "license malformed".to_string())?;
-    Ok(value.get("exp").and_then(|exp| exp.as_u64()).is_some())
-}
-
-fn b64_url_decode(text: &str) -> Result<Vec<u8>, ()> {
-    use base64::Engine;
-    let padded = match text.len() % 4 {
-        2 => format!("{text}=="),
-        3 => format!("{text}="),
-        _ => text.to_string(),
-    };
-    base64::engine::general_purpose::URL_SAFE
-        .decode(padded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text))
-        .map_err(|_| ())
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::File::open(path)?;
+        let mut text = String::new();
+        use std::io::Read;
+        file.take((MAX_LICENSE_TOKEN_BYTES + 1) as u64)
+            .read_to_string(&mut text)?;
+        Ok(text)
+    }
 }
 
 /// `~/.config/runner/license` or `%APPDATA%\runner\license`.
@@ -371,7 +539,7 @@ fn status_from_file(path: &Path, verifier: &LicenseVerifier) -> LicenseStatus {
     if let Err(note) = refuse_symlink(path) {
         return LicenseStatus::community(LicenseSource::File, note);
     }
-    match std::fs::read_to_string(path) {
+    match read_file_no_follow(path) {
         Ok(token) if !token.trim().is_empty() => verifier.verify(&token, LicenseSource::File),
         Ok(_) => LicenseStatus::community(LicenseSource::None, "no license; community open-core"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -507,6 +675,8 @@ mod tests {
             max_nodes: Some(20),
             iat: 1_700_000_000,
             exp: None,
+            nbf: None,
+            jti: None,
         });
         let status = verifier.verify(&team, LicenseSource::File);
         assert!(status.verified, "{}", status.note);
@@ -526,6 +696,8 @@ mod tests {
             max_nodes: Some(1024),
             iat: 1_700_000_000,
             exp: Some(4_000_000_000),
+            nbf: None,
+            jti: None,
         });
         let status = verifier.verify(&enterprise, LicenseSource::Env);
         assert!(status.verified, "{}", status.note);
@@ -540,6 +712,8 @@ mod tests {
             max_nodes: None,
             iat: 10,
             exp: Some(11),
+            nbf: None,
+            jti: None,
         });
         let status = verifier.verify(&expired, LicenseSource::File);
         assert!(!status.verified);
@@ -592,6 +766,8 @@ mod tests {
                 max_nodes: None,
                 iat: 1,
                 exp: None,
+                nbf: None,
+                jti: None,
             },
             &EncodingKey::from_secret(b"not-the-ed25519-key"),
         )
@@ -627,6 +803,8 @@ mod tests {
             max_nodes: Some(4),
             iat: 20,
             exp: None,
+            nbf: None,
+            jti: None,
         });
         activate_at(&path, &file_token, &verifier).unwrap();
         let from_file = status_from(None, &path, &verifier);
@@ -640,6 +818,8 @@ mod tests {
             max_nodes: Some(8),
             iat: 20,
             exp: None,
+            nbf: None,
+            jti: None,
         });
         let from_env = status_from(Some(&env_token), &path, &verifier);
         assert_eq!(from_env.customer.as_deref(), Some("from-env"));
@@ -705,10 +885,21 @@ mod tests {
 
         impl Keys {
             pub fn token(&self, claims: LicenseClaims) -> String {
-                let private_pem = pem("PRIVATE KEY", &pkcs8(&self.seed));
-                jsonwebtoken::encode(
+                self.token_with_header(
                     &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA),
                     &claims,
+                )
+            }
+
+            pub fn token_with_header(
+                &self,
+                header: &jsonwebtoken::Header,
+                claims: &LicenseClaims,
+            ) -> String {
+                let private_pem = pem("PRIVATE KEY", &pkcs8(&self.seed));
+                jsonwebtoken::encode(
+                    header,
+                    claims,
                     &jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap(),
                 )
                 .unwrap()
@@ -1018,6 +1209,8 @@ mod tests {
             max_nodes: None,
             iat: 20,
             exp: None,
+            nbf: None,
+            jti: None,
         });
         let status = verifier.verify(&token, LicenseSource::File);
         assert!(status.verified, "{}", status.note);
@@ -1026,5 +1219,191 @@ mod tests {
         let text = render_status_text(&status);
         assert!(text.contains("perpetual (no exp)"), "{text}");
         assert!(!text.contains(&token), "{text}");
+    }
+
+    fn team_claims(sub: &str) -> LicenseClaims {
+        LicenseClaims {
+            sub: sub.to_string(),
+            tier: LicenseTier::Team,
+            features: Vec::new(),
+            max_nodes: None,
+            iat: 1_700_000_000,
+            exp: None,
+            nbf: None,
+            jti: None,
+        }
+    }
+
+    #[test]
+    fn oversized_and_misshapen_tokens_rejected_before_crypto() {
+        let keys = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&keys.public_pem).unwrap();
+        let huge = "a".repeat(MAX_LICENSE_TOKEN_BYTES + 1);
+        let status = verifier.verify(&huge, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("too large"), "{}", status.note);
+        for bad in ["", "   ", "one-segment", "two.segments", "a.b.c.d"] {
+            let status = verifier.verify(bad, LicenseSource::Env);
+            assert!(!status.verified, "{bad:?}");
+            assert!(
+                status.note.contains("empty") || status.note.contains("malformed"),
+                "{bad:?}: {}",
+                status.note
+            );
+        }
+        // A fat-but-capped token still reaches signature verification
+        // (and fails there, not on shape).
+        let mut padded = keys.token(team_claims("pad"));
+        assert!(padded.len() < MAX_LICENSE_TOKEN_BYTES);
+        padded.push_str(&"a".repeat(1024));
+        let status = verifier.verify(&padded, LicenseSource::File);
+        assert!(!status.verified);
+    }
+
+    #[test]
+    fn claims_evaluated_after_signature() {
+        let keys = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&keys.public_pem).unwrap();
+        let now = unix_now_secs();
+        // Future `nbf`: well-signed but not yet valid.
+        let mut claims = team_claims("nbf");
+        claims.nbf = Some(now + 3600);
+        let status = verifier.verify(&keys.token(claims), LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("not yet valid"), "{}", status.note);
+        // Past `nbf`: valid.
+        let mut claims = team_claims("nbf-ok");
+        claims.nbf = Some(now.saturating_sub(10));
+        let status = verifier.verify(&keys.token(claims), LicenseSource::File);
+        assert!(status.verified, "{}", status.note);
+        // Far-future `iat` beyond clock skew: rejected.
+        let mut claims = team_claims("iat");
+        claims.iat = now + IAT_FUTURE_SKEW_SECS + 3600;
+        let status = verifier.verify(&keys.token(claims), LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("future"), "{}", status.note);
+        // Within skew: valid.
+        let mut claims = team_claims("iat-ok");
+        claims.iat = now + IAT_FUTURE_SKEW_SECS - 1;
+        let status = verifier.verify(&keys.token(claims), LicenseSource::File);
+        assert!(status.verified, "{}", status.note);
+        // Revoked `jti` on the verifier: rejected after verifying.
+        let mut claims = team_claims("revoked");
+        claims.jti = Some("tok-1".to_string());
+        let token = keys.token(claims);
+        assert!(verifier.verify(&token, LicenseSource::File).verified);
+        let strict = LicenseVerifier::from_pem(&keys.public_pem)
+            .unwrap()
+            .with_revoked_jti("tok-1");
+        let status = strict.verify(&token, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("revoked"), "{}", status.note);
+    }
+
+    #[test]
+    fn revoked_jtis_env_blocks_offline() {
+        let _env = lock_env();
+        let keys = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&keys.public_pem).unwrap();
+        let mut claims = team_claims("env-revoked");
+        claims.jti = Some("tok-env-9".to_string());
+        let token = keys.token(claims);
+        assert!(verifier.verify(&token, LicenseSource::File).verified);
+        let prior = std::env::var(REVOKED_JTIS_ENV).ok();
+        std::env::set_var(REVOKED_JTIS_ENV, "tok-other, tok-env-9");
+        let status = verifier.verify(&token, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("revoked"), "{}", status.note);
+        match prior {
+            Some(value) => std::env::set_var(REVOKED_JTIS_ENV, value),
+            None => std::env::remove_var(REVOKED_JTIS_ENV),
+        }
+    }
+
+    #[test]
+    fn kid_keyring_routes_by_header() {
+        let primary = ed25519::keypair();
+        let rotated = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&primary.public_pem)
+            .unwrap()
+            .with_kid_key("rotated", &rotated.public_pem)
+            .unwrap();
+        // Untagged tokens still use the primary key.
+        let plain = primary.token(team_claims("plain"));
+        assert!(verifier.verify(&plain, LicenseSource::File).verified);
+        // `kid`-tagged tokens route to the keyring entry.
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("rotated".to_string());
+        let tagged = rotated.token_with_header(&header, &team_claims("tagged"));
+        let status = verifier.verify(&tagged, LicenseSource::File);
+        assert!(status.verified, "{}", status.note);
+        // Same tag, wrong signer: signature rejected.
+        let forged = primary.token_with_header(&header, &team_claims("forged"));
+        let status = verifier.verify(&forged, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(
+            status.note.contains("signature") || status.note.contains("rejected"),
+            "{}",
+            status.note
+        );
+        // Unknown tag: rejected without trying every key.
+        header.kid = Some("nope".to_string());
+        let unknown = primary.token_with_header(&header, &team_claims("unknown"));
+        let status = verifier.verify(&unknown, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.note.contains("key id"), "{}", status.note);
+    }
+
+    #[test]
+    fn verify_strict_rejects_pubkey_override() {
+        let keys = ed25519::keypair();
+        let token = keys.token(team_claims("strict"));
+        let plain = LicenseVerifier::from_pem(&keys.public_pem).unwrap();
+        assert!(plain.verify_strict(&token, LicenseSource::File).verified);
+        let overridden = LicenseVerifier::from_pem(&keys.public_pem)
+            .unwrap()
+            .with_pubkey_override();
+        // Plain verification still honors the override ...
+        assert!(overridden.verify(&token, LicenseSource::File).verified);
+        // ... while strict checks refuse it, leaving Community intact.
+        let status = overridden.verify_strict(&token, LicenseSource::File);
+        assert!(!status.verified);
+        assert!(status.pubkey_override);
+        assert!(status.note.contains("strict"), "{}", status.note);
+        assert!(has_feature(&status, "local"));
+        assert!(has_feature(&status, "mesh"));
+        assert!(!has_feature(&status, "ha"));
+    }
+
+    #[test]
+    fn error_text_never_echoes_token_material() {
+        // Compact-serialization prefix, built from pieces so no
+        // literal token material appears in source.
+        let head: String = ['e', 'y', 'J'].into_iter().collect();
+        let material = format!("{head}h.{head}w.SigPart9");
+        assert_eq!(
+            scrub_token_text(&format!("oops {material} end")),
+            "oops [redacted] end"
+        );
+        assert_eq!(scrub_token_text("plain note"), "plain note");
+        let keys = ed25519::keypair();
+        let verifier = LicenseVerifier::from_pem(&keys.public_pem).unwrap();
+        for bad in [
+            format!("{head}h.{head}w.{head}z"),
+            format!("{head}hbGciOiJFZERTQSJ9..sig"),
+        ] {
+            let status = verifier.verify(&bad, LicenseSource::File);
+            assert!(!status.verified);
+            assert!(!status.note.contains(&head), "{}", status.note);
+            assert!(!render_status_text(&status).contains(&head));
+        }
+    }
+
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }

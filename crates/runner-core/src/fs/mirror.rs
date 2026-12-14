@@ -234,10 +234,15 @@ fn validate_component(label: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Replace `token` with `***` so a git error cannot echo it.
+/// Replace `token` (plus its encoded variants) with `***` so a git
+/// error cannot echo it. Unified onto the shared cloud redactor
+/// (longest-first, percent/base64/JSON variants); only the historic
+/// `***` placeholder is mirror-specific.
 pub fn redact_secrets(text: &str, token: Option<&str>) -> String {
     match token.map(str::trim).filter(|token| !token.is_empty()) {
-        Some(token) => text.replace(token, "***"),
+        Some(token) => {
+            crate::mesh::cloud::redact::redact_secrets_with_placeholder(text, &[token], "***")
+        }
         None => text.to_string(),
     }
 }
@@ -632,6 +637,23 @@ mod tests {
             "https://github.com/acme/widget.git".to_string(),
         ];
         assert!(args.iter().all(|arg| !arg.contains("secret-token-value")));
+    }
+
+    #[test]
+    fn mirror_redaction_shares_variant_coverage_with_star_marker() {
+        // Encoded disguises of the token scrub to the same `***`.
+        let out = redact_secrets("err a%2B%2F%3D", Some("a+/="));
+        assert_eq!(out, "err ***");
+        let blob = crate::mesh::cloud::redact::base64_encode(b"mirror-token-9");
+        let out = redact_secrets(&format!("remote: {blob}"), Some("mirror-token-9"));
+        assert!(!out.contains(&blob), "{out}");
+        assert!(out.contains("***"), "{out}");
+        // Raw form still scrubs; empty tokens stay passthrough.
+        assert_eq!(
+            redact_secrets("has mirror-token-9 inside", Some("mirror-token-9")),
+            "has *** inside"
+        );
+        assert_eq!(redact_secrets("plain", Some("")), "plain");
     }
 
     #[cfg(unix)]

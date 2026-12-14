@@ -219,12 +219,16 @@ pub(crate) fn collect_upload_secrets(tokens: &[&str], repo_urls: &[&str]) -> Vec
 }
 
 /// Combine captured stdout and stderr, then scrub secrets. Invalid
-/// UTF-8 is replaced; the returned bytes are safe to upload.
+/// UTF-8 is replaced; the returned bytes are safe to upload. Secrets
+/// are normalized longest-first (deduped) up front so overlapping
+/// secrets and their encoded variants scrub through one shared path.
 pub(crate) fn scrub_captured_output(stdout: &[u8], stderr: &[u8], secrets: &[&str]) -> Vec<u8> {
     let mut combined = Vec::with_capacity(stdout.len().saturating_add(stderr.len()));
     combined.extend_from_slice(stdout);
     combined.extend_from_slice(stderr);
-    runner_core::mesh::cloud::redact::scrub_log_bytes(&combined, secrets)
+    let normalized = runner_core::mesh::cloud::redact::normalize_secrets(secrets);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    runner_core::mesh::cloud::redact::scrub_log_bytes(&combined, &refs)
 }
 
 impl ProviderRegistry {
@@ -320,6 +324,22 @@ mod tests {
         assert!(checkout_prefix("git@h:r.git", Some("m"), "u", "t").is_none());
         assert!(checkout_prefix("https://h/r.git", Some("m"), "u", "").is_none());
         assert_eq!(shell_quote("plain"), "'plain'");
+    }
+
+    #[test]
+    fn scrubbed_uploads_hide_overlapping_and_encoded_secrets() {
+        let out = scrub_captured_output(
+            b"token user:hunter42 done ",
+            b"Basic aHVudGVyNDI= tail",
+            &["hunter42", "user:hunter42"],
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("hunter42"), "{text}");
+        assert!(!text.contains("aHVudGVyNDI="), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        // Invalid UTF-8 becomes U+FFFD instead of panicking.
+        let out = scrub_captured_output(b"\xff ok", b"", &["hunter42"]);
+        assert_eq!(out, "� ok".as_bytes());
     }
 
     #[tokio::test]

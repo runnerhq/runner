@@ -4,11 +4,15 @@
 
 use std::path::{Path, PathBuf};
 
+use runner_core::auth::store::{acquire_path_lock, lock_path_for};
 use runner_telemetry::LogEvent;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use runner_telemetry::LogLevel;
+
+/// Maximum bytes per audit JSONL line; longer lines fail closed.
+pub const MAX_AUDIT_LINE_BYTES: usize = 1_048_576;
 
 /// One chained audit entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,22 +56,17 @@ impl AuditLog {
     /// Open (creating parent dirs); replays and verifies any existing chain.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("audit dir: {e}"))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("audit dir: {e}"))?;
+            }
         }
+        refuse_symlink(path)?;
         let mut log = Self {
             path: path.to_path_buf(),
             entries: Vec::new(),
         };
         if path.exists() {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("audit read: {e}"))?;
-            for (line_no, line) in text.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let entry: AuditEntry = serde_json::from_str(line)
-                    .map_err(|e| format!("audit line {}: {e}", line_no + 1))?;
-                log.entries.push(entry);
-            }
+            log.entries = load_entries(path)?;
             if !log.verify() {
                 return Err("audit chain verification failed on open".to_string());
             }
@@ -103,43 +102,43 @@ impl AuditLog {
         message: &str,
         fence_term: Option<u64>,
     ) -> AuditEntry {
-        let seq = self.entries.len() as u64;
-        let prev_hash = self
-            .entries
-            .last()
-            .map(|e| e.hash.clone())
-            .unwrap_or_else(|| "genesis".to_string());
-        let event = LogEvent::now(level, source, message);
-        let hash = entry_hash(seq, &prev_hash, &event.to_json(), fence_term);
-        let entry = AuditEntry {
-            seq,
-            prev_hash,
-            event,
-            hash,
-            fence_term,
+        // Cross-process lock (`<trail>.lock`): a sibling daemon may
+        // have extended the trail since we opened it. The guard is
+        // held across resync plus write. Lock failure degrades to
+        // the legacy path (in-memory chain plus stderr), never a
+        // lost entry.
+        let _lock = match acquire_path_lock(&self.path) {
+            Ok(guard) => {
+                if !self.resync_tail() {
+                    // Forked file: the in-memory entry below is still
+                    // recorded, but appending it would poison a valid
+                    // foreign chain, so the disk write is refused.
+                    eprintln!(
+                        "runner: audit fork at {}: keeping the in-memory chain",
+                        self.path.display()
+                    );
+                    let entry = self.build_entry(level, source, message, fence_term);
+                    self.entries.push(entry.clone());
+                    return entry;
+                }
+                Some(guard)
+            }
+            Err(err) => {
+                eprintln!(
+                    "runner: audit lock failed ({}): {err}",
+                    lock_path_for(&self.path).display()
+                );
+                None
+            }
         };
+        let entry = self.build_entry(level, source, message, fence_term);
         match serde_json::to_string(&entry) {
             Ok(json) => {
-                use std::io::Write;
-                match std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)
-                {
-                    Ok(mut file) => {
-                        if let Err(err) = writeln!(file, "{json}") {
-                            eprintln!(
-                                "runner: audit trail write failed ({}): {err}",
-                                self.path.display()
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "runner: audit trail write failed ({}): {err}",
-                            self.path.display()
-                        );
-                    }
+                if let Err(err) = append_line(&self.path, &json) {
+                    eprintln!(
+                        "runner: audit trail write failed ({}): {err}",
+                        self.path.display()
+                    );
                 }
             }
             Err(err) => {
@@ -151,6 +150,58 @@ impl AuditLog {
         }
         self.entries.push(entry.clone());
         entry
+    }
+
+    /// Chain one entry onto the in-memory tip (pure construction;
+    /// persistence is the caller's job).
+    fn build_entry(
+        &self,
+        level: LogLevel,
+        source: &str,
+        message: &str,
+        fence_term: Option<u64>,
+    ) -> AuditEntry {
+        let seq = self.entries.len() as u64;
+        let prev_hash = self
+            .entries
+            .last()
+            .map(|e| e.hash.clone())
+            .unwrap_or_else(|| "genesis".to_string());
+        let event = LogEvent::now(level, source, message);
+        let hash = entry_hash(seq, &prev_hash, &event.to_json(), fence_term);
+        AuditEntry {
+            seq,
+            prev_hash,
+            event,
+            hash,
+            fence_term,
+        }
+    }
+
+    /// Adopt entries a sibling process appended since `open`: streams
+    /// the file, requires the overlapping prefix to match memory
+    /// exactly, and takes the unseen tail. Returns `false` when the
+    /// file is foreign (overlap mismatch): the caller then records
+    /// the entry in memory only, refusing to fork the file's chain.
+    /// Best-effort otherwise (callers hold the trail lock): load
+    /// failures and short files keep memory untouched and the write
+    /// proceeds as usual.
+    fn resync_tail(&mut self) -> bool {
+        let disk = match load_entries(&self.path) {
+            Ok(entries) => entries,
+            Err(_) => return true,
+        };
+        if disk.len() < self.entries.len() {
+            // Truncated or rotated under us: keep memory, fail open.
+            return true;
+        }
+        for (mem, on_disk) in self.entries.iter().zip(disk.iter()) {
+            if mem.hash != on_disk.hash || mem.seq != on_disk.seq {
+                return false;
+            }
+        }
+        self.entries = disk;
+        true
     }
 
     /// Recompute the full chain; false on any gap, reorder, or edit.
@@ -226,6 +277,168 @@ pub fn default_audit_path() -> Option<PathBuf> {
     }
 }
 
+/// Refuse symlinked trails (including dangling ones): following a
+/// planted link would append to, or verify, an attacker file.
+/// Missing paths pass (a fresh trail is not a link).
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "audit path is a symlink, refusing: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("audit path {}: {err}", path.display())),
+    }
+}
+
+/// `O_NOFOLLOW` without a libc dependency (frozen manifests forbid
+/// new crates): Linux `0400000`, macOS/BSD `0x200`. Closes the
+/// check-then-open TOCTOU that [`refuse_symlink`] alone leaves.
+#[cfg(unix)]
+fn o_nofollow() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o400_000
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x200
+    }
+}
+
+/// Open a trail for reading with `O_NOFOLLOW` on unix (plain open on
+/// Windows, where the metadata pre-check is the guard).
+fn open_no_follow(path: &Path, context: &str) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(o_nofollow())
+            .open(path)
+            .map_err(|e| format!("{context}: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path).map_err(|e| format!("{context}: {e}"))
+    }
+}
+
+/// Append one JSONL line: symlink-refused, `0o600` on creation
+/// (unix), `sync_data` before returning so a crash cannot lose an
+/// entry the chain already counts.
+fn append_line(path: &Path, json: &str) -> Result<(), String> {
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("audit dir: {e}"))?;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(o_nofollow());
+    }
+    let mut file = options.open(path).map_err(|e| format!("audit open: {e}"))?;
+    use std::io::Write;
+    writeln!(file, "{json}").map_err(|e| format!("audit write: {e}"))?;
+    file.sync_data().map_err(|e| format!("audit sync: {e}"))?;
+    Ok(())
+}
+
+/// Read one `\n`-terminated line into `buf` (reused across lines).
+/// Returns `Ok(false)` at clean EOF. Fails closed when a line
+/// exceeds [`MAX_AUDIT_LINE_BYTES`] or the stream errors mid-line,
+/// so a hostile giant line cannot OOM the verifier.
+fn read_bounded_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+) -> Result<bool, String> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf().map_err(|e| format!("audit read: {e}"))?;
+        if chunk.is_empty() {
+            return Ok(total > 0);
+        }
+        match chunk.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => {
+                total += pos + 1;
+                if total > MAX_AUDIT_LINE_BYTES {
+                    return Err(format!("audit line exceeds {MAX_AUDIT_LINE_BYTES} bytes"));
+                }
+                buf.extend_from_slice(&chunk[..pos + 1]);
+                reader.consume(pos + 1);
+                return Ok(true);
+            }
+            None => {
+                total += chunk.len();
+                if total > MAX_AUDIT_LINE_BYTES {
+                    return Err(format!("audit line exceeds {MAX_AUDIT_LINE_BYTES} bytes"));
+                }
+                let len = chunk.len();
+                buf.extend_from_slice(chunk);
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+/// Strip trailing CR/LF plus surrounding ASCII whitespace.
+fn trim_line(buf: &[u8]) -> &[u8] {
+    let mut line = buf;
+    while line
+        .last()
+        .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+    {
+        line = &line[..line.len() - 1];
+    }
+    let mut start = 0;
+    while start < line.len() && line[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = line.len();
+    while end > start && line[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &line[start..end]
+}
+
+/// Blank (whitespace-only) lines are skipped, matching the historic
+/// whole-file loader.
+fn is_blank_line(line: &[u8]) -> bool {
+    match std::str::from_utf8(line) {
+        Ok(text) => text.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Bounded streaming load: parses entries line by line, skipping
+/// blanks. Returns the entries unverified (callers verify).
+fn load_entries(path: &Path) -> Result<Vec<AuditEntry>, String> {
+    refuse_symlink(path)?;
+    let file = open_no_follow(path, "audit read")?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut entries = Vec::new();
+    let mut line_no = 0u64;
+    while read_bounded_line(&mut reader, &mut buf)? {
+        line_no += 1;
+        let line = trim_line(&buf);
+        if line.is_empty() || is_blank_line(line) {
+            continue;
+        }
+        let entry: AuditEntry =
+            serde_json::from_slice(line).map_err(|e| format!("audit line {line_no}: {e}"))?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 /// Structured outcome of [`verify_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
@@ -261,52 +474,90 @@ impl VerifyOutcome {
     }
 }
 
+/// Single-pass streaming chain verification over one segment file:
+/// replays entries in order, recomputing every link, while counting
+/// bytes and (optionally) rebuilding canonical JSONL — one read
+/// serves verify, export, and checkpointing alike.
+struct StreamStats {
+    entries: usize,
+    tip_hash: String,
+    bytes: u64,
+    canonical: String,
+}
+
+fn stream_chain(path: &Path, collect: bool) -> Result<StreamStats, String> {
+    refuse_symlink(path)?;
+    let file = open_no_follow(path, "unreadable trail file")?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut stats = StreamStats {
+        entries: 0,
+        tip_hash: "genesis".to_string(),
+        bytes: 0,
+        canonical: String::new(),
+    };
+    let mut line_no = 0u64;
+    while read_bounded_line(&mut reader, &mut buf)? {
+        line_no += 1;
+        stats.bytes += buf.len() as u64;
+        let line = trim_line(&buf);
+        if line.is_empty() || is_blank_line(line) {
+            continue;
+        }
+        let entry: AuditEntry = serde_json::from_slice(line)
+            .map_err(|e| format!("line {line_no} is not a valid entry: {e}"))?;
+        if entry.seq != stats.entries as u64 || entry.prev_hash != stats.tip_hash {
+            return Err("hash chain broken: gap, reorder, or edited entry".to_string());
+        }
+        let recomputed = entry_hash(
+            entry.seq,
+            &entry.prev_hash,
+            &entry.event.to_json(),
+            entry.fence_term,
+        );
+        if entry.hash != recomputed {
+            return Err("hash chain broken: gap, reorder, or edited entry".to_string());
+        }
+        stats.tip_hash = entry.hash.clone();
+        if collect {
+            canonical_push(&entry, &mut stats.canonical)?;
+        }
+        stats.entries += 1;
+    }
+    Ok(stats)
+}
+
+/// Append one canonical JSONL line. Serialization failure is an I/O
+/// class error (never tampering): the entry verified cleanly.
+fn canonical_push(entry: &AuditEntry, canonical: &mut String) -> Result<(), String> {
+    canonical.push_str(&serde_json::to_string(entry).map_err(|e| format!("serialize entry: {e}"))?);
+    canonical.push('\n');
+    Ok(())
+}
+
 /// Verify the JSONL trail at `path`: replays entries in order, recomputes
 /// every link, and reports gaps, reorders, edits, or parse failures.
 pub fn verify_file(path: &Path) -> VerifyOutcome {
+    if let Err(reason) = refuse_symlink(path) {
+        return VerifyOutcome::Tampered {
+            path: path.to_path_buf(),
+            reason,
+        };
+    }
     if !path.exists() {
         return VerifyOutcome::Absent {
             path: path.to_path_buf(),
         };
     }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) => {
-            return VerifyOutcome::Tampered {
-                path: path.to_path_buf(),
-                reason: format!("unreadable trail file: {e}"),
-            }
-        }
-    };
-    let mut entries = Vec::new();
-    for (line_no, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<AuditEntry>(line) {
-            Ok(entry) => entries.push(entry),
-            Err(e) => {
-                return VerifyOutcome::Tampered {
-                    path: path.to_path_buf(),
-                    reason: format!("line {} is not a valid entry: {e}", line_no + 1),
-                }
-            }
-        }
-    }
-    let log = AuditLog {
-        path: path.to_path_buf(),
-        entries,
-    };
-    if log.verify() {
-        VerifyOutcome::Intact {
+    match stream_chain(path, false) {
+        Ok(stats) => VerifyOutcome::Intact {
             path: path.to_path_buf(),
-            entries: log.len(),
-        }
-    } else {
-        VerifyOutcome::Tampered {
+            entries: stats.entries,
+        },
+        Err(reason) => VerifyOutcome::Tampered {
             path: path.to_path_buf(),
-            reason: "hash chain broken: gap, reorder, or edited entry".to_string(),
-        }
+            reason,
+        },
     }
 }
 
@@ -322,31 +573,134 @@ pub enum ExportError {
 }
 
 /// Export the trail as canonical JSONL (one entry per line) for SIEM /
-/// compliance ingestion. The chain is verified first: any gap, reorder,
-/// edit, or malformed line refuses the export with [`ExportError::Tampered`]
-/// — partial or suspicious segments are never silently emitted.
+/// compliance ingestion. Verification and canonicalization share one
+/// streaming pass: any gap, reorder, edit, or malformed line refuses
+/// the export with [`ExportError::Tampered`] — partial or suspicious
+/// segments are never silently emitted.
 pub fn export_trail(path: &Path) -> Result<String, ExportError> {
-    match verify_file(path) {
-        VerifyOutcome::Absent { path } => Err(ExportError::Absent(path)),
-        VerifyOutcome::Tampered { reason, .. } => Err(ExportError::Tampered(reason)),
-        VerifyOutcome::Intact { .. } => {
-            let text = std::fs::read_to_string(path).map_err(|e| ExportError::Io(e.to_string()))?;
-            let mut out = String::new();
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    continue;
+    if let Err(reason) = refuse_symlink(path) {
+        return Err(ExportError::Tampered(reason));
+    }
+    if !path.exists() {
+        return Err(ExportError::Absent(path.to_path_buf()));
+    }
+    match stream_chain(path, true) {
+        Ok(stats) => Ok(stats.canonical),
+        Err(reason) if reason.starts_with("serialize entry: ") => Err(ExportError::Io(reason)),
+        Err(reason) => Err(ExportError::Tampered(reason)),
+    }
+}
+
+/// Pure checkpoint over one sealed trail segment: identity, entry
+/// count, tip hash, and byte size. No I/O in the type itself; use
+/// [`checkpoint_for`] to scan a segment file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentCheckpoint {
+    pub path: PathBuf,
+    pub entries: usize,
+    pub tip_hash: String,
+    pub bytes: u64,
+}
+
+/// Scan one segment file into a checkpoint. The chain must verify: a
+/// broken segment yields no checkpoint.
+pub fn checkpoint_for(path: &Path) -> Result<SegmentCheckpoint, String> {
+    let stats = stream_chain(path, false)?;
+    Ok(SegmentCheckpoint {
+        path: path.to_path_buf(),
+        entries: stats.entries,
+        tip_hash: stats.tip_hash,
+        bytes: stats.bytes,
+    })
+}
+
+/// Next segment name after the highest existing `<file>.<N>.seg`
+/// sibling (zero-padded, starting at 1). Pure over the sibling list.
+fn next_segment_name(path: &Path, siblings: &[PathBuf]) -> PathBuf {
+    let base = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "audit.jsonl".to_string());
+    let prefix = format!("{base}.");
+    let mut max = 0u32;
+    for sibling in siblings {
+        if let Some(name) = sibling.file_name().and_then(|name| name.to_str()) {
+            if let Some(number) = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".seg"))
+            {
+                if let Ok(index) = number.parse::<u32>() {
+                    max = max.max(index);
                 }
-                // Re-parse + re-serialize so output is canonical JSONL.
-                let entry: AuditEntry = serde_json::from_str(line).map_err(|e| {
-                    ExportError::Tampered(format!("entry changed during export: {e}"))
-                })?;
-                out.push_str(
-                    &serde_json::to_string(&entry)
-                        .map_err(|e| ExportError::Io(format!("serialize entry: {e}")))?,
-                );
-                out.push('\n');
             }
-            Ok(out)
+        }
+    }
+    path.with_file_name(format!("{prefix}{:06}.seg", max + 1))
+}
+
+/// Highest `<file>.<N>.seg` segment sibling, if any.
+fn latest_segment(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let base = path.file_name()?.to_str()?;
+    let prefix = format!("{base}.");
+    let mut latest: Option<(u32, PathBuf)> = None;
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let candidate = entry.path();
+        let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(number) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".seg"))
+        else {
+            continue;
+        };
+        if let Ok(index) = number.parse::<u32>() {
+            if latest.as_ref().is_none_or(|(best, _)| index > *best) {
+                latest = Some((index, candidate));
+            }
+        }
+    }
+    latest.map(|(_, path)| path)
+}
+
+/// Rename `path` to the next `<file>.<N>.seg` sibling when it exceeds
+/// `max_bytes` (size-capped rotation). Returns the segment path, or
+/// `None` when no rotation was needed. Missing trails need no
+/// rotation; directories and symlinks are refused.
+pub fn rotate_if_over(path: &Path, max_bytes: u64) -> Result<Option<PathBuf>, String> {
+    refuse_symlink(path)?;
+    let size = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Err(format!("audit path is not a file: {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("audit stat {}: {err}", path.display())),
+    };
+    if size <= max_bytes {
+        return Ok(None);
+    }
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let siblings: Vec<PathBuf> = parent
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    let target = next_segment_name(path, &siblings);
+    std::fs::rename(path, &target).map_err(|e| format!("audit rotate: {e}"))?;
+    Ok(Some(target))
+}
+
+impl AuditLog {
+    /// Open the live tip: the base trail when it exists, else the
+    /// latest rotated segment (so readers right after a rotation
+    /// still find the trail). Append flows use [`AuditLog::open`]
+    /// (a fresh chain after rotation); this is the read-side entry.
+    pub fn open_tail(path: &Path) -> Result<Self, String> {
+        if path.exists() {
+            return Self::open(path);
+        }
+        match latest_segment(path) {
+            Some(segment) => Self::open(&segment),
+            None => Self::open(path),
         }
     }
 }
@@ -498,5 +852,140 @@ mod tests {
                 None => assert_eq!(default_audit_path(), None),
             }
         }
+    }
+
+    #[test]
+    fn sibling_appends_resync_before_seq_assignment() {
+        let dir = runner_core::test_support::TempDir::new("audit-resync").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut first = AuditLog::open(&path).unwrap();
+        first.append(LogLevel::Info, "a", "one");
+        // A sibling handle appends while `first` is stale.
+        let mut second = AuditLog::open(&path).unwrap();
+        second.append(LogLevel::Info, "b", "two");
+        // `first` resyncs under the lock: no seq fork, chain intact.
+        let entry = first.append(LogLevel::Info, "a", "three");
+        assert_eq!(entry.seq, 2);
+        assert_eq!(first.len(), 3);
+        assert!(first.verify());
+        let reloaded = AuditLog::open(&path).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(reloaded.verify());
+        assert!(verify_file(&path).ok());
+    }
+
+    #[test]
+    fn foreign_prefix_is_never_adopted() {
+        let dir = runner_core::test_support::TempDir::new("audit-fork").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "a", "one");
+        // Rewrite the file with a valid-but-foreign chain.
+        let elsewhere = dir.path().join("other.jsonl");
+        let mut foreign = AuditLog::open(&elsewhere).unwrap();
+        foreign.append(LogLevel::Info, "x", "foreign");
+        foreign.append(LogLevel::Info, "x", "foreign-2");
+        std::fs::copy(&elsewhere, &path).unwrap();
+        // Memory keeps its own chain instead of forking onto foreign,
+        // and the foreign file is left unpoisoned.
+        let entry = log.append(LogLevel::Info, "a", "two");
+        assert_eq!(entry.seq, 1);
+        assert_eq!(log.len(), 2);
+        assert!(log.verify());
+        let reloaded = AuditLog::open(&path).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.verify());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_trails_are_refused_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = runner_core::test_support::TempDir::new("audit-link").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "a", "one");
+        // Fresh trails are owner-only.
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        // A symlinked trail fails closed everywhere (O_NOFOLLOW).
+        let target = dir.path().join("secret");
+        std::fs::write(&target, b"secret-body").unwrap();
+        let link = dir.path().join("linked.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(AuditLog::open(&link).unwrap_err().contains("symlink"));
+        assert!(!verify_file(&link).ok());
+        assert!(matches!(export_trail(&link), Err(ExportError::Tampered(_))));
+        let mut planted = AuditLog::open(&path).unwrap();
+        planted.path = link.clone();
+        let entry = planted.append(LogLevel::Info, "a", "refused write");
+        assert_eq!(entry.seq, 1);
+        assert!(planted.verify());
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret-body");
+    }
+
+    #[test]
+    fn oversized_lines_fail_closed_everywhere() {
+        let dir = runner_core::test_support::TempDir::new("audit-huge").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "a", "one");
+        // Splice a >1 MiB line into the trail.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&"x".repeat(MAX_AUDIT_LINE_BYTES + 1));
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        assert!(!verify_file(&path).ok());
+        assert!(matches!(export_trail(&path), Err(ExportError::Tampered(_))));
+        assert!(AuditLog::open(&path).is_err());
+        assert!(checkpoint_for(&path).is_err());
+    }
+
+    #[test]
+    fn rotation_seals_checkpoint_and_tail_follows() {
+        let dir = runner_core::test_support::TempDir::new("audit-rotate").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        assert_eq!(rotate_if_over(&path, 1).unwrap(), None);
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "a", "one");
+        log.append(LogLevel::Info, "a", "two");
+        // Under the cap: no rotation.
+        assert_eq!(rotate_if_over(&path, u64::MAX).unwrap(), None);
+        // Over the cap: sealed to the first segment.
+        let segment = rotate_if_over(&path, 1).unwrap().expect("segment");
+        assert_eq!(
+            segment.file_name().unwrap().to_str().unwrap(),
+            "audit.jsonl.000001.seg"
+        );
+        assert!(!path.exists());
+        let checkpoint = checkpoint_for(&segment).unwrap();
+        assert_eq!(checkpoint.entries, 2);
+        assert_eq!(checkpoint.path, segment);
+        assert!(checkpoint.bytes > 0);
+        assert_ne!(checkpoint.tip_hash, "genesis");
+        assert!(verify_file(&segment).ok());
+        // The tail follows the latest segment while the base is gone.
+        let tail = AuditLog::open_tail(&path).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert!(tail.verify());
+        // A second rotation takes the next index.
+        let mut fresh = AuditLog::open(&path).unwrap();
+        assert!(fresh.is_empty());
+        fresh.append(LogLevel::Info, "a", "three");
+        let second = rotate_if_over(&path, 1).unwrap().expect("segment");
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "audit.jsonl.000002.seg"
+        );
+        // Pure naming skips foreign siblings and fills after the max.
+        let siblings = vec![
+            dir.path().join("audit.jsonl.000007.seg"),
+            dir.path().join("audit.jsonl.nope.seg"),
+            dir.path().join("unrelated"),
+        ];
+        assert_eq!(
+            next_segment_name(&path, &siblings),
+            dir.path().join("audit.jsonl.000008.seg")
+        );
     }
 }

@@ -4,11 +4,13 @@
 //! `status` method so all three report identical shapes.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::governor::cgroup::CgroupSlice;
-use crate::governor::psi::{read_snapshot, PressureLevel};
+use crate::governor::psi::{read_snapshot, PressureLevel, PsiSnapshot};
 use crate::governor::supervisor::{ForgeHealth, SupervisorState};
 use crate::governor::topology::{default_reserved_cores, detect_slots, CpuTopology};
 
@@ -45,7 +47,7 @@ pub struct HostStatus {
 
 /// One sensed GPU for status output: stable id, SKU slug where
 /// the sensor reports a product name, capacity, and compute tag.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct GpuDeviceStatus {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,46 +172,46 @@ pub fn gpu_device_statuses() -> Vec<GpuDeviceStatus> {
 /// Build a live status report from kernel interfaces. Never fails: read
 /// errors are captured in `governor_error` with safe fallbacks.
 pub fn status_report() -> StatusReport {
-    let mut governor_error = None;
+    let slow = probe_topology();
     let snapshot = read_snapshot().unwrap_or_default();
-    let (topology, mem_total_mb, mem_avail_mb, max_slots) = match detect_slots(false) {
-        Ok(report) => (
-            report.topology,
-            report.mem_total_mb,
-            report.mem_avail_mb,
-            report.slots,
-        ),
-        Err(e) => {
-            governor_error = Some(format!("topology: {e}"));
-            (
-                CpuTopology {
-                    logical: 0,
-                    physical: 0,
-                },
-                0,
-                0,
-                1,
-            )
-        }
-    };
     let cgroup_weight = CgroupSlice::system_default().weight().ok();
-    let reserved = default_reserved_cores(topology.logical);
     let temperature_c = crate::governor::thermal::package_temp_c();
     let discharging = crate::governor::thermal::power_state()
         == crate::governor::thermal::PowerState::Discharging;
     // Local GPU inventory for `gpu-<sku>` pins (fail-open: no
     // sensor means an empty list, never an error).
     let gpu_devices = gpu_device_statuses();
+    build_report(
+        slow,
+        gpu_devices,
+        snapshot,
+        cgroup_weight,
+        temperature_c,
+        discharging,
+    )
+}
 
+/// Assemble a report from probed parts. Shared by [`status_report`] and
+/// `status_report_cached` so both serialize identical schemas.
+#[allow(clippy::too_many_arguments)]
+fn build_report(
+    slow: SlowTopology,
+    gpu_devices: Vec<GpuDeviceStatus>,
+    snapshot: PsiSnapshot,
+    cgroup_weight: Option<u32>,
+    temperature_c: Option<f64>,
+    discharging: bool,
+) -> StatusReport {
+    let reserved = default_reserved_cores(slow.topology.logical);
     StatusReport {
         status: "healthy",
         version: env!("CARGO_PKG_VERSION"),
         host: HostStatus {
-            total_cores: topology.logical,
-            physical_cores: topology.physical,
-            available_cores_for_ci: (topology.logical as f64 - reserved).max(0.0),
-            total_memory_bytes: mem_total_mb * 1024 * 1024,
-            available_memory_bytes: mem_avail_mb * 1024 * 1024,
+            total_cores: slow.topology.logical,
+            physical_cores: slow.topology.physical,
+            available_cores_for_ci: (slow.topology.logical as f64 - reserved).max(0.0),
+            total_memory_bytes: slow.mem_total_mb * 1024 * 1024,
+            available_memory_bytes: slow.mem_avail_mb * 1024 * 1024,
             psi_pressure: PsiStatus {
                 cpu_some_avg10: snapshot.cpu_some_avg10(),
                 memory_some_avg10: snapshot.memory.some.avg10,
@@ -222,7 +224,7 @@ pub fn status_report() -> StatusReport {
             gpu_devices,
         },
         concurrency: ConcurrencyStatus {
-            max_slots,
+            max_slots: slow.slots,
             active_slots: 0,
             queued_github_jobs: 0,
             afk_boost: false,
@@ -238,8 +240,173 @@ pub fn status_report() -> StatusReport {
         },
         active_jobs: Vec::new(),
         mesh_nodes: Vec::new(),
-        governor_error,
+        governor_error: slow.error,
         forges: None,
+    }
+}
+
+/// Slow/static hardware inventory: topology, memory, slots.
+#[derive(Debug, Clone)]
+struct SlowTopology {
+    topology: CpuTopology,
+    mem_total_mb: u64,
+    mem_avail_mb: u64,
+    slots: u32,
+    error: Option<String>,
+}
+
+fn probe_topology() -> SlowTopology {
+    match detect_slots(false) {
+        Ok(report) => SlowTopology {
+            topology: report.topology,
+            mem_total_mb: report.mem_total_mb,
+            mem_avail_mb: report.mem_avail_mb,
+            slots: report.slots,
+            error: None,
+        },
+        Err(e) => SlowTopology {
+            topology: CpuTopology {
+                logical: 0,
+                physical: 0,
+            },
+            mem_total_mb: 0,
+            mem_avail_mb: 0,
+            slots: 1,
+            error: Some(format!("topology: {e}")),
+        },
+    }
+}
+
+/// Topology (cores, memory, slots) refresh cadence for cached reads.
+const TOPOLOGY_TTL: Duration = Duration::from_secs(60);
+/// Static GPU inventory refresh cadence for cached reads.
+const GPU_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+struct StatusProbeCacheInner {
+    topology: Option<(SlowTopology, Instant)>,
+    gpus: Option<(Vec<GpuDeviceStatus>, Instant)>,
+}
+
+/// Cache separating slow/static hardware inventory (topology cores,
+/// static GPU list) from fast per-frame counters (PSI, cgroup weight,
+/// thermal/power), so a 10 Hz `top` never blocks Tokio threads on
+/// sysfs/GPU IOCTLs. Locks are held briefly and never across `.await`.
+#[derive(Debug, Default)]
+pub struct StatusProbeCache {
+    inner: Mutex<StatusProbeCacheInner>,
+}
+
+impl StatusProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Which slow probes are stale. Brief lock, no I/O.
+    fn plan(&self) -> RefreshPlan {
+        let now = Instant::now();
+        match self.inner.lock() {
+            Ok(guard) => RefreshPlan {
+                topo_stale: guard
+                    .topology
+                    .as_ref()
+                    .is_none_or(|(_, at)| now.duration_since(*at) >= TOPOLOGY_TTL),
+                gpu_stale: guard
+                    .gpus
+                    .as_ref()
+                    .is_none_or(|(_, at)| now.duration_since(*at) >= GPU_TTL),
+            },
+            // Poisoned lock: re-probe everything; assembly falls back
+            // to a direct read if the lock stays unusable.
+            Err(_) => RefreshPlan {
+                topo_stale: true,
+                gpu_stale: true,
+            },
+        }
+    }
+
+    /// Store fresh slow probes, then assemble a report from cached
+    /// slow inventory plus freshly probed fast counters.
+    fn assemble(&self, parts: ProbedParts) -> StatusReport {
+        let now = Instant::now();
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return status_report(),
+        };
+        if let Some(topology) = parts.topology {
+            guard.topology = Some((topology, now));
+        }
+        if let Some(gpus) = parts.gpus {
+            guard.gpus = Some((gpus, now));
+        }
+        let (Some((slow, _)), Some((gpus, _))) = (guard.topology.clone(), guard.gpus.clone())
+        else {
+            // Unreachable: the plan re-probes whatever is missing,
+            // but a direct read is the safe fallback regardless.
+            return status_report();
+        };
+        drop(guard);
+        build_report(
+            slow,
+            gpus,
+            parts.snapshot,
+            parts.cgroup_weight,
+            parts.temperature_c,
+            parts.discharging,
+        )
+    }
+}
+
+struct RefreshPlan {
+    topo_stale: bool,
+    gpu_stale: bool,
+}
+
+/// Blocking probe results. `None` slow fields mean "reuse the cache";
+/// fast counters are always freshly probed.
+struct ProbedParts {
+    topology: Option<SlowTopology>,
+    gpus: Option<Vec<GpuDeviceStatus>>,
+    snapshot: PsiSnapshot,
+    cgroup_weight: Option<u32>,
+    temperature_c: Option<f64>,
+    discharging: bool,
+}
+
+impl RefreshPlan {
+    /// Run stale slow probes plus all fast counters. Blocking
+    /// sysfs/IOCTL I/O: call only inside `spawn_blocking`.
+    fn probe(self) -> ProbedParts {
+        let topology = self.topo_stale.then(probe_topology);
+        let gpus = self.gpu_stale.then(gpu_device_statuses);
+        let snapshot = read_snapshot().unwrap_or_default();
+        let cgroup_weight = CgroupSlice::system_default().weight().ok();
+        let temperature_c = crate::governor::thermal::package_temp_c();
+        let discharging = crate::governor::thermal::power_state()
+            == crate::governor::thermal::PowerState::Discharging;
+        ProbedParts {
+            topology,
+            gpus,
+            snapshot,
+            cgroup_weight,
+            temperature_c,
+            discharging,
+        }
+    }
+}
+
+/// Cached status report for high-frequency callers (`top` at 10 Hz).
+/// Slow/static inventory refreshes on TTL; fast counters are probed
+/// fresh every call. All blocking I/O runs inside
+/// `tokio::task::spawn_blocking`, so Tokio threads never stall on
+/// sysfs/GPU IOCTLs. The serialized schema is identical to
+/// [`status_report`] (both assemble through `build_report`).
+pub async fn status_report_cached(cache: &StatusProbeCache) -> StatusReport {
+    let plan = cache.plan();
+    match tokio::task::spawn_blocking(move || plan.probe()).await {
+        Ok(parts) => cache.assemble(parts),
+        // Executor gone (shutdown): same schema via a direct read.
+        Err(_) => status_report(),
     }
 }
 
@@ -315,5 +482,81 @@ mod tests {
         assert_eq!(cloud["node_id"], "i-1");
         assert_eq!(cloud["provider"], "aws");
         assert_eq!(cloud["created_unix_ms"], 1_000_000);
+    }
+
+    fn key_set(value: &serde_json::Value) -> std::collections::HashSet<String> {
+        value.as_object().expect("object").keys().cloned().collect()
+    }
+
+    #[test]
+    fn cache_plan_starts_stale_then_settles_after_assembly() {
+        let cache = StatusProbeCache::new();
+        let cold = cache.plan();
+        assert!(cold.topo_stale);
+        assert!(cold.gpu_stale);
+        let parts = cold.probe();
+        assert!(parts.topology.is_some());
+        assert!(parts.gpus.is_some());
+        let report = cache.assemble(parts);
+        assert_eq!(report.status, "healthy");
+        let warm = cache.plan();
+        assert!(!warm.topo_stale);
+        assert!(!warm.gpu_stale);
+        // A warm plan reuses the cache: no slow probes attached.
+        let parts = warm.probe();
+        assert!(parts.topology.is_none());
+        assert!(parts.gpus.is_none());
+        let again = cache.assemble(parts);
+        assert_eq!(again.host.total_cores, report.host.total_cores);
+        assert_eq!(again.host.gpu_devices.len(), report.host.gpu_devices.len());
+    }
+
+    #[test]
+    fn cached_report_serializes_the_frozen_schema() {
+        let cache = StatusProbeCache::new();
+        let plan = cache.plan();
+        let report = cache.assemble(plan.probe());
+        let direct = status_report();
+        let cached_value = serde_json::to_value(&report).unwrap();
+        let direct_value = serde_json::to_value(&direct).unwrap();
+        assert_eq!(key_set(&cached_value), key_set(&direct_value));
+        assert_eq!(
+            key_set(&cached_value["host"]),
+            key_set(&direct_value["host"])
+        );
+        assert_eq!(
+            key_set(&cached_value["host"]["psi_pressure"]),
+            key_set(&direct_value["host"]["psi_pressure"])
+        );
+        assert_eq!(
+            key_set(&cached_value["concurrency"]),
+            key_set(&direct_value["concurrency"])
+        );
+        assert_eq!(
+            key_set(&cached_value["scheduling"]),
+            key_set(&direct_value["scheduling"])
+        );
+        assert_eq!(
+            cached_value["scheduling"]["default_selection_policy"],
+            "best-fit"
+        );
+        assert_eq!(cached_value["status"], "healthy");
+    }
+
+    #[tokio::test]
+    async fn cached_report_async_matches_direct_topology() {
+        let cache = StatusProbeCache::new();
+        let report = status_report_cached(&cache).await;
+        assert_eq!(report.status, "healthy");
+        let direct = status_report();
+        assert_eq!(report.host.total_cores, direct.host.total_cores);
+        assert_eq!(report.host.physical_cores, direct.host.physical_cores);
+        assert_eq!(
+            report.host.total_memory_bytes,
+            direct.host.total_memory_bytes
+        );
+        // Second call reuses slow inventory without blocking the runtime.
+        let second = status_report_cached(&cache).await;
+        assert_eq!(second.host.total_cores, report.host.total_cores);
     }
 }

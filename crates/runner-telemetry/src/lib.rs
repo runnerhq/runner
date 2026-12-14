@@ -32,12 +32,26 @@ impl RingBuffer {
     }
 
     /// Append bytes, evicting the oldest when over capacity.
+    /// Bulk `drain` plus `extend` (no per-byte loop); afterwards any
+    /// orphaned leading UTF-8 continuation bytes are trimmed so the
+    /// buffer always starts on a char boundary.
     pub fn push_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.buf.len() >= self.cap {
+        if bytes.len() >= self.cap {
+            // Incoming data alone overflows: keep only its tail.
+            self.buf.clear();
+            self.buf
+                .extend(bytes[bytes.len() - self.cap..].iter().copied());
+        } else {
+            let evict = (self.buf.len() + bytes.len()).saturating_sub(self.cap);
+            self.buf.drain(..evict);
+            self.buf.extend(bytes.iter().copied());
+        }
+        while let Some(&first) = self.buf.front() {
+            if (0x80..0xC0).contains(&first) {
                 self.buf.pop_front();
+            } else {
+                break;
             }
-            self.buf.push_back(b);
         }
     }
 
@@ -126,6 +140,45 @@ mod tests {
         assert_eq!(ring.contents(), b"cdef");
         assert_eq!(ring.len(), 4);
         assert!(!ring.is_empty());
+    }
+
+    #[test]
+    fn ring_bulk_push_matches_incremental_push() {
+        // One bulk push agrees with byte-at-a-time pushes.
+        let mut bulk = RingBuffer::new(10);
+        bulk.push_bytes(b"0123456789abcdef");
+        let mut incremental = RingBuffer::new(10);
+        for chunk in [
+            b"01234".as_slice(),
+            b"56789".as_slice(),
+            b"abc".as_slice(),
+            b"def".as_slice(),
+        ] {
+            incremental.push_bytes(chunk);
+        }
+        assert_eq!(bulk.contents(), incremental.contents());
+        assert_eq!(bulk.contents(), b"6789abcdef");
+        assert!(bulk.len() <= bulk.capacity());
+        // Empty pushes are no-ops.
+        bulk.push_bytes(b"");
+        assert_eq!(bulk.contents(), b"6789abcdef");
+    }
+
+    #[test]
+    fn ring_trims_orphaned_continuation_bytes() {
+        // "é" is [0xC3, 0xA9]; evicting the lead byte must also drop
+        // the orphaned continuation byte.
+        let mut ring = RingBuffer::new(3);
+        ring.push_bytes("é".as_bytes());
+        ring.push_bytes(b"ab");
+        assert_eq!(ring.contents(), b"ab");
+        assert_eq!(ring.contents_utf8(), "ab");
+        // A lone lead byte at the very front still decodes lossy
+        // rather than panicking.
+        let mut ring = RingBuffer::new(2);
+        ring.push_bytes(b"xy");
+        ring.push_bytes("é".as_bytes());
+        assert_eq!(ring.contents(), "é".as_bytes());
     }
 
     #[test]
