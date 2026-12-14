@@ -179,10 +179,20 @@ impl FileObjectStore {
         let object = self.object_path(key)?;
         Ok(PathBuf::from(format!("{}.etag", object.display())))
     }
-}
 
-impl ObjectStore for FileObjectStore {
-    fn get(&self, key: &str) -> Result<Option<ObjectVersion>, String> {
+    /// Guard path for one key's read-check-write section, shared by
+    /// `get` and `put_if_match` so readers and writers serialize.
+    fn cas_lock_path(&self, key: &str) -> Result<PathBuf, String> {
+        let object = self.object_path(key)?;
+        Ok(runner_core::auth::store::lock_path_for(
+            &object.with_extension("object-lock"),
+        ))
+    }
+
+    /// Basis read for lock holders. `put_if_match` (which already
+    /// holds the CAS lock) must use this, never the locking `get`,
+    /// or it self-deadlocks re-acquiring `StoreLock`.
+    fn get_unlocked(&self, key: &str) -> Result<Option<ObjectVersion>, String> {
         let object = self.object_path(key)?;
         if !object.is_file() {
             return Ok(None);
@@ -196,6 +206,18 @@ impl ObjectStore for FileObjectStore {
             _ => format!("v0-{}", bytes.len()),
         };
         Ok(Some(ObjectVersion { bytes, etag }))
+    }
+}
+
+impl ObjectStore for FileObjectStore {
+    fn get(&self, key: &str) -> Result<Option<ObjectVersion>, String> {
+        // Linearizable read under the writer's lock: a concurrent
+        // `put_if_match` can never interleave between the object
+        // and `.etag` reads to pair new bytes with a stale etag.
+        let lock_path = self.cas_lock_path(key)?;
+        let _held = runner_core::auth::store::StoreLock::acquire(&lock_path)
+            .map_err(|err| format!("ha object lock: {err}"))?;
+        self.get_unlocked(key)
     }
 
     fn put_if_match(
@@ -213,11 +235,10 @@ impl ObjectStore for FileObjectStore {
         // The CAS read-check-write is one locked section; the
         // coordinator's own `lock_exclusive` stays the default
         // no-lock because this CAS is the cross-process lock.
-        let lock_path =
-            runner_core::auth::store::lock_path_for(&object.with_extension("object-lock"));
+        let lock_path = self.cas_lock_path(key).map_err(ObjectCasError::Transport)?;
         let _held = runner_core::auth::store::StoreLock::acquire(&lock_path)
             .map_err(|err| ObjectCasError::Transport(format!("ha object lock: {err}")))?;
-        let current = self.get(key).map_err(ObjectCasError::Transport)?;
+        let current = self.get_unlocked(key).map_err(ObjectCasError::Transport)?;
         let basis_ok = match (current.as_ref(), etag) {
             (None, None) => true,
             (Some(version), Some(presented)) => version.etag == presented,
@@ -534,10 +555,7 @@ impl ObjectStore for HttpObjectStore {
 }
 
 fn unquote_etag(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches("W/")
-        .trim_matches('"')
-        .to_string()
+    raw.trim().trim_matches('"').to_string()
 }
 
 async fn object_http_round_trip(
@@ -638,13 +656,25 @@ async fn object_http_round_trip(
             "ha object {what} {url}: HTTP {status}"
         )));
     }
-    let etag = response
+    let raw_etag = response
         .headers()
         .get("etag")
         .and_then(|value| value.to_str().ok())
-        .map(unquote_etag)
-        .filter(|etag| !etag.is_empty())
-        .ok_or_else(|| ObjectHttpFail::Transport("ha object response missing etag".to_string()))?;
+        .unwrap_or("");
+    // Weak comparison is unsound for CAS: reject `W/` etags
+    // fail-closed per RFC 9110 §13.1.1 instead of stripping the
+    // prefix into a pseudo-strong tag.
+    if raw_etag.trim().starts_with("W/") {
+        return Err(ObjectHttpFail::Transport(
+            "ha object response carried weak etag".to_string(),
+        ));
+    }
+    let etag = unquote_etag(raw_etag);
+    if etag.is_empty() {
+        return Err(ObjectHttpFail::Transport(
+            "ha object response missing etag".to_string(),
+        ));
+    }
     match op {
         ObjectHttpOp::Get { .. } => {
             let bytes = response
@@ -922,6 +952,8 @@ mod tests {
         objects: Mutex<HashMap<String, (Vec<u8>, u64)>>,
         /// (access, secret, region) the server verifies, if any.
         auth: Option<(String, String, String)>,
+        /// Emit `W/"vN"` weak etags instead of strong ones.
+        weak_etag: bool,
     }
 
     fn check_auth(
@@ -987,11 +1019,14 @@ mod tests {
         let objects = state.objects.lock().unwrap();
         match objects.get(&key) {
             None => axum::http::StatusCode::NOT_FOUND.into_response(),
-            Some((bytes, rev)) => (
-                [(axum::http::header::ETAG, format!("\"v{rev}\""))],
-                bytes.clone(),
-            )
-                .into_response(),
+            Some((bytes, rev)) => {
+                let etag = if state.weak_etag {
+                    format!("W/\"v{rev}\"")
+                } else {
+                    format!("\"v{rev}\"")
+                };
+                ([(axum::http::header::ETAG, etag)], bytes.clone()).into_response()
+            }
         }
     }
 
@@ -1041,9 +1076,18 @@ mod tests {
     async fn spawn_object_server(
         auth: Option<(String, String, String)>,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        let (base, serve, _) = spawn_object_server_with(auth, false).await;
+        (base, serve)
+    }
+
+    async fn spawn_object_server_with(
+        auth: Option<(String, String, String)>,
+        weak_etag: bool,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<ObjectServer>) {
         let state = Arc::new(ObjectServer {
             objects: Mutex::new(HashMap::new()),
             auth,
+            weak_etag,
         });
         // Axum 0.7 path syntax (`/:key`; braces are 0.8+).
         let app = axum::Router::new()
@@ -1066,7 +1110,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        (base, serve)
+        (base, serve, state)
     }
 
     // Multi-thread: the sync object calls block one worker on
@@ -1117,6 +1161,23 @@ mod tests {
         let anonymous = HttpObjectStore::new(&base, "test-region", None);
         let err = anonymous.get("envelope.json").expect_err("refused");
         assert!(err.contains("401"), "{err}");
+        serve.abort();
+    }
+
+    // Multi-thread: same blocking-transport reasoning as above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_store_rejects_weak_etag_fail_closed() {
+        let (base, serve, state) = spawn_object_server_with(None, true).await;
+        state
+            .objects
+            .lock()
+            .unwrap()
+            .insert("weak.json".to_string(), (b"data".to_vec(), 1));
+        let store = HttpObjectStore::new(&base, "test-region", None);
+        // The mock answers `W/"v1"`: unsound for CAS, so the
+        // client must fail closed instead of stripping `W/`.
+        let err = store.get("weak.json").expect_err("weak etag fails closed");
+        assert!(err.contains("weak etag"), "{err}");
         serve.abort();
     }
 }

@@ -334,9 +334,11 @@ fn parse_dmi_type17(table: &[u8]) -> Vec<DimmInfo> {
             17 if len > 0x1E => {
                 let size = u16::from_le_bytes([body[0x0C], body[0x0D]]);
                 let size_mb = if size == 0x7FFF && len > 0x1F {
-                    u64::from(u32::from_le_bytes([
-                        body[0x1C], body[0x1D], body[0x1E], body[0x1F],
-                    ]))
+                    // Extended Size DWORD; bit 31 is MBZ per DSP0134.
+                    u64::from(
+                        u32::from_le_bytes([body[0x1C], body[0x1D], body[0x1E], body[0x1F]])
+                            & 0x7FFF_FFFF,
+                    )
                 } else if size == 0 || size == 0xFFFF {
                     0
                 } else {
@@ -351,7 +353,8 @@ fn parse_dmi_type17(table: &[u8]) -> Vec<DimmInfo> {
                         ddr_generation: parse_ddr_generation(body[0x12]),
                         speed_mts: if speed == 0xFFFF { 0 } else { speed },
                         size_mb,
-                        rank: body[0x1E] & 0x0F,
+                        // Attributes byte; bits [3:0] are the rank.
+                        rank: body[0x1B] & 0x0F,
                         ecc: array_ecc,
                     });
                 }
@@ -411,7 +414,7 @@ mod tests {
         t17[0x15] = 0x80;
         t17[0x16] = 0x0C; // 3200 MT/s
         t17[0x17] = 2; // manufacturer
-        t17[0x1E] = 0x02; // rank 2
+        t17[0x1B] = 0x02; // Attributes: rank 2
         table.extend_from_slice(&t17);
         table.extend_from_slice(b"DIMM_A1\0ACME\0\0");
         // Type 127 end-of-table.
@@ -473,6 +476,51 @@ mod tests {
         assert_eq!(dimm.size_mb, 8192);
         assert_eq!(dimm.rank, 2);
         assert!(dimm.ecc);
+    }
+
+    #[test]
+    fn type17_extended_size_and_rank_stay_independent() {
+        // 64 GiB DIMM via Extended Size: size field 0x7FFF, DWORD
+        // 0x0001_0000 at 0x1C..=0x1F (so body[0x1E] == 0x01),
+        // Attributes rank 2 at 0x1B. Rank must read 2 even
+        // though 0x1E is nonzero for size reasons.
+        let mut table = Vec::new();
+        let mut t17 = vec![0u8; 0x28];
+        t17[0] = 17;
+        t17[1] = 0x28;
+        t17[0x0C] = 0xFF;
+        t17[0x0D] = 0x7F;
+        t17[0x1B] = 0x02;
+        t17[0x1C] = 0x00;
+        t17[0x1D] = 0x00;
+        t17[0x1E] = 0x01;
+        t17[0x1F] = 0x00;
+        table.extend_from_slice(&t17);
+        table.extend_from_slice(b"\0\0");
+        table.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        let dimms = parse_dmi_type17(&table);
+        assert_eq!(dimms.len(), 1);
+        assert_eq!(dimms[0].size_mb, 65_536);
+        assert_eq!(dimms[0].rank, 2);
+        // Reserved bit 31 set: masked out, size unchanged.
+        let mut table = Vec::new();
+        let mut t17 = vec![0u8; 0x28];
+        t17[0] = 17;
+        t17[1] = 0x28;
+        t17[0x0C] = 0xFF;
+        t17[0x0D] = 0x7F;
+        t17[0x1B] = 0x02;
+        t17[0x1C] = 0x00;
+        t17[0x1D] = 0x00;
+        t17[0x1E] = 0x01;
+        t17[0x1F] = 0x80;
+        table.extend_from_slice(&t17);
+        table.extend_from_slice(b"\0\0");
+        table.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        let dimms = parse_dmi_type17(&table);
+        assert_eq!(dimms.len(), 1);
+        assert_eq!(dimms[0].size_mb, 65_536);
+        assert_eq!(dimms[0].rank, 2);
     }
 
     #[test]

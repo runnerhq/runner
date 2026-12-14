@@ -4010,4 +4010,25 @@ mod tests {
         );
         assert_eq!(entry.fence_term, Some(lease.term));
     }
+
+    #[test]
+    fn ha_gate_sheds_503_while_renewal_holds_the_lock() {
+        // The gate reads enabled()/node_id() lock-free, then hits
+        // try_lock: with a renewal holding the mutex it must shed
+        // immediately instead of deadlocking a worker thread.
+        let dir = runner_core::test_support::TempDir::new("srv-gate-busy").unwrap();
+        let holder = crate::ha::HaCoordinator::memory("n1", 60_000);
+        holder
+            .acquire_or_renew("n1", crate::ha::unix_ms(), 60_000)
+            .unwrap();
+        let active = test_state(dir.path(), holder.clone());
+        assert!(super::require_ha_active(&active).is_ok());
+        holder.with_lock_held_for_test(|| {
+            let response = super::require_ha_active(&active).expect_err("contended gate sheds");
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        });
+    }
 }

@@ -760,10 +760,19 @@ fn append_wal(dir: &Path, file_name: &str, term: u64) -> Result<(), String> {
 }
 
 /// Shared lease machine. Cloning shares the backend.
+///
+/// `enabled` and `node_id` are immutable copies (set once in
+/// `open` / `from_parts`, never mutated after) so `enabled()` and
+/// `node_id()` read lock-free: serving threads must never block on
+/// `inner` before reaching `require_active_token`'s `try_lock`.
+/// The `HaInner` copies stay as the under-lock source for refresh,
+/// status, and holder-gate comparisons.
 #[derive(Clone)]
 pub struct HaCoordinator {
     inner: Arc<Mutex<HaInner>>,
     watch_tx: tokio::sync::watch::Sender<FenceState>,
+    enabled: bool,
+    node_id: String,
 }
 
 struct HaInner {
@@ -834,13 +843,15 @@ impl HaCoordinator {
                 backend,
                 lease,
                 snapshot,
-                node_id,
+                node_id: node_id.clone(),
                 configured_role: configured_role.to_string(),
                 ttl_ms,
                 enabled,
                 local_deadline: None,
             })),
             watch_tx,
+            enabled,
+            node_id,
         };
         coordinator.broadcast();
         Ok(coordinator)
@@ -854,18 +865,21 @@ impl HaCoordinator {
         enabled: bool,
     ) -> Self {
         let (watch_tx, _) = tokio::sync::watch::channel(FenceState::blank(enabled));
+        let node_id = node_id.into();
         Self {
             inner: Arc::new(Mutex::new(HaInner {
                 backend,
                 lease: HaLease::default(),
                 snapshot: CoordinatorSnapshot::default(),
-                node_id: node_id.into(),
+                node_id: node_id.clone(),
                 configured_role: configured_role.to_string(),
                 ttl_ms,
                 enabled,
                 local_deadline: None,
             })),
             watch_tx,
+            enabled,
+            node_id,
         }
     }
 
@@ -875,12 +889,22 @@ impl HaCoordinator {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Lock-free: reads the immutable construction-time copy.
     pub fn enabled(&self) -> bool {
-        self.lock().enabled
+        self.enabled
     }
 
+    /// Lock-free: reads the immutable construction-time copy.
     pub fn node_id(&self) -> String {
-        self.lock().node_id.clone()
+        self.node_id.clone()
+    }
+
+    /// Hold the inner lock across `f()` so contention tests can pin
+    /// shed-not-block behavior without leaking private types.
+    #[cfg(test)]
+    pub(crate) fn with_lock_held_for_test(&self, f: impl FnOnce()) {
+        let _held = self.lock();
+        f();
     }
 
     pub fn configured_role(&self) -> String {
@@ -911,6 +935,10 @@ impl HaCoordinator {
         if !guard.enabled {
             return Err(HaReject::Disabled);
         }
+        // Sync the watch channel on whatever the reload saw, even
+        // when the holder gate below refuses: a foreign handover on
+        // disk must reach `fence_state()` / audit promptly.
+        self.publish_watch(&guard);
         if guard.lease.role != HaRole::Active || guard.lease.holder_id.is_empty() {
             return Err(HaReject::NotHolder);
         }
@@ -932,6 +960,8 @@ impl HaCoordinator {
         let mut guard = self.lock();
         if let Err(err) = guard.reload() {
             eprintln!("runner: ha lease refresh failed: {}", err.message());
+        } else {
+            self.publish_watch(&guard);
         }
         guard.lease.clone()
     }
@@ -940,6 +970,8 @@ impl HaCoordinator {
         let mut guard = self.lock();
         if let Err(err) = guard.reload() {
             eprintln!("runner: ha snapshot refresh failed: {}", err.message());
+        } else {
+            self.publish_watch(&guard);
         }
         guard.snapshot.clone()
     }
@@ -949,6 +981,8 @@ impl HaCoordinator {
         let mut guard = self.lock();
         if let Err(err) = guard.reload() {
             eprintln!("runner: ha status refresh failed: {}", err.message());
+        } else {
+            self.publish_watch(&guard);
         }
         let local_role = local_role(&guard.lease, &guard.node_id);
         serde_json::json!({
@@ -1019,9 +1053,12 @@ impl HaCoordinator {
         if !guard.node_id.is_empty() && candidate_id == guard.node_id {
             guard.local_deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms));
+        } else {
+            // Transferring the lease away (or an unnamed node):
+            // never leave a deadline pointing at the old lease.
+            guard.local_deadline = None;
         }
-        drop(guard);
-        self.broadcast();
+        self.publish_watch(&guard);
         Ok(next)
     }
 
@@ -1045,26 +1082,29 @@ impl HaCoordinator {
         guard.snapshot.holder_id.clear();
         guard.persist()?;
         guard.local_deadline = None;
-        drop(guard);
-        self.broadcast();
+        self.publish_watch(&guard);
         Ok(next)
+    }
+
+    /// Publish the lease view held in `guard`. Never touches the
+    /// mutex itself, so reload paths sync the watch channel while
+    /// holding the guard instead of dropping and relocking.
+    fn publish_watch(&self, guard: &HaInner) {
+        let _ = self.watch_tx.send_replace(FenceState {
+            term: guard.lease.term,
+            holder_id: guard.lease.holder_id.clone(),
+            role: guard.lease.role,
+            leased_until_ms: guard.lease.leased_until_ms,
+            local_deadline: guard.local_deadline,
+            enabled: guard.enabled,
+        });
     }
 
     /// Publish the current lease view to all watch subscribers.
     /// Locks briefly (callers must have dropped the inner guard).
     fn broadcast(&self) {
-        let state = {
-            let guard = self.lock();
-            FenceState {
-                term: guard.lease.term,
-                holder_id: guard.lease.holder_id.clone(),
-                role: guard.lease.role,
-                leased_until_ms: guard.lease.leased_until_ms,
-                local_deadline: guard.local_deadline,
-                enabled: guard.enabled,
-            }
-        };
-        let _ = self.watch_tx.send_replace(state);
+        let guard = self.lock();
+        self.publish_watch(&guard);
     }
 
     /// Subscribe to fence-state broadcasts. The receiver's
@@ -1131,6 +1171,7 @@ impl HaCoordinator {
         if !guard.enabled {
             return Err(HaReject::Disabled);
         }
+        self.publish_watch(&guard);
         let live = guard.lease.role == HaRole::Active
             && guard.lease.holder_id == holder_id
             && guard.lease.term == expected_term
@@ -1147,10 +1188,9 @@ impl HaCoordinator {
             if let Err(err) = guard.backend.store_lease(&stored) {
                 return Err(HaReject::Backend(err));
             }
+            self.publish_watch(&guard);
             let term = guard.lease.term;
             let holder = guard.lease.holder_id.clone();
-            drop(guard);
-            self.broadcast();
             if term != expected_term {
                 return Err(HaReject::StaleTerm {
                     have: term,
@@ -1225,8 +1265,7 @@ impl HaCoordinator {
             guard.local_deadline = None;
         }
         let adopted = guard.lease.clone();
-        drop(guard);
-        self.broadcast();
+        self.publish_watch(&guard);
         Ok(adopted)
     }
 
@@ -2584,7 +2623,31 @@ mod tests {
         let lease = node_a.lease();
         assert_eq!(lease.holder_id, "b");
         assert!(node_a.local_deadline().is_none());
+        // The reload also syncs the watch channel: fence_state()
+        // must not lag on disk handovers.
+        let fenced = node_a.fence_state();
+        assert_eq!(fenced.holder_id, "b");
+        assert!(fenced.local_deadline.is_none());
+        // A refused publish still refreshes the broadcast.
+        assert!(node_a
+            .publish_snapshot(CoordinatorSnapshot::default())
+            .is_err());
+        let fenced = node_a.fence_state();
+        assert_eq!(fenced.holder_id, "b");
+        assert!(fenced.local_deadline.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_acquire_clears_local_deadline() {
+        let coord = HaCoordinator::memory("a", 15_000);
+        coord.acquire_or_renew("a", 1_000, 15_000).unwrap();
+        assert!(coord.local_deadline().is_some());
+        // Transfer the lease away past expiry: no deadline may
+        // survive pointing at the old hold.
+        coord.acquire_or_renew("b", 1_000 + 15_000, 15_000).unwrap();
+        assert!(coord.local_deadline().is_none());
+        assert!(coord.fence_state().local_deadline.is_none());
     }
 
     #[test]

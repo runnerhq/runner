@@ -928,9 +928,13 @@ impl MachineRuntime {
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         // Advertise the cgroup caps to the job (additive: record
-        // keys keep their values, caps append after).
+        // keys keep their values, caps append after). Operator
+        // overrides win: skip cap keys the record already sets
+        // so OCI `process.env` never carries duplicates.
         for (key, value) in crate::oci::runtime_memory_env(memory_max, Some(cpu_weight)) {
-            env.push(format!("{key}={value}"));
+            if !merged.iter().any(|(record_key, _)| record_key == key) {
+                env.push(format!("{key}={value}"));
+            }
         }
         Ok(crate::oci::PersistentContainerSpec {
             bundle_dir: slot.join("bundle"),
@@ -2400,6 +2404,32 @@ mod tests {
             .iter()
             .any(|entry| entry == &format!("MEMORY_LIMIT={}", 8192u64 * 1024 * 1024)));
         assert!(built.env.iter().any(|entry| entry == "CPU_WEIGHT=400"));
+        // An explicit MEMORY_LIMIT override wins single-entry: no
+        // duplicate MEMORY_LIMIT= lines in the bundle env.
+        let mut override_spec = NewMachineSpec::named(
+            "ctr-override",
+            MachineBackend::Container,
+            WorkloadProfile::AgentWorkspace,
+        );
+        override_spec.vcpu_count = 4;
+        override_spec.mem_size_mib = 8192;
+        override_spec
+            .env
+            .insert("MEMORY_LIMIT".to_string(), "overridden".to_string());
+        runtime.create_machine(&override_spec).unwrap();
+        let override_record = runtime.store().load_machine("ctr-override").unwrap();
+        let override_slot = runtime.slot_path("ctr-override");
+        std::fs::create_dir_all(override_slot.join("rootfs")).unwrap();
+        let override_rootfs = slot_rootfs_dir(&override_slot).unwrap();
+        let override_built = runtime
+            .persistent_start_spec(&override_record, &override_rootfs)
+            .unwrap();
+        let memory_limits: Vec<&String> = override_built
+            .env
+            .iter()
+            .filter(|entry| entry.starts_with("MEMORY_LIMIT="))
+            .collect();
+        assert_eq!(memory_limits, vec!["MEMORY_LIMIT=overridden"]);
         assert_eq!(built.rootfs_dir, rootfs);
         assert!(built.workspace_host.ends_with("workspace"));
         assert_eq!(built.limits, Some((400, 8192 * 1024 * 1024)));

@@ -559,8 +559,13 @@ impl CgroupSlice {
         // percent without it); a hand-built config that skipped
         // validation degrades to no `memory.high` write.
         if let (Some(pct), Some(max_mb)) = (governor.memory_high_pct, governor.memory_max_mb) {
-            let high_mb = max_mb.saturating_mul(u64::from(pct.min(99))) / 100;
-            self.set_memory_high_mb(high_mb.max(1))?;
+            // Byte precision: MiB-first scaling would quantize
+            // sub-100 MiB caps (1 MiB * 80% must be 838860, not 1 MiB).
+            let high_bytes = max_mb
+                .saturating_mul(1024 * 1024)
+                .saturating_mul(u64::from(pct.min(99)))
+                / 100;
+            self.set_memory_high_bytes(high_bytes.max(1))?;
         }
         if let Some(mb) = governor.memory_low_mb {
             self.set_memory_low_mb(mb)?;
@@ -1065,6 +1070,18 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(slice.path().join("memory.oom.group")).unwrap(),
             "1"
+        );
+        // Sub-100 MiB caps keep byte precision instead of
+        // quantizing up to whole MiB: 1 MiB * 80% == 838860.
+        let tiny = GovernorConfig {
+            memory_max_mb: Some(1),
+            memory_high_pct: Some(80),
+            ..GovernorConfig::default()
+        };
+        slice.ensure_baseline_with_caps(&tiny).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.high")).unwrap(),
+            "838860"
         );
     }
 

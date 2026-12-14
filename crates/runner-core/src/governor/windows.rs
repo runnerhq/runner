@@ -824,6 +824,10 @@ mod w_tests {
         assert_eq!(info.commit_total_mb, 12);
         assert_eq!(info.commit_limit_mb, 16);
         assert_eq!(info.commit_pct, 75);
+        // Native Windows CI also exercises the live Win32 path.
+        let live = super::read_commit_charge().expect("GlobalMemoryStatusEx");
+        assert!(live.commit_limit_mb > 0);
+        assert!(live.commit_pct <= 100);
     }
 
     #[test]
