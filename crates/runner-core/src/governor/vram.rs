@@ -2409,6 +2409,18 @@ pub fn count_gpu_slices_from(
     let mut xe_vf = 0u32;
     if let Ok(cards) = std::fs::read_dir(sys_class_drm) {
         for card in cards.flatten() {
+            // Primary-card rule (same as `probe_linux_drm` /
+            // `probe_generic_drm`, plus the numeric suffix):
+            // `renderD*`, connectors (`card0-DP-1`), and
+            // `version` share their PCI `device` trees with a
+            // primary `cardN` — counting them would double-count
+            // the same hardware.
+            let is_primary = card.file_name().to_str().is_some_and(|name| {
+                name.starts_with("card") && !name.contains('-') && name[4..].parse::<u32>().is_ok()
+            });
+            if !is_primary {
+                continue;
+            }
             let device = card.path().join("device");
             if read_amd_partitions_from(&device).is_ok() {
                 amd_partition += 1;
@@ -4911,6 +4923,16 @@ drm-memory-vram:\t2 GiB
         std::fs::create_dir_all(&card1).unwrap();
         std::fs::write(card1.join("sriov_numvfs"), "4\n").unwrap();
         std::fs::write(card1.join("compute_partition"), "bogus\n").unwrap();
+        // Non-primary siblings share PCI `device` trees on a live
+        // host: they carry valid files here but must never count.
+        let render = sys.join("renderD128/device");
+        std::fs::create_dir_all(&render).unwrap();
+        std::fs::write(render.join("compute_partition"), "SPX\n").unwrap();
+        std::fs::write(render.join("memory_partition"), "NPS1\n").unwrap();
+        std::fs::write(render.join("sriov_numvfs"), "9\n").unwrap();
+        let connector = sys.join("card0-DP-1/device");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("sriov_numvfs"), "7\n").unwrap();
         let counts = count_gpu_slices_from(&proc, &sys);
         if cfg!(target_os = "linux") {
             assert_eq!(

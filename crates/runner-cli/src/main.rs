@@ -2402,9 +2402,13 @@ async fn cmd_machine_attach_microvm_streaming(
             .await
             .map_err(|e| anyhow::anyhow!("machine attach failed: {e}"))?;
         let resize_rx = runner_cli::commands::machine::spawn_winch_forwarder();
+        // Cancellable fd reader, not `tokio::io::stdin()`: its
+        // drop stops the pump thread within one poll lap instead
+        // of hanging runtime shutdown in a blocking stdin read.
+        let mut stdin = runner_cli::commands::machine::FdPollReader::stdin();
         drive_pty_stream_interactive(
             &mut stream,
-            &mut tokio::io::stdin(),
+            &mut stdin,
             &mut tokio::io::stdout(),
             Some(resize_rx),
             std::time::Duration::from_millis(50),

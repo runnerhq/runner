@@ -275,6 +275,187 @@ pub fn spawn_winch_forwarder() -> tokio::sync::mpsc::UnboundedReceiver<(u16, u16
     rx
 }
 
+/// Cancellable `AsyncRead` over a borrowed Unix fd (stdin for a
+/// streaming MicroVM attach): a dedicated `"attach-stdin"` OS
+/// thread polls the fd and forwards bytes through a bounded
+/// channel, so dropping the reader always stops the thread
+/// within one poll lap instead of pinning Tokio runtime
+/// shutdown inside a blocking stdin read. Borrows `fd`; drop
+/// never closes it.
+#[cfg(unix)]
+pub struct FdPollReader {
+    rx: Option<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    pending: std::collections::VecDeque<u8>,
+    eof: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// `poll(2)` lap for the reader thread: bounds drop latency.
+#[cfg(unix)]
+const FD_POLL_LAP_MS: i32 = 50;
+
+/// Channel depth for stdin chunks (64 × 4 KiB): deep enough
+/// that a pasting user never blocks the reader thread.
+#[cfg(unix)]
+const FD_POLL_CHANNEL: usize = 64;
+
+/// Chunk size per `read(2)`.
+#[cfg(unix)]
+const FD_POLL_CHUNK: usize = 4096;
+
+#[cfg(unix)]
+impl FdPollReader {
+    /// Read from process stdin.
+    pub fn stdin() -> Self {
+        Self::from_borrowed_fd(libc::STDIN_FILENO)
+    }
+
+    /// Read from `fd` without taking ownership (never closed).
+    pub fn from_borrowed_fd(fd: std::os::unix::io::RawFd) -> Self {
+        use std::sync::atomic::AtomicBool;
+        let (tx, rx) = tokio::sync::mpsc::channel(FD_POLL_CHANNEL);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_stop = std::sync::Arc::clone(&stop);
+        // A dedicated OS thread, not `spawn_blocking`: the
+        // thread must die on drop even mid-`poll`, without
+        // consuming (or stalling on) the blocking pool.
+        let thread = std::thread::Builder::new()
+            .name("attach-stdin".into())
+            .spawn(move || Self::pump(fd, tx, worker_stop))
+            .expect("attach-stdin thread spawns");
+        Self {
+            rx: Some(rx),
+            pending: std::collections::VecDeque::new(),
+            eof: false,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Poll `fd` until stop, EOF, or receiver loss: `read(2)`
+    /// runs only when `poll` reports readability/`POLLHUP`/
+    /// `POLLERR` (`EINTR` retries); bytes and read errors both
+    /// travel the channel so the async side fails closed on
+    /// real errors instead of hanging.
+    fn pump(
+        fd: std::os::unix::io::RawFd,
+        tx: tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mut chunk = vec![0u8; FD_POLL_CHUNK];
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let mut wire = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `wire` is a live stack struct; `poll`
+            // touches exactly one entry for a bounded wait.
+            let ready = loop {
+                let rc = unsafe { libc::poll(&mut wire, 1, FD_POLL_LAP_MS) };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
+            if ready <= 0 {
+                continue;
+            }
+            if wire.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            // SAFETY: `chunk` is live for `len` bytes; only the
+            // `n` returned bytes are read back below.
+            let n = loop {
+                let n =
+                    unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break n;
+            };
+            if n == 0 {
+                // EOF: forward once so the async side drains,
+                // then exit (no busy spin on a dead fd).
+                let _ = tx.blocking_send(Ok(Vec::new()));
+                return;
+            }
+            let outcome: std::io::Result<Vec<u8>> = if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(chunk[..n as usize].to_vec())
+            };
+            if tx.blocking_send(outcome).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl tokio::io::AsyncRead for FdPollReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.pending.is_empty() {
+            if self.eof {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let rx = match self.rx.as_mut() {
+                Some(rx) => rx,
+                None => {
+                    self.eof = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+            };
+            match rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        self.eof = true;
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    self.pending.extend(bytes);
+                }
+                std::task::Poll::Ready(Some(Err(e))) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(None) => {
+                    self.eof = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        let n = buf.remaining().min(self.pending.len());
+        for slot in buf.initialize_unfilled_to(n).iter_mut() {
+            *slot = self.pending.pop_front().expect("pending has bytes");
+        }
+        buf.advance(n);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FdPollReader {
+    fn drop(&mut self) {
+        // Take the receiver FIRST: a thread stalled in
+        // `blocking_send` on a full channel unblocks (send
+        // fails) instead of wedging the join below.
+        drop(self.rx.take());
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            // Bounded by one poll lap; a panicked pump must
+            // never panic the drop path.
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +657,53 @@ mod tests {
             assert!(!should_print_attach_endpoints(
                 backend, false, false, true, true
             ));
+        }
+    }
+
+    // `FdPollReader` over a `pipe(2)`: written bytes forward
+    // through `AsyncRead`, and `drop` with the write end still
+    // open (no EOF anywhere) returns promptly instead of
+    // hanging on the pump thread.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fd_poll_reader_forwards_pipe_bytes_and_drops_promptly() {
+        use tokio::io::AsyncReadExt;
+        let mut wire = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(wire.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (wire[0], wire[1]);
+        let payload = b"hello-attach";
+        let written = unsafe {
+            libc::write(
+                write_fd,
+                payload.as_ptr() as *const libc::c_void,
+                payload.len(),
+            )
+        };
+        assert_eq!(written, payload.len() as isize);
+        let mut reader = FdPollReader::from_borrowed_fd(read_fd);
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_exact(&mut got),
+        )
+        .await
+        .expect("bytes arrive promptly")
+        .unwrap();
+        assert_eq!(got, payload);
+        // Write end stays open: no EOF, yet drop must still
+        // stop the pump thread within a small multiple of one
+        // 50ms poll lap (generous bound — scheduling, not
+        // timing, is under test).
+        let started = std::time::Instant::now();
+        drop(reader);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "drop hung: {:?}",
+            started.elapsed()
+        );
+        unsafe {
+            libc::close(write_fd);
+            libc::close(read_fd);
         }
     }
 }

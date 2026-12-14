@@ -227,8 +227,16 @@ impl FleetRegistry {
                     .checked_duration_since(record.last_heartbeat)
                     .unwrap_or(Duration::ZERO);
                 let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                // Checkpoint the LIVE hardware view, not the
+                // enrollment copy: heartbeat refreshes must
+                // survive export -> restore failover. The wire
+                // shape is unchanged (same `FleetCheckpoint`
+                // keys, fresher values).
+                let mut registration = record.registration.clone();
+                registration.compute_units = record.compute_units;
+                registration.gpu_slice_count = record.gpu_slice_count;
                 FleetCheckpoint {
-                    registration: record.registration.clone(),
+                    registration,
                     cpu_usage: record.cpu_usage,
                     psi_pressure: record.psi_pressure,
                     active_jobs: record.active_jobs,
@@ -392,5 +400,13 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         assert_eq!(json.matches("compute_units").count(), 1, "{json}");
         assert_eq!(json.matches("gpu_slice_count").count(), 1, "{json}");
+        // Heartbeat-refreshed hardware survives an export ->
+        // restore failover (not just the enrollment values).
+        let rows = fleet.export_snapshot().await;
+        let standby = FleetRegistry::with_ttl(Duration::from_secs(60));
+        assert_eq!(standby.restore_snapshot(&rows).await, 1);
+        let recovered = &standby.active_runners().await.pop().unwrap();
+        assert_eq!(recovered.compute_units, Some(7.5));
+        assert_eq!(recovered.gpu_slice_count, Some(2));
     }
 }
