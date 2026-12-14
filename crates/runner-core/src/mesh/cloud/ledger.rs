@@ -31,6 +31,51 @@ pub const RATE_GCP_PER_HOUR: f64 = 0.01;
 pub const RATE_AZURE_PER_HOUR: f64 = 0.01;
 /// Standard hourly rate, USD, for a webhook-provisioned burst node.
 pub const RATE_WEBHOOK_PER_HOUR: f64 = 0.01;
+/// Microdollars per USD (fixed-point spend unit).
+pub const MICRODOLLARS_PER_USD: i128 = 1_000_000;
+/// Fixed-host (dedicated macOS hardware) bursts bill a 24h
+/// minimum: this escrow must sit inside the remaining budget
+/// before the provider call goes out.
+pub const FIXED_HOST_MIN_ESCROW_USD: f64 = 12.0;
+/// 24h minimum allocation backing the escrow, in seconds.
+pub const FIXED_HOST_MIN_SECS: u64 = 86_400;
+
+/// Cloud spend pre-approval: the cap must be positive. `0`,
+/// negative, and NaN deny everything; `+inf` approves (uncapped).
+/// Every cloud gate funnels through here.
+pub fn spend_preapproved(spend_cap_usd: f64) -> bool {
+    spend_cap_usd > 0.0
+}
+
+/// Pre-flight escrow for fixed-host bursts: the remaining budget
+/// must cover the 24h-minimum escrow, else the burst is refused
+/// before any provider call.
+pub fn check_fixed_host_escrow(month_spend_usd: f64, spend_cap_usd: f64) -> Result<(), String> {
+    if !spend_preapproved(spend_cap_usd) {
+        return Err("cloud bursting disabled (spend cap is 0)".to_string());
+    }
+    let remaining = spend_cap_usd - month_spend_usd.max(0.0);
+    if remaining < FIXED_HOST_MIN_ESCROW_USD {
+        return Err(format!(
+            "fixed-host burst needs ${FIXED_HOST_MIN_ESCROW_USD:.0} escrowed (24h minimum); remaining budget is ${remaining:.2}"
+        ));
+    }
+    Ok(())
+}
+
+/// USD to fixed-point microdollars (non-finite and negative
+/// round to zero; huge values saturate).
+pub fn usd_to_microdollars(usd: f64) -> i128 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    (usd * MICRODOLLARS_PER_USD as f64).round() as i128
+}
+
+/// Fixed-point microdollars back to USD.
+pub fn microdollars_to_usd(micro: i128) -> f64 {
+    micro as f64 / MICRODOLLARS_PER_USD as f64
+}
 
 /// Hourly rate for a provider id. Unknown providers bill 0.0 (tracked
 /// as nodes, never as spend) rather than failing the ledger.
@@ -79,6 +124,22 @@ impl LedgerEntry {
     pub fn cost_usd(&self, now_secs: u64) -> f64 {
         let rate = self.rate_usd.unwrap_or_else(|| hourly_rate(&self.provider));
         self.billable_hours(now_secs) as f64 * rate
+    }
+
+    /// Fixed-point cost in microdollars at per-second resolution
+    /// (no whole-hour round-up): the hourly rate prorates across
+    /// elapsed seconds, truncating sub-microdollar fractions.
+    pub fn cost_microdollars(&self, now_secs: u64) -> i128 {
+        let end = self.terminated_at.unwrap_or(now_secs);
+        let secs = end.saturating_sub(self.launched_at) as i128;
+        if secs <= 0 {
+            return 0;
+        }
+        let rate = self.rate_usd.unwrap_or_else(|| hourly_rate(&self.provider));
+        usd_to_microdollars(rate)
+            .saturating_mul(secs)
+            .checked_div(3_600)
+            .unwrap_or(0)
     }
 }
 
@@ -284,6 +345,28 @@ impl SpendLedger {
         let (year, month) = year_month(now_secs);
         self.month_spend(year, month, now_secs)
     }
+
+    /// Fixed-point month spend in microdollars (per-second
+    /// resolution; the legacy float summaries stay untouched).
+    pub fn month_spend_microdollars(
+        &self,
+        year: i32,
+        month: u32,
+        now_secs: u64,
+    ) -> Result<i128, String> {
+        Ok(self
+            .load()?
+            .iter()
+            .filter(|e| year_month(e.launched_at) == (year, month))
+            .map(|e| e.cost_microdollars(now_secs))
+            .fold(0i128, |acc, cost| acc.saturating_add(cost)))
+    }
+
+    /// Fixed-point spend for the calendar month containing `now_secs`.
+    pub fn current_month_spend_microdollars(&self, now_secs: u64) -> Result<i128, String> {
+        let (year, month) = year_month(now_secs);
+        self.month_spend_microdollars(year, month, now_secs)
+    }
 }
 
 #[cfg(test)]
@@ -431,5 +514,83 @@ mod tests {
         assert_eq!(ledger.load().unwrap().len(), THREADS * EACH);
         assert!(crate::auth::store::lock_path_for(ledger.path()).is_file());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn microdollar_math_prorates_per_second() {
+        assert_eq!(usd_to_microdollars(1.5), 1_500_000);
+        assert_eq!(usd_to_microdollars(0.0), 0);
+        assert_eq!(usd_to_microdollars(-2.0), 0);
+        assert_eq!(usd_to_microdollars(f64::NAN), 0);
+        assert_eq!(usd_to_microdollars(f64::INFINITY), 0);
+        assert!((microdollars_to_usd(1_500_000) - 1.5).abs() < f64::EPSILON);
+        // $3.60/hr for 30 minutes: legacy bills the full hour,
+        // fixed-point bills exactly half.
+        let entry = LedgerEntry {
+            node_id: "n".to_string(),
+            provider: "custom".to_string(),
+            launched_at: NOV_16,
+            terminated_at: Some(NOV_16 + 1_800),
+            rate_usd: Some(3.60),
+        };
+        assert_eq!(entry.cost_usd(NOV_16 + 1_800), 3.60);
+        assert_eq!(entry.cost_microdollars(NOV_16 + 1_800), 1_800_000);
+        // Zero elapsed and clock skew cost nothing.
+        let flat = LedgerEntry {
+            terminated_at: Some(NOV_16),
+            ..entry.clone()
+        };
+        assert_eq!(flat.cost_microdollars(NOV_16), 0);
+        // Unknown providers fall back to a 0.0 rate (no spend).
+        let unknown = LedgerEntry {
+            provider: "nope".to_string(),
+            rate_usd: None,
+            ..entry.clone()
+        };
+        assert_eq!(unknown.cost_microdollars(NOV_16 + 1_800), 0);
+    }
+
+    #[test]
+    fn microdollar_month_sums_track_legacy() {
+        let (ledger, dir) = temp_ledger("micro");
+        ledger
+            .record_launch_with_rate("a", "custom", NOV_16, Some(3.60))
+            .unwrap();
+        ledger.record_termination("a", NOV_16 + 3_600).unwrap();
+        assert_eq!(ledger.month_spend(2026, 11, NOV_16 + 3_600).unwrap(), 3.60);
+        assert_eq!(
+            ledger
+                .month_spend_microdollars(2026, 11, NOV_16 + 3_600)
+                .unwrap(),
+            3_600_000
+        );
+        assert_eq!(
+            ledger
+                .current_month_spend_microdollars(NOV_16 + 3_600)
+                .unwrap(),
+            3_600_000
+        );
+        assert_eq!(ledger.month_spend(2026, 10, NOV_16).unwrap(), 0.0);
+        assert_eq!(
+            ledger.month_spend_microdollars(2026, 10, NOV_16).unwrap(),
+            0
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zero_cap_denies_and_escrow_needs_headroom() {
+        assert!(!spend_preapproved(0.0));
+        assert!(!spend_preapproved(-1.0));
+        assert!(!spend_preapproved(f64::NAN));
+        assert!(spend_preapproved(0.01));
+        assert!(spend_preapproved(f64::INFINITY));
+        assert!(check_fixed_host_escrow(0.0, 25.0).is_ok());
+        assert!(check_fixed_host_escrow(13.0, 25.0).is_ok());
+        let err = check_fixed_host_escrow(13.01, 25.0).unwrap_err();
+        assert!(err.contains("$12 escrowed"), "{err}");
+        assert!(err.contains("24h minimum"), "{err}");
+        let err = check_fixed_host_escrow(0.0, 0.0).unwrap_err();
+        assert!(err.contains("spend cap is 0"), "{err}");
     }
 }

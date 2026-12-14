@@ -18,6 +18,11 @@ MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
 
 /// Tokens larger than this are rejected before any parsing.
 pub const MAX_LICENSE_TOKEN_BYTES: usize = 16_384;
+/// Community open-core mesh cap: 1 coordinator + 4 remote peers
+/// = 5 total physical PCs. Applies whenever no verified token
+/// is active — missing, expired, and rejected tokens alike —
+/// so a lapsed paid token can never escalate past open-core.
+pub const COMMUNITY_DEFAULT_MAX_PEERS: usize = 4;
 /// `iat` may lead the clock by this much (clock skew), never more.
 const IAT_FUTURE_SKEW_SECS: u64 = 300;
 /// Offline revocation list: comma/whitespace separated JTIs. No network, ever.
@@ -98,7 +103,8 @@ impl LicenseSource {
     }
 }
 
-/// Result of an offline check. Invalid tokens stay at Community.
+/// Result of an offline check. Invalid tokens stay at Community,
+/// capped at [`COMMUNITY_DEFAULT_MAX_PEERS`] remote peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseStatus {
     pub verified: bool,
@@ -114,6 +120,14 @@ pub struct LicenseStatus {
     pub pubkey_override: bool,
 }
 
+/// Community fallback for callers whose verifier environment is
+/// broken (invalid `RUNNER_LICENSE_PUBKEY`): capped, unverified,
+/// no overrides. Missing and rejected tokens take the same path
+/// through [`current_status`].
+pub fn community_fallback() -> LicenseStatus {
+    LicenseStatus::community(LicenseSource::None, "license verifier unavailable")
+}
+
 impl LicenseStatus {
     fn community(source: LicenseSource, note: impl Into<String>) -> Self {
         Self {
@@ -125,7 +139,7 @@ impl LicenseStatus {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            max_nodes: None,
+            max_nodes: Some(COMMUNITY_DEFAULT_MAX_PEERS as u32),
             expires_at: None,
             note: note.into(),
             pubkey_override: false,
@@ -388,14 +402,64 @@ fn scrub_token_text(note: &str) -> String {
     out
 }
 
-/// Active license node cap, when a verified token sets `max_nodes`.
+/// Active mesh peer cap: a verified token's `max_nodes` claim
+/// (`None` = unlimited, the Enterprise default). Every
+/// unverified outcome — missing, expired, or rejected tokens,
+/// even a broken verifier environment — falls back to
+/// [`COMMUNITY_DEFAULT_MAX_PEERS`], so Community fleets stay at
+/// 5 physical PCs and a lapsed paid token never escalates.
 pub fn license_max_nodes() -> Option<usize> {
-    let verifier = LicenseVerifier::from_env().ok()?;
-    let status = current_status(&verifier);
+    let status = LicenseVerifier::from_env()
+        .map(|verifier| current_status(&verifier))
+        .unwrap_or_else(|_| community_fallback());
     if !status.verified {
-        return None;
+        return Some(COMMUNITY_DEFAULT_MAX_PEERS);
     }
     status.max_nodes.map(|limit| limit as usize)
+}
+
+/// Minimum tier name for a paid feature, for upgrade hints.
+fn min_tier_name(feature: &str) -> &'static str {
+    if TEAM_FEATURES.contains(&feature) {
+        "Team"
+    } else if ENTERPRISE_FEATURES.contains(&feature) {
+        "Enterprise"
+    } else {
+        "paid"
+    }
+}
+
+/// Human peer-cap leg for status lines: `None` on a verified
+/// token means unlimited nodes; Community always resolves to
+/// the 5-PC cap, even for hand-built statuses that predate the
+/// claim.
+pub fn peer_cap_text(status: &LicenseStatus) -> String {
+    match (status.verified, status.max_nodes) {
+        (true, None) => "unlimited nodes".to_string(),
+        (_, Some(limit)) => format!("{limit} remote peers"),
+        (false, None) => format!("{} remote peers", COMMUNITY_DEFAULT_MAX_PEERS),
+    }
+}
+
+/// Gate a paid CLI/server feature on the current license.
+/// Open-core features (`local`, `mesh`) always pass; anything
+/// else needs a verified token via [`has_feature`], else an
+/// error naming the required tier. A broken verifier
+/// environment fails closed to Community.
+pub fn require_current_feature(feature: &str) -> Result<(), String> {
+    if LicenseTier::Community.allows(feature) {
+        return Ok(());
+    }
+    let status = LicenseVerifier::from_env()
+        .map(|verifier| current_status(&verifier))
+        .unwrap_or_else(|_| community_fallback());
+    if has_feature(&status, feature) {
+        return Ok(());
+    }
+    Err(format!(
+        "{feature} requires a {} license (community covers local + mesh); refusing",
+        min_tier_name(feature)
+    ))
 }
 
 fn verified_status(claims: LicenseClaims, source: LicenseSource) -> LicenseStatus {
@@ -1405,5 +1469,125 @@ mod tests {
         ENV_MUTEX
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Save/set/restore `RUNNER_LICENSE*` vars; hold the returned
+    /// guard for the whole test so env-mutating tests serialize.
+    struct LicenseEnv {
+        license: Option<String>,
+        pubkey: Option<String>,
+    }
+
+    impl LicenseEnv {
+        fn set(token: &str, pubkey: &str) -> (std::sync::MutexGuard<'static, ()>, Self) {
+            let guard = lock_env();
+            let saved = Self {
+                license: std::env::var("RUNNER_LICENSE").ok(),
+                pubkey: std::env::var("RUNNER_LICENSE_PUBKEY").ok(),
+            };
+            std::env::set_var("RUNNER_LICENSE", token);
+            std::env::set_var("RUNNER_LICENSE_PUBKEY", pubkey);
+            (guard, saved)
+        }
+    }
+
+    impl Drop for LicenseEnv {
+        fn drop(&mut self) {
+            match &self.license {
+                Some(value) => std::env::set_var("RUNNER_LICENSE", value),
+                None => std::env::remove_var("RUNNER_LICENSE"),
+            }
+            match &self.pubkey {
+                Some(value) => std::env::set_var("RUNNER_LICENSE_PUBKEY", value),
+                None => std::env::remove_var("RUNNER_LICENSE_PUBKEY"),
+            }
+        }
+    }
+
+    #[test]
+    fn community_status_carries_five_pc_cap() {
+        assert_eq!(COMMUNITY_DEFAULT_MAX_PEERS, 4);
+        for source in [LicenseSource::None, LicenseSource::Env, LicenseSource::File] {
+            let status = LicenseStatus::community(source, "probe");
+            assert!(!status.verified);
+            assert_eq!(status.tier, LicenseTier::Community);
+            assert_eq!(status.max_nodes, Some(4));
+        }
+        // Rejected env tokens (never touching the license file)
+        // fall back to the community cap, not unlimited.
+        let keys = ed25519::keypair();
+        let (_guard, _env) = LicenseEnv::set("not.a.token", &keys.public_pem);
+        assert_eq!(license_max_nodes(), Some(4));
+    }
+
+    #[test]
+    fn expired_tokens_fall_back_to_community_cap() {
+        let keys = ed25519::keypair();
+        let mut claims = team_claims("lapsed");
+        claims.exp = Some(1);
+        claims.max_nodes = Some(64);
+        let token = keys.token(claims);
+        let (_guard, _env) = LicenseEnv::set(&token, &keys.public_pem);
+        let verifier = LicenseVerifier::from_env().unwrap();
+        let status = current_status(&verifier);
+        assert!(!status.verified, "{}", status.note);
+        assert!(status.note.contains("expired"), "{}", status.note);
+        // The lapsed 64-node claim must not survive expiry.
+        assert_eq!(status.max_nodes, Some(4));
+        assert_eq!(license_max_nodes(), Some(4));
+    }
+
+    #[test]
+    fn verified_tokens_keep_their_node_claim() {
+        let keys = ed25519::keypair();
+        let enterprise = keys.token(LicenseClaims {
+            sub: "globex".to_string(),
+            tier: LicenseTier::Enterprise,
+            features: Vec::new(),
+            max_nodes: None,
+            iat: 1_700_000_000,
+            exp: None,
+            nbf: None,
+            jti: None,
+        });
+        {
+            let (_guard, _env) = LicenseEnv::set(&enterprise, &keys.public_pem);
+            assert_eq!(license_max_nodes(), None);
+        }
+        let team = keys.token(LicenseClaims {
+            sub: "acme".to_string(),
+            tier: LicenseTier::Team,
+            features: Vec::new(),
+            max_nodes: Some(20),
+            iat: 1_700_000_000,
+            exp: None,
+            nbf: None,
+            jti: None,
+        });
+        {
+            let (_guard, _env) = LicenseEnv::set(&team, &keys.public_pem);
+            assert_eq!(license_max_nodes(), Some(20));
+        }
+    }
+
+    #[test]
+    fn require_current_feature_gates_by_tier() {
+        // Open-core never consults the license.
+        assert!(require_current_feature("local").is_ok());
+        assert!(require_current_feature("mesh").is_ok());
+        let keys = ed25519::keypair();
+        {
+            let (_guard, _env) = LicenseEnv::set("not.a.token", &keys.public_pem);
+            let err = require_current_feature("policy").unwrap_err();
+            assert!(err.contains("Team"), "{err}");
+            let err = require_current_feature("ha").unwrap_err();
+            assert!(err.contains("Enterprise"), "{err}");
+        }
+        let team = keys.token(team_claims("gated"));
+        {
+            let (_guard, _env) = LicenseEnv::set(&team, &keys.public_pem);
+            assert!(require_current_feature("policy").is_ok());
+            assert!(require_current_feature("ha").is_err());
+        }
     }
 }

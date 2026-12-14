@@ -443,7 +443,7 @@ impl CloudPool {
     /// Refuse before any provider HTTP when spend is not approved or
     /// the month is already at the cap.
     fn ensure_budget(&self) -> Result<(), String> {
-        if self.spend_cap <= 0.0 {
+        if !ledger::spend_preapproved(self.spend_cap) {
             return Err(
                 "no cloud spend pre-approved: cloud.max_monthly_spend must be > 0".to_string(),
             );
@@ -564,6 +564,9 @@ impl CloudPool {
                     .as_ref()
                     .ok_or_else(|| "webhook secret not configured".to_string())?;
                 self.ensure_budget()?;
+                // Fixed-host (dedicated macOS hardware) bursts bill a
+                // 24h minimum: escrow before any provider call.
+                ledger::check_fixed_host_escrow(self.month_spend()?, self.spend_cap)?;
                 let bootstrap = self.render_bootstrap(name, false)?;
                 let id = match bootstrap.as_ref() {
                     Some(boot) => client.provision_with_bootstrap(name, boot).await?,
@@ -596,7 +599,7 @@ impl CloudPool {
     /// and drop (one bad profile never kills the fleet's CPU
     /// bursting). Requirement matching happens in the router.
     pub fn qualifying_gpu_candidates(&self) -> Vec<CloudBurstCandidate> {
-        if self.air_gapped || !self.allow_gpu_burst || self.spend_cap <= 0.0 {
+        if self.air_gapped || !self.allow_gpu_burst || !ledger::spend_preapproved(self.spend_cap) {
             return Vec::new();
         }
         let spend = match self.month_spend() {

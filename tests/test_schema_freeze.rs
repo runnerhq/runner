@@ -424,6 +424,10 @@ fn status_json_with_state_pins_live_array_shapes() {
         gpu_skus: vec!["h100".to_string()],
         gpu_count: Some(2),
         status: "active".to_string(),
+        // L2 identity (literal completion only; assertions below untouched).
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
+        last_seen_unix: None,
     });
     state.add_cloud_node(runner::mesh::cloud::CloudNode {
         id: "i-1".to_string(),

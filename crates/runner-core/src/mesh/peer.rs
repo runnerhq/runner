@@ -32,6 +32,121 @@ pub struct Keypair {
     pub public_b64: String,
 }
 
+/// Stable physical-host id for 5-PC slot dedup: the OS machine
+/// id where readable (`/etc/machine-id` on Linux,
+/// `IOPlatformUUID` on macOS, `MachineGuid` on Windows),
+/// else `HOSTNAME`/`COMPUTERNAME`, else a fixed sentinel.
+/// Best effort by design — callers treat it as a hint, and WSL2
+/// guests override it with `--attach-host` (the distro id is
+/// per-install, so without the override the guest takes its own
+/// slot instead of sharing the Windows host's).
+pub fn stable_host_id() -> String {
+    if let Some(id) = os_machine_id() {
+        return id;
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                return format!("hostname:{name}");
+            }
+        }
+    }
+    "hostname:unknown-host".to_string()
+}
+
+/// First non-empty trimmed line of the first readable file.
+#[cfg(target_os = "linux")]
+fn machine_id_from_files(paths: &[&std::path::Path]) -> Option<String> {
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let id = text.lines().next().unwrap_or_default().trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn os_machine_id() -> Option<String> {
+    machine_id_from_files(&[
+        std::path::Path::new("/etc/machine-id"),
+        std::path::Path::new("/var/lib/dbus/machine-id"),
+    ])
+}
+
+#[cfg(target_os = "macos")]
+fn os_machine_id() -> Option<String> {
+    let out = std::process::Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.split("\"IOPlatformUUID\"").nth(1) {
+            let uuid = rest
+                .trim()
+                .trim_start_matches('=')
+                .trim()
+                .trim_matches('"')
+                .trim();
+            if !uuid.is_empty() {
+                return Some(uuid.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn os_machine_id() -> Option<String> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Cryptography).MachineGuid",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let guid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if guid.is_empty() {
+        return None;
+    }
+    Some(guid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn os_machine_id() -> Option<String> {
+    None
+}
+
+/// Distinct physical-PC slots across own-hardware peers: each
+/// peer keys by `host_id`, falling back to `node_id` for
+/// pre-L2 records. Managed-cloud peers never consume slots.
+pub fn own_hardware_slots(
+    peers: &[crate::config::PeerRecord],
+) -> std::collections::HashSet<String> {
+    peers
+        .iter()
+        .filter(|p| p.node_origin == crate::mesh::proto::NodeOrigin::OwnHardware)
+        .map(|p| {
+            p.host_id
+                .as_deref()
+                .unwrap_or(p.node_id.as_str())
+                .to_string()
+        })
+        .collect()
+}
+
 /// Generate a fresh identity from the OS RNG.
 pub fn generate_keypair() -> Keypair {
     let secret = boringtun::x25519::StaticSecret::random_from_rng(rand::rngs::OsRng);
@@ -1220,5 +1335,77 @@ mod tests {
             ..host.clone()
         };
         assert!(!pair.satisfied_by(&uneven));
+    }
+
+    fn slot_peer(
+        node: &str,
+        host: Option<&str>,
+        origin: crate::mesh::proto::NodeOrigin,
+    ) -> crate::config::PeerRecord {
+        crate::config::PeerRecord {
+            node_id: node.to_string(),
+            public_key: "pk".to_string(),
+            endpoint: None,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            gpu_skus: Vec::new(),
+            gpu_count: None,
+            status: "active".to_string(),
+            host_id: host.map(str::to_string),
+            node_origin: origin,
+            last_seen_unix: None,
+        }
+    }
+
+    #[test]
+    fn hardware_slots_dedup_host_and_skip_cloud() {
+        use crate::mesh::proto::NodeOrigin;
+        let peers = vec![
+            slot_peer("win", Some("host-h"), NodeOrigin::OwnHardware),
+            slot_peer("wsl", Some("host-h"), NodeOrigin::OwnHardware),
+            slot_peer("laptop", Some("host-l"), NodeOrigin::OwnHardware),
+            slot_peer("legacy", None, NodeOrigin::OwnHardware),
+            slot_peer("burst-1", Some("host-h"), NodeOrigin::ManagedCloud),
+            slot_peer("burst-2", None, NodeOrigin::ManagedCloud),
+        ];
+        let slots = own_hardware_slots(&peers);
+        // Windows + WSL2 share host-h; legacy keys by node; cloud exempt.
+        assert_eq!(slots.len(), 3);
+        assert!(slots.contains("host-h"));
+        assert!(slots.contains("host-l"));
+        assert!(slots.contains("legacy"));
+        assert!(own_hardware_slots(&[]).is_empty());
+    }
+
+    #[test]
+    fn stable_host_id_never_empty() {
+        assert!(!stable_host_id().trim().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn machine_id_files_prefer_first_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-hostid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blank = dir.join("blank");
+        let good = dir.join("good");
+        std::fs::write(&blank, "  \n").unwrap();
+        std::fs::write(&good, "abc123\nignored\n").unwrap();
+        let missing = dir.join("missing");
+        assert_eq!(
+            machine_id_from_files(&[missing.as_path(), blank.as_path(), good.as_path()]).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(machine_id_from_files(&[missing.as_path()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

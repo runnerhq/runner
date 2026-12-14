@@ -451,6 +451,9 @@ mod tests {
             gpu_skus: vec!["h100".to_string()],
             gpu_count: Some(2),
             status: "active".to_string(),
+            host_id: None,
+            node_origin: crate::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         });
         state.drain_node("peer-1".to_string(), "kernel upgrade".to_string());
         state.add_cloud_node(crate::mesh::cloud::CloudNode {

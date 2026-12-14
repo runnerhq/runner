@@ -3061,6 +3061,8 @@ mod tests {
                     capabilities: Vec::new(),
                     reflexive: None,
                     lan: None,
+                    host_id: None,
+                    node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
                 },
             )
             .await
@@ -3470,6 +3472,9 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let no_load = HashMap::new();
         assert_eq!(
@@ -3555,6 +3560,9 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let peers = std::slice::from_ref(&peer);
         let drained: HashMap<String, String> = HashMap::new();
@@ -3652,6 +3660,9 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             status: "joining".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let peers = std::slice::from_ref(&joining);
         let empty = HashMap::new();
@@ -3737,6 +3748,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let cpu_peer = runner_core::config::PeerRecord {
             gpu_skus: Vec::new(),
@@ -3749,6 +3763,9 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let no_load = HashMap::new();
         // Blind-spot closed: free local slots but no VRAM -> peer.
@@ -3827,6 +3844,9 @@ mod tests {
             gpu_skus: skus.iter().map(|sku| sku.to_string()).collect(),
             gpu_count: None,
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         }
     }
 
@@ -4699,6 +4719,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         let ids = |peers: &[runner_core::config::PeerRecord]| {
@@ -4764,6 +4787,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         // Zero local slots with an idle peer: the re-route still
         // tries the peer instead of Cloud/Wait.
@@ -4818,6 +4844,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         // Full fleet: the first eligible peer wins.
@@ -4901,6 +4930,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fresh = HostCapabilities {
             generic_devices: Vec::new(),
@@ -5122,6 +5154,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         // Local-race re-route (zero slots): peer1 wins.
@@ -5215,6 +5250,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         let drained: HashMap<String, String> = [("gpu2".to_string(), "test".to_string())]
@@ -5260,6 +5298,9 @@ mod tests {
             max_vram_mb: Some(24576),
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let fleet = vec![gpu_peer("gpu1"), gpu_peer("gpu2")];
         let host = HostCapabilities {

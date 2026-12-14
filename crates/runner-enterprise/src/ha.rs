@@ -1946,7 +1946,7 @@ mod tests {
     #[tokio::test]
     async fn http_fence_rejects_stale_term_and_keeps_jobs() {
         use crate::control_plane::auth::SessionStore;
-        use crate::control_plane::server::{serve_on, AppState};
+        use crate::control_plane::server::{serve_on, AppState, ControlPlaneEntitlements};
 
         let audit = std::env::temp_dir().join(format!(
             "runner-ha-audit-{}-{}.jsonl",
@@ -1974,7 +1974,11 @@ mod tests {
             None,
             Some(audit.clone()),
         )
-        .with_ha(HaCoordinator::memory("node-a", 30_000));
+        .with_ha(HaCoordinator::memory("node-a", 30_000))
+        .with_entitlements(ControlPlaneEntitlements {
+            ha: true,
+            sso: false,
+        });
         state.audit_log = Some(audit.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2137,7 +2141,7 @@ mod tests {
     #[tokio::test]
     async fn shared_checkpoint_failover_fences_the_stale_primary() {
         use crate::control_plane::auth::SessionStore;
-        use crate::control_plane::server::{serve_on, AppState};
+        use crate::control_plane::server::{serve_on, AppState, ControlPlaneEntitlements};
 
         let dir = std::env::temp_dir().join(format!(
             "runner-ha-fail-{}-{}",
@@ -2176,7 +2180,11 @@ mod tests {
             Some(cache.clone()),
             Some(audit_a),
         )
-        .with_ha(node_a.clone());
+        .with_ha(node_a.clone())
+        .with_entitlements(ControlPlaneEntitlements {
+            ha: true,
+            sso: false,
+        });
         let state_b = AppState::new(
             FleetRegistry::new(),
             SessionStore::new(Duration::from_secs(60)),
@@ -2185,7 +2193,11 @@ mod tests {
             Some(cache),
             Some(audit_b),
         )
-        .with_ha(node_b.clone());
+        .with_ha(node_b.clone())
+        .with_entitlements(ControlPlaneEntitlements {
+            ha: true,
+            sso: false,
+        });
         state_a
             .fleet
             .register(RunnerRegistration {
@@ -2314,7 +2326,7 @@ mod tests {
         std::path::PathBuf,
     ) {
         use crate::control_plane::auth::SessionStore;
-        use crate::control_plane::server::{serve_on, AppState};
+        use crate::control_plane::server::{serve_on, AppState, ControlPlaneEntitlements};
 
         let dir = std::env::temp_dir().join(format!(
             "runner-ha-http-{}-{}",
@@ -2329,7 +2341,11 @@ mod tests {
             Some("ha-http-token".to_string()),
             Some(dir.join("cache")),
             Some(dir.join("audit.jsonl")),
-        );
+        )
+        .with_entitlements(ControlPlaneEntitlements {
+            ha: true,
+            sso: false,
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let serve = tokio::spawn(async move { serve_on(listener, state).await });

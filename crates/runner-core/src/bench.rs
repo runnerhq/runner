@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cache::store::CacheStore;
@@ -14,7 +14,7 @@ use crate::flake::{FlakeInput, FlakeTracker, WorkerOutcomeFields};
 use crate::fs::cow::{cow_clone_tree, filesystem_type, probe_cow_capability, CowCapability};
 
 /// One named measurement.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchResult {
     pub name: String,
     pub iterations: u64,
@@ -29,17 +29,23 @@ pub struct BenchResult {
     pub iqr_us: f64,
     /// Median absolute deviation in microseconds (dispersion).
     pub mad_us: f64,
+    /// Raw per-iteration samples in nanoseconds, recorded by
+    /// [`summarize`] so `--compare` can run a Mann-Whitney U test on
+    /// the real distributions instead of comparing bare medians.
+    /// Omitted from JSON when `None` (hand-written baselines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_ns: Option<Vec<u64>>,
 }
 
 /// Host the samples were taken on, plus the suite results.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchReport {
     pub host: HostProfile,
     pub results: Vec<BenchResult>,
 }
 
 /// Machine identity included with every report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub os: String,
     pub arch: String,
@@ -100,7 +106,9 @@ impl HostProfile {
     }
 }
 
-fn detect_wsl2() -> bool {
+/// True inside WSL2 (the distro id differs from the Windows host
+/// id, so guests should pass `--attach-host` to share one slot).
+pub fn detect_wsl2() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/proc/version")
@@ -329,6 +337,12 @@ pub fn summarize(name: &str, samples: &[Duration], bytes_per_op: u64) -> BenchRe
         (ops, mb)
     };
     let (iqr_us, mad_us) = dispersion_us(samples);
+    // Raw samples (nanos, saturating) feed the Mann-Whitney U
+    // comparison in `compare_suite_samples`.
+    let raw: Vec<u64> = samples
+        .iter()
+        .map(|sample| u64::try_from(sample.as_nanos()).unwrap_or(u64::MAX))
+        .collect();
     BenchResult {
         name: name.to_string(),
         iterations,
@@ -341,6 +355,7 @@ pub fn summarize(name: &str, samples: &[Duration], bytes_per_op: u64) -> BenchRe
         mb_per_sec: finite_or_zero(mb_per_sec),
         iqr_us,
         mad_us,
+        samples_ns: Some(raw),
     }
 }
 
@@ -576,6 +591,91 @@ pub fn compare_reports(
         }
     }
     out
+}
+
+/// Compare whole reports suite-by-suite: when both sides carry
+/// stored raw samples the verdict runs the Mann–Whitney U test on
+/// the real distributions; suites without stored samples (hand-
+/// written baselines) still gate on median shift but report a
+/// non-significant MWU placeholder. Suites present in only one
+/// report are skipped (joined, never gated). Pure.
+pub fn compare_report_samples(
+    baseline: &BenchReport,
+    current: &BenchReport,
+    max_regression_pct: f64,
+) -> Vec<SampleComparison> {
+    let to_durations = |ns: &[u64]| {
+        ns.iter()
+            .map(|&value| Duration::from_nanos(value))
+            .collect::<Vec<_>>()
+    };
+    let mut out = Vec::new();
+    for base in &baseline.results {
+        let Some(now) = current
+            .results
+            .iter()
+            .find(|result| result.name == base.name)
+        else {
+            continue;
+        };
+        match (base.samples_ns.as_deref(), now.samples_ns.as_deref()) {
+            (Some(base_ns), Some(now_ns)) => out.push(compare_samples(
+                &base.name,
+                &to_durations(base_ns),
+                &to_durations(now_ns),
+                max_regression_pct,
+            )),
+            _ => {
+                let regression_pct = regression_pct(base.p50_us, now.p50_us);
+                out.push(SampleComparison {
+                    name: base.name.clone(),
+                    baseline_p50_us: base.p50_us,
+                    current_p50_us: now.p50_us,
+                    regression_pct,
+                    regressed: regression_pct > max_regression_pct,
+                    mann_whitney: mann_whitney_u(&[], &[]),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// One human line per sample comparison, e.g.
+/// `cow: 100us -> 140us (+40.0%) mwu p=0.0041 significant REGRESSED`.
+/// The trailing `REGRESSED` marker appears only on gated suites. Pure.
+pub fn format_sample_comparison(cmp: &SampleComparison) -> String {
+    let significance = if cmp.mann_whitney.significant {
+        "significant"
+    } else {
+        "not-significant"
+    };
+    let verdict = if cmp.regressed { " REGRESSED" } else { "" };
+    format!(
+        "{}: {}us -> {}us ({:+.1}%) mwu p={:.4} {}{}",
+        cmp.name,
+        cmp.baseline_p50_us,
+        cmp.current_p50_us,
+        cmp.regression_pct,
+        cmp.mann_whitney.p_two_sided,
+        significance,
+        verdict
+    )
+}
+
+/// Persist a report (including raw samples) as pretty JSON. Pure
+/// serialization; only the final write touches the filesystem.
+pub fn save_report(report: &BenchReport, path: &std::path::Path) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(report)
+        .map_err(|err| format!("bench save {}: {err}", path.display()))?;
+    std::fs::write(path, text).map_err(|err| format!("bench save {}: {err}", path.display()))
+}
+
+/// Load a report previously written by [`save_report`].
+pub fn load_report(path: &std::path::Path) -> Result<BenchReport, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("bench load {}: {err}", path.display()))?;
+    serde_json::from_str(&text).map_err(|err| format!("bench load {}: {err}", path.display()))
 }
 
 /// Median shift in percent. A zero baseline counts as 1 µs so a
@@ -977,6 +1077,7 @@ mod tests {
             mb_per_sec: 0.0,
             iqr_us: 0.0,
             mad_us: 0.0,
+            samples_ns: None,
         };
         let baseline = BenchReport {
             host: host(),
@@ -991,6 +1092,118 @@ mod tests {
         assert_eq!(verdicts[0].name, "cow");
         assert!(verdicts[0].regressed);
         assert!((verdicts[0].regression_pct - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sample_compare_uses_stored_samples_for_significance() {
+        let base: Vec<Duration> = (0..20).map(|_| Duration::from_micros(100)).collect();
+        let slow: Vec<Duration> = (0..20).map(|_| Duration::from_micros(140)).collect();
+        let host = || HostProfile {
+            os: "test".to_string(),
+            arch: "test".to_string(),
+            is_wsl2: false,
+            logical_cores: 1,
+            build_profile: "debug".to_string(),
+            bench_fs_kind: "tmpfs".to_string(),
+            cow_native: false,
+        };
+        let baseline = BenchReport {
+            host: host(),
+            results: vec![summarize("cow", &base, 0)],
+        };
+        let current = BenchReport {
+            host: host(),
+            results: vec![summarize("cow", &slow, 0)],
+        };
+        let verdicts = compare_report_samples(&baseline, &current, 10.0);
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].name, "cow");
+        assert!(verdicts[0].regressed);
+        // Identical-shape shift on stored samples is significant.
+        assert!(verdicts[0].mann_whitney.significant);
+        let line = format_sample_comparison(&verdicts[0]);
+        assert!(line.contains("cow: 100us -> 140us"));
+        assert!(line.contains("significant REGRESSED"));
+        // Same-distribution reruns stay quiet.
+        let quiet = compare_report_samples(&baseline, &baseline, 10.0);
+        assert_eq!(quiet.len(), 1);
+        assert!(!quiet[0].regressed);
+        assert!(!quiet[0].mann_whitney.significant);
+        assert!(!format_sample_comparison(&quiet[0]).contains("REGRESSED"));
+    }
+
+    #[test]
+    fn sample_compare_falls_back_to_medians_without_samples() {
+        let plain = |name: &str, p50: u64| BenchResult {
+            name: name.to_string(),
+            iterations: 5,
+            min_us: p50,
+            p50_us: p50,
+            p95_us: p50,
+            p99_us: p50,
+            max_us: p50,
+            ops_per_sec: 0.0,
+            mb_per_sec: 0.0,
+            iqr_us: 0.0,
+            mad_us: 0.0,
+            samples_ns: None,
+        };
+        let host = || HostProfile {
+            os: "test".to_string(),
+            arch: "test".to_string(),
+            is_wsl2: false,
+            logical_cores: 1,
+            build_profile: "debug".to_string(),
+            bench_fs_kind: "tmpfs".to_string(),
+            cow_native: false,
+        };
+        let baseline = BenchReport {
+            host: host(),
+            results: vec![plain("cow", 100)],
+        };
+        let current = BenchReport {
+            host: host(),
+            results: vec![plain("cow", 130)],
+        };
+        let verdicts = compare_report_samples(&baseline, &current, 10.0);
+        assert_eq!(verdicts.len(), 1);
+        // Median gate still fires; MWU honestly reports no evidence.
+        assert!(verdicts[0].regressed);
+        assert!(!verdicts[0].mann_whitney.significant);
+        assert_eq!(verdicts[0].mann_whitney.p_two_sided, 1.0);
+    }
+
+    #[test]
+    fn save_load_roundtrips_samples() {
+        let samples: Vec<Duration> = (0..8).map(|_| Duration::from_micros(42)).collect();
+        let report = BenchReport {
+            host: HostProfile {
+                os: "test".to_string(),
+                arch: "test".to_string(),
+                is_wsl2: false,
+                logical_cores: 1,
+                build_profile: "debug".to_string(),
+                bench_fs_kind: "tmpfs".to_string(),
+                cow_native: false,
+            },
+            results: vec![summarize("cow", &samples, 0)],
+        };
+        let dir = std::env::temp_dir().join(format!("runner-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("baseline.json");
+        save_report(&report, &path).unwrap();
+        let loaded = load_report(&path).unwrap();
+        assert_eq!(loaded, report);
+        assert_eq!(loaded.results[0].samples_ns.as_ref().unwrap().len(), 8);
+        // Missing files and garbage fail closed with context.
+        assert!(load_report(&dir.join("absent.json"))
+            .unwrap_err()
+            .contains("bench load"));
+        std::fs::write(dir.join("junk.json"), "{oops").unwrap();
+        assert!(load_report(&dir.join("junk.json"))
+            .unwrap_err()
+            .contains("bench load"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

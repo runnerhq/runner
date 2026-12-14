@@ -454,6 +454,21 @@ pub async fn handle_ipc_request(value: Value, state: &SharedState) -> Value {
                     "error": { "code": -32602, "message": format!("bad peer record: {e}") } }),
             }
         }
+        "mesh_revoke" => {
+            let node_id = value
+                .get("params")
+                .and_then(|p| p.get("node_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if node_id.trim().is_empty() {
+                serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "node_id must not be empty" } })
+            } else {
+                let removed = state.write().await.remove_peer(node_id);
+                serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "revoked": node_id, "removed": removed } })
+            }
+        }
         "machine_list" => {
             let machines = state.read().await.machines_config().clone();
             match open_daemon_machine_store(&machines).and_then(|store| store.list_machines()) {
@@ -968,6 +983,53 @@ mod tests {
         let task = tokio::spawn(async move { server.serve().await });
         let res = ipc_call(&path, "ping").await.unwrap();
         assert_eq!(res["result"], "pong");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn mesh_revoke_drops_live_peer() {
+        let dir = crate::test_support::TempDir::new("ipc-revoke").unwrap();
+        let path = dir.path().join("runner.sock");
+        let state = new_shared_state();
+        state.write().await.add_peer(crate::config::PeerRecord {
+            node_id: "peer-gone".to_string(),
+            public_key: "pk".to_string(),
+            endpoint: None,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            gpu_skus: Vec::new(),
+            gpu_count: None,
+            status: "active".to_string(),
+            host_id: None,
+            node_origin: crate::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
+        });
+        let server = std::sync::Arc::new(IpcServer::bind(&path, state.clone()).await.unwrap());
+        let task = tokio::spawn(async move { server.serve().await });
+        let params = serde_json::json!({ "node_id": "peer-gone" });
+        let res = ipc_call_with(&path, "mesh_revoke", Some(params))
+            .await
+            .unwrap();
+        assert_eq!(res["result"]["removed"], true);
+        assert!(state.read().await.peers().is_empty());
+        let missing = ipc_call_with(
+            &path,
+            "mesh_revoke",
+            Some(serde_json::json!({ "node_id": "peer-gone" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing["result"]["removed"], false);
+        let empty = ipc_call_with(
+            &path,
+            "mesh_revoke",
+            Some(serde_json::json!({ "node_id": "  " })),
+        )
+        .await
+        .unwrap();
+        assert!(empty.get("error").is_some(), "{empty}");
         task.abort();
     }
 

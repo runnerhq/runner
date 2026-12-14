@@ -674,6 +674,11 @@ impl SupervisorState {
         self.peers.insert(peer.node_id.clone(), peer);
     }
 
+    /// Drop a peer by node id (revocation, idle eviction).
+    pub fn remove_peer(&mut self, node_id: &str) -> bool {
+        self.peers.remove(node_id).is_some()
+    }
+
     pub fn peers(&self) -> Vec<PeerRecord> {
         self.peers.values().cloned().collect()
     }

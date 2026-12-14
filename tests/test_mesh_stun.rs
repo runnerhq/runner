@@ -302,6 +302,8 @@ async fn selection_prefers_lan_only_on_same_subnet() {
         capabilities: Vec::new(),
         reflexive: None,
         lan: lan.map(str::to_string),
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
     };
     // Same /24: direct LAN dial.
     let (endpoint, via) = select_endpoint(src, &announce_with(Some("192.168.1.10:40001")), local);
@@ -408,6 +410,8 @@ async fn coordinator_honors_lan_candidate_on_loopback() {
         capabilities: Vec::new(),
         reflexive: None,
         lan: Some(lan.to_string()),
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
     });
     sock.send_to(&encode_plaintext(&announce).unwrap(), coord_addr)
         .await
@@ -439,6 +443,8 @@ async fn coordinator_rejects_malformed_candidates() {
         capabilities: Vec::new(),
         reflexive: Some("not-an-addr".to_string()),
         lan: None,
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
     });
     sock.send_to(&encode_plaintext(&announce).unwrap(), coord_addr)
         .await
@@ -519,6 +525,8 @@ async fn join_accept_reaches_peer_after_establishment() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -574,6 +582,8 @@ async fn run_nat_flow(mode: NatMode) -> (SocketAddr, SocketAddr) {
                 capabilities: Vec::new(),
                 reflexive: Some(reflexive.to_string()),
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await

@@ -3,7 +3,7 @@
 
 use runner::control_plane::auth::{OidcConfig, OidcManager, SessionStore};
 use runner::control_plane::fleet::{FleetRegistry, HeartbeatPayload, RunnerRegistration};
-use runner::control_plane::server::{serve_on, AppState};
+use runner::control_plane::server::{serve_on, AppState, ControlPlaneEntitlements};
 use std::time::Duration;
 
 fn registration(id: &str) -> RunnerRegistration {
@@ -55,7 +55,17 @@ fn oidc_login_url_has_state_nonce_and_scope() {
 }
 
 /// Spawn the app on an ephemeral loopback port; returns base URL.
+/// Default entitlements are COMMUNITY (fail-closed): HA/OIDC
+/// routes 403; open routes stay green.
 async fn spawn_app(oidc: Option<OidcManager>) -> String {
+    spawn_app_entitled(oidc, ControlPlaneEntitlements::default()).await
+}
+
+/// [`spawn_app`] with caller-chosen license entitlements.
+async fn spawn_app_entitled(
+    oidc: Option<OidcManager>,
+    entitlements: ControlPlaneEntitlements,
+) -> String {
     // Backstop sink: any default-trail resolution lands hermetic
     // (same value on every call — safe under parallel tests).
     std::env::set_var(
@@ -71,7 +81,8 @@ async fn spawn_app(oidc: Option<OidcManager>) -> String {
         None,
         None,
         None,
-    );
+    )
+    .with_entitlements(entitlements);
     tokio::spawn(async move { serve_on(listener, state).await });
     // Wait for readiness.
     for _ in 0..50 {
@@ -174,7 +185,11 @@ async fn http_health_fleet_register_heartbeat() {
 
 #[tokio::test]
 async fn auth_routes_without_oidc() {
-    let base = spawn_app(None).await;
+    let licensed = ControlPlaneEntitlements {
+        ha: false,
+        sso: true,
+    };
+    let base = spawn_app_entitled(None, licensed).await;
     let http = reqwest::Client::new();
     let login = http.get(format!("{base}/auth/login")).send().await.unwrap();
     assert_eq!(login.status(), 503);
@@ -184,6 +199,51 @@ async fn auth_routes_without_oidc() {
         .await
         .unwrap();
     assert_eq!(callback.status(), 400);
+}
+
+#[tokio::test]
+async fn community_hosts_403_ha_and_oidc_with_upgrade_hint() {
+    // Closed entitlements (Community default): paid endpoints
+    // 403 with an upgrade hint even for entitled role holders.
+    let (base, viewer, operator, admin) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let http = reqwest::Client::new();
+    let gets = [
+        (format!("{base}/api/v1/ha/status"), viewer.as_str()),
+        (format!("{base}/api/v1/ha/lease"), operator.as_str()),
+        (format!("{base}/auth/login"), admin.as_str()),
+        (format!("{base}/auth/callback"), admin.as_str()),
+    ];
+    for (url, token) in gets {
+        let res = http.get(&url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(res.status(), 403, "{url}");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert!(body.get("error").is_some(), "{url}");
+        assert!(
+            body["upgrade"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Enterprise"),
+            "{url}"
+        );
+    }
+    let promote = http
+        .post(format!("{base}/api/v1/ha/promote"))
+        .bearer_auth(admin.as_str())
+        .json(&serde_json::json!({ "candidate_id": "node-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote.status(), 403);
+    // Untouched open routes stay green on the same host.
+    let health: serde_json::Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "healthy");
 }
 
 #[tokio::test]
@@ -260,7 +320,12 @@ async fn hardware_route_serves_memory_storage_and_vm_caps() {
 
 #[tokio::test]
 async fn ha_status_reports_fence_term_deadline_and_backend() {
-    let (base, viewer, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let licensed = ControlPlaneEntitlements {
+        ha: true,
+        sso: false,
+    };
+    let (base, viewer, _, _) =
+        spawn_app_ha_entitled(runner::ha::HaCoordinator::disabled(), licensed).await;
     let http = reqwest::Client::new();
     let body: serde_json::Value = http
         .get(format!("{base}/api/v1/ha/status"))
@@ -279,7 +344,16 @@ async fn ha_status_reports_fence_term_deadline_and_backend() {
 
 /// App with minted per-role sessions and a caller-chosen HA
 /// coordinator (solo by default: `HaCoordinator::disabled()`).
+/// Default entitlements are COMMUNITY (fail-closed).
 async fn spawn_app_ha(ha: runner::ha::HaCoordinator) -> (String, String, String, String) {
+    spawn_app_ha_entitled(ha, ControlPlaneEntitlements::default()).await
+}
+
+/// [`spawn_app_ha`] with caller-chosen license entitlements.
+async fn spawn_app_ha_entitled(
+    ha: runner::ha::HaCoordinator,
+    entitlements: ControlPlaneEntitlements,
+) -> (String, String, String, String) {
     std::env::set_var(
         "RUNNER_AUDIT_LOG",
         std::env::temp_dir().join("runner-test-audit-sink.jsonl"),
@@ -293,7 +367,8 @@ async fn spawn_app_ha(ha: runner::ha::HaCoordinator) -> (String, String, String,
         None,
         None,
         None,
-    );
+    )
+    .with_entitlements(entitlements);
     state.ha = ha;
     let viewer = state
         .sessions
@@ -322,8 +397,12 @@ async fn spawn_app_ha(ha: runner::ha::HaCoordinator) -> (String, String, String,
 
 #[tokio::test]
 async fn lease_endpoints_gate_rbac_and_cas_conflict() {
+    let licensed = ControlPlaneEntitlements {
+        ha: true,
+        sso: false,
+    };
     let (base, viewer, operator, _admin) =
-        spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+        spawn_app_ha_entitled(runner::ha::HaCoordinator::disabled(), licensed).await;
     let http = reqwest::Client::new();
     let endpoint = format!("{base}/api/v1/ha/lease");
     // Missing bearer → 401; viewer → 403 (operator floor).

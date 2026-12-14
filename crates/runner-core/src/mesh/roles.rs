@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use super::invite::{InviteAuthority, InvitePayload};
 use super::peer::parse_job_requirements;
 use super::proto::{
-    JobAccept, JobOffer, JobResult, JoinAccept, JoinAnnounce, PeerMessage, PROTO_TAG,
+    JobAccept, JobOffer, JobResult, JoinAccept, JoinAnnounce, NodeOrigin, PeerMessage, PROTO_TAG,
 };
 use super::stun::{local_addr_for, select_endpoint};
 use super::transport::{Endpoint, PeerHandler, PeerTransport};
@@ -64,6 +64,9 @@ pub struct CoordinatorRole {
     nonce_error: Option<String>,
     /// Optional cap on unknown WAN peers.
     max_nodes: Option<usize>,
+    /// Idle eviction: peers unseen this long are dropped ahead of
+    /// slot counting (`None` never evicts).
+    peer_idle_ttl_secs: Option<u64>,
     /// Consumed invitation nonces → token expiry (pruned, so the set
     /// stays bounded by the live TTL window, not history).
     used_nonces: Mutex<HashMap<String, u64>>,
@@ -86,6 +89,7 @@ impl CoordinatorRole {
             nonce_path,
             nonce_error,
             max_nodes: None,
+            peer_idle_ttl_secs: None,
             used_nonces: Mutex::new(used),
             reflexive: Mutex::new(None),
         }
@@ -93,6 +97,12 @@ impl CoordinatorRole {
 
     pub fn with_max_nodes(mut self, limit: Option<usize>) -> Self {
         self.max_nodes = limit;
+        self
+    }
+
+    /// Idle-peer TTL in seconds (`None` never evicts).
+    pub fn with_peer_idle_ttl_secs(mut self, ttl: Option<u64>) -> Self {
+        self.peer_idle_ttl_secs = ttl;
         self
     }
 
@@ -146,10 +156,26 @@ impl CoordinatorRole {
             if let Some(err) = &self.nonce_error {
                 return Err(err.clone());
             }
+            // Idle eviction runs ahead of slot counting so replaced
+            // laptops free 5-PC slots on the next join.
+            self.evict_idle_peers().await;
             if let Some(limit) = self.max_nodes {
-                let peers = self.state.read().await.peers().len();
-                if peers >= limit {
-                    return Err(format!("max_nodes {limit} reached"));
+                // Managed burst nodes never consume personal slots;
+                // own hardware keys by host (shared by a Windows host
+                // and its WSL2 guest) with node fallback.
+                if announce.node_origin == NodeOrigin::OwnHardware {
+                    let peers = self.state.read().await.peers();
+                    let slots = super::peer::own_hardware_slots(&peers);
+                    let slot = announce
+                        .host_id
+                        .as_deref()
+                        .unwrap_or(announce.node_id.as_str());
+                    if !slots.contains(slot) && slots.len() >= limit {
+                        return Err(format!(
+                            "max_nodes {limit} reached ({} own-hardware slots in use)",
+                            slots.len()
+                        ));
+                    }
                 }
             }
             let mut nonces = self.used_nonces.lock().await;
@@ -194,6 +220,54 @@ impl CoordinatorRole {
         }
         if let Err(e) = stored.save_to(path) {
             eprintln!("runner: persist peer {} failed: {e}", record.node_id);
+        }
+    }
+
+    /// Drop peers idle past the TTL from live state and the
+    /// persisted config. Unknown `last_seen` (pre-L2 records)
+    /// never evicts; evicted peers re-join with a fresh invite.
+    /// Best effort throughout (a no-op when no TTL is set).
+    async fn evict_idle_peers(&self) {
+        let Some(ttl) = self.peer_idle_ttl_secs else {
+            return;
+        };
+        let now = unix_secs();
+        let idle: Vec<String> = self
+            .state
+            .read()
+            .await
+            .peers()
+            .iter()
+            .filter(|p| {
+                p.last_seen_unix
+                    .is_some_and(|seen| now.saturating_sub(seen) > ttl)
+            })
+            .map(|p| p.node_id.clone())
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.write().await;
+            for node_id in &idle {
+                state.remove_peer(node_id);
+            }
+        }
+        if let Some(path) = &self.persist_path {
+            let mut stored = match RunnerConfig::load_from(path) {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("runner: load config for peer eviction failed: {e}");
+                    return;
+                }
+            };
+            stored.peers.retain(|p| !idle.contains(&p.node_id));
+            if let Err(e) = stored.save_to(path) {
+                eprintln!("runner: persist peer eviction failed: {e}");
+            }
+        }
+        for node_id in &idle {
+            eprintln!("runner: evicted idle peer {node_id} (past TTL)");
         }
     }
 }
@@ -302,6 +376,9 @@ impl PeerHandler for CoordinatorRole {
                 max_vram_mb: announce.max_vram_mb,
                 capabilities: announce.capabilities.clone(),
                 status: "joining".to_string(),
+                host_id: announce.host_id.clone(),
+                node_origin: announce.node_origin,
+                last_seen_unix: Some(unix_secs()),
             };
             self.state.write().await.add_peer(record.clone());
             self.persist_peer(&record);
@@ -1291,6 +1368,8 @@ mod tests {
             capabilities: Vec::new(),
             reflexive: None,
             lan: None,
+            host_id: None,
+            node_origin: crate::mesh::proto::NodeOrigin::OwnHardware,
         };
         let persist = dir.join("config.toml");
         let keys_a = generate_keypair();
@@ -1385,6 +1464,9 @@ mod tests {
             max_vram_mb: None,
             capabilities: Vec::new(),
             status: "active".to_string(),
+            host_id: None,
+            node_origin: crate::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         });
         role.verify_announce(&known).await.unwrap();
         let keys_e = generate_keypair();
@@ -1394,6 +1476,243 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("max_nodes"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unique temp dir for role tests (parallel-safe).
+    fn role_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-role-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn slots_share_host_and_exempt_managed_cloud() {
+        use crate::config::PeerRecord;
+        use crate::governor::supervisor::new_shared_state;
+        use crate::mesh::invite::{InviteAuthority, InviteCaps, InviteRole, InviteToken};
+        use crate::mesh::peer::generate_keypair;
+        use crate::mesh::proto::{JoinAnnounce, NodeOrigin, PROTO_TAG};
+
+        let dir = role_temp_dir("slots");
+        let authority = InviteAuthority::new(vec![12u8; 32]).unwrap();
+        let mint = |name: &str| {
+            authority
+                .mint(&InviteToken {
+                    role: InviteRole::Donor,
+                    caps: InviteCaps {
+                        max_cores: 2,
+                        max_ram_mb: 256,
+                    },
+                    ttl_secs: 3600,
+                    name: name.to_string(),
+                })
+                .unwrap()
+        };
+        let state = new_shared_state();
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![12u8; 32]).unwrap(),
+            state.clone(),
+            Some(dir.join("config.toml")),
+        )
+        .with_max_nodes(Some(1));
+        let announce =
+            |node: &str, token: &str, pubkey: &str, host: Option<&str>, origin: NodeOrigin| {
+                JoinAnnounce {
+                    proto: PROTO_TAG.to_string(),
+                    node_id: node.to_string(),
+                    pubkey_b64: pubkey.to_string(),
+                    token: token.to_string(),
+                    listen_port: 9,
+                    max_cores: 2,
+                    max_ram_mb: 256,
+                    max_vram_mb: None,
+                    capabilities: Vec::new(),
+                    reflexive: None,
+                    lan: None,
+                    host_id: host.map(str::to_string),
+                    node_origin: origin,
+                }
+            };
+        let seed = |node: &str, pubkey: &str, host: Option<&str>| PeerRecord {
+            gpu_skus: Vec::new(),
+            gpu_count: None,
+            node_id: node.to_string(),
+            public_key: pubkey.to_string(),
+            endpoint: None,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            status: "active".to_string(),
+            host_id: host.map(str::to_string),
+            node_origin: NodeOrigin::OwnHardware,
+            last_seen_unix: None,
+        };
+
+        // First physical host takes the single slot.
+        let keys_a = generate_keypair();
+        role.verify_announce(&announce(
+            "peer-a",
+            &mint("a"),
+            &keys_a.public_b64,
+            Some("host-h"),
+            NodeOrigin::OwnHardware,
+        ))
+        .await
+        .unwrap();
+        state
+            .write()
+            .await
+            .add_peer(seed("peer-a", &keys_a.public_b64, Some("host-h")));
+        // Same host (Windows + WSL2, independent keys) shares it.
+        let keys_b = generate_keypair();
+        role.verify_announce(&announce(
+            "peer-b",
+            &mint("b"),
+            &keys_b.public_b64,
+            Some("host-h"),
+            NodeOrigin::OwnHardware,
+        ))
+        .await
+        .unwrap();
+        // A second physical host is refused.
+        let keys_c = generate_keypair();
+        let err = role
+            .verify_announce(&announce(
+                "peer-c",
+                &mint("c"),
+                &keys_c.public_b64,
+                Some("host-other"),
+                NodeOrigin::OwnHardware,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_nodes 1 reached"), "{err}");
+        assert!(err.contains("own-hardware slots"), "{err}");
+        // Burst nodes skip the cap entirely (no slot consumed).
+        for node in ["cloud-1", "cloud-2", "cloud-3"] {
+            let keys = generate_keypair();
+            role.verify_announce(&announce(
+                node,
+                &mint(node),
+                &keys.public_b64,
+                None,
+                NodeOrigin::ManagedCloud,
+            ))
+            .await
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_ttl_evicts_stale_peers_before_counting() {
+        use crate::config::{PeerRecord, RunnerConfig};
+        use crate::governor::supervisor::new_shared_state;
+        use crate::mesh::invite::{InviteAuthority, InviteCaps, InviteRole, InviteToken};
+        use crate::mesh::peer::generate_keypair;
+        use crate::mesh::proto::{JoinAnnounce, NodeOrigin, PROTO_TAG};
+
+        let dir = role_temp_dir("evict");
+        let persist = dir.join("config.toml");
+        let authority = InviteAuthority::new(vec![13u8; 32]).unwrap();
+        let mint = |name: &str| {
+            authority
+                .mint(&InviteToken {
+                    role: InviteRole::Donor,
+                    caps: InviteCaps {
+                        max_cores: 2,
+                        max_ram_mb: 256,
+                    },
+                    ttl_secs: 3600,
+                    name: name.to_string(),
+                })
+                .unwrap()
+        };
+        let now = crate::mesh::roles::unix_secs();
+        let record = |node: &str, pubkey: &str, seen: Option<u64>| PeerRecord {
+            gpu_skus: Vec::new(),
+            gpu_count: None,
+            node_id: node.to_string(),
+            public_key: pubkey.to_string(),
+            endpoint: None,
+            max_cores: 2,
+            max_ram_mb: 256,
+            max_vram_mb: None,
+            capabilities: Vec::new(),
+            status: "active".to_string(),
+            host_id: None,
+            node_origin: NodeOrigin::OwnHardware,
+            last_seen_unix: seen,
+        };
+        // Seed state + file with a stale peer and a legacy (unstamped) one.
+        let keys_old = generate_keypair();
+        let stale = record("peer-old", &keys_old.public_b64, Some(now - 7200));
+        let keys_legacy = generate_keypair();
+        let legacy = record("peer-legacy", &keys_legacy.public_b64, None);
+        let state = new_shared_state();
+        state.write().await.add_peer(stale.clone());
+        state.write().await.add_peer(legacy.clone());
+        let stored = RunnerConfig {
+            peers: vec![stale, legacy],
+            ..RunnerConfig::default()
+        };
+        stored.save_to(&persist).unwrap();
+
+        let role = super::CoordinatorRole::new(
+            InviteAuthority::new(vec![13u8; 32]).unwrap(),
+            state.clone(),
+            Some(persist.clone()),
+        )
+        .with_max_nodes(Some(1))
+        .with_peer_idle_ttl_secs(Some(60));
+        // The join below first evicts peer-old (idle 2h > 60s TTL),
+        // freeing the single slot; the unstamped legacy peer (same
+        // count pressure, node-keyed) survives eviction but still
+        // holds the slot, so the newcomer is refused...
+        let keys_new = generate_keypair();
+        let token_new = mint("new");
+        let err = role
+            .verify_announce(&JoinAnnounce {
+                proto: PROTO_TAG.to_string(),
+                node_id: "peer-new".to_string(),
+                pubkey_b64: keys_new.public_b64.clone(),
+                token: token_new,
+                listen_port: 9,
+                max_cores: 2,
+                max_ram_mb: 256,
+                max_vram_mb: None,
+                capabilities: Vec::new(),
+                reflexive: None,
+                lan: None,
+                host_id: None,
+                node_origin: NodeOrigin::OwnHardware,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_nodes"), "{err}");
+        // ...while eviction really dropped the stale peer from both
+        // live state and the persisted config.
+        let live: Vec<String> = state
+            .read()
+            .await
+            .peers()
+            .iter()
+            .map(|p| p.node_id.clone())
+            .collect();
+        assert!(!live.contains(&"peer-old".to_string()), "{live:?}");
+        assert!(live.contains(&"peer-legacy".to_string()), "{live:?}");
+        let file = RunnerConfig::load_from(&persist).unwrap();
+        assert_eq!(file.peers.len(), 1);
+        assert_eq!(file.peers[0].node_id, "peer-legacy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

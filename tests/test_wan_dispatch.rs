@@ -183,6 +183,8 @@ async fn loopback_join_offer_accept_and_result() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -242,6 +244,8 @@ async fn loopback_rejects_bad_token_and_replayed_nonce() {
             capabilities: Vec::new(),
             reflexive: None,
             lan: None,
+            host_id: None,
+            node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
         })
     };
 
@@ -311,6 +315,8 @@ async fn join_bob(
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -390,6 +396,8 @@ async fn loopback_peer_rejects_without_caps_or_slots() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -546,6 +554,8 @@ async fn loopback_coordinator_loop_dispatches_to_peer() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -775,6 +785,8 @@ async fn silent_peer_never_stalls_later_dispatches() {
                 capabilities: vec!["gpu".to_string(), "cuda".to_string()],
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -827,6 +839,8 @@ async fn silent_peer_never_stalls_later_dispatches() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await
@@ -954,6 +968,8 @@ async fn join_silent_peer(
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             reflexive: None,
             lan: None,
+            host_id: None,
+            node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
         },
     )
     .await
@@ -1250,6 +1266,8 @@ async fn retry_timeout_prefix_skipped_on_next_wave() {
                 capabilities: Vec::new(),
                 reflexive: None,
                 lan: None,
+                host_id: None,
+                node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
             },
         )
         .await

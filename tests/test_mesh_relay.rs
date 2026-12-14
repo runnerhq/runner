@@ -98,6 +98,8 @@ fn announce(node_id: &str, pubkey: &str, token: &str, port: u16) -> JoinAnnounce
         capabilities: Vec::new(),
         reflexive: None,
         lan: None,
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
     }
 }
 

@@ -971,6 +971,8 @@ mod tests {
             capabilities: vec![],
             reflexive: None,
             lan: None,
+            host_id: None,
+            node_origin: super::super::proto::NodeOrigin::OwnHardware,
         };
         tx.announce(addr, announce.clone()).await.unwrap();
         for _ in 0..100 {

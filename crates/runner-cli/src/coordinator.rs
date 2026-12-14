@@ -214,7 +214,8 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
     );
     let roles = Arc::new(MeshRoles::new(
         CoordinatorRole::new(authority, state.clone(), RunnerConfig::default_path())
-            .with_max_nodes(runner_enterprise::license::license_max_nodes()),
+            .with_max_nodes(runner_enterprise::license::license_max_nodes())
+            .with_peer_idle_ttl_secs(config.mesh.peer_idle_ttl_secs),
         PeerRole::new(executor, state.clone()),
     ));
     let discover_roles = roles.clone();
@@ -275,6 +276,18 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
             .find(|p| p.public_key == keys.public_b64);
         match me {
             Some(record) => {
+                // Effective host id: persisted `--attach-host`
+                // override wins, else sense the OS machine id once.
+                let mut host_id = config.mesh.host_id.clone();
+                if host_id.is_none() {
+                    host_id = Some(runner_core::mesh::peer::stable_host_id());
+                }
+                if runner_core::bench::detect_wsl2() && config.mesh.host_id.is_none() {
+                    eprintln!(
+                        "runner: WSL2 detected without a host override: announcing its own \
+                         5-PC slot; re-join with --attach-host <windows-host-id> to share it"
+                    );
+                }
                 let join = AnnounceIdentity {
                     node_id: record.node_id.clone(),
                     pubkey_b64: record.public_key.clone(),
@@ -284,6 +297,8 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
                     capabilities: record.capabilities.clone(),
                     donor_vram_cap: config.donor.as_ref().and_then(|d| d.max_vram_mb),
                     listen_port: port,
+                    host_id,
+                    node_origin: config.mesh.node_origin,
                 };
                 tokio::spawn(announce_loop(
                     tx.clone(),
@@ -314,6 +329,10 @@ struct AnnounceIdentity {
     /// edits). `None` advertises no VRAM until configured.
     donor_vram_cap: Option<u64>,
     listen_port: u16,
+    /// Physical-host id riding every announce (override or sensed).
+    host_id: Option<String>,
+    /// Provenance riding every announce (persisted at join).
+    node_origin: runner_core::mesh::proto::NodeOrigin,
 }
 
 /// NAT-traversal candidates for one announce: the STUN-discovered
@@ -523,6 +542,8 @@ async fn announce_loop(
             capabilities: me.capabilities.clone(),
             reflexive,
             lan,
+            host_id: me.host_id.clone(),
+            node_origin: me.node_origin,
         };
         if let Some(out) = &relay_out {
             match runner_core::mesh::proto::encode_plaintext(
@@ -609,7 +630,8 @@ pub async fn spawn_coordinator_with_gate(
 ) {
     let tokens = resolve_tokens(config);
     let forges = enabled_forges(config, &tokens);
-    let cloud = (config.cloud.max_monthly_spend > 0.0).then(|| CloudPool::from_config(config));
+    let cloud = runner_core::mesh::cloud::ledger::spend_preapproved(config.cloud.max_monthly_spend)
+        .then(|| CloudPool::from_config(config));
     // Attach the pool to shared state so IPC-driven termination
     // (`cloud_terminate`/`cloud_purge`) can reach the provider APIs,
     // and start the watchdog regardless of forge enablement: orphans

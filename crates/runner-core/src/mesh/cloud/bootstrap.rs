@@ -195,7 +195,7 @@ pub fn render_cloud_init_script(
         tar -xzf \"$TARBALL\"\n\
         rm -f \"$TARBALL\" \"$TARBALL.sha256\"\n\
         cd \"$STAGE\"\n\
-        if ./runner join '{join_token}' --coordinator '{coordinator}' --coordinator-pubkey '{pubkey}'; then\n\
+        if ./runner join '{join_token}' --coordinator '{coordinator}' --coordinator-pubkey '{pubkey}' --origin managed-cloud; then\n\
         \tset +e\n\
         \t./runner start --strict\n\
         \tCODE=$?\n\

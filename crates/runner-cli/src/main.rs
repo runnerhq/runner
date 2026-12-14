@@ -132,6 +132,15 @@ enum Commands {
         /// Coordinator WireGuard public key (printed by `mesh invite`)
         #[arg(long)]
         coordinator_pubkey: String,
+        /// Physical-host id override for 5-PC slot dedup (a WSL2
+        /// guest passes the Windows host id to share one slot;
+        /// unset senses the OS machine id)
+        #[arg(long)]
+        attach_host: Option<String>,
+        /// Node provenance: own-hardware (default) or
+        /// managed-cloud (burst VMs, exempt from the 5-PC cap)
+        #[arg(long, default_value = "own-hardware")]
+        origin: String,
     },
     /// Manage the systemd user service (install/status/stop/start/uninstall)
     Service {
@@ -168,6 +177,16 @@ enum Commands {
         /// Also write the report to this path
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// Save this run (with raw samples) as a JSON baseline
+        #[arg(long)]
+        save: Option<std::path::PathBuf>,
+        /// Compare this run against a saved baseline; exits nonzero
+        /// on regression (median gate + Mann-Whitney U significance)
+        #[arg(long)]
+        compare: Option<std::path::PathBuf>,
+        /// Median slowdown percent that gates a suite as regressed
+        #[arg(long, default_value_t = 10.0)]
+        max_regression_pct: f64,
     },
     /// Offline license activate, status, and clear
     License {
@@ -344,6 +363,11 @@ enum MeshCommands {
         /// Also browse the LAN for advertised peers (2s mDNS probe)
         #[arg(long)]
         lan: bool,
+    },
+    /// Revoke a WAN peer by node id (config + live daemon), freeing its 5-PC slot
+    Revoke {
+        /// Node id to revoke (see `mesh list`)
+        node_id: String,
     },
 }
 
@@ -863,9 +887,29 @@ fn parse_coordinator_endpoint(raw: &str) -> Result<(String, u16)> {
     Ok((host.trim().to_string(), port))
 }
 
-async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> Result<()> {
+async fn cmd_join(
+    token: &str,
+    coordinator: &str,
+    coordinator_pubkey: &str,
+    attach_host: Option<String>,
+    origin: runner_core::mesh::proto::NodeOrigin,
+) -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let payload = InviteAuthority::decode_unverified(token).map_err(|e| anyhow::anyhow!(e))?;
+    // Effective physical-host id: explicit override wins (WSL2
+    // guests pin the Windows host id); otherwise sense the OS
+    // machine id. A WSL2 guest without the override takes its
+    // own slot — loud so the operator notices.
+    let host_id = match attach_host.clone() {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => runner_core::mesh::peer::stable_host_id(),
+    };
+    if runner_core::bench::detect_wsl2() && attach_host.is_none() {
+        eprintln!(
+            "runner: WSL2 detected without --attach-host: this guest takes its own 5-PC slot; \
+             re-join with --attach-host <windows-host-id> to share the host slot"
+        );
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -907,6 +951,11 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
         ),
         capabilities: caps.capabilities,
         status: "joining".to_string(),
+        host_id: Some(host_id.clone()),
+        node_origin: origin,
+        // The coordinator stamps this on accept; the joiner's own
+        // copy stays unstamped (never idle-evicts locally).
+        last_seen_unix: None,
     };
     let mut config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
     config.donor = Some(DonorConfig {
@@ -923,6 +972,14 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
     config.mesh.coordinator = Some(format!("{host}:{port}"));
     config.mesh.coordinator_pubkey = Some(coordinator_pubkey.to_string());
     config.mesh.join_token = Some(token.to_string());
+    // Persist only the explicit override (sensing stays live when
+    // unset) plus provenance, so restarts keep announcing both.
+    config.mesh.host_id = attach_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    config.mesh.node_origin = origin;
     config.save()?;
     // Hot-add to a running daemon when present (best effort).
     let sock = resolve_sock_path();
@@ -938,6 +995,7 @@ async fn cmd_join(token: &str, coordinator: &str, coordinator_pubkey: &str) -> R
         "joined as {node_id} (donor caps: {} cores, {}MB ram)",
         payload.max_cores, payload.max_ram_mb
     );
+    println!("host id: {host_id} (origin {})", origin.name());
     println!("public key: {}", keys.public_b64);
     println!("private key stored in ~/.config/runner/config.toml (0600, never printed again)");
     println!("announcing to coordinator at {host}:{port} within 60s (or restart the daemon)");
@@ -1032,6 +1090,54 @@ async fn cmd_mesh_list(format: &str, lan: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `runner mesh revoke`: drop a peer from the persisted config and
+/// hot-remove it from a running daemon (best effort), freeing its
+/// 5-PC slot immediately. Unknown ids fail (nothing revoked).
+async fn cmd_mesh_revoke(node_id: &str) -> Result<()> {
+    let node_id = node_id.trim();
+    if node_id.is_empty() {
+        anyhow::bail!("node id must not be empty");
+    }
+    let mut config = RunnerConfig::load_checked().map_err(anyhow::Error::msg)?;
+    let before = config.peers.len();
+    config.peers.retain(|p| p.node_id != node_id);
+    let removed_file = config.peers.len() != before;
+    if removed_file {
+        config
+            .save()
+            .map_err(|e| anyhow::anyhow!("failed to save revoked config: {e}"))?;
+    }
+    let sock = resolve_sock_path();
+    let mut removed_daemon = false;
+    if sock.exists() {
+        let params = serde_json::json!({ "node_id": node_id });
+        if let Ok(res) = ipc_call_with(&sock, "mesh_revoke", Some(params)).await {
+            removed_daemon = res
+                .get("result")
+                .and_then(|result| result.get("removed"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        }
+    }
+    if !removed_file && !removed_daemon {
+        anyhow::bail!("unknown peer {node_id:?}: not in config or daemon");
+    }
+    println!(
+        "revoked {node_id} (config: {}, daemon: {})",
+        yes_no(removed_file),
+        yes_no(removed_daemon),
+    );
+    Ok(())
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
 }
 
 /// Embedded webhook listener for daemon mode: shares the coordinator's
@@ -1530,15 +1636,60 @@ fn cmd_audit_verify_statement(file: &std::path::Path) -> Result<()> {
     }
 }
 
+/// Render the `mode:` startup banner (pure, for tests): config
+/// profile plus the live license tier, customer, and peer cap.
+fn render_mode_banner(
+    mode: runner_core::config::ProfileMode,
+    status: &runner_enterprise::license::LicenseStatus,
+) -> String {
+    use runner_core::config::ProfileMode;
+    use runner_enterprise::license::LicenseTier;
+    let profile = match mode {
+        ProfileMode::Local => "community (local)",
+        ProfileMode::Enterprise => "enterprise",
+    };
+    let tier = match status.tier {
+        LicenseTier::Community => "community",
+        LicenseTier::Team => "team",
+        LicenseTier::Enterprise => "enterprise",
+    };
+    let customer = status
+        .customer
+        .as_deref()
+        .map(|name| format!(" {name}"))
+        .unwrap_or_default();
+    let cap = runner_enterprise::license::peer_cap_text(status);
+    format!("mode: {profile} — license: {tier}{customer} ({cap})")
+}
+
+/// Snapshot paid control-plane entitlements from the live
+/// license (Community = none, so HA spawn and the HA/OIDC
+/// endpoints stay shut).
+fn snapshot_entitlements() -> runner_enterprise::control_plane::server::ControlPlaneEntitlements {
+    use runner_enterprise::control_plane::server::ControlPlaneEntitlements;
+    use runner_enterprise::license::require_current_feature;
+    ControlPlaneEntitlements {
+        ha: require_current_feature("ha").is_ok(),
+        sso: require_current_feature("enterprise").is_ok(),
+    }
+}
+
+/// Print the `mode:` banner from the live license (a broken
+/// verifier environment falls back to Community, never panics).
+fn print_mode_banner() {
+    use runner_core::config::effective_mode;
+    use runner_enterprise::license::{community_fallback, current_status, LicenseVerifier};
+    let status = LicenseVerifier::from_env()
+        .map(|verifier| current_status(&verifier))
+        .unwrap_or_else(|_| community_fallback());
+    println!("{}", render_mode_banner(effective_mode(), &status));
+}
+
 /// `runner audit verify`: report chain integrity; exit 1 on tamper.
 fn cmd_audit_verify(file: Option<std::path::PathBuf>) -> Result<()> {
-    use runner_core::config::{effective_mode, ProfileMode};
     use runner_enterprise::audit::{default_audit_path, verify_file};
 
-    match effective_mode() {
-        ProfileMode::Local => println!("mode: community (local) — enterprise extensions dormant"),
-        ProfileMode::Enterprise => println!("mode: enterprise"),
-    }
+    print_mode_banner();
     let path = match file {
         Some(path) => path,
         None => default_audit_path().context("no HOME for audit path")?,
@@ -1644,6 +1795,7 @@ fn cmd_license_clear() -> Result<()> {
 }
 
 /// `runner bench`: time cow clone, CAS, flake tracking, and HA hydration.
+#[allow(clippy::too_many_arguments)]
 async fn cmd_bench(
     iterations: u32,
     warmup: u32,
@@ -1651,13 +1803,20 @@ async fn cmd_bench(
     suite: &str,
     format: &str,
     out: Option<std::path::PathBuf>,
+    save: Option<std::path::PathBuf>,
+    compare: Option<std::path::PathBuf>,
+    max_regression_pct: f64,
 ) -> Result<()> {
     use runner_core::bench::{
-        bench_cas, bench_cow, bench_flake, parse_suites, render_report, report_from, BenchOptions,
+        bench_cas, bench_cow, bench_flake, compare_report_samples, format_sample_comparison,
+        load_report, parse_suites, render_report, report_from, save_report, BenchOptions,
         BenchSuite,
     };
     if iterations == 0 {
         anyhow::bail!("iterations must be at least 1");
+    }
+    if !max_regression_pct.is_finite() || max_regression_pct < 0.0 {
+        anyhow::bail!("max-regression-pct must be a finite value >= 0");
     }
     let options = BenchOptions {
         iterations,
@@ -1686,6 +1845,36 @@ async fn cmd_bench(
         std::fs::write(&path, &text)?;
     }
     print!("{text}");
+    if let Some(path) = save.as_ref() {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        save_report(&report, path).map_err(anyhow::Error::msg)?;
+    }
+    if let Some(path) = compare.as_ref() {
+        let baseline = load_report(path).map_err(anyhow::Error::msg)?;
+        let verdicts = compare_report_samples(&baseline, &report, max_regression_pct);
+        println!("comparison vs {}:", path.display());
+        for verdict in &verdicts {
+            println!("{}", format_sample_comparison(verdict));
+        }
+        for base in &baseline.results {
+            if !report.results.iter().any(|now| now.name == base.name) {
+                println!("{}: only in baseline (skipped)", base.name);
+            }
+        }
+        for now in &report.results {
+            if !baseline.results.iter().any(|base| base.name == now.name) {
+                println!("{}: only in current run (skipped)", now.name);
+            }
+        }
+        let regressed = verdicts.iter().filter(|verdict| verdict.regressed).count();
+        if regressed > 0 {
+            anyhow::bail!("{regressed} benchmark regression(s) vs {}", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -1749,14 +1938,12 @@ async fn hydrate_ha_fleet() -> Result<()> {
 }
 
 /// `runner policy inspect`: show ceilings, gates, and air-gap status.
+/// Team-gated: Community sees the license refusal, not the policy.
 fn cmd_policy_inspect(config: &RunnerConfig) -> Result<()> {
-    use runner_core::config::{effective_mode, ProfileMode};
     use runner_enterprise::policy::{describe, load_checked, FleetPolicy};
 
-    match effective_mode() {
-        ProfileMode::Local => println!("mode: community (local) — enterprise extensions dormant"),
-        ProfileMode::Enterprise => println!("mode: enterprise"),
-    }
+    runner_enterprise::license::require_current_feature("policy").map_err(anyhow::Error::msg)?;
+    print_mode_banner();
     let (policy, note) = match runner_enterprise::policy::default_policy_path() {
         Some(path) => load_checked(&path).map_err(anyhow::Error::msg)?,
         None => (
@@ -1778,6 +1965,7 @@ fn cmd_policy_inspect(config: &RunnerConfig) -> Result<()> {
 }
 
 /// `runner policy chargeback`: print one UTC month of tenant cost.
+/// Team-gated: Community sees the license refusal, not the rollup.
 fn cmd_policy_chargeback(
     tenant: Option<String>,
     format: &str,
@@ -1788,6 +1976,8 @@ fn cmd_policy_chargeback(
     use runner_enterprise::policy::{load_checked, FleetPolicy};
     use runner_enterprise::spend::{chargeback_document, parse_month_label, ChargebackLedger};
 
+    runner_enterprise::license::require_current_feature("chargeback")
+        .map_err(anyhow::Error::msg)?;
     let (year, month) = match month {
         Some(label) => parse_month_label(&label).map_err(anyhow::Error::msg)?,
         None => {
@@ -3502,6 +3692,20 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     power,
                     afk,
                 );
+                // Own-hardware license slots (offline, from the local
+                // config; the coordinator counts this host + 4 peers).
+                let mesh_peers = RunnerConfig::load_checked()
+                    .map(|loaded| loaded.peers)
+                    .unwrap_or_default();
+                let used =
+                    runner_core::mesh::peer::own_hardware_slots(&mesh_peers).len();
+                match runner_enterprise::license::license_max_nodes() {
+                    Some(limit) => println!(
+                        "own_hardware_slots: {used}/{}",
+                        limit.saturating_add(1)
+                    ),
+                    None => println!("own_hardware_slots: {used}/unlimited"),
+                }
             }
             Ok::<(), anyhow::Error>(())
             })
@@ -3537,8 +3741,15 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 };
                 use runner_enterprise::control_plane::fleet::FleetRegistry;
                 use runner_enterprise::control_plane::server::{serve_on, AppState};
+                let entitlements = snapshot_entitlements();
                 let oidc = match (oidc_issuer, client_id, client_secret) {
                     (Some(issuer), Some(id), Some(secret)) => {
+                        if !entitlements.sso {
+                            eprintln!(
+                                "runner: OIDC SSO configured but not licensed \
+                                 (community covers local + mesh); login endpoints will 403"
+                            );
+                        }
                         eprintln!("runner: OIDC SSO enabled (issuer {issuer})");
                         Some(OidcManager::new(OidcConfig {
                             issuer_url: issuer.clone(),
@@ -3570,6 +3781,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     None,
                 )
                 .with_prometheus(config.telemetry.prometheus_enabled)
+                .with_entitlements(entitlements)
                 .with_ha(
                     runner_enterprise::ha::coordinator_from_config(&config)
                         .map_err(anyhow::Error::msg)?,
@@ -3579,14 +3791,21 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     runner_enterprise::spend::default_chargeback_path(),
                 );
                 if state.ha.enabled() {
-                    runner_enterprise::ha::spawn_ha_loop(
-                        state.ha.clone(),
-                        state.fleet.clone(),
-                        config.ha.standby_url.clone(),
-                        runner_core::config::ha_replication_token(&config.ha),
-                        config.security.air_gapped,
-                        None,
-                    );
+                    if entitlements.ha {
+                        runner_enterprise::ha::spawn_ha_loop(
+                            state.ha.clone(),
+                            state.fleet.clone(),
+                            config.ha.standby_url.clone(),
+                            runner_core::config::ha_replication_token(&config.ha),
+                            config.security.air_gapped,
+                            None,
+                        );
+                    } else {
+                        eprintln!(
+                            "runner: HA configured but not licensed \
+                             (community covers local + mesh); running solo"
+                        );
+                    }
                 }
                 let listener = tokio::net::TcpListener::bind(&listen).await?;
                 eprintln!("runner: control plane listening on {listen}");
@@ -3618,6 +3837,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     runner_enterprise::ha::validate_ha_strict(&config.ha)
                         .map_err(anyhow::Error::msg)?;
                 }
+                let entitlements = snapshot_entitlements();
                 let state = AppState::new(
                     FleetRegistry::new()
                         .with_max_nodes(runner_enterprise::license::license_max_nodes())
@@ -3629,6 +3849,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     None,
                 )
                 .with_prometheus(config.telemetry.prometheus_enabled)
+                .with_entitlements(entitlements)
                 .with_ha(
                     runner_enterprise::ha::coordinator_from_config(&config)
                         .map_err(anyhow::Error::msg)?,
@@ -3638,14 +3859,21 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     runner_enterprise::spend::default_chargeback_path(),
                 );
                 if state.ha.enabled() {
-                    runner_enterprise::ha::spawn_ha_loop(
-                        state.ha.clone(),
-                        state.fleet.clone(),
-                        config.ha.standby_url.clone(),
-                        runner_core::config::ha_replication_token(&config.ha),
-                        config.security.air_gapped,
-                        None,
-                    );
+                    if entitlements.ha {
+                        runner_enterprise::ha::spawn_ha_loop(
+                            state.ha.clone(),
+                            state.fleet.clone(),
+                            config.ha.standby_url.clone(),
+                            runner_core::config::ha_replication_token(&config.ha),
+                            config.security.air_gapped,
+                            None,
+                        );
+                    } else {
+                        eprintln!(
+                            "runner: HA configured but not licensed \
+                             (community covers local + mesh); running solo"
+                        );
+                    }
                 }
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
                 // Advertise the bound address (not the requested one),
@@ -3683,6 +3911,9 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     MeshCommands::List { format, lan } => {
                         cmd_mesh_list(&format, lan).await?;
                     }
+                    MeshCommands::Revoke { node_id } => {
+                        cmd_mesh_revoke(&node_id).await?;
+                    }
                 };
                 Ok::<(), anyhow::Error>(())
             })
@@ -3692,8 +3923,19 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             token,
             coordinator,
             coordinator_pubkey,
+            attach_host,
+            origin,
         } => {
-            Box::pin(cmd_join(&token, &coordinator, &coordinator_pubkey)).await?;
+            let origin = runner_core::mesh::proto::NodeOrigin::parse(&origin)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Box::pin(cmd_join(
+                &token,
+                &coordinator,
+                &coordinator_pubkey,
+                attach_host,
+                origin,
+            ))
+            .await?;
         }
         Commands::Service { command } => match command {
             ServiceCommands::Install => runner_cli::service::install()?,
@@ -3782,9 +4024,20 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             suite,
             format,
             out,
+            save,
+            compare,
+            max_regression_pct,
         } => {
             Box::pin(cmd_bench(
-                iterations, warmup, soak_secs, &suite, &format, out,
+                iterations,
+                warmup,
+                soak_secs,
+                &suite,
+                &format,
+                out,
+                save,
+                compare,
+                max_regression_pct,
             ))
             .await?
         }
@@ -4141,6 +4394,91 @@ mod tests {
     #[test]
     fn cli_main_thread_stack_is_eight_mib() {
         assert_eq!(CLI_STACK_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn mode_banner_names_profile_tier_and_cap() {
+        use runner_core::config::ProfileMode;
+        use runner_enterprise::license::{community_fallback, LicenseStatus, LicenseTier};
+        let banner = render_mode_banner(ProfileMode::Local, &community_fallback());
+        assert!(banner.contains("mode: community (local)"), "{banner}");
+        assert!(banner.contains("license: community"), "{banner}");
+        assert!(banner.contains("4 remote peers"), "{banner}");
+        let team = LicenseStatus {
+            verified: true,
+            tier: LicenseTier::Team,
+            source: "file".to_string(),
+            customer: Some("acme".to_string()),
+            features: vec!["policy".to_string()],
+            max_nodes: Some(20),
+            expires_at: None,
+            note: String::new(),
+            pubkey_override: false,
+        };
+        let banner = render_mode_banner(ProfileMode::Enterprise, &team);
+        assert!(banner.contains("mode: enterprise"), "{banner}");
+        assert!(banner.contains("license: team acme"), "{banner}");
+        assert!(banner.contains("20 remote peers"), "{banner}");
+    }
+
+    #[test]
+    fn join_and_revoke_flags_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "runner",
+            "join",
+            "tok",
+            "--coordinator",
+            "c:1",
+            "--coordinator-pubkey",
+            "pk",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Join {
+                attach_host,
+                origin,
+                ..
+            } => {
+                assert_eq!(attach_host, None);
+                assert_eq!(origin, "own-hardware");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "runner",
+            "join",
+            "tok",
+            "--coordinator",
+            "c:1",
+            "--coordinator-pubkey",
+            "pk",
+            "--attach-host",
+            "host-h",
+            "--origin",
+            "managed-cloud",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Join {
+                attach_host,
+                origin,
+                ..
+            } => {
+                assert_eq!(attach_host.as_deref(), Some("host-h"));
+                assert_eq!(origin, "managed-cloud");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["runner", "mesh", "revoke", "peer-old"]).unwrap();
+        match cli.command {
+            Commands::Mesh {
+                command: MeshCommands::Revoke { node_id },
+            } => {
+                assert_eq!(node_id, "peer-old");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

@@ -120,6 +120,26 @@ pub struct MeshConfig {
     /// keeps UDP-only federation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Joiner-side physical-host id override (from
+    /// `runner join --attach-host`; a WSL2 guest pins the Windows
+    /// host id here so both share one 5-PC slot). Unset means the
+    /// OS machine id is sensed at announce time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Joiner-side provenance (from `runner join --origin`;
+    /// persisted so restarts keep announcing it). Burst images
+    /// join as `ManagedCloud`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::mesh::proto::NodeOrigin::is_own_hardware"
+    )]
+    pub node_origin: crate::mesh::proto::NodeOrigin,
+    /// Coordinator-side idle eviction: peers (any origin) unseen
+    /// for this long are dropped ahead of slot counting, so
+    /// replaced laptops free 5-PC slots. `None` (default) never
+    /// evicts; evicted peers re-join with a fresh invite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_idle_ttl_secs: Option<u64>,
 }
 
 /// Donor caps applied when this host serves foreign jobs.
@@ -159,6 +179,22 @@ pub struct PeerRecord {
     pub gpu_count: Option<u32>,
     #[serde(default = "default_peer_status")]
     pub status: String,
+    /// Stable physical-host id for 5-PC slot dedup (shared by a
+    /// Windows host and its WSL2 guest via `--attach-host`).
+    /// Absent on pre-L2 records, which key by `node_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Burst nodes are `ManagedCloud` (exempt from the personal
+    /// cap); everything else is own hardware.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::mesh::proto::NodeOrigin::is_own_hardware"
+    )]
+    pub node_origin: crate::mesh::proto::NodeOrigin,
+    /// Last accepted announce (unix secs); `None` on pre-L2
+    /// records, which are never idle-evicted until re-stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_unix: Option<u64>,
 }
 
 fn default_peer_status() -> String {
@@ -992,7 +1028,8 @@ pub struct ReservationLimitsConfig {
 pub struct ReservationsConfig {
     /// Maximum monthly reservation spend in USD (nominal internal
     /// transfer pricing, not cloud money). Unlike
-    /// `cloud.max_monthly_spend` (where 0 denies everything), 0 means
+    /// `cloud.max_monthly_spend` (where 0 denies everything — see
+    /// `mesh::cloud::ledger::spend_preapproved`), 0 means
     /// UNENFORCED: budgeting is opt-in restriction on a previously
     /// free feature, so the default must not break existing users.
     #[serde(default)]
@@ -2546,6 +2583,9 @@ mod tests {
             gpu_skus: Vec::new(),
             gpu_count: None,
             status: "active".to_string(),
+            host_id: None,
+            node_origin: crate::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
         };
         let text = toml::to_string(&bare).unwrap();
         assert!(!text.contains("gpu_skus"), "{text}");
@@ -2822,6 +2862,27 @@ mod tests {
         let off: RunnerConfig = toml::from_str("[mesh]\nstun_servers = []\n").unwrap();
         assert_eq!(off.mesh.stun_servers, Some(vec![]));
         assert!(stun_servers(&off.mesh).is_empty());
+    }
+
+    #[test]
+    fn l2_identity_fields_default_off_and_parse() {
+        use crate::mesh::proto::NodeOrigin;
+        let unset = MeshConfig::default();
+        assert_eq!(unset.host_id, None);
+        assert_eq!(unset.node_origin, NodeOrigin::OwnHardware);
+        assert_eq!(unset.peer_idle_ttl_secs, None);
+        let custom: RunnerConfig = toml::from_str(
+            "[mesh]\nhost_id = \"host-h\"\nnode_origin = \"managed_cloud\"\npeer_idle_ttl_secs = 2592000\n",
+        )
+        .unwrap();
+        assert_eq!(custom.mesh.host_id.as_deref(), Some("host-h"));
+        assert_eq!(custom.mesh.node_origin, NodeOrigin::ManagedCloud);
+        assert_eq!(custom.mesh.peer_idle_ttl_secs, Some(2592000));
+        // Old files without the keys parse identically.
+        let legacy: RunnerConfig = toml::from_str("[mesh]\n").unwrap();
+        assert_eq!(legacy.mesh.host_id, None);
+        assert_eq!(legacy.mesh.node_origin, NodeOrigin::OwnHardware);
+        assert_eq!(legacy.mesh.peer_idle_ttl_secs, None);
     }
 
     #[test]

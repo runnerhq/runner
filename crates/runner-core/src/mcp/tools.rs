@@ -767,8 +767,8 @@ pub(crate) async fn request_cloud_with(
     duration_hours: f64,
 ) -> Result<serde_json::Value, String> {
     // Dual-tier governance: agents can never exceed the Super Admin ceiling.
-    // A zero ceiling means no cloud spend is pre-approved.
-    if cap_usd <= 0.0 {
+    // The 0-cap rule is canonical in the ledger (`cap <= 0` denies).
+    if !crate::mesh::cloud::ledger::spend_preapproved(cap_usd) {
         return Ok(serde_json::json!({
             "approved": false,
             "reason": "no cloud spend pre-approved: Super Admin must set cloud.max_monthly_spend > 0",

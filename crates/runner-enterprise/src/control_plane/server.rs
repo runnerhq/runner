@@ -15,12 +15,25 @@ use serde::Deserialize;
 use super::auth::{grant_expired, Grant, OidcManager, Role, SessionStore};
 use super::fleet::{FleetRegistry, HeartbeatPayload, RunnerRegistration};
 
+/// Paid control-plane entitlements, snapshotted from the license
+/// at construction. Defaults to none (fail-closed): HA and OIDC
+/// endpoints answer 403 until the CLI arms snapshot a real
+/// license via [`AppState::with_entitlements`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlPlaneEntitlements {
+    /// High-availability lease endpoints (`ha` license feature).
+    pub ha: bool,
+    /// OIDC single sign-on (`enterprise` license feature).
+    pub sso: bool,
+}
+
 /// Shared server state (cloneable handle).
 #[derive(Clone)]
 pub struct AppState {
     pub fleet: Arc<FleetRegistry>,
     pub sessions: Arc<SessionStore>,
     pub oidc: Option<Arc<OidcManager>>,
+    pub entitlements: ControlPlaneEntitlements,
     /// Pre-shared local-console bearer (grants Admin when matched).
     pub local_token: Option<String>,
     /// OCI cache root override (custom container cache dirs);
@@ -67,6 +80,7 @@ impl AppState {
             fleet: Arc::new(fleet),
             sessions: Arc::new(sessions),
             oidc: oidc.map(Arc::new),
+            entitlements: ControlPlaneEntitlements::default(),
             local_token,
             cache_dir,
             audit_log,
@@ -104,6 +118,11 @@ impl AppState {
 
     pub fn with_ha(mut self, ha: crate::ha::HaCoordinator) -> Self {
         self.ha = ha;
+        self
+    }
+
+    pub fn with_entitlements(mut self, entitlements: ControlPlaneEntitlements) -> Self {
+        self.entitlements = entitlements;
         self
     }
 
@@ -185,6 +204,26 @@ async fn dashboard() -> impl IntoResponse {
 
 async fn fleet_inventory(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({ "runners": state.fleet.active_runners().await }))
+}
+
+/// Paid-endpoint license guard: 403 + upgrade hint when the
+/// snapshotted entitlements lack the feature. Runs after
+/// [`authorize`] on authenticated routes (so auth failures keep
+/// their shape) and first on the pre-auth OIDC routes.
+fn require_entitlement(endpoint: &str, allowed: bool) -> Result<(), Box<axum::response::Response>> {
+    if allowed {
+        return Ok(());
+    }
+    Err(Box::new(
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!("{endpoint} is not licensed on this host"),
+                "upgrade": "this endpoint needs an Enterprise license (community covers local + mesh)",
+            })),
+        )
+            .into_response(),
+    ))
 }
 
 fn require_ha_active(state: &AppState) -> Result<(), Box<axum::response::Response>> {
@@ -275,6 +314,9 @@ async fn runner_heartbeat(
 }
 
 async fn auth_login(State(state): State<AppState>) -> impl IntoResponse {
+    if let Err(response) = require_entitlement("oidc login", state.entitlements.sso) {
+        return *response;
+    }
     match &state.oidc {
         Some(oidc) => {
             let oidc = oidc.clone();
@@ -301,6 +343,9 @@ async fn auth_callback(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if let Err(response) = require_entitlement("oidc callback", state.entitlements.sso) {
+        return *response;
+    }
     let (Some(code), Some(oauth_state)) =
         (params.get("code").cloned(), params.get("state").cloned())
     else {
@@ -1664,6 +1709,9 @@ async fn ha_status(
     if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
         return *response;
     }
+    if let Err(response) = require_entitlement("ha status", state.entitlements.ha) {
+        return *response;
+    }
     (StatusCode::OK, Json(state.ha.status())).into_response()
 }
 
@@ -1676,6 +1724,9 @@ async fn ha_replicate(
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_entitlement("ha replicate", state.entitlements.ha) {
+        return *response;
+    }
     let who = actor_display(&grant);
     let term = snapshot.term;
     let holder = snapshot.holder_id.clone();
@@ -1750,6 +1801,9 @@ async fn ha_promote(
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_entitlement("ha promote", state.entitlements.ha) {
+        return *response;
+    }
     let candidate = request.candidate_id.trim().to_string();
     if candidate.is_empty() {
         return (
@@ -1806,6 +1860,9 @@ async fn ha_step_down(
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_entitlement("ha step-down", state.entitlements.ha) {
+        return *response;
+    }
     let holder = request.holder_id.trim().to_string();
     if holder.is_empty() {
         return (
@@ -1873,6 +1930,9 @@ async fn ha_lease_get(
     if let Err(response) = authorize(&headers, &state, Role::Operator).await {
         return *response;
     }
+    if let Err(response) = require_entitlement("ha lease", state.entitlements.ha) {
+        return *response;
+    }
     let pair = state.ha_leases.pair();
     (
         StatusCode::OK,
@@ -1901,6 +1961,9 @@ async fn ha_lease_post(
         Ok(grant) => grant,
         Err(response) => return *response,
     };
+    if let Err(response) = require_entitlement("ha lease", state.entitlements.ha) {
+        return *response;
+    }
     let who = actor_display(&grant);
     match state.ha_leases.commit(
         request.expected_term,
@@ -4031,6 +4094,21 @@ mod tests {
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
+    }
+
+    #[test]
+    fn entitlement_gate_403s_with_upgrade_hint() {
+        assert!(super::require_entitlement("ha status", true).is_ok());
+        let denied = super::require_entitlement("ha status", false).unwrap_err();
+        assert_eq!(denied.status(), axum::http::StatusCode::FORBIDDEN);
+        // Builder snapshot round-trips; the default is fail-closed.
+        let open = super::ControlPlaneEntitlements {
+            ha: true,
+            sso: true,
+        };
+        assert!(open.ha && open.sso);
+        let closed = super::ControlPlaneEntitlements::default();
+        assert!(!closed.ha && !closed.sso);
     }
 
     #[test]

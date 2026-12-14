@@ -647,8 +647,9 @@ fn check_license() -> Check {
 /// An explicit token that does not verify warns. `--strict` does not
 /// escalate that warning, matching policy and audit warnings.
 pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Check {
-    use runner_enterprise::license::LicenseTier;
+    use runner_enterprise::license::{peer_cap_text, LicenseTier};
 
+    let cap = peer_cap_text(status);
     if status.verified {
         let customer = status.customer.as_deref().unwrap_or("");
         let tier = match status.tier {
@@ -662,7 +663,7 @@ pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Ch
             ""
         };
         let detail = format!(
-            "{tier} license for {customer} via {} (token omitted){perpetual}",
+            "{tier} license for {customer} via {} (token omitted){perpetual}, {cap}",
             status.source
         );
         if status.pubkey_override {
@@ -677,7 +678,7 @@ pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Ch
         return Check::warn(
             "license",
             format!(
-                "explicit license rejected: {} (source {})",
+                "explicit license rejected: {} (source {}; {cap})",
                 status.note, status.source
             ),
         );
@@ -687,7 +688,7 @@ pub fn license_verdict(status: &runner_enterprise::license::LicenseStatus) -> Ch
     } else {
         status.note.as_str()
     };
-    Check::pass("license", format!("community open-core ({note})"))
+    Check::pass("license", format!("community open-core ({note}; {cap})"))
 }
 
 fn check_audit() -> Check {
@@ -3137,6 +3138,64 @@ mod tests {
         let mut checks = vec![rejected];
         apply_strict(&mut checks);
         assert!(matches!(checks[0].status, Status::Warn));
+    }
+
+    #[test]
+    fn license_verdict_reports_peer_cap_and_override() {
+        use runner_enterprise::license::LicenseTier;
+
+        let community = license_verdict(&sample_status(
+            false,
+            LicenseTier::Community,
+            "none",
+            None,
+            "no license configured",
+        ));
+        assert!(matches!(community.status, Status::Pass));
+        assert!(
+            community.detail.contains("4 remote peers"),
+            "{}",
+            community.detail
+        );
+        let capped = license_verdict(&runner_enterprise::license::LicenseStatus {
+            verified: true,
+            tier: LicenseTier::Team,
+            source: "file".to_string(),
+            customer: Some("acme".to_string()),
+            features: vec!["policy".to_string()],
+            max_nodes: Some(20),
+            expires_at: None,
+            note: String::new(),
+            pubkey_override: true,
+        });
+        assert!(matches!(capped.status, Status::Warn));
+        assert!(
+            capped.detail.contains("20 remote peers"),
+            "{}",
+            capped.detail
+        );
+        assert!(
+            capped.detail.contains("RUNNER_LICENSE_PUBKEY override"),
+            "{}",
+            capped.detail
+        );
+        let unlimited = license_verdict(&runner_enterprise::license::LicenseStatus {
+            verified: true,
+            tier: LicenseTier::Enterprise,
+            source: "env".to_string(),
+            customer: Some("globex".to_string()),
+            features: Vec::new(),
+            max_nodes: None,
+            expires_at: None,
+            note: String::new(),
+            pubkey_override: false,
+        });
+        assert!(matches!(unlimited.status, Status::Pass));
+        assert!(
+            unlimited.detail.contains("unlimited nodes"),
+            "{}",
+            unlimited.detail
+        );
     }
 
     #[test]

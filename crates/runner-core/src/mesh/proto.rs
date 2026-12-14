@@ -23,11 +23,53 @@ pub const FRAME_HEADER_LEN: usize = 20;
 /// larger offers fail closed rather than fragmenting).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
+/// Physical vs burst provenance of a mesh node. Own hardware
+/// consumes a license slot; managed burst nodes are exempt from
+/// the personal 5-PC cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOrigin {
+    /// A physical PC (default for pre-L2 records).
+    #[default]
+    OwnHardware,
+    /// A provider burst VM (fixed-host or cloud).
+    ManagedCloud,
+}
+
+impl NodeOrigin {
+    /// Parse the `runner join --origin` value.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "own-hardware" | "own_hardware" | "hardware" => Ok(Self::OwnHardware),
+            "managed-cloud" | "managed_cloud" | "cloud" => Ok(Self::ManagedCloud),
+            other => Err(format!(
+                "origin must be own-hardware or managed-cloud, got {other:?}"
+            )),
+        }
+    }
+
+    /// Stable CLI spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OwnHardware => "own-hardware",
+            Self::ManagedCloud => "managed-cloud",
+        }
+    }
+
+    /// `true` for the default, for `skip_serializing_if` (old
+    /// wire bytes and configs omit the key entirely).
+    pub fn is_own_hardware(origin: &NodeOrigin) -> bool {
+        matches!(origin, NodeOrigin::OwnHardware)
+    }
+}
+
 /// Join request (plaintext UDP): proves invitation, publishes identity.
 /// `reflexive` (STUN-discovered public mapping) and `lan` (reachable
 /// LAN address) are v1.6.0 NAT-traversal candidates, optional so older
 /// peers still parse; older coordinators reject v1.6.0 announces
 /// (`deny_unknown_fields`), so wire compat is one-directional by design.
+/// `host_id` / `node_origin` follow the same rule: new coordinators
+/// default them for old peers; old coordinators reject new announces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinAnnounce {
@@ -46,6 +88,15 @@ pub struct JoinAnnounce {
     pub reflexive: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<String>,
+    /// Stable physical-host id for 5-PC slot dedup (`--attach-host`
+    /// override or the OS machine id; absent on old announces,
+    /// which key by `node_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Burst nodes announce [`NodeOrigin::ManagedCloud`] (exempt
+    /// from the personal cap); everything else is own hardware.
+    #[serde(default, skip_serializing_if = "NodeOrigin::is_own_hardware")]
+    pub node_origin: NodeOrigin,
 }
 
 /// Join acceptance (encrypted, coordinator → peer, sent once per
@@ -263,6 +314,8 @@ mod tests {
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             reflexive: Some("198.51.100.7:45001".to_string()),
             lan: Some("192.168.1.10:40001".to_string()),
+            host_id: Some("host-1".to_string()),
+            node_origin: NodeOrigin::OwnHardware,
         });
         let plain = encode_plaintext(&announce).unwrap();
         assert_eq!(plain[0], b'{');
@@ -325,6 +378,8 @@ mod tests {
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
             reflexive: None,
             lan: None,
+            host_id: None,
+            node_origin: NodeOrigin::ManagedCloud,
         });
         let bytes = encode_plaintext(&full).unwrap();
         let back = decode_plaintext(&bytes).unwrap();
@@ -379,5 +434,51 @@ mod tests {
         offer.jit_blob = "x".repeat(MAX_MESSAGE_BYTES + 1);
         let err = encode_message(&big).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn node_origin_parses_cli_spellings() {
+        assert_eq!(
+            NodeOrigin::parse("own-hardware").unwrap(),
+            NodeOrigin::OwnHardware
+        );
+        assert_eq!(
+            NodeOrigin::parse("managed-cloud").unwrap(),
+            NodeOrigin::ManagedCloud
+        );
+        assert_eq!(
+            NodeOrigin::parse("CLOUD").unwrap(),
+            NodeOrigin::ManagedCloud
+        );
+        assert_eq!(NodeOrigin::OwnHardware.name(), "own-hardware");
+        assert_eq!(NodeOrigin::ManagedCloud.name(), "managed-cloud");
+        assert_eq!(NodeOrigin::default(), NodeOrigin::OwnHardware);
+        assert!(NodeOrigin::parse("planet").is_err());
+    }
+
+    #[test]
+    fn pre_l2_announce_defaults_identity_and_omits_keys() {
+        // Old wire bytes (no host_id/node_origin keys) parse with
+        // node-keyed hardware defaults.
+        let old = br#"{"kind":"JoinAnnounce","proto":"wan1","node_id":"bob","pubkey_b64":"KEY","token":"runner1.e30.sig","listen_port":40001,"max_cores":4,"max_ram_mb":8192}"#;
+        let decoded = decode_plaintext(old).unwrap();
+        assert_eq!(decoded.host_id, None);
+        assert_eq!(decoded.node_origin, NodeOrigin::OwnHardware);
+        // Serializing defaults omits the keys entirely.
+        let plain = encode_plaintext(&PeerMessage::JoinAnnounce(decoded)).unwrap();
+        let text = String::from_utf8(plain).unwrap();
+        assert!(!text.contains("host_id"), "{text}");
+        assert!(!text.contains("node_origin"), "{text}");
+        // Set values ride the wire and round-trip.
+        let mut full: JoinAnnounce = serde_json::from_str(
+            r#"{"proto":"wan1","node_id":"gpu1","pubkey_b64":"KEY","token":"t","listen_port":40001,"max_cores":16,"max_ram_mb":65536}"#,
+        )
+        .unwrap();
+        full.host_id = Some("host-h".to_string());
+        full.node_origin = NodeOrigin::ManagedCloud;
+        let bytes = encode_plaintext(&PeerMessage::JoinAnnounce(full)).unwrap();
+        let back = decode_plaintext(&bytes).unwrap();
+        assert_eq!(back.host_id.as_deref(), Some("host-h"));
+        assert_eq!(back.node_origin, NodeOrigin::ManagedCloud);
     }
 }
