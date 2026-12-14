@@ -372,6 +372,36 @@ pub(crate) fn last_error(op: &str) -> io::Error {
     io::Error::other(format!("{op} failed with Win32 error {code}"))
 }
 
+/// Commit charge: committed bytes vs the commit limit
+/// (RAM + pagefiles). Sourced from `MEMORYSTATUSEX` pagefile
+/// totals; the pure constructor below is unit-tested on every
+/// platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommitChargeInfo {
+    pub commit_total_mb: u64,
+    pub commit_limit_mb: u64,
+    /// `0..=100` (saturates when overcommitted past the limit).
+    pub commit_pct: u32,
+}
+
+/// Live commit charge from `GlobalMemoryStatusEx`.
+pub fn read_commit_charge() -> io::Result<CommitChargeInfo> {
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `dwLength` initialized; valid out-struct.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return Err(last_error("GlobalMemoryStatusEx"));
+    }
+    let (commit_total_mb, commit_limit_mb, commit_pct) =
+        super::memory::commit_charge_parts(status.ullTotalPageFile, status.ullAvailPageFile);
+    Ok(CommitChargeInfo {
+        commit_total_mb,
+        commit_limit_mb,
+        commit_pct,
+    })
+}
+
 /// Read memory load % (0-100) plus raw byte figures for telemetry:
 /// `(load_pct, total_phys, avail_phys)`.
 pub fn read_memory() -> io::Result<(u32, u64, u64)> {
@@ -780,6 +810,22 @@ pub fn detect_gpu_driver_model() -> super::vram::GpuDriverModel {
 
 #[cfg(test)]
 mod w_tests {
+    #[test]
+    fn commit_charge_assembles_from_pagefile_totals() {
+        // Pure math is cross-platform tested in `memory.rs`; this
+        // pins the struct assembly on Windows CI.
+        let (total, limit, pct) =
+            super::super::memory::commit_charge_parts(16 * 1024 * 1024, 4 * 1024 * 1024);
+        let info = super::CommitChargeInfo {
+            commit_total_mb: total,
+            commit_limit_mb: limit,
+            commit_pct: pct,
+        };
+        assert_eq!(info.commit_total_mb, 12);
+        assert_eq!(info.commit_limit_mb, 16);
+        assert_eq!(info.commit_pct, 75);
+    }
+
     #[test]
     fn processor_groups_cover_all_logical_cpus() {
         let groups = super::processor_group_counts().expect("group probe");

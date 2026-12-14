@@ -818,6 +818,61 @@ pub struct HaConfig {
     /// host is air-gapped).
     #[serde(default)]
     pub lease_url: Option<String>,
+    /// Generic object endpoint for `"object"` mode (an
+    /// `http(s)` bucket URL; refused when air-gapped).
+    #[serde(default)]
+    pub object_bucket: Option<String>,
+    /// Object key for the lease envelope (`envelope.json`).
+    #[serde(default)]
+    pub object_key: Option<String>,
+    /// Signing region for the object endpoint.
+    #[serde(default)]
+    pub object_region: Option<String>,
+    /// Object access key (empty falls back to
+    /// `RUNNER_HA_OBJECT_ACCESS_KEY`). Never log the value.
+    #[serde(default)]
+    pub object_access_key: Option<String>,
+    /// Object secret key (empty falls back to
+    /// `RUNNER_HA_OBJECT_SECRET_KEY`). Never log the value.
+    #[serde(default)]
+    pub object_secret_key: Option<String>,
+    /// Fleet bearer-token cluster secret (empty falls back to
+    /// `RUNNER_HA_FLEET_SECRET`). Never log the value, never
+    /// store it in snapshots or HTTP responses.
+    #[serde(default)]
+    pub fleet_token_secret: Option<String>,
+}
+
+/// Object access key: config first, then `RUNNER_HA_OBJECT_ACCESS_KEY`.
+pub fn ha_object_access_key(config: &HaConfig) -> Option<String> {
+    non_empty_secret(config.object_access_key.as_deref())
+        .or_else(|| env_secret("RUNNER_HA_OBJECT_ACCESS_KEY"))
+}
+
+/// Object secret key: config first, then `RUNNER_HA_OBJECT_SECRET_KEY`.
+pub fn ha_object_secret_key(config: &HaConfig) -> Option<String> {
+    non_empty_secret(config.object_secret_key.as_deref())
+        .or_else(|| env_secret("RUNNER_HA_OBJECT_SECRET_KEY"))
+}
+
+/// Fleet token secret: config first, then `RUNNER_HA_FLEET_SECRET`.
+pub fn ha_fleet_token_secret(config: &HaConfig) -> Option<String> {
+    non_empty_secret(config.fleet_token_secret.as_deref())
+        .or_else(|| env_secret("RUNNER_HA_FLEET_SECRET"))
+}
+
+fn non_empty_secret(configured: Option<&str>) -> Option<String> {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn env_secret(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Replication bearer: config first, then `RUNNER_HA_TOKEN`.
@@ -848,6 +903,12 @@ impl Default for HaConfig {
             replication_token: None,
             backend: None,
             lease_url: None,
+            object_bucket: None,
+            object_key: None,
+            object_region: None,
+            object_access_key: None,
+            object_secret_key: None,
+            fleet_token_secret: None,
         }
     }
 }
@@ -1212,6 +1273,23 @@ pub struct GovernorConfig {
     /// Hard `cpu.max` as a percent of one CPU (`1..=1000`).
     #[serde(default)]
     pub cpu_max_percent: Option<u32>,
+    /// Soft `memory.high` as a percent (`1..=99`) of
+    /// `memory_max_mb`: the reclaim throttle knee below the
+    /// hard cap. Requires `memory_max_mb`.
+    #[serde(default)]
+    pub memory_high_pct: Option<u32>,
+    /// Soft `memory.low` protection for `runner.slice` daemon
+    /// headroom, in MiB.
+    #[serde(default)]
+    pub memory_low_mb: Option<u64>,
+    /// `memory.swap.max` in MiB (`Some(0)` disables swap for
+    /// latency-bound jobs).
+    #[serde(default)]
+    pub memory_swap_max_mb: Option<u64>,
+    /// Atomic cgroup tree termination on OOM
+    /// (`memory.oom.group = 1`).
+    #[serde(default)]
+    pub memory_oom_group: bool,
 }
 
 fn default_warn_cpu_psi() -> f64 {
@@ -1239,12 +1317,19 @@ impl Default for GovernorConfig {
             afk_idle_seconds: default_afk_idle_seconds(),
             memory_max_mb: None,
             cpu_max_percent: None,
+            memory_high_pct: None,
+            memory_low_mb: None,
+            memory_swap_max_mb: None,
+            memory_oom_group: false,
         }
     }
 }
 
 impl GovernorConfig {
-    /// Refuse a zero memory cap or a CPU percent outside `1..=1000`.
+    /// Refuse a zero memory cap, a CPU percent outside
+    /// `1..=1000`, a `memory.high` percent outside `1..=99`
+    /// (or one without `memory_max_mb` to scale against), or a
+    /// zero `memory.low` protection.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(mb) = self.memory_max_mb {
             if mb < 1 {
@@ -1256,6 +1341,21 @@ impl GovernorConfig {
                 return Err(format!(
                     "governor.cpu_max_percent {pct} must be between 1 and 1000"
                 ));
+            }
+        }
+        if let Some(pct) = self.memory_high_pct {
+            if !(1..=99).contains(&pct) {
+                return Err(format!(
+                    "governor.memory_high_pct {pct} must be between 1 and 99"
+                ));
+            }
+            if self.memory_max_mb.is_none() {
+                return Err("governor.memory_high_pct requires governor.memory_max_mb".to_string());
+            }
+        }
+        if let Some(mb) = self.memory_low_mb {
+            if mb < 1 {
+                return Err("governor.memory_low_mb must be >= 1".to_string());
             }
         }
         Ok(())
@@ -1941,6 +2041,26 @@ mod tests {
         governor.cpu_max_percent = Some(1001);
         assert!(governor.validate().is_err());
         governor.cpu_max_percent = Some(1000);
+        assert!(governor.validate().is_ok());
+        // Memory QoS knobs default off and validate tightly.
+        let mut governor = GovernorConfig::default();
+        assert_eq!(governor.memory_high_pct, None);
+        assert_eq!(governor.memory_low_mb, None);
+        assert_eq!(governor.memory_swap_max_mb, None);
+        assert!(!governor.memory_oom_group);
+        governor.memory_high_pct = Some(0);
+        assert!(governor.validate().unwrap_err().contains("memory_high_pct"));
+        governor.memory_high_pct = Some(100);
+        assert!(governor.validate().is_err());
+        governor.memory_high_pct = Some(80);
+        assert!(governor.validate().unwrap_err().contains("memory_max_mb"));
+        governor.memory_max_mb = Some(1024);
+        assert!(governor.validate().is_ok());
+        governor.memory_low_mb = Some(0);
+        assert!(governor.validate().unwrap_err().contains("memory_low_mb"));
+        governor.memory_low_mb = Some(128);
+        governor.memory_swap_max_mb = Some(0);
+        governor.memory_oom_group = true;
         assert!(governor.validate().is_ok());
     }
 
@@ -2814,6 +2934,40 @@ mod tests {
                 ..SandboxMachinesConfig::default()
             };
             assert!(config.validate().is_err(), "{bad}");
+        }
+    }
+
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn ha_secret_helpers_prefer_config_then_env() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        for key in [
+            "RUNNER_HA_OBJECT_ACCESS_KEY",
+            "RUNNER_HA_OBJECT_SECRET_KEY",
+            "RUNNER_HA_FLEET_SECRET",
+        ] {
+            std::env::remove_var(key);
+        }
+        let mut config = HaConfig::default();
+        assert_eq!(ha_object_access_key(&config), None);
+        assert_eq!(ha_object_secret_key(&config), None);
+        assert_eq!(ha_fleet_token_secret(&config), None);
+        std::env::set_var("RUNNER_HA_OBJECT_ACCESS_KEY", "  env-access  ");
+        std::env::set_var("RUNNER_HA_FLEET_SECRET", "env-fleet");
+        assert_eq!(ha_object_access_key(&config).as_deref(), Some("env-access"));
+        assert_eq!(ha_fleet_token_secret(&config).as_deref(), Some("env-fleet"));
+        config.object_access_key = Some("cfg-access".to_string());
+        assert_eq!(ha_object_access_key(&config).as_deref(), Some("cfg-access"));
+        config.object_secret_key = Some("   ".to_string());
+        std::env::set_var("RUNNER_HA_OBJECT_SECRET_KEY", "env-secret");
+        assert_eq!(ha_object_secret_key(&config).as_deref(), Some("env-secret"));
+        for key in [
+            "RUNNER_HA_OBJECT_ACCESS_KEY",
+            "RUNNER_HA_OBJECT_SECRET_KEY",
+            "RUNNER_HA_FLEET_SECRET",
+        ] {
+            std::env::remove_var(key);
         }
     }
 }

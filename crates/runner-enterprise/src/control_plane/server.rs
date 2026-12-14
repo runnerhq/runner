@@ -188,8 +188,18 @@ async fn fleet_inventory(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 fn require_ha_active(state: &AppState) -> Result<(), Box<axum::response::Response>> {
-    match state.ha.require_active(crate::ha::unix_ms()) {
-        Ok(()) => Ok(()),
+    // Solo mode passes. Enabled nodes admit via the non-blocking
+    // fence token: a contended coordinator sheds with 503 instead
+    // of queueing a serving thread behind a renewal.
+    if !state.ha.enabled() {
+        return Ok(());
+    }
+    let node_id = state.ha.node_id();
+    match state
+        .ha
+        .require_active_token(&node_id, crate::ha::unix_ms())
+    {
+        Ok(_) => Ok(()),
         Err(reject) => Err(Box::new(ha_conflict(reject))),
     }
 }
@@ -212,7 +222,7 @@ async fn register_runner(
         Ok(token) => token,
         Err(err) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!(
                     "register runner '{}' refused: {err}",
@@ -437,12 +447,11 @@ fn actor_display(grant: &Grant) -> String {
 /// chain (cross-process same-millisecond interleavings remain a
 /// pre-existing multi-writer limitation shared with every CLI
 /// appender, not introduced here).
-async fn audit_mutation(
-    audit_log: Option<&PathBuf>,
-    level: crate::audit::LogLevel,
-    message: String,
-) {
-    let path = match audit_log {
+async fn audit_mutation(state: &AppState, level: crate::audit::LogLevel, message: String) {
+    // Fence term from the lock-free broadcast: the term in force
+    // when the mutation landed. Solo mode records no term.
+    let fence_term = state.ha.enabled().then(|| state.ha.fence_state().term);
+    let path = match state.audit_log.as_ref() {
         Some(path) => path.clone(),
         None => match crate::audit::default_audit_path() {
             Some(path) => path,
@@ -460,9 +469,14 @@ async fn audit_mutation(
             LazyLock::new(|| std::sync::Mutex::new(()));
         let _held = lock_mutex(&WRITE_LOCK);
         match crate::audit::AuditLog::open(&path) {
-            Ok(mut log) => {
-                log.append(level, "console", &message);
-            }
+            Ok(mut log) => match fence_term {
+                Some(term) => {
+                    log.append_fenced(level, "console", &message, term);
+                }
+                None => {
+                    log.append(level, "console", &message);
+                }
+            },
             Err(e) => {
                 eprintln!("runner: audit trail unwritable ({}): {e}", path.display());
             }
@@ -873,7 +887,7 @@ async fn proxy_mutation(
     match proxy_ipc(method, params).await {
         Err(ProxyError::Unreachable) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                state,
                 crate::audit::LogLevel::Error,
                 format!("{action} by {who}: daemon unreachable"),
             )
@@ -886,7 +900,7 @@ async fn proxy_mutation(
         }
         Err(ProxyError::Daemon(message)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                state,
                 crate::audit::LogLevel::Error,
                 format!("{action} by {who}: daemon error: {message}"),
             )
@@ -899,7 +913,7 @@ async fn proxy_mutation(
         }
         Ok(result) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                state,
                 crate::audit::LogLevel::Info,
                 format!("{action} by {who}"),
             )
@@ -1232,7 +1246,7 @@ async fn cancel_job(
     match proxy_ipc("job_cancel", Some(params)).await {
         Err(ProxyError::Unreachable) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Error,
                 format!("cancel job '{job_id}' by {who}: daemon unreachable"),
             )
@@ -1245,7 +1259,7 @@ async fn cancel_job(
         }
         Err(ProxyError::Daemon(message)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Error,
                 format!("cancel job '{job_id}' by {who}: daemon error: {message}"),
             )
@@ -1263,7 +1277,7 @@ async fn cancel_job(
                 .unwrap_or(false);
             if !cancelled {
                 audit_mutation(
-                    state.audit_log.as_ref(),
+                    &state,
                     crate::audit::LogLevel::Warn,
                     format!("cancel job '{job_id}' by {who}: unknown job"),
                 )
@@ -1285,7 +1299,7 @@ async fn cancel_job(
                 })
                 .unwrap_or_default();
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("cancel job '{job_id}' by {who}: cancelled via {providers}"),
             )
@@ -1321,7 +1335,7 @@ async fn kill_swarm(
     match proxy_ipc("swarm_kill", Some(params)).await {
         Err(ProxyError::Unreachable) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Error,
                 format!("kill swarm '{swarm_id}' by {who}: daemon unreachable"),
             )
@@ -1335,7 +1349,7 @@ async fn kill_swarm(
         Err(ProxyError::Daemon(message)) => {
             if message.contains("unknown swarm_id") {
                 audit_mutation(
-                    state.audit_log.as_ref(),
+                    &state,
                     crate::audit::LogLevel::Warn,
                     format!("kill swarm '{swarm_id}' by {who}: unknown swarm"),
                 )
@@ -1347,7 +1361,7 @@ async fn kill_swarm(
                     .into_response();
             }
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Error,
                 format!("kill swarm '{swarm_id}' by {who}: daemon error: {message}"),
             )
@@ -1360,7 +1374,7 @@ async fn kill_swarm(
         }
         Ok(result) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("kill swarm '{swarm_id}' by {who}: terminated"),
             )
@@ -1450,7 +1464,7 @@ async fn prune_cache(
     let who = actor_display(&grant);
     let Ok((tallies, error)) = outcome else {
         audit_mutation(
-            state.audit_log.as_ref(),
+            &state,
             crate::audit::LogLevel::Error,
             format!("prune cache by {who}: task failed"),
         )
@@ -1471,7 +1485,7 @@ async fn prune_cache(
     if let Some(error) = error {
         payload["error"] = serde_json::json!(error);
         audit_mutation(
-            state.audit_log.as_ref(),
+            &state,
             crate::audit::LogLevel::Error,
             format!(
                 "prune cache by {who}: failed after {} blobs: {error}",
@@ -1482,7 +1496,7 @@ async fn prune_cache(
         return (StatusCode::BAD_GATEWAY, Json(payload)).into_response();
     }
     audit_mutation(
-        state.audit_log.as_ref(),
+        &state,
         crate::audit::LogLevel::Info,
         format!(
             "prune cache by {who}: dry_run={dry_run} removed {} blobs ({} bytes), {} staging files",
@@ -1552,10 +1566,11 @@ impl HaLeaseStore {
 }
 
 fn ha_conflict(reject: crate::ha::HaReject) -> axum::response::Response {
-    let status = if reject.is_conflict() {
-        StatusCode::CONFLICT
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+    // Shed load retries (503); conflicts stay 409; anything else is 500.
+    let status = match &reject {
+        crate::ha::HaReject::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        _ if reject.is_conflict() => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
         status,
@@ -1594,7 +1609,7 @@ async fn ha_replicate(
         Ok(Ok(lease)) => lease,
         Ok(Err(reject)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!(
                     "ha replicate term {term} holder '{holder}' by {who}: {}",
@@ -1614,7 +1629,7 @@ async fn ha_replicate(
     };
     state.fleet.restore_snapshot(&rows).await;
     audit_mutation(
-        state.audit_log.as_ref(),
+        &state,
         crate::audit::LogLevel::Info,
         format!(
             "ha replicate term {} holder '{holder}' by {who}",
@@ -1675,7 +1690,7 @@ async fn ha_promote(
         Ok(Ok(lease)) => lease,
         Ok(Err(reject)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("ha promote by {who}: {}", reject.message()),
             )
@@ -1693,7 +1708,7 @@ async fn ha_promote(
     let rows = state.ha.snapshot().fleet_runners;
     state.fleet.restore_snapshot(&rows).await;
     audit_mutation(
-        state.audit_log.as_ref(),
+        &state,
         crate::audit::LogLevel::Info,
         format!(
             "ha promote '{}' term {} by {who}",
@@ -1729,7 +1744,7 @@ async fn ha_step_down(
                 got: expected,
             };
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!(
                     "ha step-down '{holder}' by {}: {}",
@@ -1749,7 +1764,7 @@ async fn ha_step_down(
         Ok(Ok(lease)) => lease,
         Ok(Err(reject)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("ha step-down '{holder}' by {who}: {}", reject.message()),
             )
@@ -1765,7 +1780,7 @@ async fn ha_step_down(
         }
     };
     audit_mutation(
-        state.audit_log.as_ref(),
+        &state,
         crate::audit::LogLevel::Info,
         format!("ha step-down '{holder}' term {} by {who}", lease.term),
     )
@@ -1817,7 +1832,7 @@ async fn ha_lease_post(
     ) {
         Ok(pair) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("ha lease CAS term {} by {who}", pair.lease.term),
             )
@@ -1830,7 +1845,7 @@ async fn ha_lease_post(
         }
         Err(reject) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("ha lease CAS by {who}: {}", reject.message()),
             )
@@ -2212,7 +2227,7 @@ async fn create_tenant(
     ) {
         Ok((tenant, api_key)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("{} created tenant '{}'", who, tenant.tenant_id),
             )
@@ -2225,7 +2240,7 @@ async fn create_tenant(
         }
         Err(e) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("{} create tenant '{}' refused: {e}", who, body.tenant_id),
             )
@@ -2258,7 +2273,7 @@ async fn create_enrollment_token(
     match store.create_enrollment_token(&tenant_id, body.ttl_secs.unwrap_or(0)) {
         Ok((token, expires_secs)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("{who} minted enrollment token for tenant '{tenant_id}'"),
             )
@@ -2291,7 +2306,7 @@ async fn enroll_tenant(
     match store.enroll_with_token(body.token.trim()) {
         Ok((tenant_id, api_key)) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("tenant '{tenant_id}' enrolled via single-use token"),
             )
@@ -2304,7 +2319,7 @@ async fn enroll_tenant(
         }
         Err(e) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("tenant enrollment refused: {e}"),
             )
@@ -2419,7 +2434,7 @@ async fn create_machine_route(
     match runtime.create_machine_with_quota(&spec, tenant_quota) {
         Ok(record) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!("{} created machine '{}'", caller.actor(), record.name),
             )
@@ -2504,7 +2519,7 @@ async fn fork_machine_route(
     {
         Ok(record) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!(
                     "{} forked machine '{name}' -> '{}'",
@@ -2574,7 +2589,7 @@ async fn control_machine_route(
         Ok(updated) => {
             if action == MachineControlAction::Remove {
                 audit_mutation(
-                    state.audit_log.as_ref(),
+                    &state,
                     crate::audit::LogLevel::Info,
                     format!("{} removed machine '{name}'", caller.actor()),
                 )
@@ -2582,7 +2597,7 @@ async fn control_machine_route(
                 Json(serde_json::json!({ "removed": name })).into_response()
             } else {
                 audit_mutation(
-                    state.audit_log.as_ref(),
+                    &state,
                     crate::audit::LogLevel::Info,
                     format!(
                         "{} machine '{name}' control '{}'",
@@ -2658,7 +2673,7 @@ async fn exec_machine_route(
     {
         Ok(out) => {
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Info,
                 format!(
                     "{} executed on machine '{name}' (code {}, timeout {})",
@@ -2694,7 +2709,7 @@ async fn exec_machine_route(
                 StatusCode::INTERNAL_SERVER_ERROR
             };
             audit_mutation(
-                state.audit_log.as_ref(),
+                &state,
                 crate::audit::LogLevel::Warn,
                 format!("{} exec on machine '{name}' refused: {e}", caller.actor()),
             )
@@ -3892,5 +3907,107 @@ mod tests {
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
+    }
+
+    #[test]
+    fn ha_gate_admits_live_holders_and_maps_busy_to_503() {
+        use crate::ha::HaReject;
+        // Solo mode passes without touching any lease.
+        let dir = runner_core::test_support::TempDir::new("srv-gate").unwrap();
+        let solo = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        assert!(super::require_ha_active(&solo).is_ok());
+        // An enabled node without the lease sheds with 409.
+        let standby = test_state(
+            dir.path(),
+            crate::ha::HaCoordinator::memory("standby-1", 30_000),
+        );
+        let response = super::require_ha_active(&standby).expect_err("standby sheds");
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        // The live holder passes through the non-blocking token path.
+        let holder = crate::ha::HaCoordinator::memory("n1", 60_000);
+        holder
+            .acquire_or_renew("n1", crate::ha::unix_ms(), 60_000)
+            .unwrap();
+        let active = test_state(dir.path(), holder);
+        assert!(super::require_ha_active(&active).is_ok());
+        // Reject mapping: shed load retries, conflicts stay 409.
+        let busy = super::ha_conflict(HaReject::Busy);
+        assert_eq!(busy.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let stale = super::ha_conflict(HaReject::StaleTerm { have: 2, got: 1 });
+        assert_eq!(stale.status(), axum::http::StatusCode::CONFLICT);
+        let backend = super::ha_conflict(HaReject::Backend("disk gone".to_string()));
+        assert_eq!(
+            backend.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_mutation_records_fence_term_when_enabled() {
+        let dir = runner_core::test_support::TempDir::new("srv-audit").unwrap();
+        let holder = crate::ha::HaCoordinator::memory("n1", 60_000);
+        let lease = holder
+            .acquire_or_renew("n1", crate::ha::unix_ms(), 60_000)
+            .unwrap();
+        let active = test_state(dir.path(), holder);
+        super::audit_mutation(
+            &active,
+            crate::audit::LogLevel::Info,
+            "fenced op".to_string(),
+        )
+        .await;
+        let text = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        let entry: crate::audit::AuditEntry = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(entry.fence_term, Some(lease.term));
+        // Solo mode records no term and no key.
+        let solo_dir = runner_core::test_support::TempDir::new("srv-audit-solo").unwrap();
+        let solo = test_state(solo_dir.path(), crate::ha::HaCoordinator::disabled());
+        super::audit_mutation(&solo, crate::audit::LogLevel::Info, "solo op".to_string()).await;
+        let text = std::fs::read_to_string(solo_dir.path().join("audit.log")).unwrap();
+        assert!(!text.contains("fence_term"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn register_refusal_under_ha_audits_the_fence_term() {
+        use super::super::fleet::RunnerRegistration;
+        let dir = runner_core::test_support::TempDir::new("srv-reg-ha").unwrap();
+        let holder = crate::ha::HaCoordinator::memory("n1", 60_000);
+        let lease = holder
+            .acquire_or_renew("n1", crate::ha::unix_ms(), 60_000)
+            .unwrap();
+        // Capped fleet: the registration refuses and audits the refusal.
+        let state = AppState::new(
+            FleetRegistry::new().with_max_nodes(Some(0)),
+            super::super::auth::SessionStore::new(std::time::Duration::from_secs(3600)),
+            None,
+            None,
+            None,
+            Some(dir.path().join("audit.log")),
+        )
+        .with_ha(holder);
+        let (status, _) = response_json(
+            super::register_runner(
+                axum::extract::State(state),
+                axum::Json(RunnerRegistration {
+                    runner_id: "r1".to_string(),
+                    hostname: "h".to_string(),
+                    capacity: 4,
+                    supported_providers: vec!["github".to_string()],
+                    compute_units: None,
+                    gpu_slice_count: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let text = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        let entry: crate::audit::AuditEntry = serde_json::from_str(text.trim()).unwrap();
+        assert!(
+            entry.event.message.contains("refused"),
+            "{}",
+            entry.event.message
+        );
+        assert_eq!(entry.fence_term, Some(lease.term));
     }
 }

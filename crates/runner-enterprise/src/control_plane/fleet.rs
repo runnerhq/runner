@@ -5,6 +5,93 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+/// Bearer-token lifetime for HMAC fleet tokens: 24h exceeds any HA
+/// lease window by orders of magnitude (failovers never strand a
+/// token) while still bounding a leaked token's useful life.
+pub const FLEET_TOKEN_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn fleet_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Mint a stateless fleet bearer: `fl1.<id>.<expiry_ms>.<sig>`, where
+/// the id and signature ride base64url-nopad and the signature is
+/// HMAC-SHA256 over the domain, id, and expiry. Any node holding the
+/// cluster secret verifies the token without shared state, so a
+/// promoted standby accepts pre-failover bearers (zero 401s) instead
+/// of minting fresh random tokens the runners never saw.
+pub fn mint_fleet_token(secret: &str, runner_id: &str, now_ms: u64, ttl_ms: u64) -> String {
+    use base64::Engine as _;
+    let expiry_ms = now_ms.saturating_add(ttl_ms.max(1));
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(runner_id.as_bytes());
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+        .expect("hmac accepts any key size");
+    use hmac::Mac as _;
+    mac.update(b"fleet-token-v1\n");
+    mac.update(runner_id.as_bytes());
+    mac.update(b"\n");
+    mac.update(expiry_ms.to_string().as_bytes());
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("fl1.{id}.{expiry_ms}.{sig}")
+}
+
+/// Verify a fleet bearer against the cluster secret and the
+/// presenting id. The id must match the token's embedded id, the
+/// expiry must be in the future, and the signature must compare
+/// with a constant-time fold (no early exit on mismatch).
+pub fn verify_fleet_token(secret: &str, token: &str, runner_id: &str, now_ms: u64) -> bool {
+    use base64::Engine as _;
+    let mut parts = token.split('.');
+    let (Some(prefix), Some(id_b64), Some(expiry), Some(sig_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    if prefix != "fl1" {
+        return false;
+    }
+    let Ok(id_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id_b64) else {
+        return false;
+    };
+    if id_bytes.as_slice() != runner_id.as_bytes() {
+        return false;
+    }
+    let Ok(expiry_ms) = expiry.parse::<u64>() else {
+        return false;
+    };
+    if now_ms >= expiry_ms {
+        return false;
+    }
+    let Ok(presented) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig_b64) else {
+        return false;
+    };
+    let mut mac = match hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) {
+        Ok(mac) => mac,
+        Err(_) => return false,
+    };
+    use hmac::Mac as _;
+    mac.update(b"fleet-token-v1\n");
+    mac.update(runner_id.as_bytes());
+    mac.update(b"\n");
+    mac.update(expiry_ms.to_string().as_bytes());
+    let expected = mac.finalize().into_bytes();
+    if presented.len() != expected.len() {
+        return false;
+    }
+    presented
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
 /// Node enrollment record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerRegistration {
@@ -82,11 +169,30 @@ struct RunnerRecord {
 }
 
 /// Thread-safe fleet registry with heartbeat TTL eviction.
-#[derive(Debug)]
 pub struct FleetRegistry {
     ttl: Duration,
     max_nodes: Option<usize>,
     runners: tokio::sync::RwLock<HashMap<String, RunnerRecord>>,
+    /// Cluster secret for stateless HMAC bearer tokens (`None` =
+    /// legacy random tokens minted and matched per registry).
+    token_secret: Option<String>,
+}
+
+impl std::fmt::Debug for FleetRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetRegistry")
+            .field("ttl", &self.ttl)
+            .field("max_nodes", &self.max_nodes)
+            .field(
+                "token_secret",
+                &self.token_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "runners_len",
+                &self.runners.try_read().ok().map(|guard| guard.len()),
+            )
+            .finish()
+    }
 }
 
 impl FleetRegistry {
@@ -99,12 +205,32 @@ impl FleetRegistry {
             ttl,
             max_nodes: None,
             runners: tokio::sync::RwLock::new(HashMap::new()),
+            token_secret: None,
         }
     }
 
     pub fn with_max_nodes(mut self, limit: Option<usize>) -> Self {
         self.max_nodes = limit;
         self
+    }
+
+    /// Cluster secret for HMAC fleet tokens (config
+    /// `fleet_token_secret` or `RUNNER_HA_FLEET_SECRET`). Empty
+    /// secrets stay on the legacy random-token path.
+    pub fn with_token_secret(mut self, secret: Option<String>) -> Self {
+        self.token_secret = secret.filter(|value| !value.is_empty());
+        self
+    }
+
+    /// Associated, not a method: callers mint while holding the
+    /// registry write guard, which already borrows `self`.
+    fn mint_token(secret: Option<&str>, runner_id: &str) -> String {
+        match secret {
+            Some(secret) => {
+                mint_fleet_token(secret, runner_id, fleet_unix_ms(), FLEET_TOKEN_TTL_MS)
+            }
+            None => crate::control_plane::auth::random_hex(32),
+        }
     }
 
     /// Register (or re-register) a node; returns its bearer token.
@@ -135,7 +261,7 @@ impl FleetRegistry {
                 }
             }
         }
-        let token = crate::control_plane::auth::random_hex(32);
+        let token = Self::mint_token(self.token_secret.as_deref(), &registration.runner_id);
         let compute_units = registration.compute_units;
         let gpu_slice_count = registration.gpu_slice_count;
         guard.insert(
@@ -155,12 +281,22 @@ impl FleetRegistry {
     }
 
     /// True when the bearer token matches the registered node.
+    /// With a cluster secret, a live HMAC signature also admits:
+    /// restored registries mint tokens the runners never saw, so
+    /// the stateless signature is what survives a failover (zero
+    /// 401s). Unknown ids never authenticate, signature or not.
     pub async fn authenticate(&self, runner_id: &str, token: &str) -> bool {
-        self.runners
-            .read()
-            .await
-            .get(runner_id)
-            .is_some_and(|record| record.token == token)
+        let guard = self.runners.read().await;
+        let Some(record) = guard.get(runner_id) else {
+            return false;
+        };
+        if record.token == token {
+            return true;
+        }
+        match self.token_secret.as_deref() {
+            Some(secret) => verify_fleet_token(secret, token, runner_id, fleet_unix_ms()),
+            None => false,
+        }
     }
 
     /// Record a heartbeat; unknown ids are rejected. `Some`
@@ -258,7 +394,7 @@ impl FleetRegistry {
                 age = max_age;
             }
             let last_heartbeat = now.checked_sub(age).unwrap_or(now);
-            let token = crate::control_plane::auth::random_hex(32);
+            let token = Self::mint_token(self.token_secret.as_deref(), &row.registration.runner_id);
             let compute_units = row.registration.compute_units;
             let gpu_slice_count = row.registration.gpu_slice_count;
             guard.insert(
@@ -368,6 +504,96 @@ mod tests {
         let json = serde_json::to_string(&reg).unwrap();
         assert!(!json.contains("compute_units"), "{json}");
         assert!(!json.contains("gpu_slice_count"), "{json}");
+    }
+
+    #[test]
+    fn fleet_token_round_trip_and_rejections_are_deterministic() {
+        let now_ms = 1_700_000_000_000;
+        let token = mint_fleet_token("cluster-secret", "r1", now_ms, 60_000);
+        assert!(token.starts_with("fl1."));
+        assert!(!token.contains("cluster-secret"));
+        assert!(verify_fleet_token("cluster-secret", &token, "r1", now_ms));
+        assert!(verify_fleet_token(
+            "cluster-secret",
+            &token,
+            "r1",
+            now_ms + 59_999
+        ));
+        // Expiry, wrong secret, wrong id, and tampering all refuse.
+        assert!(!verify_fleet_token(
+            "cluster-secret",
+            &token,
+            "r1",
+            now_ms + 60_000
+        ));
+        assert!(!verify_fleet_token("wrong-secret", &token, "r1", now_ms));
+        assert!(!verify_fleet_token("cluster-secret", &token, "r2", now_ms));
+        assert!(!verify_fleet_token(
+            "cluster-secret",
+            &format!("{token}x"),
+            "r1",
+            now_ms
+        ));
+        assert!(!verify_fleet_token(
+            "cluster-secret",
+            "fl1.broken",
+            "r1",
+            now_ms
+        ));
+        assert!(!verify_fleet_token(
+            "cluster-secret",
+            "random-legacy-token",
+            "r1",
+            now_ms
+        ));
+        // Dotted ids survive the dot-split encoding.
+        let dotted = mint_fleet_token("cluster-secret", "r.1.zone", now_ms, 60_000);
+        assert!(verify_fleet_token(
+            "cluster-secret",
+            &dotted,
+            "r.1.zone",
+            now_ms
+        ));
+        assert!(!verify_fleet_token("cluster-secret", &dotted, "r", now_ms));
+    }
+
+    #[tokio::test]
+    async fn hmac_tokens_survive_failover_while_legacy_ones_do_not() {
+        let secret = Some("cluster-secret".to_string());
+        let primary = FleetRegistry::with_ttl(Duration::from_secs(60)).with_token_secret(secret);
+        let token = primary.try_register(registration("r1")).await.unwrap();
+        assert!(token.starts_with("fl1."));
+        assert!(primary.authenticate("r1", &token).await);
+        // Unknown ids never authenticate, even with a live signature.
+        assert!(!primary.authenticate("ghost", &token).await);
+        // Promoted standby, same secret, restored rows: the
+        // pre-failover bearer still admits (zero 401s).
+        let rows = primary.export_snapshot().await;
+        let standby = FleetRegistry::with_ttl(Duration::from_secs(60))
+            .with_token_secret(Some("cluster-secret".to_string()));
+        standby.restore_snapshot(&rows).await;
+        assert!(standby.authenticate("r1", &token).await);
+        // A standby with the wrong secret refuses the same bearer.
+        let impostor = FleetRegistry::with_ttl(Duration::from_secs(60))
+            .with_token_secret(Some("wrong-secret".to_string()));
+        impostor.restore_snapshot(&rows).await;
+        assert!(!impostor.authenticate("r1", &token).await);
+        // Legacy path (no secret): restored tokens invalidate, as before.
+        let legacy = FleetRegistry::with_ttl(Duration::from_secs(60));
+        let legacy_token = legacy.try_register(registration("r1")).await.unwrap();
+        assert!(!legacy_token.starts_with("fl1."));
+        let legacy_rows = legacy.export_snapshot().await;
+        let legacy_standby = FleetRegistry::with_ttl(Duration::from_secs(60));
+        legacy_standby.restore_snapshot(&legacy_rows).await;
+        assert!(!legacy_standby.authenticate("r1", &legacy_token).await);
+    }
+
+    #[test]
+    fn registry_debug_redacts_the_cluster_secret() {
+        let fleet = FleetRegistry::new().with_token_secret(Some("cluster-secret".to_string()));
+        let debug = format!("{fleet:?}");
+        assert!(!debug.contains("cluster-secret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
     }
 
     #[tokio::test]

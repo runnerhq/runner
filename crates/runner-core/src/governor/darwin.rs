@@ -298,6 +298,88 @@ pub fn uma_budget_hint(total_ram_mib: u64, wired_limit_mib: u64) -> UmaBudgetHin
     }
 }
 
+/// macOS memory pressure band: swap churn derates the usable
+/// headroom even when free pages look healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacMemoryPressure {
+    #[default]
+    Normal,
+    Warn,
+    Critical,
+}
+
+/// Classify pressure from the swap-used ratio (`0.0..=1.0`).
+/// Pure and cross-platform: <50% is normal, <85% warns,
+/// beyond that the compressor/swap churn is critical.
+pub fn classify_darwin_memory_pressure(swap_used_ratio: f64) -> MacMemoryPressure {
+    // NaN fails both comparisons => Normal (fail-open sensing).
+    if swap_used_ratio >= 0.85 {
+        MacMemoryPressure::Critical
+    } else if swap_used_ratio >= 0.5 {
+        MacMemoryPressure::Warn
+    } else {
+        MacMemoryPressure::Normal
+    }
+}
+
+/// Derate available headroom by pressure band: Warn keeps 75%,
+/// Critical keeps 25% (the rest is assumed lost to churn).
+pub fn pressure_derated_headroom_mb(available_mb: u64, pressure: MacMemoryPressure) -> u64 {
+    match pressure {
+        MacMemoryPressure::Normal => available_mb,
+        MacMemoryPressure::Warn => available_mb * 3 / 4,
+        MacMemoryPressure::Critical => available_mb / 4,
+    }
+}
+
+/// Parse `sysctl -n vm.swapusage` (`total = 1024.00M  used =
+/// 123.00M  free = 901.00M  (encrypted)`): returns
+/// `(used_mb, total_mb)`. Pure.
+pub fn parse_vm_swapusage(text: &str) -> Result<(u64, u64), String> {
+    let mut used = None;
+    let mut total = None;
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for window in tokens.windows(3) {
+        if window[1] != "=" {
+            continue;
+        }
+        let raw = match window[2].strip_suffix('M') {
+            Some(raw) => raw,
+            None => continue,
+        };
+        let mb = match raw.parse::<f64>() {
+            Ok(mb) => mb as u64,
+            Err(_) => continue,
+        };
+        match window[0] {
+            "total" => total = Some(mb),
+            "used" => used = Some(mb),
+            _ => {}
+        }
+    }
+    match (used, total) {
+        (Some(used), Some(total)) if total > 0 => Ok((used, total)),
+        _ => Err(format!("bad vm.swapusage line: {text:?}")),
+    }
+}
+
+/// Live pressure band from `vm.swapusage` (macOS only, no
+/// private entitlements: plain sysctl). Any failure degrades
+/// to `Normal` — sensing never fails a diagnostic.
+#[cfg(target_os = "macos")]
+pub fn read_mac_memory_pressure() -> MacMemoryPressure {
+    let ratio = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("-n")
+        .arg("vm.swapusage")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_vm_swapusage(&String::from_utf8_lossy(&output.stdout)).ok())
+        .map(|(used, total)| used as f64 / total as f64)
+        .unwrap_or(0.0);
+    classify_darwin_memory_pressure(ratio)
+}
+
 /// Read the live `iogpu.wired_limit_mb` sysctl (macOS only).
 #[cfg(target_os = "macos")]
 pub fn read_iogpu_wired_limit_mb() -> Result<u64, String> {
@@ -309,6 +391,50 @@ pub fn read_iogpu_wired_limit_mb() -> Result<u64, String> {
         return Err("sysctl iogpu.wired_limit_mb failed".to_string());
     }
     parse_iogpu_wired_limit_mb(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::{
+        classify_darwin_memory_pressure, parse_vm_swapusage, pressure_derated_headroom_mb,
+        MacMemoryPressure,
+    };
+
+    #[test]
+    fn swapusage_parses_and_bands_hold() {
+        let text = "total = 1024.00M  used = 123.00M  free = 901.00M  (encrypted)";
+        assert_eq!(parse_vm_swapusage(text).unwrap(), (123, 1024));
+        assert!(parse_vm_swapusage("total = 0.00M  used = 0.00M").is_err());
+        assert!(parse_vm_swapusage("nope").is_err());
+        assert_eq!(
+            classify_darwin_memory_pressure(123.0 / 1024.0),
+            MacMemoryPressure::Normal
+        );
+        assert_eq!(
+            classify_darwin_memory_pressure(0.5),
+            MacMemoryPressure::Warn
+        );
+        assert_eq!(
+            classify_darwin_memory_pressure(0.9),
+            MacMemoryPressure::Critical
+        );
+        assert_eq!(
+            classify_darwin_memory_pressure(f64::NAN),
+            MacMemoryPressure::Normal
+        );
+        assert_eq!(
+            pressure_derated_headroom_mb(1000, MacMemoryPressure::Normal),
+            1000
+        );
+        assert_eq!(
+            pressure_derated_headroom_mb(1000, MacMemoryPressure::Warn),
+            750
+        );
+        assert_eq!(
+            pressure_derated_headroom_mb(1000, MacMemoryPressure::Critical),
+            250
+        );
+    }
 }
 
 #[cfg(test)]

@@ -17,13 +17,22 @@ pub struct AuditEntry {
     pub prev_hash: String,
     pub event: LogEvent,
     pub hash: String,
+    /// HA fence term the mutation ran under (`None` = solo mode or
+    /// a pre-fencing entry). Part of the chained hash when present;
+    /// omitted from JSON when absent so legacy trails re-export
+    /// byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_term: Option<u64>,
 }
 
-fn entry_hash(seq: u64, prev_hash: &str, event_json: &str) -> String {
+fn entry_hash(seq: u64, prev_hash: &str, event_json: &str, fence_term: Option<u64>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(seq.to_be_bytes());
     hasher.update(prev_hash.as_bytes());
     hasher.update(event_json.as_bytes());
+    if let Some(term) = fence_term {
+        hasher.update(term.to_be_bytes());
+    }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -70,6 +79,30 @@ impl AuditLog {
     /// owned entry: no `expect`/`Option` dereference anywhere, so this
     /// can never abort the daemon under `panic = "abort"`.
     pub fn append(&mut self, level: LogLevel, source: &str, message: &str) -> AuditEntry {
+        self.append_inner(level, source, message, None)
+    }
+
+    /// Append an event fenced to an HA term: the term binds the
+    /// mutation to the lease epoch that admitted it and is covered
+    /// by the chain hash, so backdating a mutation to another term
+    /// breaks verification.
+    pub fn append_fenced(
+        &mut self,
+        level: LogLevel,
+        source: &str,
+        message: &str,
+        fence_term: u64,
+    ) -> AuditEntry {
+        self.append_inner(level, source, message, Some(fence_term))
+    }
+
+    fn append_inner(
+        &mut self,
+        level: LogLevel,
+        source: &str,
+        message: &str,
+        fence_term: Option<u64>,
+    ) -> AuditEntry {
         let seq = self.entries.len() as u64;
         let prev_hash = self
             .entries
@@ -77,12 +110,13 @@ impl AuditLog {
             .map(|e| e.hash.clone())
             .unwrap_or_else(|| "genesis".to_string());
         let event = LogEvent::now(level, source, message);
-        let hash = entry_hash(seq, &prev_hash, &event.to_json());
+        let hash = entry_hash(seq, &prev_hash, &event.to_json(), fence_term);
         let entry = AuditEntry {
             seq,
             prev_hash,
             event,
             hash,
+            fence_term,
         };
         match serde_json::to_string(&entry) {
             Ok(json) => {
@@ -126,7 +160,13 @@ impl AuditLog {
             if entry.seq != index as u64 || entry.prev_hash != prev {
                 return false;
             }
-            if entry.hash != entry_hash(entry.seq, &entry.prev_hash, &entry.event.to_json()) {
+            let recomputed = entry_hash(
+                entry.seq,
+                &entry.prev_hash,
+                &entry.event.to_json(),
+                entry.fence_term,
+            );
+            if entry.hash != recomputed {
                 return false;
             }
             prev = entry.hash.clone();
@@ -383,6 +423,44 @@ mod tests {
         let reloaded = AuditLog::open(&path).unwrap();
         assert_eq!(reloaded.len(), 2);
         assert!(reloaded.verify());
+    }
+
+    #[test]
+    fn fenced_entries_chain_and_tamper_breaks() {
+        let dir = runner_core::test_support::TempDir::new("audit-fenced").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "console", "solo mutation");
+        let fenced = log.append_fenced(LogLevel::Info, "console", "fenced mutation", 7);
+        assert_eq!(fenced.fence_term, Some(7));
+        assert!(log.verify());
+        // The term is covered by the chain hash: backdating breaks it.
+        let mut backdated = AuditLog::open(&path).unwrap();
+        backdated.entries[1].fence_term = Some(8);
+        assert!(!backdated.verify());
+        let mut stripped = AuditLog::open(&path).unwrap();
+        stripped.entries[1].fence_term = None;
+        assert!(!stripped.verify());
+        // Untouched reload verifies, term intact.
+        let reloaded = AuditLog::open(&path).unwrap();
+        assert_eq!(reloaded.entries[1].fence_term, Some(7));
+        assert!(reloaded.verify());
+    }
+
+    #[test]
+    fn legacy_entries_without_fence_term_still_verify() {
+        let dir = runner_core::test_support::TempDir::new("audit-legacy").unwrap();
+        let path = dir.path().join("audit.jsonl");
+        // A pre-fencing trail: entries carry no `fence_term` key.
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(LogLevel::Info, "console", "legacy mutation");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("fence_term"), "{text}");
+        let reloaded = AuditLog::open(&path).unwrap();
+        assert_eq!(reloaded.entries[0].fence_term, None);
+        assert!(reloaded.verify());
+        // Re-exporting the legacy trail is byte-identical.
+        assert_eq!(export_trail(&path).unwrap(), text);
     }
 
     // Default trail follows platform convention (mirrors

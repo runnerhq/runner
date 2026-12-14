@@ -39,6 +39,63 @@ pub const CGROUP_ROOT_ENV: &str = "RUNNER_CGROUP_ROOT";
 /// Default cgroups v2 mount point.
 pub const CGROUP_ROOT_DEFAULT: &str = "/sys/fs/cgroup";
 
+/// `memory.stat` working set split, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupMemoryStat {
+    pub anon: u64,
+    pub file: u64,
+    pub shmem: u64,
+    pub kernel: u64,
+}
+
+/// `memory.events` counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupMemoryEvents {
+    pub low: u64,
+    pub high: u64,
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+}
+
+/// Parse `key value` cgroup stat lines (`memory.stat`,
+/// `memory.events` shape). Pure and cross-platform: unknown
+/// keys are ignored, malformed values read zero.
+fn stat_value(text: &str, key: &str) -> u64 {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some(key) {
+                parts.next()?.parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .next()
+        .unwrap_or(0)
+}
+
+/// Parse the `anon`/`file`/`shmem`/`kernel` lines of `memory.stat`. Pure.
+pub fn parse_memory_stat(text: &str) -> CgroupMemoryStat {
+    CgroupMemoryStat {
+        anon: stat_value(text, "anon"),
+        file: stat_value(text, "file"),
+        shmem: stat_value(text, "shmem"),
+        kernel: stat_value(text, "kernel"),
+    }
+}
+
+/// Parse `memory.events` counters. Pure.
+pub fn parse_memory_events(text: &str) -> CgroupMemoryEvents {
+    CgroupMemoryEvents {
+        low: stat_value(text, "low"),
+        high: stat_value(text, "high"),
+        max: stat_value(text, "max"),
+        oom: stat_value(text, "oom"),
+        oom_kill: stat_value(text, "oom_kill"),
+    }
+}
+
 /// Map a CPU pressure level to its CFS weight.
 pub fn weight_for_level(level: PressureLevel) -> u32 {
     match level {
@@ -275,6 +332,178 @@ impl CgroupSlice {
         ))
     }
 
+    /// Write `memory.high` in bytes (soft reclaim throttle knee).
+    #[cfg(unix)]
+    pub fn set_memory_high_bytes(&self, bytes: u64) -> io::Result<()> {
+        fs::write(self.path.join("memory.high"), bytes.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_high_bytes(&self, _bytes: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.high` from a mebibyte value.
+    #[cfg(unix)]
+    pub fn set_memory_high_mb(&self, mb: u64) -> io::Result<()> {
+        self.set_memory_high_bytes(mb.saturating_mul(1024 * 1024))
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_high_mb(&self, _mb: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.low` in bytes (soft protection floor).
+    #[cfg(unix)]
+    pub fn set_memory_low_bytes(&self, bytes: u64) -> io::Result<()> {
+        fs::write(self.path.join("memory.low"), bytes.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_low_bytes(&self, _bytes: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.low` from a mebibyte value.
+    #[cfg(unix)]
+    pub fn set_memory_low_mb(&self, mb: u64) -> io::Result<()> {
+        self.set_memory_low_bytes(mb.saturating_mul(1024 * 1024))
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_low_mb(&self, _mb: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.swap.max` from a mebibyte value (`0`
+    /// disables swap for latency-bound jobs).
+    #[cfg(unix)]
+    pub fn set_memory_swap_max_mb(&self, mb: u64) -> io::Result<()> {
+        fs::write(
+            self.path.join("memory.swap.max"),
+            mb.saturating_mul(1024 * 1024).to_string(),
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_swap_max_mb(&self, _mb: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.zswap.max` from a mebibyte value.
+    #[cfg(unix)]
+    pub fn set_memory_zswap_max_mb(&self, mb: u64) -> io::Result<()> {
+        fs::write(
+            self.path.join("memory.zswap.max"),
+            mb.saturating_mul(1024 * 1024).to_string(),
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_zswap_max_mb(&self, _mb: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Write `memory.oom.group` (`"1"` = atomic tree kill on OOM).
+    #[cfg(unix)]
+    pub fn set_memory_oom_group(&self, enabled: bool) -> io::Result<()> {
+        fs::write(
+            self.path.join("memory.oom.group"),
+            if enabled { "1" } else { "0" },
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn set_memory_oom_group(&self, _enabled: bool) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Read `memory.current` in bytes.
+    #[cfg(unix)]
+    pub fn read_memory_current(&self) -> io::Result<u64> {
+        let raw = fs::read_to_string(self.path.join("memory.current"))?;
+        raw.trim()
+            .parse::<u64>()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    #[cfg(windows)]
+    pub fn read_memory_current(&self) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Parse the `anon`/`file`/`kernel`/`shmem` lines of `memory.stat`.
+    #[cfg(unix)]
+    pub fn read_memory_stat(&self) -> io::Result<CgroupMemoryStat> {
+        let raw = fs::read_to_string(self.path.join("memory.stat"))?;
+        Ok(parse_memory_stat(&raw))
+    }
+
+    #[cfg(windows)]
+    pub fn read_memory_stat(&self) -> io::Result<CgroupMemoryStat> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// Parse `memory.events` (`low`, `high`, `max`, `oom`, `oom_kill`).
+    #[cfg(unix)]
+    pub fn read_memory_events(&self) -> io::Result<CgroupMemoryEvents> {
+        let raw = fs::read_to_string(self.path.join("memory.events"))?;
+        Ok(parse_memory_events(&raw))
+    }
+
+    #[cfg(windows)]
+    pub fn read_memory_events(&self) -> io::Result<CgroupMemoryEvents> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cgroups unavailable on Windows",
+        ))
+    }
+
+    /// One-line OOM triage: exact `anon` vs `file` vs `shmem` vs
+    /// `current` bytes plus `oom_kill` counts. Never fails: unreadable
+    /// knobs render as `?`.
+    pub fn format_oom_diagnostic(&self) -> String {
+        let stat = self.read_memory_stat().unwrap_or_default();
+        let current = self
+            .read_memory_current()
+            .map_or("?".to_string(), |v| v.to_string());
+        let oom_kill = self
+            .read_memory_events()
+            .map_or("?".to_string(), |e| e.oom_kill.to_string());
+        format!(
+            "oom: anon={} file={} shmem={} kernel={} current={} oom_kill={}",
+            stat.anon, stat.file, stat.shmem, stat.kernel, current, oom_kill
+        )
+    }
+
     /// Write `cpu.max` as `{pct * 1000} 100000`.
     #[cfg(unix)]
     pub fn set_cpu_max_percent(&self, pct: u32) -> io::Result<()> {
@@ -323,6 +552,24 @@ impl CgroupSlice {
         }
         if let Some(pct) = governor.cpu_max_percent {
             self.set_cpu_max_percent(pct)?;
+        }
+        // Optional memory QoS: unset knobs leave the existing
+        // defaults untouched. `memory.high` scales against the
+        // validated `memory_max_mb` (validate() refuses a
+        // percent without it); a hand-built config that skipped
+        // validation degrades to no `memory.high` write.
+        if let (Some(pct), Some(max_mb)) = (governor.memory_high_pct, governor.memory_max_mb) {
+            let high_mb = max_mb.saturating_mul(u64::from(pct.min(99))) / 100;
+            self.set_memory_high_mb(high_mb.max(1))?;
+        }
+        if let Some(mb) = governor.memory_low_mb {
+            self.set_memory_low_mb(mb)?;
+        }
+        if let Some(mb) = governor.memory_swap_max_mb {
+            self.set_memory_swap_max_mb(mb)?;
+        }
+        if governor.memory_oom_group {
+            self.set_memory_oom_group(true)?;
         }
         Ok(())
     }
@@ -710,6 +957,135 @@ mod tests {
         fs::create_dir_all(proc.join("2")).unwrap();
         fs::write(proc.join("2/cgroup"), "0::/../../etc\n").unwrap();
         assert!(CgroupSlice::for_pid_from(&proc, &root, 2).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_qos_writes_reads_and_diagnoses_hermetically() {
+        let dir = crate::test_support::TempDir::new("cgroup-memqos").unwrap();
+        let slice = CgroupSlice::new(dir.path().join("slice"));
+        std::fs::create_dir_all(slice.path()).unwrap();
+        slice.set_memory_high_mb(800).unwrap();
+        slice.set_memory_low_bytes(128 * 1024 * 1024).unwrap();
+        slice.set_memory_swap_max_mb(0).unwrap();
+        slice.set_memory_zswap_max_mb(64).unwrap();
+        slice.set_memory_oom_group(true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.high")).unwrap(),
+            (800u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.low")).unwrap(),
+            (128u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.zswap.max")).unwrap(),
+            (64u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.oom.group")).unwrap(),
+            "1"
+        );
+        std::fs::write(slice.path().join("memory.current"), "1048576\n").unwrap();
+        assert_eq!(slice.read_memory_current().unwrap(), 1048576);
+        std::fs::write(
+            slice.path().join("memory.stat"),
+            "anon 100\nfile 200\nkernel 30\nshmem 40\nslab 10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            slice.read_memory_stat().unwrap(),
+            CgroupMemoryStat {
+                anon: 100,
+                file: 200,
+                shmem: 40,
+                kernel: 30,
+            }
+        );
+        std::fs::write(
+            slice.path().join("memory.events"),
+            "low 1\nhigh 2\nmax 3\noom 4\noom_kill 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            slice.read_memory_events().unwrap(),
+            CgroupMemoryEvents {
+                low: 1,
+                high: 2,
+                max: 3,
+                oom: 4,
+                oom_kill: 5,
+            }
+        );
+        assert_eq!(
+            slice.format_oom_diagnostic(),
+            "oom: anon=100 file=200 shmem=40 kernel=30 current=1048576 oom_kill=5"
+        );
+        // Missing knobs render `?`, never fail.
+        let bare = CgroupSlice::new(dir.path().join("bare"));
+        assert!(bare.format_oom_diagnostic().contains("current=?"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_applies_memory_qos_only_when_set() {
+        use crate::config::GovernorConfig;
+        let dir = crate::test_support::TempDir::new("cgroup-memqos-base").unwrap();
+        let slice = CgroupSlice::new(dir.path().join("slice"));
+        slice
+            .ensure_baseline_with_caps(&GovernorConfig::default())
+            .unwrap();
+        assert!(!slice.path().join("memory.high").exists());
+        assert!(!slice.path().join("memory.oom.group").exists());
+        let config = GovernorConfig {
+            memory_max_mb: Some(1000),
+            memory_high_pct: Some(80),
+            memory_low_mb: Some(100),
+            memory_swap_max_mb: Some(0),
+            memory_oom_group: true,
+            ..GovernorConfig::default()
+        };
+        slice.ensure_baseline_with_caps(&config).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.high")).unwrap(),
+            (800u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.low")).unwrap(),
+            (100u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice.path().join("memory.oom.group")).unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn memory_stat_parsers_ignore_unknown_keys() {
+        assert_eq!(
+            parse_memory_stat("anon 1\nbogus x\nfile 2\n"),
+            CgroupMemoryStat {
+                anon: 1,
+                file: 2,
+                shmem: 0,
+                kernel: 0,
+            }
+        );
+        assert_eq!(
+            parse_memory_events("oom_kill 9\n"),
+            CgroupMemoryEvents {
+                oom_kill: 9,
+                ..CgroupMemoryEvents::default()
+            }
+        );
     }
 
     #[test]

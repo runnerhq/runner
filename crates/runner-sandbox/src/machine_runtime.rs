@@ -852,6 +852,9 @@ impl MachineRuntime {
                     cpuset_mems: spec.cpuset_mems.clone(),
                     cpu_max: spec.cpu_period_us.map(|period_us| (quota_pct, period_us)),
                     dmem_limit: spec.dmem_limit.clone(),
+                    memory_high_bytes: spec.memory_high_bytes,
+                    memory_swap_max_mb: spec.memory_swap_max_mb,
+                    memory_oom_group: spec.memory_oom_group,
                 };
                 if placement.any() {
                     let pid = crate::oci::persistent_container_pid(&runtime, &id).await?;
@@ -919,14 +922,21 @@ impl MachineRuntime {
         // hand-edited `=`/NUL key can never corrupt the bundle env.
         let merged = sanitize_exec_env(&record.env, &[])?;
         let slot = self.slot_path(&record.name);
+        let (cpu_weight, memory_max) = container_start_limits(record);
+        let mut env: Vec<String> = merged
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        // Advertise the cgroup caps to the job (additive: record
+        // keys keep their values, caps append after).
+        for (key, value) in crate::oci::runtime_memory_env(memory_max, Some(cpu_weight)) {
+            env.push(format!("{key}={value}"));
+        }
         Ok(crate::oci::PersistentContainerSpec {
             bundle_dir: slot.join("bundle"),
             rootfs_dir: rootfs.to_path_buf(),
             workspace_host: slot.join(MACHINE_WORKSPACE_SUBDIR),
-            env: merged
-                .iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect(),
+            env,
             entrypoint: vec!["sleep".to_string(), "infinity".to_string()],
             userns_root,
             services_enabled: record.services_enabled && self.config.allow_services,
@@ -943,6 +953,11 @@ impl MachineRuntime {
             cpuset_mems: None,
             cpu_period_us: None,
             dmem_limit: None,
+            memory_reservation_bytes: None,
+            memory_swap_bytes: None,
+            memory_high_bytes: None,
+            memory_swap_max_mb: None,
+            memory_oom_group: false,
         })
     }
 }
@@ -2379,6 +2394,12 @@ mod tests {
             built.entrypoint,
             vec!["sleep".to_string(), "infinity".to_string()]
         );
+        // Cgroup caps ride the job env (additive, after record keys).
+        assert!(built
+            .env
+            .iter()
+            .any(|entry| entry == &format!("MEMORY_LIMIT={}", 8192u64 * 1024 * 1024)));
+        assert!(built.env.iter().any(|entry| entry == "CPU_WEIGHT=400"));
         assert_eq!(built.rootfs_dir, rootfs);
         assert!(built.workspace_host.ends_with("workspace"));
         assert_eq!(built.limits, Some((400, 8192 * 1024 * 1024)));

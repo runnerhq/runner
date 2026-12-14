@@ -3208,7 +3208,8 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 }
                 let state = AppState::new(
                     FleetRegistry::new()
-                        .with_max_nodes(runner_enterprise::license::license_max_nodes()),
+                        .with_max_nodes(runner_enterprise::license::license_max_nodes())
+                        .with_token_secret(runner_core::config::ha_fleet_token_secret(&config.ha)),
                     SessionStore::new(std::time::Duration::from_secs(3600)),
                     oidc,
                     None,
@@ -3266,7 +3267,8 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 }
                 let state = AppState::new(
                     FleetRegistry::new()
-                        .with_max_nodes(runner_enterprise::license::license_max_nodes()),
+                        .with_max_nodes(runner_enterprise::license::license_max_nodes())
+                        .with_token_secret(runner_core::config::ha_fleet_token_secret(&config.ha)),
                     SessionStore::new(std::time::Duration::from_secs(3600)),
                     None,
                     Some(token.clone()),

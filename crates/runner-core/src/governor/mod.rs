@@ -5,6 +5,7 @@
 pub mod afk;
 pub mod cgroup;
 pub mod darwin;
+pub mod memory;
 pub mod psi;
 pub mod supervisor;
 pub mod thermal;

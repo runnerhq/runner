@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::control_plane::fleet::FleetCheckpoint;
 
+pub mod object;
+pub mod sim;
+
 /// Who may serve jobs for the current term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,13 +101,53 @@ pub struct CoordinatorSnapshot {
     pub cooldowns: Vec<CooldownCheckpoint>,
 }
 
+/// Fencing token: the lease term a mutation was admitted under.
+/// Serving paths carry it without touching any lock; the audit
+/// trail binds each mutation to its term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FenceToken(pub u64);
+
+/// Broadcast fence state for non-blocking readers: term,
+/// holder, role, wall-clock expiry, monotonic deadline, and the
+/// coordinator enable flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceState {
+    pub term: u64,
+    pub holder_id: String,
+    pub role: HaRole,
+    pub leased_until_ms: u64,
+    pub local_deadline: Option<std::time::Instant>,
+    pub enabled: bool,
+}
+
+impl FenceState {
+    fn blank(enabled: bool) -> Self {
+        Self {
+            term: 0,
+            holder_id: String::new(),
+            role: HaRole::Standby,
+            leased_until_ms: 0,
+            local_deadline: None,
+            enabled,
+        }
+    }
+}
+
 /// Why a fence or replication write was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaReject {
     Disabled,
-    StaleTerm { have: u64, got: u64 },
-    ForeignHolder { holder: String },
+    StaleTerm {
+        have: u64,
+        got: u64,
+    },
+    ForeignHolder {
+        holder: String,
+    },
     NotHolder,
+    /// Lock or renewal contention: the mutation was shed, never
+    /// queued. Retryable (the HTTP layer maps this to 503).
+    Busy,
     Backend(String),
 }
 
@@ -119,17 +162,54 @@ impl HaReject {
                 format!("ha lease is held by '{holder}'")
             }
             Self::NotHolder => "ha step-down requires the current holder".to_string(),
+            Self::Busy => "ha coordinator busy; retry the mutation".to_string(),
             Self::Backend(message) => message.clone(),
         }
     }
 
     /// Stale epochs and a live foreign primary are split-brain attempts.
+    /// `Busy` is load-shedding, not a conflict (HTTP maps it to 503).
     pub fn is_conflict(&self) -> bool {
         matches!(
             self,
             Self::Disabled | Self::StaleTerm { .. } | Self::ForeignHolder { .. } | Self::NotHolder
         )
     }
+}
+
+/// Backend-level holder gate: refuse a store that would clobber a
+/// newer term, a same-term foreign holder, or a fenced lease via an
+/// "unfence by rewrite" retry. Term succession always wins.
+fn gate_holder(existing: Option<&HaLease>, next: &HaLease) -> Result<(), HaReject> {
+    let Some(current) = existing else {
+        return Ok(());
+    };
+    if next.term < current.term {
+        return Err(HaReject::StaleTerm {
+            have: current.term,
+            got: next.term,
+        });
+    }
+    if next.term == current.term {
+        if !current.holder_id.is_empty() && next.holder_id != current.holder_id {
+            return Err(HaReject::ForeignHolder {
+                holder: current.holder_id.clone(),
+            });
+        }
+        if current.role == HaRole::Fenced && next.role == HaRole::Active {
+            return Err(HaReject::NotHolder);
+        }
+    }
+    Ok(())
+}
+
+/// Atomic lease + snapshot pair. Every file-backend write re-stamps
+/// the envelope, so when it is present and valid it is authoritative
+/// and the legacy halves are redundant mirrors for old readers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HaEnvelope {
+    lease: HaLease,
+    snapshot: CoordinatorSnapshot,
 }
 
 /// Persistence seam for the lease and the coordinator checkpoint.
@@ -192,41 +272,98 @@ impl HaBackend for MemoryHaBackend {
     }
 }
 
-/// Atomic file checkpoint. `lease.json` and `snapshot.json` are replaced
-/// by rename under `ha.lock`. `wal.jsonl` records the term that the
-/// rename committed. A leftover temp file is never read back.
+/// Atomic file checkpoint. `envelope.json` carries the lease +
+/// snapshot pair in one rename under `ha.lock`; `lease.json` and
+/// `snapshot.json` mirror the halves for pre-envelope readers.
+/// `wal.jsonl` records the term each rename committed and is
+/// compacted to the current term on every store. A leftover temp
+/// file is never read back, and a torn envelope falls back to the
+/// legacy halves.
 #[derive(Debug)]
 pub struct FileHaBackend {
     dir: PathBuf,
+    pending_conflict: Option<HaReject>,
 }
 
 impl FileHaBackend {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|err| format!("ha checkpoint dir: {err}"))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            pending_conflict: None,
+        })
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+
+    /// Current lease basis for the holder gate: the envelope when
+    /// valid, otherwise the legacy half.
+    fn gate_basis(&self) -> Result<Option<HaLease>, String> {
+        if let Ok(Some(envelope)) = load_json::<HaEnvelope>(&self.path("envelope.json")) {
+            return Ok(Some(envelope.lease));
+        }
+        load_json(&self.path("lease.json"))
+    }
+
+    fn check_gate(&mut self, next: &HaLease) -> Result<(), String> {
+        let basis = self.gate_basis()?;
+        if let Err(reject) = gate_holder(basis.as_ref(), next) {
+            let message = reject.message();
+            self.pending_conflict = Some(reject);
+            return Err(message);
+        }
+        Ok(())
+    }
 }
 
 impl HaBackend for FileHaBackend {
     fn load_lease(&self) -> Result<Option<HaLease>, String> {
+        if let Ok(Some(envelope)) = load_json::<HaEnvelope>(&self.path("envelope.json")) {
+            return Ok(Some(envelope.lease));
+        }
         load_json(&self.path("lease.json"))
     }
 
     fn store_lease(&mut self, lease: &HaLease) -> Result<(), String> {
-        store_json(&self.dir, "lease.json", lease, lease.term)
+        self.check_gate(lease)?;
+        store_json(&self.dir, "lease.json", lease, lease.term)?;
+        // Re-stamp the envelope so the pair stays atomic: the
+        // complementary half comes from the envelope when valid.
+        let snapshot = match load_json::<HaEnvelope>(&self.path("envelope.json")) {
+            Ok(Some(envelope)) => envelope.snapshot,
+            _ => load_json(&self.path("snapshot.json"))?.unwrap_or_default(),
+        };
+        store_envelope(&self.dir, lease, &snapshot)
     }
 
     fn load_snapshot(&self) -> Result<Option<CoordinatorSnapshot>, String> {
+        if let Ok(Some(envelope)) = load_json::<HaEnvelope>(&self.path("envelope.json")) {
+            return Ok(Some(envelope.snapshot));
+        }
         load_json(&self.path("snapshot.json"))
     }
 
     fn store_snapshot(&mut self, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
-        store_json(&self.dir, "snapshot.json", snapshot, snapshot.term)
+        store_json(&self.dir, "snapshot.json", snapshot, snapshot.term)?;
+        let lease = match load_json::<HaEnvelope>(&self.path("envelope.json")) {
+            Ok(Some(envelope)) => envelope.lease,
+            _ => load_json(&self.path("lease.json"))?.unwrap_or_default(),
+        };
+        store_envelope(&self.dir, &lease, snapshot)
+    }
+
+    fn store_all(&mut self, lease: &HaLease, snapshot: &CoordinatorSnapshot) -> Result<(), String> {
+        self.check_gate(lease)?;
+        store_json(&self.dir, "lease.json", lease, lease.term)?;
+        store_json(&self.dir, "snapshot.json", snapshot, snapshot.term)?;
+        store_envelope(&self.dir, lease, snapshot)
+    }
+
+    fn take_conflict(&mut self) -> Option<HaReject> {
+        self.pending_conflict.take()
     }
 
     fn lock_exclusive(&self) -> Result<Option<runner_core::auth::store::StoreLock>, String> {
@@ -558,6 +695,46 @@ fn store_json<T: Serialize>(dir: &Path, name: &str, value: &T, term: u64) -> Res
     Ok(())
 }
 
+/// Stamp the atomic envelope and compact the WAL to its term.
+/// The compaction also heals garbage lines; the WAL is never
+/// replayed, so dropping superseded terms loses no state.
+fn store_envelope(
+    dir: &Path,
+    lease: &HaLease,
+    snapshot: &CoordinatorSnapshot,
+) -> Result<(), String> {
+    let envelope = HaEnvelope {
+        lease: lease.clone(),
+        snapshot: snapshot.clone(),
+    };
+    let bytes =
+        serde_json::to_vec(&envelope).map_err(|err| format!("ha encode envelope.json: {err}"))?;
+    runner_core::auth::store::atomic_private_write(&dir.join("envelope.json"), &bytes)
+        .map_err(|err| format!("ha write envelope.json: {err}"))?;
+    sync_dir(dir)?;
+    append_wal(dir, "envelope.json", lease.term)?;
+    compact_wal(dir, lease.term)
+}
+
+fn compact_wal(dir: &Path, term: u64) -> Result<(), String> {
+    let path = dir.join("wal.jsonl");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut kept = String::new();
+    for line in text.lines() {
+        let record: serde_json::Value = match serde_json::from_str(line) {
+            Ok(record) => record,
+            Err(_) => continue,
+        };
+        if record.get("term").and_then(|value| value.as_u64()) == Some(term) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    runner_core::auth::store::atomic_private_write(&path, kept.as_bytes())
+        .map_err(|err| format!("ha wal compact: {err}"))?;
+    sync_dir(dir)
+}
+
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<(), String> {
     std::fs::File::open(dir)
@@ -586,6 +763,7 @@ fn append_wal(dir: &Path, file_name: &str, term: u64) -> Result<(), String> {
 #[derive(Clone)]
 pub struct HaCoordinator {
     inner: Arc<Mutex<HaInner>>,
+    watch_tx: tokio::sync::watch::Sender<FenceState>,
 }
 
 struct HaInner {
@@ -596,6 +774,10 @@ struct HaInner {
     configured_role: String,
     ttl_ms: u64,
     enabled: bool,
+    /// Monotonic renewal deadline: `Instant::now() + ttl` on
+    /// every successful self acquire/renew, cleared on
+    /// step-down and fencing. Immune to NTP wall-clock jumps.
+    local_deadline: Option<std::time::Instant>,
 }
 
 impl HaCoordinator {
@@ -646,7 +828,8 @@ impl HaCoordinator {
     ) -> Result<Self, String> {
         let lease = backend.load_lease()?.unwrap_or_default();
         let snapshot = backend.load_snapshot()?.unwrap_or_default();
-        Ok(Self {
+        let (watch_tx, _) = tokio::sync::watch::channel(FenceState::blank(enabled));
+        let coordinator = Self {
             inner: Arc::new(Mutex::new(HaInner {
                 backend,
                 lease,
@@ -655,8 +838,12 @@ impl HaCoordinator {
                 configured_role: configured_role.to_string(),
                 ttl_ms,
                 enabled,
+                local_deadline: None,
             })),
-        })
+            watch_tx,
+        };
+        coordinator.broadcast();
+        Ok(coordinator)
     }
 
     fn from_parts(
@@ -666,6 +853,7 @@ impl HaCoordinator {
         ttl_ms: u64,
         enabled: bool,
     ) -> Self {
+        let (watch_tx, _) = tokio::sync::watch::channel(FenceState::blank(enabled));
         Self {
             inner: Arc::new(Mutex::new(HaInner {
                 backend,
@@ -675,7 +863,9 @@ impl HaCoordinator {
                 configured_role: configured_role.to_string(),
                 ttl_ms,
                 enabled,
+                local_deadline: None,
             })),
+            watch_tx,
         }
     }
 
@@ -713,11 +903,24 @@ impl HaCoordinator {
     }
 
     /// Record the fleet checkpoint while we still hold the lease.
+    /// Holder gate: a standby or a foreign holder's checkpoint
+    /// would clobber the primary's, so only the live holder publishes.
     pub fn publish_snapshot(&self, mut snapshot: CoordinatorSnapshot) -> Result<(), HaReject> {
         let mut guard = self.lock();
         let _held = guard.reload()?;
         if !guard.enabled {
             return Err(HaReject::Disabled);
+        }
+        if guard.lease.role != HaRole::Active || guard.lease.holder_id.is_empty() {
+            return Err(HaReject::NotHolder);
+        }
+        if guard.lease.holder_id != guard.node_id {
+            return Err(HaReject::ForeignHolder {
+                holder: guard.lease.holder_id.clone(),
+            });
+        }
+        if !lease_live(&guard.lease, unix_ms()) {
+            return Err(HaReject::NotHolder);
         }
         snapshot.term = guard.lease.term;
         snapshot.holder_id = guard.lease.holder_id.clone();
@@ -813,6 +1016,12 @@ impl HaCoordinator {
         guard.snapshot.term = next.term;
         guard.snapshot.holder_id = next.holder_id.clone();
         guard.persist()?;
+        if !guard.node_id.is_empty() && candidate_id == guard.node_id {
+            guard.local_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms));
+        }
+        drop(guard);
+        self.broadcast();
         Ok(next)
     }
 
@@ -835,7 +1044,78 @@ impl HaCoordinator {
         guard.snapshot.term = next.term;
         guard.snapshot.holder_id.clear();
         guard.persist()?;
+        guard.local_deadline = None;
+        drop(guard);
+        self.broadcast();
         Ok(next)
+    }
+
+    /// Publish the current lease view to all watch subscribers.
+    /// Locks briefly (callers must have dropped the inner guard).
+    fn broadcast(&self) {
+        let state = {
+            let guard = self.lock();
+            FenceState {
+                term: guard.lease.term,
+                holder_id: guard.lease.holder_id.clone(),
+                role: guard.lease.role,
+                leased_until_ms: guard.lease.leased_until_ms,
+                local_deadline: guard.local_deadline,
+                enabled: guard.enabled,
+            }
+        };
+        let _ = self.watch_tx.send_replace(state);
+    }
+
+    /// Subscribe to fence-state broadcasts. The receiver's
+    /// `borrow()` is lock-free and never blocks a worker.
+    pub fn subscribe_fence(&self) -> tokio::sync::watch::Receiver<FenceState> {
+        self.watch_tx.subscribe()
+    }
+
+    /// Latest broadcast fence state without taking the inner lock.
+    pub fn fence_state(&self) -> FenceState {
+        self.watch_tx.borrow().clone()
+    }
+
+    /// Monotonic renewal deadline for our own active hold, if any.
+    /// Unlike `leased_until_ms` this never jumps under NTP skew.
+    pub fn local_deadline(&self) -> Option<std::time::Instant> {
+        self.lock().local_deadline
+    }
+
+    /// Non-blocking admission check for mutation paths.
+    ///
+    /// Fails closed with [`HaReject::Busy`] under lock pressure
+    /// instead of blocking a serving thread: a contended
+    /// coordinator sheds the mutation, never queues behind a renewal.
+    pub fn require_active_token(
+        &self,
+        holder_id: &str,
+        now_ms: u64,
+    ) -> Result<FenceToken, HaReject> {
+        let guard = self.inner.try_lock().map_err(|_| HaReject::Busy)?;
+        if !guard.enabled {
+            return Err(HaReject::Disabled);
+        }
+        let lease = &guard.lease;
+        if lease.role != HaRole::Active {
+            return Err(HaReject::NotHolder);
+        }
+        if lease.holder_id != holder_id {
+            return Err(HaReject::ForeignHolder {
+                holder: lease.holder_id.clone(),
+            });
+        }
+        if now_ms >= lease.leased_until_ms {
+            return Err(HaReject::NotHolder);
+        }
+        if let Some(deadline) = guard.local_deadline {
+            if std::time::Instant::now() >= deadline {
+                return Err(HaReject::NotHolder);
+            }
+        }
+        Ok(FenceToken(lease.term))
     }
 
     /// Fail closed unless `holder_id` is the live Active primary at `expected_term`.
@@ -862,10 +1142,25 @@ impl HaCoordinator {
         let stale = guard.lease.term != expected_term || now_ms >= guard.lease.leased_until_ms;
         if holder_matches && stale && guard.lease.role == HaRole::Active {
             guard.lease.role = HaRole::Fenced;
+            guard.local_deadline = None;
             let stored = guard.lease.clone();
             if let Err(err) = guard.backend.store_lease(&stored) {
                 return Err(HaReject::Backend(err));
             }
+            let term = guard.lease.term;
+            let holder = guard.lease.holder_id.clone();
+            drop(guard);
+            self.broadcast();
+            if term != expected_term {
+                return Err(HaReject::StaleTerm {
+                    have: term,
+                    got: expected_term,
+                });
+            }
+            if holder != holder_id {
+                return Err(HaReject::ForeignHolder { holder });
+            }
+            return Err(HaReject::NotHolder);
         }
         if guard.lease.term != expected_term {
             return Err(HaReject::StaleTerm {
@@ -922,7 +1217,17 @@ impl HaCoordinator {
         guard.snapshot = snapshot;
         guard.snapshot.term = guard.lease.term;
         guard.persist()?;
-        Ok(guard.lease.clone())
+        // Adopting a foreign primary drops our monotonic deadline.
+        let self_active = guard.lease.role == HaRole::Active
+            && !guard.node_id.is_empty()
+            && guard.lease.holder_id == guard.node_id;
+        if !self_active {
+            guard.local_deadline = None;
+        }
+        let adopted = guard.lease.clone();
+        drop(guard);
+        self.broadcast();
+        Ok(adopted)
     }
 
     /// Promote `candidate_id`. `expected_term` must match when supplied.
@@ -948,6 +1253,14 @@ impl HaInner {
         }
         if let Some(snapshot) = self.backend.load_snapshot().map_err(HaReject::Backend)? {
             self.snapshot = snapshot;
+        }
+        // Foreign handover or fencing seen on disk: our
+        // monotonic deadline is no longer ours to keep.
+        let self_active = self.lease.role == HaRole::Active
+            && !self.node_id.is_empty()
+            && self.lease.holder_id == self.node_id;
+        if !self_active {
+            self.local_deadline = None;
         }
         Ok(())
     }
@@ -1042,11 +1355,60 @@ pub fn coordinator_from_config(
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
                 .ok_or_else(|| "ha backend \"http\" requires ha.lease_url".to_string())?;
-            if !valid_lease_url(url) {
+            if !valid_http_url(url) {
                 return Err(format!("ha.lease_url must be an http(s) URL, got {url:?}"));
             }
             let token = runner_core::config::ha_replication_token(&config.ha);
             open(Box::new(HttpHaBackend::new(url, token)))?
+        }
+        Some("object") => {
+            if config.security.air_gapped {
+                return Err("air-gapped: refusing ha object backend".to_string());
+            }
+            let bucket = config
+                .ha
+                .object_bucket
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .ok_or_else(|| "ha backend \"object\" requires ha.object_bucket".to_string())?;
+            if !valid_http_url(bucket) {
+                return Err(format!(
+                    "ha.object_bucket must be an http(s) URL, got {bucket:?}"
+                ));
+            }
+            let key = config
+                .ha
+                .object_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .unwrap_or("envelope.json");
+            if !object::valid_object_key(key) {
+                return Err(format!("ha.object_key rejected: {key:?}"));
+            }
+            let region = config
+                .ha
+                .object_region
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            // Credentials resolve as a pair (config first, env
+            // fallback); a lone half fails closed here, and the
+            // values never reach logs or snapshots.
+            let credentials = match (
+                runner_core::config::ha_object_access_key(&config.ha),
+                runner_core::config::ha_object_secret_key(&config.ha),
+            ) {
+                (Some(access), Some(secret)) => Some((access, secret)),
+                (None, None) => None,
+                _ => {
+                    return Err("ha object credentials need both access and secret keys".to_string())
+                }
+            };
+            let store = object::HttpObjectStore::new(bucket, region, credentials);
+            let backend = object::ObjectCasHaBackend::new(store, key)?;
+            open(Box::new(backend))?
         }
         Some(other) => {
             return Err(format!("unknown ha backend: {other:?}"));
@@ -1058,7 +1420,7 @@ pub fn coordinator_from_config(
 /// Control-plane lease roots: parseable URLs with an `http` or
 /// `https` scheme (the bearer authenticates; plain HTTP stays
 /// available for loopback test rigs).
-fn valid_lease_url(url: &str) -> bool {
+fn valid_http_url(url: &str) -> bool {
     reqwest::Url::parse(url.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
@@ -1138,12 +1500,26 @@ pub fn validate_ha_strict(config: &runner_core::config::HaConfig) -> Result<(), 
             .as_deref()
             .map(str::trim)
             .filter(|url| !url.is_empty())
-            .is_some_and(valid_lease_url);
-    if file_ok || http_ok {
+            .is_some_and(valid_http_url);
+    let object_ok = backend.as_deref() == Some("object")
+        && config
+            .object_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .is_some_and(valid_http_url)
+        && config
+            .object_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .is_none_or(object::valid_object_key);
+    if file_ok || http_ok || object_ok {
         return Ok(());
     }
     Err(
-        "ha --strict requires ha.checkpoint_path or backend \"http\" with a valid ha.lease_url"
+        "ha --strict requires ha.checkpoint_path, backend \"http\" with a valid ha.lease_url, \
+         or backend \"object\" with ha.object_bucket"
             .to_string(),
     )
 }
@@ -2104,5 +2480,381 @@ mod tests {
         // Unknown backend names refuse.
         ha.backend = Some("sqlite".to_string());
         assert!(validate_ha_strict(&ha).is_err());
+    }
+
+    #[test]
+    fn require_active_token_admits_live_holder_and_fails_closed() {
+        let ha = HaCoordinator::memory("n1", 15_000);
+        assert!(HaCoordinator::disabled()
+            .require_active_token("n1", 1_000)
+            .is_err());
+        // No lease yet: not the holder.
+        assert_eq!(
+            ha.require_active_token("n1", 1_000),
+            Err(HaReject::NotHolder)
+        );
+        let lease = ha.acquire_or_renew("n1", 1_000, 15_000).unwrap();
+        assert_eq!(
+            ha.require_active_token("n1", 2_000),
+            Ok(FenceToken(lease.term))
+        );
+        assert_eq!(
+            ha.require_active_token("n2", 2_000),
+            Err(HaReject::ForeignHolder {
+                holder: "n1".to_string()
+            })
+        );
+        // Wall-clock expiry fails closed.
+        assert_eq!(
+            ha.require_active_token("n1", 1_000 + 15_000),
+            Err(HaReject::NotHolder)
+        );
+        ha.step_down("n1").unwrap();
+        assert_eq!(
+            ha.require_active_token("n1", 2_000),
+            Err(HaReject::NotHolder)
+        );
+    }
+
+    #[test]
+    fn require_active_token_never_blocks_on_contended_lock() {
+        let ha = HaCoordinator::memory("n1", 15_000);
+        ha.acquire_or_renew("n1", 1_000, 15_000).unwrap();
+        std::thread::scope(|scope| {
+            // Hold the inner mutex on this thread; the worker
+            // thread must shed, not queue behind us.
+            let _held = ha.inner.lock().unwrap();
+            let worker = scope.spawn(|| ha.require_active_token("n1", 2_000));
+            assert_eq!(worker.join().unwrap(), Err(HaReject::Busy));
+        });
+    }
+
+    #[tokio::test]
+    async fn watch_broadcasts_fence_state_without_lock() {
+        let ha = HaCoordinator::memory("n1", 15_000);
+        let mut rx = ha.subscribe_fence();
+        let lease = ha.acquire_or_renew("n1", 1_000, 15_000).unwrap();
+        rx.changed().await.unwrap();
+        let state = rx.borrow().clone();
+        assert_eq!(state.term, lease.term);
+        assert_eq!(state.holder_id, "n1");
+        assert_eq!(state.role, HaRole::Active);
+        assert!(state.enabled);
+        assert!(state.local_deadline.is_some());
+        assert_eq!(ha.fence_state(), state);
+        ha.step_down("n1").unwrap();
+        rx.changed().await.unwrap();
+        let idle = rx.borrow().clone();
+        assert_eq!(idle.role, HaRole::Standby);
+        assert!(idle.holder_id.is_empty());
+        assert!(idle.local_deadline.is_none());
+        assert_eq!(ha.fence_state(), idle);
+    }
+
+    #[test]
+    fn local_deadline_set_on_self_acquire_cleared_on_fence() {
+        let ha = HaCoordinator::memory("n1", 15_000);
+        assert!(ha.local_deadline().is_none());
+        let lease = ha.acquire_or_renew("n1", 1_000, 15_000).unwrap();
+        assert!(ha.local_deadline().is_some());
+        // Stale term from the matching holder fences the lease.
+        let err = ha.validate_fence("n1", lease.term + 1, 2_000).unwrap_err();
+        assert_eq!(
+            err,
+            HaReject::StaleTerm {
+                have: lease.term,
+                got: lease.term + 1
+            }
+        );
+        assert_eq!(ha.lease().role, HaRole::Fenced);
+        assert!(ha.local_deadline().is_none());
+    }
+
+    #[test]
+    fn local_deadline_cleared_on_foreign_handover() {
+        let dir =
+            std::env::temp_dir().join(format!("runner-ha-x4-{}-{}", std::process::id(), unix_ms()));
+        let node_a = HaCoordinator::open_file(&dir, "a", 15_000).unwrap();
+        node_a.acquire_or_renew("a", 1_000, 100).unwrap();
+        assert!(node_a.local_deadline().is_some());
+        // Peer takes over after the wall-clock TTL lapses.
+        let node_b = HaCoordinator::open_file(&dir, "b", 15_000).unwrap();
+        node_b.acquire_or_renew("b", 1_000 + 100, 15_000).unwrap();
+        // Reloading the foreign lease drops our deadline.
+        let lease = node_a.lease();
+        assert_eq!(lease.holder_id, "b");
+        assert!(node_a.local_deadline().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_holder_table() {
+        let live = |term: u64, holder: &str, role: HaRole| HaLease {
+            term,
+            holder_id: holder.to_string(),
+            role,
+            leased_until_ms: 9_999_999,
+        };
+        // Empty checkpoint accepts anything.
+        assert!(gate_holder(None, &live(0, "", HaRole::Standby)).is_ok());
+        let current = live(4, "a", HaRole::Active);
+        // Succession by term advance always wins.
+        assert!(gate_holder(Some(&current), &live(5, "b", HaRole::Active)).is_ok());
+        // Same-holder rewrite is fine.
+        assert!(gate_holder(Some(&current), &live(4, "a", HaRole::Active)).is_ok());
+        // Older terms are stale.
+        assert_eq!(
+            gate_holder(Some(&current), &live(3, "a", HaRole::Active)),
+            Err(HaReject::StaleTerm { have: 4, got: 3 })
+        );
+        // Same-term foreign holder is a split-brain attempt.
+        assert_eq!(
+            gate_holder(Some(&current), &live(4, "b", HaRole::Active)),
+            Err(HaReject::ForeignHolder {
+                holder: "a".to_string()
+            })
+        );
+        // Fencing (active -> fenced, same term/holder) passes.
+        assert!(gate_holder(Some(&current), &live(4, "a", HaRole::Fenced)).is_ok());
+        // But a fenced lease cannot be revived by rewrite.
+        let fenced = live(4, "a", HaRole::Fenced);
+        assert_eq!(
+            gate_holder(Some(&fenced), &live(4, "a", HaRole::Active)),
+            Err(HaReject::NotHolder)
+        );
+    }
+
+    #[test]
+    fn publish_snapshot_refuses_non_holder() {
+        let idle = HaCoordinator::memory("s1", 60_000);
+        assert_eq!(
+            idle.publish_snapshot(CoordinatorSnapshot::default()),
+            Err(HaReject::NotHolder)
+        );
+        idle.acquire_or_renew("s1", unix_ms(), 60_000).unwrap();
+        assert!(idle
+            .publish_snapshot(CoordinatorSnapshot::default())
+            .is_ok());
+
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-x4b-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let node_a = HaCoordinator::open_file(&dir, "a", 60_000).unwrap();
+        node_a.acquire_or_renew("a", unix_ms(), 60_000).unwrap();
+        let node_b = HaCoordinator::open_file(&dir, "b", 60_000).unwrap();
+        assert_eq!(
+            node_b.publish_snapshot(CoordinatorSnapshot::default()),
+            Err(HaReject::ForeignHolder {
+                holder: "a".to_string()
+            })
+        );
+        assert!(node_a
+            .publish_snapshot(CoordinatorSnapshot::default())
+            .is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_backend_gates_conflicting_stores_typed() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-x4c-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let mut backend = FileHaBackend::open(&dir).unwrap();
+        let lease = |term: u64, holder: &str, role: HaRole| HaLease {
+            term,
+            holder_id: holder.to_string(),
+            role,
+            leased_until_ms: unix_ms() + 60_000,
+        };
+        backend.store_lease(&lease(1, "a", HaRole::Active)).unwrap();
+        // Stale term refused with its type intact.
+        assert!(backend.store_lease(&lease(0, "a", HaRole::Active)).is_err());
+        assert_eq!(
+            backend.take_conflict(),
+            Some(HaReject::StaleTerm { have: 1, got: 0 })
+        );
+        // Same-term foreign holder refused.
+        assert!(backend.store_lease(&lease(1, "b", HaRole::Active)).is_err());
+        assert_eq!(
+            backend.take_conflict(),
+            Some(HaReject::ForeignHolder {
+                holder: "a".to_string()
+            })
+        );
+        // Fence, then refuse the unfence-by-rewrite.
+        backend.store_lease(&lease(1, "a", HaRole::Fenced)).unwrap();
+        assert!(backend.store_lease(&lease(1, "a", HaRole::Active)).is_err());
+        assert_eq!(backend.take_conflict(), Some(HaReject::NotHolder));
+        // Term succession still wins after fencing.
+        backend.store_lease(&lease(2, "b", HaRole::Active)).unwrap();
+        assert_eq!(backend.load_lease().unwrap().unwrap().holder_id, "b");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn envelope_authoritative_with_legacy_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-x4d-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Pre-envelope checkpoint: legacy halves only.
+        let legacy_lease = HaLease {
+            term: 3,
+            holder_id: "old".to_string(),
+            role: HaRole::Active,
+            leased_until_ms: unix_ms() + 60_000,
+        };
+        let legacy_snapshot = CoordinatorSnapshot {
+            term: 3,
+            holder_id: "old".to_string(),
+            ..CoordinatorSnapshot::default()
+        };
+        fs::write(
+            dir.join("lease.json"),
+            serde_json::to_vec(&legacy_lease).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("snapshot.json"),
+            serde_json::to_vec(&legacy_snapshot).unwrap(),
+        )
+        .unwrap();
+        let mut backend = FileHaBackend::open(&dir).unwrap();
+        assert_eq!(backend.load_lease().unwrap().unwrap().term, 3);
+        assert_eq!(backend.load_snapshot().unwrap().unwrap().term, 3);
+        // A new store stamps the envelope; loads follow it.
+        let fresh = HaLease {
+            term: 4,
+            holder_id: "new".to_string(),
+            role: HaRole::Active,
+            leased_until_ms: unix_ms() + 60_000,
+        };
+        backend
+            .store_all(&fresh, &CoordinatorSnapshot::default())
+            .unwrap();
+        assert!(dir.join("envelope.json").is_file());
+        assert_eq!(backend.load_lease().unwrap().unwrap().holder_id, "new");
+        // A torn envelope falls back to the mirrored halves.
+        fs::write(dir.join("envelope.json"), b"{torn").unwrap();
+        assert_eq!(backend.load_lease().unwrap().unwrap().term, 4);
+        assert!(backend.load_snapshot().is_ok());
+        // A missing envelope falls back too.
+        fs::remove_file(dir.join("envelope.json")).unwrap();
+        assert_eq!(backend.load_lease().unwrap().unwrap().holder_id, "new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_compacts_to_current_term_and_heals_garbage() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-x4e-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let ha = HaCoordinator::open_file(&dir, "n", 60_000).unwrap();
+        ha.acquire_or_renew("n", 1_000, 60_000).unwrap();
+        ha.step_down("n").unwrap();
+        // Inject garbage plus a superseded record before term 3.
+        use std::fmt::Write as _;
+        let mut wal = fs::read_to_string(dir.join("wal.jsonl")).unwrap();
+        writeln!(wal, "not json at all").unwrap();
+        writeln!(wal, "{{\"file\":\"lease.json\",\"term\":1}}").unwrap();
+        fs::write(dir.join("wal.jsonl"), wal).unwrap();
+        ha.acquire_or_renew("n", 2_000, 60_000).unwrap();
+        let wal = fs::read_to_string(dir.join("wal.jsonl")).unwrap();
+        let lines: Vec<&str> = wal.lines().collect();
+        assert_eq!(lines.len(), 3, "lease + snapshot + envelope: {wal}");
+        for line in lines {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["term"], 3, "{line}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monotonic_deadline_enforced_inside_wall_window() {
+        let ha = HaCoordinator::memory("n1", 15_000);
+        ha.acquire_or_renew("n1", 1_000, 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Wall clock still inside the lease, monotonic TTL gone.
+        assert_eq!(
+            ha.require_active_token("n1", 1_000),
+            Err(HaReject::NotHolder)
+        );
+    }
+
+    static HA_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn coordinator_object_backend_selection_fails_closed() {
+        let _guard = HA_ENV_MUTEX.lock().unwrap();
+        for key in ["RUNNER_HA_OBJECT_ACCESS_KEY", "RUNNER_HA_OBJECT_SECRET_KEY"] {
+            std::env::remove_var(key);
+        }
+        let mut config = runner_core::config::RunnerConfig::default();
+        config.ha.enabled = true;
+        config.ha.node_id = "node-a".to_string();
+        config.ha.backend = Some("object".to_string());
+        // Missing or non-HTTP buckets refuse.
+        assert!(coordinator_from_config(&config).is_err());
+        config.ha.object_bucket = Some("ftp://objects.test/ha".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        config.ha.object_bucket = Some("not a url".to_string());
+        assert!(coordinator_from_config(&config).is_err());
+        // Escaping keys refuse.
+        config.ha.object_bucket = Some("https://objects.test/ha".to_string());
+        config.ha.object_key = Some("../escape.json".to_string());
+        let err = coordinator_from_config(&config).err().expect("bad key");
+        assert!(err.contains("object_key"), "{err}");
+        config.ha.object_key = None;
+        // A lone credential half fails closed (env cleared above).
+        config.ha.object_access_key = Some("lone-access".to_string());
+        let err = coordinator_from_config(&config).err().expect("half creds");
+        assert!(err.contains("both access and secret"), "{err}");
+        config.ha.object_access_key = None;
+        // Air-gapped hosts refuse before any dial.
+        config.security.air_gapped = true;
+        let err = coordinator_from_config(&config).err().expect("refused");
+        assert!(err.contains("air-gapped"), "{err}");
+        assert!(!err.contains("ha object GET"), "{err}");
+        config.security.air_gapped = false;
+        // Otherwise construction hydrates from the endpoint: an
+        // unreachable bucket fails here with a transport error that
+        // never echoes credentials.
+        config.ha.object_access_key = Some("acc".to_string());
+        config.ha.object_secret_key = Some("sec".to_string());
+        config.ha.object_bucket = Some("http://127.0.0.1:1/ha".to_string());
+        let err = coordinator_from_config(&config).err().expect("dials");
+        assert!(err.contains("ha object GET"), "{err}");
+        assert!(!err.contains("acc"), "{err}");
+        assert!(!err.contains("sec"), "{err}");
+    }
+
+    #[test]
+    fn strict_validation_covers_object_backend() {
+        let mut ha = runner_core::config::HaConfig {
+            enabled: true,
+            node_id: "node-a".to_string(),
+            backend: Some("object".to_string()),
+            ..runner_core::config::HaConfig::default()
+        };
+        // No bucket refuses.
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.object_bucket = Some("ftp://objects.test/ha".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
+        // Bucket alone passes (the key defaults); an explicit bad
+        // key refuses while a good one passes.
+        ha.object_bucket = Some("https://objects.test/ha".to_string());
+        assert!(validate_ha_strict(&ha).is_ok());
+        ha.object_key = Some("../escape.json".to_string());
+        assert!(validate_ha_strict(&ha).is_err());
+        ha.object_key = Some("ha/envelope.json".to_string());
+        assert!(validate_ha_strict(&ha).is_ok());
     }
 }

@@ -216,6 +216,15 @@ pub fn read_psi_file(dir: &Path, resource: &str) -> io::Result<PsiFile> {
     parse_psi_file(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Memory PSI `some avg10` from a `/proc`-shaped root. Fail-open
+/// (`None` off-Linux or when pressure files are absent) for the
+/// memory telemetry integration.
+pub fn memory_psi_some_avg10(proc_root: &Path) -> Option<f64> {
+    read_psi_file(&proc_root.join("pressure"), "memory")
+        .map(|file| file.some.avg10)
+        .ok()
+}
+
 /// Read a live snapshot from the runner slice when it publishes
 /// pressure files, otherwise from `/proc/pressure`.
 #[cfg(unix)]

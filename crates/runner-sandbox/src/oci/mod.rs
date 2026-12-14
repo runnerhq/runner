@@ -234,10 +234,19 @@ pub struct OciLinuxCpu {
     pub period: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OciLinuxMemory {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
+    /// OCI `reservation` (`memory.low` soft protection): omitted
+    /// unless [`OciBundleSpec::with_memory_qos`] set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<i64>,
+    /// OCI `swap` (total memory+swap): omitted unless
+    /// `with_memory_qos` set it. Validated `>= limit` when a
+    /// limit is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -390,6 +399,20 @@ pub struct OciVolume {
     pub source: PathBuf,
     pub destination: String,
     pub readonly: bool,
+}
+
+/// Job environment cgroup caps: always `MEMORY_LIMIT`
+/// (bytes), plus `CPU_WEIGHT` when a weight is configured.
+/// Pure.
+pub fn runtime_memory_env(
+    memory_max_bytes: u64,
+    cpu_weight: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![("MEMORY_LIMIT", memory_max_bytes.to_string())];
+    if let Some(weight) = cpu_weight {
+        env.push(("CPU_WEIGHT", weight.to_string()));
+    }
+    env
 }
 
 /// Validate a cpuset list (`0-3,8`): non-empty, digits with
@@ -619,14 +642,97 @@ impl OciBundleSpec {
         // `with_cpuset`/`with_cpu_period_us` never matters.
         let mut cpu = cpu;
         cpu.weight = Some(cpu_weight);
+        let mut memory = self
+            .linux
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.memory.clone())
+            .unwrap_or_default();
+        // An earlier `with_memory_qos` swap below the new limit
+        // would silently unbind the cap: fail closed instead.
+        if memory
+            .swap
+            .is_some_and(|swap| swap < memory_max_bytes as i64)
+        {
+            return Err(format!(
+                "container memory limit {memory_max_bytes} exceeds configured swap {}",
+                memory.swap.unwrap_or(0)
+            ));
+        }
+        memory.limit = Some(memory_max_bytes as i64);
         self.linux.resources = Some(OciLinuxResources {
             cpu: Some(cpu),
-            memory: Some(OciLinuxMemory {
-                limit: Some(memory_max_bytes as i64),
-            }),
+            memory: Some(memory),
             pids,
             devices,
         });
+        Ok(self)
+    }
+
+    /// Set OCI `memory.reservation` (`memory.low`) and/or
+    /// `memory.swap` (total memory+swap). `None` leaves that key
+    /// unset; `swap` below the configured `limit` (or negative
+    /// values) fails closed. Merges, so call order against
+    /// [`with_limits`](Self::with_limits) never matters.
+    pub fn with_memory_qos(
+        mut self,
+        reservation_bytes: Option<i64>,
+        swap_total_bytes: Option<i64>,
+    ) -> Result<Self, String> {
+        if reservation_bytes.is_some_and(|v| v < 0) {
+            return Err("container memory reservation must be >= 0".to_string());
+        }
+        if swap_total_bytes.is_some_and(|v| v < 0) {
+            return Err("container memory swap must be >= 0".to_string());
+        }
+        let limit = self
+            .linux
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.memory.as_ref())
+            .and_then(|memory| memory.limit);
+        if let (Some(swap), Some(limit)) = (swap_total_bytes, limit) {
+            if swap < limit {
+                return Err(format!(
+                    "container memory swap {swap} is below limit {limit}"
+                ));
+            }
+        }
+        let resources = self.linux.resources.get_or_insert(OciLinuxResources {
+            cpu: None,
+            memory: None,
+            pids: None,
+            devices: Vec::new(),
+        });
+        let memory = resources.memory.get_or_insert_with(OciLinuxMemory::default);
+        if reservation_bytes.is_some() {
+            memory.reservation = reservation_bytes;
+        }
+        if swap_total_bytes.is_some() {
+            memory.swap = swap_total_bytes;
+        }
+        Ok(self)
+    }
+
+    /// Cap one `tmpfs` mount (`/tmp`, `/dev/shm`) with
+    /// `size=<max_bytes>` so tmpfs fill returns `ENOSPC`
+    /// instead of OOM-killing the sandbox. Unknown
+    /// destinations, non-`tmpfs` mounts, and zero caps fail
+    /// closed; an existing `size=` option is replaced.
+    pub fn with_bounded_tmpfs(mut self, mount_dest: &str, max_bytes: u64) -> Result<Self, String> {
+        if max_bytes == 0 {
+            return Err("tmpfs bound must be at least 1 byte".to_string());
+        }
+        let mount = self
+            .mounts
+            .iter_mut()
+            .find(|mount| mount.destination == mount_dest)
+            .ok_or_else(|| format!("no such container mount: {mount_dest:?}"))?;
+        if mount.mount_type.as_deref() != Some("tmpfs") {
+            return Err(format!("container mount {mount_dest:?} is not tmpfs"));
+        }
+        mount.options.retain(|opt| !opt.starts_with("size="));
+        mount.options.push(format!("size={max_bytes}"));
         Ok(self)
     }
 
@@ -3978,6 +4084,18 @@ pub struct PersistentContainerSpec {
     /// after start (OCI has no `dmem` key, so this never
     /// touches `config.json`).
     pub dmem_limit: Option<(String, u64)>,
+    /// OCI `memory.reservation` bytes (`None` omits it).
+    pub memory_reservation_bytes: Option<i64>,
+    /// OCI `memory.swap` total memory+swap bytes (`None`
+    /// omits it; validated `>= limit`).
+    pub memory_swap_bytes: Option<i64>,
+    /// `memory.high` bytes, enforced on the live slice after
+    /// start (`None` skips it).
+    pub memory_high_bytes: Option<u64>,
+    /// `memory.swap.max` MiB on the live slice (`None` skips).
+    pub memory_swap_max_mb: Option<u64>,
+    /// `memory.oom.group = 1` on the live slice.
+    pub memory_oom_group: bool,
 }
 
 /// Write `config.json` for a persistent machine container and
@@ -4032,6 +4150,9 @@ pub async fn start_persistent_container(
     }
     if let Some(period_us) = spec.cpu_period_us {
         bundle = bundle.with_cpu_period_us(period_us)?;
+    }
+    if spec.memory_reservation_bytes.is_some() || spec.memory_swap_bytes.is_some() {
+        bundle = bundle.with_memory_qos(spec.memory_reservation_bytes, spec.memory_swap_bytes)?;
     }
     bundle = bundle.with_offline_network(spec.no_network);
     create_owned_dir(&spec.bundle_dir).map_err(|e| {
@@ -4258,6 +4379,12 @@ pub struct SlicePlacement {
     /// `dmem` region + byte cap (applied only when the
     /// slice offers the `dmem` controller).
     pub dmem_limit: Option<(String, u64)>,
+    /// `memory.high` in bytes (soft reclaim throttle knee).
+    pub memory_high_bytes: Option<u64>,
+    /// `memory.swap.max` in MiB (`Some(0)` disables swap).
+    pub memory_swap_max_mb: Option<u64>,
+    /// `memory.oom.group = 1` (atomic tree kill on OOM).
+    pub memory_oom_group: bool,
 }
 
 impl SlicePlacement {
@@ -4268,6 +4395,9 @@ impl SlicePlacement {
             || self.cpuset_mems.is_some()
             || self.cpu_max.is_some()
             || self.dmem_limit.is_some()
+            || self.memory_high_bytes.is_some()
+            || self.memory_swap_max_mb.is_some()
+            || self.memory_oom_group
     }
 }
 
@@ -4309,6 +4439,21 @@ pub fn apply_slice_placement(
                 .set_dmem_max(region, &limit.to_string())
                 .map_err(|e| format!("set dmem.max: {e}"))?;
         }
+    }
+    if let Some(bytes) = placement.memory_high_bytes {
+        slice
+            .set_memory_high_bytes(bytes)
+            .map_err(|e| format!("set memory.high: {e}"))?;
+    }
+    if let Some(mb) = placement.memory_swap_max_mb {
+        slice
+            .set_memory_swap_max_mb(mb)
+            .map_err(|e| format!("set memory.swap.max: {e}"))?;
+    }
+    if placement.memory_oom_group {
+        slice
+            .set_memory_oom_group(true)
+            .map_err(|e| format!("set memory.oom.group: {e}"))?;
     }
     Ok(())
 }
@@ -4421,6 +4566,130 @@ mod tests {
     }
 
     #[test]
+    fn memory_qos_merges_and_keeps_default_json_identical() {
+        let plain = OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+            .with_limits(100, 1024)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let mem = &plain["linux"]["resources"]["memory"];
+        assert!(mem.get("reservation").is_none(), "{mem}");
+        assert!(mem.get("swap").is_none(), "{mem}");
+        for bundle in [
+            OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+                .with_memory_qos(Some(512), Some(2048))
+                .unwrap()
+                .with_limits(100, 1024)
+                .unwrap(),
+            OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+                .with_limits(100, 1024)
+                .unwrap()
+                .with_memory_qos(Some(512), Some(2048))
+                .unwrap(),
+        ] {
+            let json = bundle.to_json().unwrap();
+            let mem = &json["linux"]["resources"]["memory"];
+            assert_eq!(mem["limit"], serde_json::json!(1024));
+            assert_eq!(mem["reservation"], serde_json::json!(512));
+            assert_eq!(mem["swap"], serde_json::json!(2048));
+        }
+        // `None` legs are no-ops.
+        let noop = OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+            .with_memory_qos(None, None)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let mem = &noop["linux"]["resources"]["memory"];
+        assert!(mem.get("reservation").is_none());
+        let parsed: OciBundleSpec = serde_json::from_value(plain).unwrap();
+        let mem = parsed
+            .linux
+            .resources
+            .as_ref()
+            .unwrap()
+            .memory
+            .as_ref()
+            .unwrap();
+        assert_eq!(mem.reservation, None);
+        assert_eq!(mem.swap, None);
+    }
+
+    #[test]
+    fn memory_qos_refuses_bad_bounds() {
+        let base = || OciBundleSpec::new(vec!["sleep".to_string()], Vec::new());
+        assert!(base().with_memory_qos(Some(-1), None).is_err());
+        assert!(base().with_memory_qos(None, Some(-1)).is_err());
+        // Swap below the configured limit fails closed, either order.
+        assert!(base()
+            .with_limits(100, 2048)
+            .unwrap()
+            .with_memory_qos(None, Some(1024))
+            .is_err());
+        assert!(base()
+            .with_memory_qos(None, Some(1024))
+            .unwrap()
+            .with_limits(100, 2048)
+            .is_err());
+    }
+
+    #[test]
+    fn bounded_tmpfs_caps_and_replaces_size() {
+        let base = || {
+            OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+                .with_service_runtime_mounts(64)
+                .unwrap()
+        };
+        let bundle = base().with_bounded_tmpfs("/tmp", 1024).unwrap();
+        let tmp = bundle
+            .mounts
+            .iter()
+            .find(|mount| mount.destination == "/tmp")
+            .unwrap();
+        // Re-capping replaces the old `size=64M` instead of stacking.
+        assert_eq!(
+            tmp.options
+                .iter()
+                .filter(|opt| opt.starts_with("size="))
+                .count(),
+            1
+        );
+        assert!(tmp.options.contains(&"size=1024".to_string()));
+        assert!(tmp.options.contains(&"noexec".to_string()));
+        assert!(base().with_bounded_tmpfs("/tmp", 0).is_err());
+        assert!(base().with_bounded_tmpfs("/proc", 1024).is_err());
+        assert!(base().with_bounded_tmpfs("/nope", 1024).is_err());
+    }
+
+    #[test]
+    fn runtime_memory_env_emits_limit_and_optional_weight() {
+        assert_eq!(
+            runtime_memory_env(1024, Some(100)),
+            vec![
+                ("MEMORY_LIMIT", "1024".to_string()),
+                ("CPU_WEIGHT", "100".to_string()),
+            ]
+        );
+        assert_eq!(
+            runtime_memory_env(1024, None),
+            vec![("MEMORY_LIMIT", "1024".to_string())]
+        );
+    }
+
+    #[test]
+    fn slice_placement_memory_legs_enforce_when_set() {
+        assert!(SlicePlacement {
+            memory_high_bytes: Some(1024),
+            ..SlicePlacement::default()
+        }
+        .any());
+        assert!(SlicePlacement {
+            memory_oom_group: true,
+            ..SlicePlacement::default()
+        }
+        .any());
+    }
+
+    #[test]
     fn container_pid_parse_fails_closed() {
         assert_eq!(parse_container_pid(r#"{"pid": 4242}"#).unwrap(), 4242);
         for bad in [
@@ -4460,7 +4729,15 @@ mod tests {
         std::fs::create_dir_all(&slice_path).unwrap();
         // Knob files pre-exist (the kernel owns them on a live
         // slice; the setters refuse missing controllers).
-        for knob in ["cpuset.cpus", "cpuset.mems", "cpu.max", "dmem.max"] {
+        for knob in [
+            "cpuset.cpus",
+            "cpuset.mems",
+            "cpu.max",
+            "dmem.max",
+            "memory.high",
+            "memory.swap.max",
+            "memory.oom.group",
+        ] {
             std::fs::write(slice_path.join(knob), b"").unwrap();
         }
         let slice = CgroupSlice::new(slice_path.clone());
@@ -4471,6 +4748,9 @@ mod tests {
                 cpuset_mems: Some("0".to_string()),
                 cpu_max: Some((200, 10_000)),
                 dmem_limit: Some(("gpu0".to_string(), 1073741824)),
+                memory_high_bytes: Some(512 * 1024 * 1024),
+                memory_swap_max_mb: Some(0),
+                memory_oom_group: true,
             },
             Some(std::process::id()),
         )
@@ -4490,6 +4770,18 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(slice_path.join("dmem.max")).unwrap(),
             "gpu0 1073741824"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("memory.high")).unwrap(),
+            (512u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("memory.oom.group")).unwrap(),
+            "1"
         );
         // Unset knobs are skipped, never zeroed; a missing dmem
         // controller skips the cap without failing.
@@ -5536,6 +5828,11 @@ mod tests {
             cpuset_mems: None,
             cpu_period_us: None,
             dmem_limit: None,
+            memory_reservation_bytes: None,
+            memory_swap_bytes: None,
+            memory_high_bytes: None,
+            memory_swap_max_mb: None,
+            memory_oom_group: false,
         }
     }
 
