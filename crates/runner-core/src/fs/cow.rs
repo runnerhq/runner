@@ -833,9 +833,17 @@ pub fn atomic_write_in_dir(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io
     );
     let tmp = dir.join(format!(".{file_name}.{tag}.tmp"));
     let dest = dir.join(file_name);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let staged = (|| -> std::io::Result<()> {
-        std::fs::write(&tmp, bytes)?;
-        std::fs::File::open(&tmp)?.sync_data()?;
+        {
+            use std::io::Write;
+            let mut file = file;
+            file.write_all(bytes)?;
+            file.sync_data()?;
+        }
         std::fs::rename(&tmp, &dest)?;
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
@@ -1257,6 +1265,19 @@ mod tests {
         assert_eq!(dest, dir.path().join("data.json"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"{\"ok\":1}");
         // No staging turds leak beside the destination.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("data.json")]);
+        // Overwriting reuses the destination: the writable staging
+        // handle closes before rename, so no `.tmp` leaks and the
+        // new bytes land.
+        atomic_write_in_dir(dir.path(), "data.json", b"{\"ok\":2}").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("data.json")).unwrap(),
+            b"{\"ok\":2}"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
