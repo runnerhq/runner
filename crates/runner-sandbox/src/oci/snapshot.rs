@@ -22,6 +22,53 @@ const COMPLETE_MARKER: &str = ".complete";
 #[derive(Debug, Clone)]
 pub struct SnapshotCache {
     root: PathBuf,
+    /// Layer-cache lease dir for publish holds (`None` for detached
+    /// stores built with [`SnapshotCache::new`], which pin nothing).
+    pin_dir: Option<PathBuf>,
+}
+
+/// Exclusively-claimed staging directory: unpack into
+/// [`SnapshotStaging::path`], then [`SnapshotCache::commit_publish`]
+/// installs it. The handle owns a [`super::cache::PinLease`] on the
+/// snapshot digest from `begin_publish` until drop, so a concurrent
+/// GC pass skips the in-publish digest instead of reaping around
+/// a live publisher. Derefs to [`Path`] for ergonomic staging I/O.
+#[derive(Debug)]
+pub struct SnapshotStaging {
+    path: PathBuf,
+    _hold: Option<super::cache::PinLease>,
+}
+
+impl SnapshotStaging {
+    /// The claimed staging directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for SnapshotStaging {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for SnapshotStaging {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Chain digest over config `diff_ids`: `sha256:<hex>` of the
+/// newline-joined diff IDs (no trailing newline). Recorded in
+/// `.complete` so a published baseline stays attributable to the
+/// exact layer chain it was unpacked from.
+pub fn diff_ids_chain_digest(diff_ids: &[String]) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(diff_ids.join("\n").as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 /// One complete snapshot as seen by GC: content key and publish
@@ -45,9 +92,14 @@ pub enum ProvisionOutcome {
 }
 
 impl SnapshotCache {
-    /// Snapshot store rooted at an explicit directory.
+    /// Snapshot store rooted at an explicit directory. Detached:
+    /// publishes hold no GC pin (see [`SnapshotCache::beside_layer_cache`]
+    /// for the pinned production shape).
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            pin_dir: None,
+        }
     }
 
     /// Default root: `$XDG_CACHE_HOME/runner/snapshots`, else
@@ -82,9 +134,14 @@ impl SnapshotCache {
     /// volume (no cross-device clones), same private permissions,
     /// and hermetic tests stay self-contained. Every layer-cache
     /// walker is name-pattern based, so the extra subdirectory is
-    /// invisible to blob accounting.
+    /// invisible to blob accounting. Publishes pin the snapshot
+    /// digest in the layer cache's lease dir from `begin_publish`
+    /// until the staging handle drops.
     pub fn beside_layer_cache(cache: &LayerCache) -> Self {
-        Self::new(cache.dir().join("snapshots"))
+        Self {
+            root: cache.dir().join("snapshots"),
+            pin_dir: Some(cache.leases_dir()),
+        }
     }
 
     /// Store root (created lazily by publishing, never here).
@@ -128,10 +185,13 @@ impl SnapshotCache {
     }
 
     /// Exclusively claim a staging directory for a missing snapshot:
-    /// `Some` workdir wins the publish race, `None` means another
-    /// publisher owns it (complete, or fresh work in flight) and the
-    /// caller should provision directly instead of waiting.
-    pub fn begin_publish(&self, manifest_digest: &str) -> Result<Option<PathBuf>, String> {
+    /// `Some` staging handle wins the publish race, `None` means
+    /// another publisher owns it (complete, or fresh work in
+    /// flight) and the caller should provision directly instead of
+    /// waiting. The handle pins the digest against GC until it
+    /// drops (colocated stores only); a pin failure fails the
+    /// claim loudly rather than publishing unprotected.
+    pub fn begin_publish(&self, manifest_digest: &str) -> Result<Option<SnapshotStaging>, String> {
         // Validates the digest (garbage fails closed here).
         self.snapshot_dir(manifest_digest)?;
         if self.is_complete(manifest_digest) {
@@ -164,6 +224,14 @@ impl SnapshotCache {
             }
             let _ = std::fs::remove_dir_all(entry.path());
         }
+        // Pin before staging: a pin failure must leave no stray
+        // workdir behind for the next publisher to trip over (the
+        // pin itself drops with the error return).
+        let hold = self
+            .pin_dir
+            .as_ref()
+            .map(|dir| super::cache::PinLease::acquire(dir, manifest_digest))
+            .transpose()?;
         let staging = self.root.join(format!(
             "{hex}.tmp.{}-{}",
             std::process::id(),
@@ -174,15 +242,27 @@ impl SnapshotCache {
         ));
         std::fs::create_dir_all(&staging)
             .map_err(|e| format!("cannot stage snapshot {}: {e}", staging.display()))?;
-        Ok(Some(staging))
+        Ok(Some(SnapshotStaging {
+            path: staging,
+            _hold: hold,
+        }))
     }
 
     /// Atomically install a staged rootfs and mark it complete (the
     /// marker lands only after the rename, so readers never see a
     /// torn baseline). Returns the baseline rootfs path. Idempotent:
     /// a concurrently completed snapshot wins, our staging drops,
-    /// and the existing baseline is returned untouched.
-    pub fn commit_publish(&self, manifest_digest: &str, staging: &Path) -> Result<PathBuf, String> {
+    /// and the existing baseline is returned untouched. The marker
+    /// records the manifest digest plus, when the verified config
+    /// chain is known, the [`diff_ids_chain_digest`] second line
+    /// attributing the baseline to its layer chain (absent-chain
+    /// markers keep the historical bare-digest byte format).
+    pub fn commit_publish(
+        &self,
+        manifest_digest: &str,
+        staging: &Path,
+        diff_ids: Option<&[String]>,
+    ) -> Result<PathBuf, String> {
         let snapshot = self.snapshot_dir(manifest_digest)?;
         if self.is_complete(manifest_digest) {
             let _ = std::fs::remove_dir_all(staging);
@@ -194,7 +274,13 @@ impl SnapshotCache {
             .map_err(|e| format!("cannot create snapshot {}: {e}", snapshot.display()))?;
         std::fs::rename(staging, &rootfs)
             .map_err(|e| format!("cannot publish snapshot {}: {e}", snapshot.display()))?;
-        std::fs::write(snapshot.join(COMPLETE_MARKER), manifest_digest)
+        let mut marker = manifest_digest.to_string();
+        if let Some(diff_ids) = diff_ids {
+            marker.push('\n');
+            marker.push_str(&diff_ids_chain_digest(diff_ids));
+            marker.push('\n');
+        }
+        std::fs::write(snapshot.join(COMPLETE_MARKER), marker)
             .map_err(|e| format!("cannot mark snapshot {} complete: {e}", snapshot.display()))?;
         Ok(rootfs)
     }
@@ -331,11 +417,14 @@ fn disk_usage_tree(root: &Path) -> u64 {
 /// once. Lost publish races, clone failures, and publish failures
 /// all degrade to a direct unpack with a stderr notice (snapshots
 /// are an optimization — provisioning itself never depends on them).
+/// The verified config `diff_ids`, when known, are recorded as the
+/// published baseline's chain digest (see [`commit_publish`](SnapshotCache::commit_publish)).
 pub fn provision_rootfs<T>(
     snapshots: &SnapshotCache,
     manifest_digest: &str,
     mut unpack: impl FnMut(&Path) -> Result<T, String>,
     bundle_rootfs: &Path,
+    diff_ids: Option<&[String]>,
 ) -> Result<ProvisionOutcome, String> {
     use runner_core::fs::cow::cow_clone_tree;
 
@@ -357,7 +446,7 @@ pub fn provision_rootfs<T>(
                 unpack(bundle_rootfs)?;
                 return Ok(ProvisionOutcome::FreshlyUnpacked);
             }
-            match snapshots.commit_publish(manifest_digest, &staging) {
+            match snapshots.commit_publish(manifest_digest, &staging, diff_ids) {
                 Ok(rootfs) => {
                     clear_empty_dir(bundle_rootfs);
                     match cow_clone_tree(&rootfs, bundle_rootfs) {
@@ -439,7 +528,9 @@ mod tests {
         // A second publisher stands down while work is in flight.
         assert!(snapshots.begin_publish(&digest(2)).unwrap().is_none());
         std::fs::write(staging.join("f"), b"bytes").unwrap();
-        let rootfs = snapshots.commit_publish(&digest(2), &staging).unwrap();
+        let rootfs = snapshots
+            .commit_publish(&digest(2), &staging, None)
+            .unwrap();
         assert!(snapshots.is_complete(&digest(2)));
         assert_eq!(std::fs::read(rootfs.join("f")).unwrap(), b"bytes");
         assert!(!staging.exists());
@@ -475,13 +566,13 @@ mod tests {
         // First provision unpacks and publishes, then clones the
         // fresh baseline into the bundle.
         let first = dir.path().join("bundle-one");
-        let outcome = provision_rootfs(&snapshots, &digest(4), &mut unpack, &first).unwrap();
+        let outcome = provision_rootfs(&snapshots, &digest(4), &mut unpack, &first, None).unwrap();
         assert!(matches!(outcome, ProvisionOutcome::ClonedFromSnapshot(_)));
         assert_eq!(unpacks.get(), 1);
         assert_eq!(std::fs::read(first.join("bin").join("app")).unwrap(), b"v1");
         // Second provision clones without unpacking again.
         let second = dir.path().join("bundle-two");
-        let outcome = provision_rootfs(&snapshots, &digest(4), &mut unpack, &second).unwrap();
+        let outcome = provision_rootfs(&snapshots, &digest(4), &mut unpack, &second, None).unwrap();
         assert!(matches!(outcome, ProvisionOutcome::ClonedFromSnapshot(_)));
         assert_eq!(unpacks.get(), 1);
         assert_eq!(
@@ -499,7 +590,7 @@ mod tests {
         let _staging = snapshots.begin_publish(&digest(5)).unwrap().unwrap();
         let bundle = dir.path().join("bundle");
         let outcome =
-            provision_rootfs(&snapshots, &digest(5), fake_unpack(b"v2"), &bundle).unwrap();
+            provision_rootfs(&snapshots, &digest(5), fake_unpack(b"v2"), &bundle, None).unwrap();
         assert!(matches!(outcome, ProvisionOutcome::FreshlyUnpacked));
         assert_eq!(
             std::fs::read(bundle.join("bin").join("app")).unwrap(),
@@ -528,10 +619,12 @@ mod tests {
         {
             std::fs::write(staging.join("f"), b"plain").unwrap();
         }
-        snapshots.commit_publish(&digest(6), &staging).unwrap();
+        snapshots
+            .commit_publish(&digest(6), &staging, None)
+            .unwrap();
         let bundle = dir.path().join("bundle");
         let outcome =
-            provision_rootfs(&snapshots, &digest(6), fake_unpack(b"v3"), &bundle).unwrap();
+            provision_rootfs(&snapshots, &digest(6), fake_unpack(b"v3"), &bundle, None).unwrap();
         #[cfg(unix)]
         {
             assert!(matches!(outcome, ProvisionOutcome::FreshlyUnpacked));
@@ -553,7 +646,9 @@ mod tests {
         let snapshots = cache(dir.path());
         let staging = snapshots.begin_publish(&digest(7)).unwrap().unwrap();
         std::fs::write(staging.join("f"), vec![1u8; 100]).unwrap();
-        snapshots.commit_publish(&digest(7), &staging).unwrap();
+        snapshots
+            .commit_publish(&digest(7), &staging, None)
+            .unwrap();
         // Incomplete snapshots never list.
         let _other = snapshots.begin_publish(&digest(8)).unwrap().unwrap();
         let infos = snapshots.snapshots();
@@ -571,7 +666,9 @@ mod tests {
         // Publish a baseline first (bundle dirs arrive separately).
         let staging = snapshots.begin_publish(&digest(9)).unwrap().unwrap();
         std::fs::write(staging.join("f"), b"base").unwrap();
-        snapshots.commit_publish(&digest(9), &staging).unwrap();
+        snapshots
+            .commit_publish(&digest(9), &staging, None)
+            .unwrap();
         // Bundle scaffolding pre-creates the empty rootfs dir; the
         // clone must take its place, not fall back to unpacking.
         let bundle = dir.path().join("bundle");
@@ -581,7 +678,7 @@ mod tests {
             unpacks.set(unpacks.get() + 1);
             fake_unpack(b"wrong")(target)
         };
-        let outcome = provision_rootfs(&snapshots, &digest(9), &mut unpack, &bundle).unwrap();
+        let outcome = provision_rootfs(&snapshots, &digest(9), &mut unpack, &bundle, None).unwrap();
         assert!(matches!(outcome, ProvisionOutcome::ClonedFromSnapshot(_)));
         assert_eq!(unpacks.get(), 0);
         assert_eq!(std::fs::read(bundle.join("f")).unwrap(), b"base");
@@ -604,7 +701,8 @@ mod tests {
         // Staging fails, so the launch still provisions by unpacking
         // straight into the bundle (and publishes nothing).
         let bundle = dir.path().join("bundle");
-        let outcome = provision_rootfs(&snapshots, &digest(10), &mut unpack, &bundle).unwrap();
+        let outcome =
+            provision_rootfs(&snapshots, &digest(10), &mut unpack, &bundle, None).unwrap();
         assert!(matches!(outcome, ProvisionOutcome::FreshlyUnpacked));
         assert_eq!(calls.get(), 2);
         assert_eq!(
@@ -623,10 +721,10 @@ mod tests {
         std::fs::write(ours.join("f"), b"ours").unwrap();
         let rival = snapshots.begin_publish(&digest(12)).unwrap().unwrap();
         std::fs::write(rival.join("f"), b"theirs").unwrap();
-        snapshots.commit_publish(&digest(12), &rival).unwrap();
+        snapshots.commit_publish(&digest(12), &rival, None).unwrap();
         // Committing our staging against their digest adopts their
         // baseline, drops our work, and changes nothing.
-        let rootfs = snapshots.commit_publish(&digest(12), &ours).unwrap();
+        let rootfs = snapshots.commit_publish(&digest(12), &ours, None).unwrap();
         assert_eq!(std::fs::read(rootfs.join("f")).unwrap(), b"theirs");
         assert!(!ours.exists());
         assert!(snapshots.is_complete(&digest(12)));
@@ -652,5 +750,91 @@ mod tests {
         // Reaping leaves planted links alone.
         assert_eq!(snapshots.reap_stale(Duration::ZERO, SystemTime::now()), 0);
         assert!(outside.join("secret").exists());
+    }
+
+    #[test]
+    fn staging_handle_pins_digest_until_drop() {
+        use super::super::cache::LayerCache;
+
+        let dir = TempDir::new("snap-hold").unwrap();
+        let layers = LayerCache::new(dir.path().join("layers"));
+        let snapshots = SnapshotCache::beside_layer_cache(&layers);
+        assert!(layers.live_pins().is_empty());
+        // The claim pins the digest for the whole begin-to-commit
+        // window (a concurrent GC pass skips it).
+        let staging = snapshots.begin_publish(&digest(13)).unwrap().unwrap();
+        assert!(layers.live_pins().contains(&digest(13)));
+        std::fs::write(staging.join("f"), b"held").unwrap();
+        snapshots
+            .commit_publish(&digest(13), &staging, None)
+            .unwrap();
+        assert!(snapshots.is_complete(&digest(13)));
+        // The pin releases only when the handle drops — commit alone
+        // keeps the publisher protected through its trailing clone.
+        assert!(layers.live_pins().contains(&digest(13)));
+        drop(staging);
+        assert!(layers.live_pins().is_empty());
+    }
+
+    #[test]
+    fn detached_stores_publish_without_pins() {
+        use super::super::cache::LayerCache;
+
+        let dir = TempDir::new("snap-detached").unwrap();
+        let snapshots = cache(dir.path());
+        let layers = LayerCache::new(dir.path().join("layers"));
+        let staging = snapshots.begin_publish(&digest(14)).unwrap().unwrap();
+        std::fs::write(staging.join("f"), b"free").unwrap();
+        snapshots
+            .commit_publish(&digest(14), &staging, None)
+            .unwrap();
+        assert!(snapshots.is_complete(&digest(14)));
+        // No colocated lease dir, so nothing pins (and nothing was
+        // created in the unrelated layer cache).
+        assert!(layers.live_pins().is_empty());
+        assert!(!layers.leases_dir().exists());
+    }
+
+    #[test]
+    fn complete_marker_records_optional_chain_digest() {
+        let dir = TempDir::new("snap-chain").unwrap();
+        let snapshots = cache(dir.path());
+        let diff_ids = vec![digest(15), digest(16)];
+        let staging = snapshots.begin_publish(&digest(17)).unwrap().unwrap();
+        std::fs::write(staging.join("f"), b"chained").unwrap();
+        snapshots
+            .commit_publish(&digest(17), &staging, Some(&diff_ids))
+            .unwrap();
+        let marker = snapshots
+            .rootfs_path(&digest(17))
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".complete");
+        let body = std::fs::read_to_string(&marker).unwrap();
+        let mut lines = body.lines();
+        assert_eq!(lines.next().unwrap(), digest(17));
+        assert_eq!(lines.next().unwrap(), diff_ids_chain_digest(&diff_ids));
+        assert!(lines.next().is_none());
+        // The chain digest is order- and content-sensitive.
+        assert_ne!(
+            diff_ids_chain_digest(&diff_ids),
+            diff_ids_chain_digest(&[digest(16), digest(15)])
+        );
+        assert_ne!(
+            diff_ids_chain_digest(&diff_ids),
+            diff_ids_chain_digest(&diff_ids[..1])
+        );
+        // Absent-chain markers keep the bare-digest byte format.
+        let plain = snapshots.begin_publish(&digest(18)).unwrap().unwrap();
+        std::fs::write(plain.join("f"), b"plain").unwrap();
+        snapshots.commit_publish(&digest(18), &plain, None).unwrap();
+        let marker = snapshots
+            .rootfs_path(&digest(18))
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".complete");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), digest(18));
     }
 }

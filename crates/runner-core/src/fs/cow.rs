@@ -10,7 +10,13 @@
 //! [`cow_clone_tree`] duplicates whole trees with modes, symlinks,
 //! and measured statistics.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Maximum directory nesting [`cow_clone_tree`] will descend.
+/// Symlinked parents are canonicalized by the nesting check, but a
+/// deeply nested real tree would otherwise recurse without bound.
+pub const MAX_TREE_DEPTH: usize = 128;
 
 /// Native-clone support for one directory, as proven by an actual
 /// micro-clone (not by filesystem-name matching).
@@ -706,12 +712,150 @@ pub(crate) fn mirror_mode(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Clone one byte range between open files via `FICLONERANGE`
+/// (Linux only; Btrfs/XFS-with-reflink share extents, every other
+/// filesystem refuses and the caller falls back). Refuses `len ==
+/// 0`: a zero-length clone would "succeed" moving nothing, exactly
+/// like the pseudo-file trap the copy fallback guards.
+#[cfg(target_os = "linux")]
+pub fn cow_clone_range(
+    src: &std::fs::File,
+    src_off: u64,
+    dst: &std::fs::File,
+    dst_off: u64,
+    len: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cow_clone_range refuses zero length",
+        ));
+    }
+    /// Kernel `struct file_clone_range` (not exported by `libc`).
+    #[repr(C)]
+    struct FileCloneRange {
+        src_fd: libc::c_int,
+        pad: libc::c_uint,
+        src_offset: u64,
+        src_length: u64,
+        dest_offset: u64,
+    }
+    /// `FICLONERANGE` is `_IOW(0x94, 13, struct
+    /// file_clone_range)`; spelled out because `libc` does not
+    /// export the request number.
+    const FICLONERANGE: libc::c_ulong = (1 << 30) | (32 << 16) | (0x94 << 8) | 13;
+    let range = FileCloneRange {
+        src_fd: src.as_raw_fd(),
+        pad: 0,
+        src_offset: src_off,
+        src_length: len,
+        dest_offset: dst_off,
+    };
+    // SAFETY: both fds are live open files; the request reads the
+    // input struct only and performs no user-memory output.
+    let ret = unsafe {
+        libc::ioctl(
+            dst.as_raw_fd(),
+            FICLONERANGE,
+            &range as *const FileCloneRange,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Fail unless `a` and `b` live on one filesystem: unix `st_dev`,
+/// Windows volume serial. Link/rename tricks that require
+/// same-filesystem endpoints check here first and fail loud with
+/// `CrossesDevices` instead of corrupting across a boundary.
+#[cfg(any(unix, target_os = "windows"))]
+pub fn assert_same_filesystem(a: &Path, b: &Path) -> std::io::Result<()> {
+    let (a_dev, _) = file_identity(a)?;
+    let (b_dev, _) = file_identity(b)?;
+    if a_dev == b_dev {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::CrossesDevices,
+            format!(
+                "endpoints span filesystems: {} vs {}",
+                a.display(),
+                b.display()
+            ),
+        ))
+    }
+}
+
+/// Endpoint identity on other platforms: unstated (see
+/// [`file_identity`); callers must not assume same-filesystem).
+#[cfg(not(any(unix, target_os = "windows")))]
+pub fn assert_same_filesystem(_a: &Path, _b: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "filesystem identity unavailable on this platform",
+    ))
+}
+
+/// Counter disambiguating same-nanosecond staging files.
+static ATOMIC_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `bytes` to `dir/file_name` atomically: stage to a unique
+/// hidden temp strictly inside `dir` (never `/tmp`, so the final
+/// rename is `EXDEV`-immune), `sync_data` the temp, rename over the
+/// destination, then sync the directory (unix; Windows directory
+/// handles reject flushing). `file_name` must be a bare name —
+/// separators, empties, and dots fail loud with `InvalidInput`.
+pub fn atomic_write_in_dir(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("atomic write refuses non-bare name: {file_name:?}"),
+        ));
+    }
+    let tag = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0),
+        ATOMIC_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp = dir.join(format!(".{file_name}.{tag}.tmp"));
+    let dest = dir.join(file_name);
+    let staged = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp, bytes)?;
+        std::fs::File::open(&tmp)?.sync_data()?;
+        std::fs::rename(&tmp, &dest)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged.map(|()| dest)
+}
+
 /// Clone a directory tree: directories recreated with mirrored
 /// modes, regular files via [`cow_clone_file`], symlinks mirrored
 /// as symlinks. The destination must not exist (snapshot semantics —
 /// no merging); FIFOs, sockets, devices, and other exotics fail
-/// loud instead of silently dropping data. Hardlinks materialize as
-/// independent files; modification times are not preserved.
+/// loud instead of silently dropping data. Hardlinked sources stay
+/// hardlinked at the destination (falling back to independent
+/// clones where linking is impossible); nesting deeper than
+/// [`MAX_TREE_DEPTH`] fails loud; modification times are not
+/// preserved.
 pub fn cow_clone_tree(src: &Path, dst: &Path) -> std::io::Result<CowTreeStats> {
     cow_clone_tree_inner(src, dst, &[])
 }
@@ -765,7 +909,8 @@ fn cow_clone_tree_inner(
         native_clones: 0,
         fallback_copies: 0,
     };
-    clone_dir_into(src, dst, &mut stats, exclude_names)?;
+    let mut linked: HashMap<(u64, u64), PathBuf> = HashMap::new();
+    clone_dir_into(src, dst, &mut stats, exclude_names, 0, &mut linked)?;
     Ok(stats)
 }
 
@@ -826,6 +971,42 @@ fn dst_nests_unexcluded(src: &Path, dst: &Path, exclude: &[&str]) -> std::io::Re
     }
 }
 
+/// Clone one regular file inside a tree walk, preserving
+/// hardlinks: when the source identity already has a cloned
+/// sibling, link to the sibling instead of copying again. Link
+/// failure (`EXDEV`, permissions, unsupported volumes) falls back
+/// to [`cow_clone_file_inner`]; first sightings clone, then record
+/// their identity. Linked files count as native (no bytes moved,
+/// blocks stay shared).
+fn clone_file_with_links(
+    src_path: &Path,
+    dst_path: &Path,
+    linked: &mut HashMap<(u64, u64), PathBuf>,
+    stats: &mut CowTreeStats,
+) -> std::io::Result<()> {
+    if let Ok(identity) = file_identity(src_path) {
+        if let Some(sibling) = linked.get(&identity) {
+            if std::fs::hard_link(sibling, dst_path).is_ok() {
+                stats.native_clones += 1;
+                return Ok(());
+            }
+        }
+        let mechanism = cow_clone_file_inner(src_path, dst_path)?;
+        match mechanism {
+            CloneMechanism::Native => stats.native_clones += 1,
+            CloneMechanism::Fallback => stats.fallback_copies += 1,
+        }
+        linked.insert(identity, dst_path.to_path_buf());
+        return Ok(());
+    }
+    // Unstatable identity (tier-3): plain clone, no table entry.
+    match cow_clone_file_inner(src_path, dst_path)? {
+        CloneMechanism::Native => stats.native_clones += 1,
+        CloneMechanism::Fallback => stats.fallback_copies += 1,
+    }
+    Ok(())
+}
+
 /// Recursive tree worker: `src` is a directory, `dst` is created.
 /// Every entry is classified by symlink-blind metadata so links are
 /// never followed into.
@@ -834,7 +1015,18 @@ fn clone_dir_into(
     dst: &Path,
     stats: &mut CowTreeStats,
     exclude_names: &[&str],
+    depth: usize,
+    linked: &mut HashMap<(u64, u64), PathBuf>,
 ) -> std::io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "clone tree exceeds maximum depth {MAX_TREE_DEPTH}: {}",
+                src.display()
+            ),
+        ));
+    }
     std::fs::create_dir_all(dst).map_err(|e| {
         std::io::Error::new(
             e.kind(),
@@ -865,7 +1057,7 @@ fn clone_dir_into(
         let dst_path = dst.join(name);
         let file_type = std::fs::symlink_metadata(src_path)?.file_type();
         if file_type.is_dir() && !file_type.is_symlink() {
-            clone_dir_into(src_path, &dst_path, stats, exclude_names)?;
+            clone_dir_into(src_path, &dst_path, stats, exclude_names, depth + 1, linked)?;
         } else if file_type.is_symlink() {
             mirror_symlink(src_path, &dst_path)?;
             stats.symlinks += 1;
@@ -873,10 +1065,7 @@ fn clone_dir_into(
             let size = std::fs::metadata(src_path)
                 .map(|meta| meta.len())
                 .unwrap_or(0);
-            match cow_clone_file_inner(src_path, &dst_path)? {
-                CloneMechanism::Native => stats.native_clones += 1,
-                CloneMechanism::Fallback => stats.fallback_copies += 1,
-            }
+            clone_file_with_links(src_path, &dst_path, linked, stats)?;
             stats.files += 1;
             stats.bytes += size;
         } else {
@@ -988,6 +1177,124 @@ mod tests {
                 filesystem_type(Path::new("/missing-no-such-dir-xyz")),
                 "unknown"
             );
+        }
+    }
+
+    #[test]
+    fn tree_clone_preserves_hardlinks() {
+        let dir = crate::test_support::TempDir::new("cow-hardlink").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.bin"), b"shared-bytes").unwrap();
+        std::fs::hard_link(src.join("a.bin"), src.join("sub").join("b.bin")).unwrap();
+        let stats = cow_clone_tree(&src, &dir.path().join("dst")).unwrap();
+        assert_eq!(stats.files, 2);
+        let first = file_identity(&dir.path().join("dst").join("a.bin")).unwrap();
+        let second = file_identity(&dir.path().join("dst").join("sub").join("b.bin")).unwrap();
+        assert_eq!(first, second, "destination keeps the link");
+        assert_eq!(
+            std::fs::read(dir.path().join("dst").join("sub").join("b.bin")).unwrap(),
+            b"shared-bytes"
+        );
+    }
+
+    #[test]
+    fn tree_clone_refuses_beyond_max_depth() {
+        // Direct guard check (a real 132-level tree would blow
+        // Windows MAX_PATH): at the ceiling the walk proceeds,
+        // one past it fails loud with InvalidInput.
+        let dir = crate::test_support::TempDir::new("cow-depth").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut stats = CowTreeStats {
+            files: 0,
+            bytes: 0,
+            dirs: 0,
+            symlinks: 0,
+            native_clones: 0,
+            fallback_copies: 0,
+        };
+        let mut linked = HashMap::new();
+        clone_dir_into(
+            &src,
+            &dir.path().join("ok"),
+            &mut stats,
+            &[],
+            MAX_TREE_DEPTH,
+            &mut linked,
+        )
+        .unwrap();
+        let err = clone_dir_into(
+            &src,
+            &dir.path().join("deep"),
+            &mut stats,
+            &[],
+            MAX_TREE_DEPTH + 1,
+            &mut linked,
+        )
+        .expect_err("depth ceiling must fail loud");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("maximum depth"), "{err}");
+    }
+
+    #[test]
+    fn same_filesystem_accepts_one_volume() {
+        let dir = crate::test_support::TempDir::new("cow-samefs").unwrap();
+        let first = dir.path().join("a.txt");
+        let second = dir.path().join("b.txt");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        #[cfg(any(unix, target_os = "windows"))]
+        assert_same_filesystem(&first, &second).unwrap();
+        #[cfg(not(any(unix, target_os = "windows")))]
+        assert!(assert_same_filesystem(&first, &second).is_err());
+    }
+
+    #[test]
+    fn atomic_write_stages_inside_dir_and_rejects_names() {
+        let dir = crate::test_support::TempDir::new("cow-atomic").unwrap();
+        let dest = atomic_write_in_dir(dir.path(), "data.json", b"{\"ok\":1}").unwrap();
+        assert_eq!(dest, dir.path().join("data.json"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{\"ok\":1}");
+        // No staging turds leak beside the destination.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("data.json")]);
+        for bad in ["", ".", "..", "sub/file", "sub\\file"] {
+            let err =
+                atomic_write_in_dir(dir.path(), bad, b"x").expect_err("non-bare name must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clone_range_refuses_zero_and_moves_bytes_where_supported() {
+        let dir = crate::test_support::TempDir::new("cow-range").unwrap();
+        let src_path = dir.path().join("src.bin");
+        let dst_path = dir.path().join("dst.bin");
+        std::fs::write(&src_path, b"0123456789abcdef").unwrap();
+        let src = std::fs::File::open(&src_path).unwrap();
+        let dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dst_path)
+            .unwrap();
+        let err = cow_clone_range(&src, 0, &dst, 0, 0).expect_err("len 0 refuses");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Nonzero ranges clone where the filesystem allows (Btrfs,
+        // XFS-with-reflink) and refuse everywhere else; both
+        // outcomes are honest, but success must move exact bytes.
+        match cow_clone_range(&src, 4, &dst, 0, 8) {
+            Ok(()) => {
+                assert_eq!(std::fs::read(&dst_path).unwrap(), b"456789ab");
+            }
+            Err(_) => {
+                // Unsupported filesystem: the caller falls back.
+            }
         }
     }
 }

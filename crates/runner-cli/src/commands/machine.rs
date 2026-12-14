@@ -456,6 +456,133 @@ impl Drop for FdPollReader {
     }
 }
 
+/// Detach chord byte: `Ctrl-\` (`FS`, `0x1C`). A mux attach pump
+/// strips it from host stdin and detaches instead of forwarding.
+pub const DETACH_CHORD: u8 = 0x1C;
+
+/// Pure `Ctrl-\` detach-chord scanner: feed host stdin bytes, take
+/// the guest-bound run with chords stripped, and poll the latch.
+/// Stateless across feeds except the latch (the chord is one byte,
+/// so no partial match can straddle a boundary).
+#[derive(Debug, Default)]
+pub struct DetachChordScanner {
+    detached: bool,
+}
+
+impl DetachChordScanner {
+    /// Fresh scanner, latch clear.
+    pub fn new() -> Self {
+        DetachChordScanner::default()
+    }
+
+    /// Feed bytes; returns the guest-bound run with every chord
+    /// stripped. Each chord latches (see [`take_detached`](Self::take_detached)).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if !bytes.contains(&DETACH_CHORD) {
+            return bytes.to_vec();
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            if byte == DETACH_CHORD {
+                self.detached = true;
+            } else {
+                out.push(byte);
+            }
+        }
+        out
+    }
+
+    /// Take the detach latch (true once per chord, until the next).
+    pub fn take_detached(&mut self) -> bool {
+        std::mem::replace(&mut self.detached, false)
+    }
+}
+
+/// `AsyncRead` adapter stripping detach chords: bytes flow until the
+/// first chord, then EOF (the drive detaches; panes survive).
+/// [`chord_seen`](Self::chord_seen) tells detach-by-chord apart from
+/// a plain stdin EOF for the exit note.
+#[cfg(unix)]
+pub struct DetachChordReader<R> {
+    inner: R,
+    scanner: DetachChordScanner,
+    pending: std::collections::VecDeque<u8>,
+    eof: bool,
+    chord_seen: bool,
+}
+
+#[cfg(unix)]
+impl<R> DetachChordReader<R> {
+    /// Wrap an `AsyncRead` stdin leg (chord strips + EOFs).
+    pub fn new(inner: R) -> Self {
+        DetachChordReader {
+            inner,
+            scanner: DetachChordScanner::new(),
+            pending: std::collections::VecDeque::new(),
+            eof: false,
+            chord_seen: false,
+        }
+    }
+
+    /// Whether any chord arrived (detach-by-chord vs plain EOF).
+    pub fn chord_seen(&self) -> bool {
+        self.chord_seen
+    }
+}
+
+#[cfg(unix)]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DetachChordReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Staged bytes serve first.
+        if !self.pending.is_empty() {
+            let n = buf.remaining().min(self.pending.len());
+            for slot in buf.initialize_unfilled_to(n).iter_mut() {
+                *slot = self.pending.pop_front().expect("pending has bytes");
+            }
+            buf.advance(n);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.eof {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        // Stage one inner read, strip chords, latch EOF past a chord.
+        let mut scratch = [0u8; 4096];
+        let mut scratch_buf = tokio::io::ReadBuf::new(&mut scratch);
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, &mut scratch_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Ready(Ok(())) => {
+                let filled = scratch_buf.filled();
+                if filled.is_empty() {
+                    self.eof = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let stripped = self.scanner.feed(filled);
+                if self.scanner.take_detached() {
+                    self.eof = true;
+                    self.chord_seen = true;
+                }
+                self.pending.extend(stripped);
+                // A lone chord stages nothing: report EOF now (the
+                // latch proves EOF is chordal, never a stall).
+                if self.pending.is_empty() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let n = buf.remaining().min(self.pending.len());
+                for slot in buf.initialize_unfilled_to(n).iter_mut() {
+                    *slot = self.pending.pop_front().expect("pending has bytes");
+                }
+                buf.advance(n);
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +832,52 @@ mod tests {
             libc::close(write_fd);
             libc::close(read_fd);
         }
+    }
+
+    #[test]
+    fn detach_chord_scanner_strips_and_latches() {
+        assert_eq!(DETACH_CHORD, 0x1C);
+        let mut scanner = DetachChordScanner::new();
+        assert!(!scanner.take_detached());
+        // Clean bytes pass through untouched, latch clear.
+        assert_eq!(scanner.feed(b"echo hi\n"), b"echo hi\n");
+        assert!(!scanner.take_detached());
+        // Chords strip mid-run and latch exactly once each.
+        assert_eq!(scanner.feed(b"a\x1cb\x1cc"), b"abc");
+        assert!(scanner.take_detached());
+        assert!(!scanner.take_detached());
+        // A lone chord yields nothing but still latches.
+        assert!(scanner.feed(&[DETACH_CHORD]).is_empty());
+        assert!(scanner.take_detached());
+        // Feeds stay independent (one-byte chord, no straddle).
+        assert_eq!(scanner.feed(b"tail"), b"tail");
+        assert!(!scanner.take_detached());
+    }
+
+    // The adapter forwards until the first chord, then EOFs with
+    // the chord recorded (plain EOFs stay distinguishable).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detach_chord_reader_eofs_after_chord() {
+        use tokio::io::AsyncReadExt;
+        let inner = std::io::Cursor::new(b"ab\x1ccd".to_vec());
+        let mut reader = DetachChordReader::new(tokio::io::BufReader::new(inner));
+        assert!(!reader.chord_seen());
+        let mut first = vec![0u8; 2];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, b"ab");
+        // The chord run strips the chord, forwards the rest,
+        // then EOFs (chord recorded for the exit note).
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"cd");
+        assert!(reader.chord_seen());
+        // Plain EOF never trips the chord flag.
+        let inner = std::io::Cursor::new(b"xy".to_vec());
+        let mut plain = DetachChordReader::new(tokio::io::BufReader::new(inner));
+        let mut out = Vec::new();
+        plain.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"xy");
+        assert!(!plain.chord_seen());
     }
 }

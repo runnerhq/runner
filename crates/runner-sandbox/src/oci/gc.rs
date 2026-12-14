@@ -162,12 +162,15 @@ struct BlobCandidate {
 
 /// Collect cold layer blobs (atime age at or beyond the policy
 /// floor), oldest first. Blobs with unreadable access times are
-/// never candidates (fail-closed: unknown age is preserved).
+/// never candidates (fail-closed: unknown age is preserved), and
+/// neither are blobs holding a live pin (a concurrent pull's
+/// in-flight bytes must survive pressure from another process).
 fn collect_candidates(cache: &LayerCache, policy: GcPolicy, now: SystemTime) -> Vec<BlobCandidate> {
     let mut candidates = Vec::new();
     let Ok(entries) = std::fs::read_dir(cache.dir()) else {
         return candidates;
     };
+    let pinned = cache.live_pins();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path
@@ -178,6 +181,9 @@ fn collect_candidates(cache: &LayerCache, policy: GcPolicy, now: SystemTime) -> 
             && name.bytes().all(|b| b.is_ascii_hexdigit())
             && path.extension().is_none();
         if !is_blob {
+            continue;
+        }
+        if pinned.contains(&format!("sha256:{name}")) {
             continue;
         }
         let (accessed, size) = match entry
@@ -235,6 +241,9 @@ pub fn evict_to_target(
         triggered: true,
         ..GcOutcome::default()
     };
+    // Reap crash-orphaned pins before candidate selection so stale
+    // guards never shield evictable blobs.
+    cache.reap_stale_pins();
     for candidate in collect_candidates(cache, policy, now) {
         if policy.reached_target(metrics()?) {
             break;
@@ -324,11 +333,14 @@ pub struct SnapshotGcOutcome {
 /// Snapshots rebuild locally from layers (no network), so callers
 /// run this pass before blob eviction. The metrics closure is
 /// injected like [`evict_to_target`] for deterministic tests.
+/// `pinned` (usually the layer cache's live pins) protects
+/// in-publish snapshots from a concurrent collector.
 pub fn evict_snapshots_to_target(
     snapshots: &crate::oci::snapshot::SnapshotCache,
     policy: GcPolicy,
     metrics: &dyn Fn() -> Result<VolumeMetrics, String>,
     now: SystemTime,
+    pinned: &std::collections::HashSet<String>,
 ) -> Result<SnapshotGcOutcome, String> {
     if !policy.auto_evict {
         return Ok(SnapshotGcOutcome::default());
@@ -345,9 +357,13 @@ pub fn evict_snapshots_to_target(
         .snapshots()
         .into_iter()
         .filter(|info| {
-            now.duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(info.published_secs))
-                .unwrap_or_default()
-                >= policy.min_age
+            !pinned.contains(&info.digest)
+                && now
+                    .duration_since(
+                        SystemTime::UNIX_EPOCH + Duration::from_secs(info.published_secs),
+                    )
+                    .unwrap_or_default()
+                    >= policy.min_age
         })
         .collect();
     candidates.sort_by_key(|info| info.published_secs);
@@ -402,9 +418,16 @@ pub fn evict_snapshots_if_pressured(
     snapshots: &crate::oci::snapshot::SnapshotCache,
     policy: GcPolicy,
     now: SystemTime,
+    pinned: &std::collections::HashSet<String>,
 ) -> SnapshotGcOutcome {
     let free_before = sense_volume(snapshots.dir()).map(|m| m.free_bytes);
-    match evict_snapshots_to_target(snapshots, policy, &|| sense_volume(snapshots.dir()), now) {
+    match evict_snapshots_to_target(
+        snapshots,
+        policy,
+        &|| sense_volume(snapshots.dir()),
+        now,
+        pinned,
+    ) {
         Ok(outcome) => {
             if let Ok(free) = free_before {
                 if let Some(notice) =
@@ -453,6 +476,7 @@ pub fn evict_if_pressured(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::HashSet;
 
     const GB: u64 = 1024 * 1024 * 1024;
 
@@ -612,6 +636,47 @@ mod tests {
     }
 
     #[test]
+    fn live_pins_survive_eviction() {
+        let dir = runner_core::test_support::TempDir::new("gc-leased").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let store = ImageStore::new(cache.dir());
+        let pinned = write_blob(&cache, 0xaa, 100);
+        let loose = write_blob(&cache, 0xbb, 100);
+        let lease = cache.acquire_pin(&pinned).unwrap();
+        // Relentless pressure: everything cold evicts — except the
+        // pinned blob.
+        let now = SystemTime::now() + Duration::from_secs(200 * 86_400);
+        let outcome =
+            evict_to_target(&cache, &store, policy(), &|| Ok(vol(10_000, 100)), now).unwrap();
+        assert!(outcome.triggered);
+        assert_eq!(outcome.blobs_removed, 1);
+        assert!(cache.path_for(&pinned).unwrap().exists());
+        assert!(!cache.path_for(&loose).unwrap().exists());
+        // A stale pin protects nothing: with the guard dropped and
+        // an expired lease planted, the blob evicts like any other.
+        drop(lease);
+        std::fs::create_dir_all(cache.leases_dir()).unwrap();
+        let hex = &pinned["sha256:".len()..];
+        let stale = cache
+            .leases_dir()
+            .join(format!("{hex}.{}.deadbeef", std::process::id()));
+        std::fs::write(&stale, &pinned).unwrap();
+        let old = SystemTime::now()
+            .checked_sub(crate::oci::cache::PIN_LEASE_GRACE + Duration::from_secs(1))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let outcome =
+            evict_to_target(&cache, &store, policy(), &|| Ok(vol(10_000, 100)), now).unwrap();
+        assert_eq!(outcome.blobs_removed, 1);
+        assert!(!cache.path_for(&pinned).unwrap().exists());
+    }
+
+    #[test]
     fn eviction_cleans_manifests_with_missing_layers() {
         use crate::oci::cache::{StoredLayer, StoredManifest};
 
@@ -723,7 +788,7 @@ mod tests {
         let digest = digest_of(tag);
         let staging = snapshots.begin_publish(&digest).unwrap().unwrap();
         std::fs::write(staging.join("f"), vec![tag; size]).unwrap();
-        snapshots.commit_publish(&digest, &staging).unwrap();
+        snapshots.commit_publish(&digest, &staging, None).unwrap();
         digest
     }
 
@@ -764,8 +829,14 @@ mod tests {
             })
         };
         let measured = snapshots.disk_usage_bytes(&old);
-        let outcome =
-            evict_snapshots_to_target(&snapshots, policy(), &scripted, SystemTime::now()).unwrap();
+        let outcome = evict_snapshots_to_target(
+            &snapshots,
+            policy(),
+            &scripted,
+            SystemTime::now(),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert!(outcome.triggered);
         assert_eq!(outcome.snapshots_removed, 1);
         assert_eq!(outcome.bytes_freed, measured);
@@ -798,13 +869,64 @@ mod tests {
                 free_bytes: 9_000,
             })
         };
-        let outcome =
-            evict_snapshots_to_target(&snapshots, policy(), &scripted, SystemTime::now()).unwrap();
+        let outcome = evict_snapshots_to_target(
+            &snapshots,
+            policy(),
+            &scripted,
+            SystemTime::now(),
+            &HashSet::new(),
+        )
+        .unwrap();
         // Fresh baselines survive even a triggered pass; only the
         // backdated staging dir reaps.
         assert_eq!(outcome.snapshots_removed, 0);
         assert_eq!(outcome.stale_reaped, 1);
         assert!(snapshots.is_complete(&fresh));
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn snapshot_pass_skips_pinned_digests() {
+        let dir = runner_core::test_support::TempDir::new("gc-snap-pin").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let snapshots = crate::oci::snapshot::SnapshotCache::beside_layer_cache(&cache);
+        let guarded = publish_snapshot(&snapshots, 5, 100);
+        let exposed = publish_snapshot(&snapshots, 6, 100);
+        // Both backdate past the policy floor, so the pin — not age
+        // — decides which survives.
+        for digest in [&guarded, &exposed] {
+            let marker = snapshots
+                .rootfs_path(digest)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(".complete");
+            let ancient = SystemTime::now() - Duration::from_secs(200 * 86_400);
+            std::fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(ancient)
+                .unwrap();
+        }
+        let _lease = cache.acquire_pin(&guarded).unwrap();
+        let scripted = || {
+            Ok(VolumeMetrics {
+                total_bytes: 10_000,
+                free_bytes: 500,
+            })
+        };
+        let outcome = evict_snapshots_to_target(
+            &snapshots,
+            policy(),
+            &scripted,
+            SystemTime::now(),
+            &cache.live_pins(),
+        )
+        .unwrap();
+        assert!(outcome.triggered);
+        assert_eq!(outcome.snapshots_removed, 1);
+        assert!(snapshots.is_complete(&guarded));
+        assert!(!snapshots.is_complete(&exposed));
     }
 }

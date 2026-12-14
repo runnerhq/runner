@@ -753,6 +753,67 @@ impl MachineRuntime {
         ))
     }
 
+    /// Resolve the vsock UDS path plus the mux hello for a
+    /// sleep-proof multiplexed attach: running microvm slot, online
+    /// supervisor, validated client id and PTY size. Unknown
+    /// machines, non-microvm backends, unrunning slots, offline
+    /// supervisors, and invalid ids/sizes fail closed without
+    /// touching any session. The cursor starts fresh (`0, 0`);
+    /// reconnects advance it.
+    pub fn microvm_mux_attach_parts(
+        &self,
+        name: &str,
+        client_id: &str,
+        cols: u16,
+        rows: u16,
+        pane: Option<u16>,
+        read_only: bool,
+    ) -> Result<(PathBuf, crate::vsock::MuxHelloParams), String> {
+        let record = self.store.load_machine(name)?;
+        if record.backend != MachineBackend::Microvm {
+            return Err(format!(
+                "machine {:?} uses the {:?} backend: mux attach needs a microvm",
+                record.name, record.backend
+            ));
+        }
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for attach",
+                record.name, record.state
+            ));
+        }
+        if client_id.is_empty() || client_id.len() > runner_guest_agent::mux::CLIENT_ID_MAX {
+            return Err(format!(
+                "mux client_id must be 1..={} bytes",
+                runner_guest_agent::mux::CLIENT_ID_MAX
+            ));
+        }
+        runner_guest_agent::validate_pty_spec(&runner_guest_agent::PtySpec { cols, rows })?;
+        let vsock_uds = self
+            .slot_path(&record.name)
+            .join(MACHINE_RUN_SUBDIR)
+            .join(MACHINE_VSOCK_UDS);
+        if !vsock_uds.exists() {
+            return Err(format!(
+                "machine {:?} supervisor socket is offline ({} is missing); start the machine before attach",
+                record.name,
+                vsock_uds.display()
+            ));
+        }
+        Ok((
+            vsock_uds,
+            crate::vsock::MuxHelloParams {
+                client_id: client_id.to_string(),
+                read_only,
+                cols,
+                rows,
+                pane,
+                last_gen: 0,
+                last_seq: 0,
+            },
+        ))
+    }
+
     /// Profile service units for a microvm exec request: only when
     /// the record enables services AND the operator config allows
     /// them; anything else (including a profile that resolves to no
@@ -1251,6 +1312,33 @@ pub fn host_winsize_pty_spec() -> PtySpec {
     PtySpec { cols: 80, rows: 24 }
 }
 
+/// How a mux attach rides out host sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachSurvivalMode {
+    /// Suspend on `PreparingSleep`, reconnect on `Resumed` (needs a
+    /// power channel; panes never die on sleep).
+    Resilient,
+    /// Detach without parking (no power channel; panes still
+    /// survive server-side for a later rejoin).
+    ExitOnSleep,
+}
+
+impl AttachSurvivalMode {
+    /// Subscribe to power transitions for this mode. `Resilient`
+    /// starts the watcher; `ExitOnSleep` and unsupported platforms
+    /// yield `None`, and the drive runs unparked.
+    pub fn power_channel(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<runner_core::power::PowerEvent>> {
+        match self {
+            AttachSurvivalMode::Resilient => {
+                runner_core::power::start().map(|watcher| watcher.subscribe())
+            }
+            AttachSurvivalMode::ExitOnSleep => None,
+        }
+    }
+}
+
 /// RAII host terminal guard: saves the termios of `fd` on creation
 /// and restores it on drop, so a PTY session that puts the host
 /// terminal raw can never leak the raw mode.
@@ -1273,7 +1361,10 @@ impl PtyTermiosGuard {
         Ok(Self { fd, saved })
     }
 
-    /// Put the terminal raw (no echo, no line discipline).
+    /// Put the terminal raw (no echo, no line discipline), then
+    /// verify the mode actually landed: a half-raw terminal mangles
+    /// the whole attach (keys echo, Ctrl-C dies). Any verification
+    /// failure restores the saved mode and errors.
     pub fn make_raw(&self) -> Result<(), String> {
         let mut raw = self.saved;
         unsafe { libc::cfmakeraw(&mut raw) };
@@ -1283,15 +1374,57 @@ impl PtyTermiosGuard {
                 std::io::Error::last_os_error()
             ));
         }
+        let mut check: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(self.fd, &mut check) } != 0 {
+            self.restore();
+            return Err(format!(
+                "pty termios verify failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if check.c_lflag & (libc::ISIG | libc::ICANON | libc::ECHO) != 0 {
+            self.restore();
+            return Err("pty termios refused raw mode (ISIG/ICANON/ECHO stuck)".to_string());
+        }
         Ok(())
     }
+
+    /// Restore the saved mode (best effort; drop path ignores errors).
+    fn restore(&self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
+    }
 }
+
+/// Mode-reset program emitted to the host terminal when a raw PTY
+/// session ends: SGR reset, cursor visible, alt screen off. Guards
+/// against panes that die mid-fullscreen and orphan the modes on an
+/// otherwise healthy terminal.
+#[cfg(unix)]
+pub const ORPHAN_MODE_RESET: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1049l";
 
 #[cfg(unix)]
 impl Drop for PtyTermiosGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        self.restore();
+        // Best effort on a live terminal only: pipes and files must
+        // never see these bytes.
+        if unsafe { libc::isatty(self.fd) } == 1 {
+            let mut written = 0;
+            while written < ORPHAN_MODE_RESET.len() {
+                let rc = unsafe {
+                    libc::write(
+                        self.fd,
+                        ORPHAN_MODE_RESET[written..].as_ptr() as *const libc::c_void,
+                        ORPHAN_MODE_RESET.len() - written,
+                    )
+                };
+                if rc <= 0 {
+                    break;
+                }
+                written += rc as usize;
+            }
         }
     }
 }
@@ -1792,6 +1925,129 @@ mod tests {
         assert_eq!(request.argv, vec!["/bin/sh".to_string()]);
         assert_eq!(request.pty, Some(pty));
         assert_eq!(request.stream_stdin, Some(true));
+    }
+
+    #[test]
+    fn mux_attach_parts_validate_and_resolve() {
+        let (_dir, runtime) = runtime("rt-mux-attach-parts");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        assert!(runtime
+            .microvm_mux_attach_parts("ghost", "cli", 80, 24, None, false)
+            .is_err());
+        let err = runtime
+            .microvm_mux_attach_parts("proc", "cli", 80, 24, None, false)
+            .unwrap_err();
+        assert!(err.contains("needs a microvm"), "{err}");
+        let err = runtime
+            .microvm_mux_attach_parts("vm", "cli", 80, 24, None, false)
+            .unwrap_err();
+        assert!(err.contains("need running"), "{err}");
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        assert!(runtime
+            .microvm_mux_attach_parts("vm", "", 80, 24, None, false)
+            .is_err());
+        assert!(runtime
+            .microvm_mux_attach_parts("vm", &"c".repeat(129), 80, 24, None, false)
+            .is_err());
+        let err = runtime
+            .microvm_mux_attach_parts("vm", "cli", 0, 24, None, false)
+            .unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        let err = runtime
+            .microvm_mux_attach_parts("vm", "cli", 80, 24, None, false)
+            .unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        // Online supervisor: parts resolve with a fresh-cursor hello.
+        let run = runtime.slot_path("vm").join(MACHINE_RUN_SUBDIR);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(MACHINE_VSOCK_UDS), b"").unwrap();
+        let (uds, hello) = runtime
+            .microvm_mux_attach_parts("vm", "cli", 100, 30, Some(7), true)
+            .unwrap();
+        assert_eq!(uds, run.join(MACHINE_VSOCK_UDS));
+        assert_eq!(hello.client_id, "cli");
+        assert!(hello.read_only);
+        assert_eq!((hello.cols, hello.rows), (100, 30));
+        assert_eq!(hello.pane, Some(7));
+        assert_eq!((hello.last_gen, hello.last_seq), (0, 0));
+    }
+
+    #[test]
+    fn attach_survival_mode_channels() {
+        assert!(AttachSurvivalMode::ExitOnSleep.power_channel().is_none());
+        // Resilient subscribes where the platform supports it and
+        // declines cleanly elsewhere (never panics either way).
+        let _channel = AttachSurvivalMode::Resilient.power_channel();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn termios_guard_raw_verifies_and_resets_on_drop() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        assert_eq!(
+            unsafe {
+                // `termp`/`winp` mutability differs by OS (macOS takes
+                // `*mut`); `null_mut` satisfies both spellings.
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut before) }, 0);
+        {
+            let guard = PtyTermiosGuard::new(slave).unwrap();
+            guard.make_raw().unwrap();
+            // Raw actually landed (verified, not assumed).
+            let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(slave, &mut raw) }, 0);
+            assert_eq!(raw.c_lflag & (libc::ISIG | libc::ICANON | libc::ECHO), 0);
+        }
+        // Drop restores the saved mode and emits the orphan reset.
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut after) }, 0);
+        assert_eq!(after.c_iflag, before.c_iflag);
+        assert_eq!(after.c_oflag, before.c_oflag);
+        assert_eq!(after.c_cflag, before.c_cflag);
+        assert_eq!(after.c_lflag, before.c_lflag);
+        assert_eq!(ORPHAN_MODE_RESET, b"\x1b[0m\x1b[?25h\x1b[?1049l".as_slice());
+        let mut master_file = unsafe { std::fs::File::from_raw_fd(master) };
+        let mut reset = vec![0u8; ORPHAN_MODE_RESET.len()];
+        master_file.read_exact(&mut reset).unwrap();
+        assert_eq!(reset, ORPHAN_MODE_RESET);
+        unsafe { libc::close(slave) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termios_guard_rejects_bad_fd() {
+        assert!(PtyTermiosGuard::new(-1).is_err());
+        let null = std::fs::File::open("/dev/null").unwrap();
+        use std::os::unix::io::AsRawFd;
+        assert!(PtyTermiosGuard::new(null.as_raw_fd()).is_err());
     }
 
     #[cfg(unix)]

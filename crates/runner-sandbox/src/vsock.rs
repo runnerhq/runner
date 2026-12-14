@@ -667,6 +667,835 @@ impl PtyStream<'_> {
     }
 }
 
+/// Idle keepalive: Ping when no guest frame arrives this long.
+#[cfg(unix)]
+pub const MUX_KEEPALIVE: Duration = Duration::from_secs(15);
+/// Receive stall: reconnect when no guest frame arrives this long.
+#[cfg(unix)]
+pub const MUX_RECV_TIMEOUT: Duration = Duration::from_secs(45);
+/// Winch debounce: the trailing size applies after this quiet window.
+#[cfg(unix)]
+pub const MUX_RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
+/// Dial wait for (re)connects.
+#[cfg(unix)]
+const MUX_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hello parameters for [`MuxSession::connect`].
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct MuxHelloParams {
+    /// Client identity (reconnects reuse it to resume the slot).
+    pub client_id: String,
+    /// Observer flag (output only, no writes).
+    pub read_only: bool,
+    /// Client screen width (replay sizing).
+    pub cols: u16,
+    /// Client screen height (replay sizing).
+    pub rows: u16,
+    /// Pane to attach (lobby when absent).
+    pub pane: Option<u16>,
+    /// Replay cursor, next expected generation.
+    pub last_gen: u64,
+    /// Replay cursor, next expected sequence.
+    pub last_seq: u64,
+}
+
+/// Server greeting: slot identity, membership, existing panes.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct MuxWelcome {
+    /// Broker slot token (128-bit identity, hex).
+    pub slot_token: String,
+    /// Pane-membership epoch.
+    pub membership_gen: u64,
+    /// Existing pane ids.
+    pub panes: Vec<u16>,
+}
+
+/// One `mux/v1` client connection: hello, binary frames, cursor
+/// tracking, and reconnect-with-resume. The guest agent dials out;
+/// like [`VsockSession`], the host binds the suffixed listener path
+/// and accepts the connection, then speaks mux frames instead of
+/// exec lines. [`close`](Self::close) detaches and removes the
+/// socket file; `Drop` removes the file on every path.
+#[cfg(unix)]
+pub struct MuxSession {
+    listen_path: PathBuf,
+    reader: Option<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    decoder: runner_guest_agent::mux::FrameDecoder,
+    params: MuxHelloParams,
+    cursor: (u64, u64),
+    last_rx: std::time::Instant,
+    nonce: u64,
+}
+
+#[cfg(unix)]
+impl MuxSession {
+    /// Accept one mux client connection and open the session: send
+    /// the hello line, read the greeting. `timeout` bounds the guest
+    /// dial wait only.
+    pub async fn connect(
+        uds_path: &Path,
+        timeout: Duration,
+        params: &MuxHelloParams,
+    ) -> Result<(Self, MuxWelcome), String> {
+        let listen_path = guest_listen_path(uds_path);
+        let (reader, writer) = Self::accept(&listen_path, timeout).await?;
+        let mut session = Self {
+            listen_path,
+            reader: Some(tokio::io::BufReader::new(reader)),
+            writer: Some(writer),
+            decoder: runner_guest_agent::mux::FrameDecoder::new(),
+            params: params.clone(),
+            cursor: (params.last_gen, params.last_seq),
+            last_rx: std::time::Instant::now(),
+            nonce: 0,
+        };
+        let welcome = session.say_hello(params).await?;
+        Ok((session, welcome))
+    }
+
+    /// Bind the suffixed listener path and accept the guest dial.
+    async fn accept(
+        listen_path: &Path,
+        timeout: Duration,
+    ) -> Result<
+        (
+            tokio::net::unix::OwnedReadHalf,
+            tokio::net::unix::OwnedWriteHalf,
+        ),
+        String,
+    > {
+        let _ = std::fs::remove_file(listen_path);
+        let listener = tokio::net::UnixListener::bind(listen_path)
+            .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+        let (stream, _) = tokio::time::timeout(timeout, listener.accept())
+            .await
+            .map_err(|_| {
+                format!(
+                    "mux session timed out after {}s waiting for the guest",
+                    timeout.as_secs()
+                )
+            })?
+            .map_err(|e| format!("accept guest connection: {e}"))?;
+        drop(listener);
+        Ok(stream.into_split())
+    }
+
+    /// Send the hello line and read the greeting frame.
+    async fn say_hello(&mut self, params: &MuxHelloParams) -> Result<MuxWelcome, String> {
+        use runner_guest_agent::mux::ControlMsg;
+        use tokio::io::AsyncWriteExt;
+        let line = serde_json::to_string(&ControlMsg::Hello {
+            mux_protocol: runner_guest_agent::mux::MUX_PROTOCOL.to_string(),
+            client_id: params.client_id.clone(),
+            read_only: params.read_only,
+            cols: params.cols,
+            rows: params.rows,
+            pane: params.pane,
+            last_gen: params.last_gen,
+            last_seq: params.last_seq,
+        })
+        .map_err(|e| format!("encode mux hello: {e}"))?;
+        let writer = self.writer.as_mut().ok_or("mux session is closed")?;
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("send mux hello: {e}"))?;
+        writer
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("send mux hello: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("send mux hello: {e}"))?;
+        let frame = self
+            .recv_frame(Duration::from_secs(10))
+            .await?
+            .ok_or_else(|| "guest closed the mux session before greeting".to_string())?;
+        match ControlMsg::decode(&frame.payload).map_err(|e| format!("decode mux greeting: {e}"))? {
+            ControlMsg::Welcome {
+                slot_token,
+                membership_gen,
+                panes,
+                ..
+            } => Ok(MuxWelcome {
+                slot_token,
+                membership_gen,
+                panes,
+            }),
+            ControlMsg::ErrMsg { code, message } => {
+                Err(format!("mux hello rejected ({code}): {message}"))
+            }
+            _ => Err("mux greeting was not a Welcome".to_string()),
+        }
+    }
+
+    /// Replay cursor (next expected generation/sequence).
+    pub fn cursor(&self) -> (u64, u64) {
+        self.cursor
+    }
+
+    /// Pin the pane [`reconnect`](Self::reconnect) re-hellos onto
+    /// (reconnects otherwise land in the lobby and replay nothing).
+    pub fn set_pane(&mut self, pane: Option<u16>) {
+        self.params.pane = pane;
+    }
+
+    /// When the last guest frame arrived (keepalive accounting).
+    pub fn last_rx(&self) -> std::time::Instant {
+        self.last_rx
+    }
+
+    fn halves(
+        &mut self,
+    ) -> Result<
+        (
+            &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+            &mut tokio::net::unix::OwnedWriteHalf,
+        ),
+        String,
+    > {
+        match (self.reader.as_mut(), self.writer.as_mut()) {
+            (Some(reader), Some(writer)) => Ok((reader, writer)),
+            _ => Err("mux session is closed".to_string()),
+        }
+    }
+
+    /// Send one frame.
+    pub async fn send_frame(
+        &mut self,
+        frame: &runner_guest_agent::mux::MuxFrame,
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let (_, writer) = self.halves()?;
+        writer
+            .write_all(&frame.encode())
+            .await
+            .map_err(|e| format!("send mux frame: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("send mux frame: {e}"))
+    }
+
+    /// Send a control message on `pane`.
+    pub async fn send_control(
+        &mut self,
+        pane: u16,
+        msg: &runner_guest_agent::mux::ControlMsg,
+    ) -> Result<(), String> {
+        let frame = msg
+            .frame(pane, 0)
+            .map_err(|e| format!("encode mux control: {e}"))?;
+        self.send_frame(&frame).await
+    }
+
+    /// Send stdin bytes to `pane`.
+    pub async fn send_data(&mut self, pane: u16, bytes: &[u8]) -> Result<(), String> {
+        use runner_guest_agent::mux::{FrameKind, MuxFrame};
+        self.send_frame(&MuxFrame {
+            pane,
+            seq: 0,
+            kind: FrameKind::Data,
+            payload: bytes.to_vec(),
+        })
+        .await
+    }
+
+    /// Send a terminal resize to `pane`.
+    pub async fn send_resize(&mut self, pane: u16, cols: u16, rows: u16) -> Result<(), String> {
+        use runner_guest_agent::mux::{self, FrameKind, MuxFrame};
+        self.send_frame(&MuxFrame {
+            pane,
+            seq: 0,
+            kind: FrameKind::Resize,
+            payload: mux::encode_resize(cols, rows),
+        })
+        .await
+    }
+
+    /// Acknowledge `seq` on `pane` (highest contiguous received).
+    pub async fn ack(&mut self, pane: u16, seq: u64) -> Result<(), String> {
+        use runner_guest_agent::mux::{self, FrameKind, MuxFrame};
+        self.send_frame(&MuxFrame {
+            pane,
+            seq: 0,
+            kind: FrameKind::Ack,
+            payload: mux::encode_ack(seq),
+        })
+        .await
+    }
+
+    /// Liveness probe (doubles as a writer-lease beat).
+    pub async fn ping(&mut self) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.nonce += 1;
+        let nonce = self.nonce;
+        self.send_control(0, &ControlMsg::Ping { nonce }).await
+    }
+
+    /// Spawn a pane; the server auto-attaches and claims the lease.
+    pub async fn create_pane(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        argv: Vec<String>,
+        cwd: String,
+        env: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.send_control(
+            0,
+            &ControlMsg::CreatePane {
+                cols,
+                rows,
+                argv,
+                cwd,
+                env,
+            },
+        )
+        .await
+    }
+
+    /// Spawn a pane and wait for the create resync naming it.
+    pub async fn create_pane_wait(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        argv: Vec<String>,
+        cwd: String,
+        env: Vec<(String, String)>,
+    ) -> Result<u16, String> {
+        use runner_guest_agent::mux::{ControlMsg, FrameKind};
+        self.create_pane(cols, rows, argv, cwd, env).await?;
+        for _ in 0..200 {
+            let frame = self
+                .recv_frame(Duration::from_secs(10))
+                .await?
+                .ok_or_else(|| "mux server went quiet during pane create".to_string())?;
+            if frame.kind == FrameKind::Control {
+                if let Ok(ControlMsg::Resync { pane, .. }) = ControlMsg::decode(&frame.payload) {
+                    return Ok(pane);
+                }
+                if let Ok(ControlMsg::ErrMsg { code, message }) = ControlMsg::decode(&frame.payload)
+                {
+                    return Err(format!("mux pane create rejected ({code}): {message}"));
+                }
+            }
+        }
+        Err("mux server never confirmed the pane create".to_string())
+    }
+
+    /// Tree-kill a live pane, or reap an exited one.
+    pub async fn kill_pane(&mut self, pane: u16) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.send_control(0, &ControlMsg::KillPane { pane }).await
+    }
+
+    /// Claim a writer lease, revoking any holder.
+    pub async fn takeover(&mut self, pane: u16) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.send_control(0, &ControlMsg::Takeover { pane }).await
+    }
+
+    /// Voluntarily release a held writer lease.
+    pub async fn handoff(&mut self, pane: u16) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.send_control(0, &ControlMsg::Handoff { pane }).await
+    }
+
+    /// Leave (panes survive on the server).
+    pub async fn detach(&mut self) -> Result<(), String> {
+        use runner_guest_agent::mux::ControlMsg;
+        self.send_control(0, &ControlMsg::Detach {}).await
+    }
+
+    /// Read one frame, `None` on `timeout` (idle, not an error).
+    /// Advances the replay cursor on `Data`/`Resync` and stamps
+    /// `last_rx` on every frame. `Err` only on EOF or breakage.
+    pub async fn recv_frame(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<runner_guest_agent::mux::MuxFrame>, String> {
+        use runner_guest_agent::mux::{ControlMsg, FrameKind, MUX_HEADER_LEN};
+        use tokio::io::AsyncReadExt;
+        let deadline = std::time::Instant::now() + timeout;
+        let (reader, _) = self.halves()?;
+        let mut header = [0u8; MUX_HEADER_LEN];
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match tokio::time::timeout(remaining, reader.read_exact(&mut header)).await {
+            Err(_) => return Ok(None),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err("guest closed the mux session".to_string());
+            }
+            Ok(Err(e)) => return Err(format!("read mux frame: {e}")),
+            Ok(Ok(_)) => {}
+        }
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if !(MUX_HEADER_LEN..=runner_guest_agent::mux::MUX_FRAME_MAX).contains(&len) {
+            return Err(format!("guest sent a bad mux frame length {len}"));
+        }
+        let mut rest = vec![0u8; len - MUX_HEADER_LEN];
+        let (reader, _) = self.halves()?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match tokio::time::timeout(remaining, reader.read_exact(&mut rest)).await {
+            Err(_) => return Ok(None),
+            Ok(Err(e)) => return Err(format!("read mux frame: {e}")),
+            Ok(Ok(_)) => {}
+        }
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&rest);
+        let frame = self
+            .decoder
+            .push(&bytes)
+            .map_err(|e| format!("guest broke mux framing: {e}"))?
+            .pop()
+            .ok_or_else(|| "guest sent a short mux frame".to_string())?;
+        self.last_rx = std::time::Instant::now();
+        // Track the replay cursor: Data advances past its ring
+        // sequence, Resync jumps to the snapshot cursor.
+        match frame.kind {
+            FrameKind::Data => {
+                self.cursor.1 = self.cursor.1.max(frame.seq.saturating_add(1));
+            }
+            FrameKind::Control => {
+                if let Ok(ControlMsg::Resync { snapshot, .. }) = ControlMsg::decode(&frame.payload)
+                {
+                    self.cursor = (snapshot.gen, snapshot.seq);
+                }
+            }
+            FrameKind::Resize | FrameKind::Ack => {}
+        }
+        Ok(Some(frame))
+    }
+
+    /// Quietly drop the transport without detaching (sleep handover):
+    /// the server drops the client on EOF while panes survive, and
+    /// [`reconnect`](Self::reconnect) resumes the slot by client id.
+    /// The socket file goes too, so the rebound listener is the only
+    /// path a re-dialer can observe (a stale file would refuse).
+    pub async fn suspend(&mut self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.shutdown().await;
+        }
+        self.reader.take();
+        self.decoder = runner_guest_agent::mux::FrameDecoder::new();
+        let _ = std::fs::remove_file(&self.listen_path);
+        Ok(())
+    }
+
+    /// Re-dial and re-hello with the same client id and the tracked
+    /// cursor, so the server replays `Delta`/`VtSnapshot` catch-up.
+    /// The caller re-dials the guest side (a fresh guest connection
+    /// per session, like the initial [`connect`](Self::connect)).
+    pub async fn reconnect(&mut self, uds_path: &Path) -> Result<MuxWelcome, String> {
+        let listen_path = guest_listen_path(uds_path);
+        self.listen_path = listen_path.clone();
+        let (reader, writer) = Self::accept(&listen_path, MUX_DIAL_TIMEOUT).await?;
+        self.reader = Some(tokio::io::BufReader::new(reader));
+        self.writer = Some(writer);
+        self.decoder = runner_guest_agent::mux::FrameDecoder::new();
+        self.last_rx = std::time::Instant::now();
+        let mut params = self.params.clone();
+        (params.last_gen, params.last_seq) = self.cursor;
+        self.say_hello(&params).await
+    }
+
+    /// Detach (best effort), shut the stream down, remove the socket.
+    pub async fn close(&mut self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        if self.writer.is_some() {
+            let _ = self.detach().await;
+        }
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.shutdown().await;
+        }
+        self.reader.take();
+        let _ = std::fs::remove_file(&self.listen_path);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MuxSession {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.listen_path);
+    }
+}
+
+/// How a driven mux attach ended.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxExit {
+    /// Host stdin hit EOF (or the caller detached): panes survive.
+    Detached,
+    /// The pane exited with this code.
+    Exited(i32),
+    /// The pane is gone server-side (reaped or never existed).
+    PaneGone,
+}
+
+/// Knobs for [`drive_mux_interactive`] (bundled: nine loose
+/// params would trip the arity lint and scramble call sites).
+#[cfg(unix)]
+pub struct MuxDriveConfig {
+    /// Pane under drive (data/exit source, reconnect target).
+    pub pane: u16,
+    /// Winch sizes (debounced before send).
+    pub resize_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u16, u16)>>,
+    /// Power transitions (sleep handover when present).
+    pub power_rx: Option<tokio::sync::broadcast::Receiver<runner_core::power::PowerEvent>>,
+    /// UDS path to re-dial on reconnect.
+    pub uds_path: PathBuf,
+    /// Per-leg poll quantum.
+    pub poll: Duration,
+    /// Whole-drive deadline (sleep parking included).
+    pub overall_timeout: Duration,
+}
+
+/// Drive one attached pane interactively: stdin bytes guest-ward,
+/// debounced resizes, power-sleep handover with reconnect, output
+/// (`Data` payloads and `Resync` redraws) to `stdout`, until stdin
+/// EOF, pane exit, or `overall_timeout`.
+///
+/// Poll-based, never `select!`: cancelling [`MuxSession::recv_frame`]
+/// mid-frame would drop bytes already pulled into locals, so each
+/// leg runs to its own `poll` timeout in turn. Keepalives Ping past
+/// [`MUX_KEEPALIVE`] idle; a stall past [`MUX_RECV_TIMEOUT`]
+/// reconnects and replays from the tracked cursor automatically.
+/// `PreparingSleep` suspends the transport and parks for `Resumed`,
+/// then reconnects the same way (panes never die on sleep).
+#[cfg(unix)]
+pub async fn drive_mux_interactive<R, W>(
+    session: &mut MuxSession,
+    stdin: &mut R,
+    stdout: &mut W,
+    config: MuxDriveConfig,
+) -> Result<MuxExit, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use runner_core::power::PowerEvent;
+    use runner_guest_agent::mux::{ActivityState, ControlMsg, FrameKind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let MuxDriveConfig {
+        pane,
+        mut resize_rx,
+        mut power_rx,
+        uds_path,
+        poll,
+        overall_timeout,
+    } = config;
+    // Reconnects re-hello onto this pane (never the lobby).
+    session.set_pane(Some(pane));
+    let deadline = std::time::Instant::now() + overall_timeout;
+    let mut pending_resize: Option<((u16, u16), std::time::Instant)> = None;
+    let mut input = vec![0u8; 4096];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "mux attach timed out after {}s",
+                overall_timeout.as_secs()
+            ));
+        }
+        // Sleep handover: suspend now, park for resume, reconnect.
+        if let Some(rx) = power_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(PowerEvent::PreparingSleep { .. }) => {
+                    session.suspend().await?;
+                    loop {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("mux attach timed out waiting for resume".to_string());
+                        }
+                        match tokio::time::timeout(poll, rx.recv()).await {
+                            Ok(Ok(PowerEvent::Resumed)) => break,
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) => {
+                                return Err("power watcher closed during sleep".to_string());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    session.reconnect(&uds_path).await?;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                    power_rx = None;
+                }
+            }
+        }
+        // Host stdin EOF detaches (panes survive server-side).
+        match tokio::time::timeout(poll, stdin.read(&mut input)).await {
+            Ok(Ok(0)) => {
+                let _ = session.detach().await;
+                return Ok(MuxExit::Detached);
+            }
+            Ok(Ok(n)) => session.send_data(pane, &input[..n]).await?,
+            Ok(Err(e)) => return Err(format!("read mux stdin: {e}")),
+            Err(_) => {}
+        }
+        if let Some(rx) = resize_rx.as_mut() {
+            while let Ok(size) = rx.try_recv() {
+                pending_resize = Some((size, std::time::Instant::now()));
+            }
+        }
+        if let Some(((cols, rows), since)) = pending_resize {
+            if since.elapsed() >= MUX_RESIZE_DEBOUNCE {
+                pending_resize = None;
+                session.send_resize(pane, cols, rows).await?;
+            }
+        }
+        match session.recv_frame(poll).await {
+            Err(error) => {
+                // A dropped transport reconnects from the cursor
+                // (sleep, restart, or blip); anything else fails.
+                if !error.contains("guest closed the mux session") {
+                    return Err(error);
+                }
+                session.reconnect(&uds_path).await?;
+            }
+            Ok(None) => {
+                let idle = session.last_rx().elapsed();
+                if idle >= MUX_RECV_TIMEOUT {
+                    session.reconnect(&uds_path).await?;
+                } else if idle >= MUX_KEEPALIVE {
+                    session.ping().await?;
+                }
+            }
+            Ok(Some(frame)) => {
+                if frame.kind == FrameKind::Data {
+                    if frame.pane == pane {
+                        stdout
+                            .write_all(&frame.payload)
+                            .await
+                            .map_err(|e| format!("write mux stdout: {e}"))?;
+                        stdout
+                            .flush()
+                            .await
+                            .map_err(|e| format!("write mux stdout: {e}"))?;
+                        session.ack(pane, frame.seq).await?;
+                    }
+                    continue;
+                }
+                if frame.kind != FrameKind::Control {
+                    continue;
+                }
+                let msg = ControlMsg::decode(&frame.payload)
+                    .map_err(|e| format!("decode mux control: {e}"))?;
+                match msg {
+                    ControlMsg::Resync { snapshot, .. } => {
+                        stdout
+                            .write_all(&snapshot.render())
+                            .await
+                            .map_err(|e| format!("write mux stdout: {e}"))?;
+                        stdout
+                            .flush()
+                            .await
+                            .map_err(|e| format!("write mux stdout: {e}"))?;
+                    }
+                    ControlMsg::ActivityUpdate { state, detail, .. }
+                        if frame.pane == pane
+                            && matches!(state, ActivityState::Done | ActivityState::Errored) =>
+                    {
+                        let code = detail
+                            .strip_prefix("exit ")
+                            .and_then(|code| code.parse::<i32>().ok())
+                            .unwrap_or(if state == ActivityState::Done { 0 } else { 1 });
+                        let _ = session.detach().await;
+                        return Ok(MuxExit::Exited(code));
+                    }
+                    ControlMsg::ErrMsg { code, .. }
+                        if frame.pane == pane && code == "no-such-pane" =>
+                    {
+                        return Ok(MuxExit::PaneGone);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Windows has no vsock/UDS transport; the mux handle exists only
+/// so cross-platform callers compile (it is never built —
+/// [`MuxSession::connect`] always fails first).
+#[cfg(windows)]
+pub struct MuxSession {
+    _private: (),
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct MuxHelloParams {
+    /// Client identity.
+    pub client_id: String,
+    /// Observer flag.
+    pub read_only: bool,
+    /// Client screen width.
+    pub cols: u16,
+    /// Client screen height.
+    pub rows: u16,
+    /// Pane to attach.
+    pub pane: Option<u16>,
+    /// Replay cursor, next expected generation.
+    pub last_gen: u64,
+    /// Replay cursor, next expected sequence.
+    pub last_seq: u64,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct MuxWelcome {
+    /// Broker slot token (hex).
+    pub slot_token: String,
+    /// Pane-membership epoch.
+    pub membership_gen: u64,
+    /// Existing pane ids.
+    pub panes: Vec<u16>,
+}
+
+/// How a driven mux attach ended.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxExit {
+    /// Host stdin hit EOF: panes survive.
+    Detached,
+    /// The pane exited with this code.
+    Exited(i32),
+    /// The pane is gone server-side.
+    PaneGone,
+}
+
+#[cfg(windows)]
+impl MuxSession {
+    pub async fn connect(
+        _uds_path: &Path,
+        _timeout: Duration,
+        _params: &MuxHelloParams,
+    ) -> Result<(Self, MuxWelcome), String> {
+        eprintln!("[runner] unsupported on Windows: vsock transport");
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub fn cursor(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    pub fn set_pane(&mut self, _pane: Option<u16>) {}
+
+    pub async fn send_data(&mut self, _pane: u16, _bytes: &[u8]) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn send_resize(&mut self, _pane: u16, _c: u16, _r: u16) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn ack(&mut self, _pane: u16, _seq: u64) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn ping(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn create_pane(
+        &mut self,
+        _c: u16,
+        _r: u16,
+        _a: Vec<String>,
+        _cwd: String,
+        _e: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn create_pane_wait(
+        &mut self,
+        _c: u16,
+        _r: u16,
+        _a: Vec<String>,
+        _cwd: String,
+        _e: Vec<(String, String)>,
+    ) -> Result<u16, String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn kill_pane(&mut self, _pane: u16) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn takeover(&mut self, _pane: u16) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn handoff(&mut self, _pane: u16) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn detach(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn recv_frame(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<Option<runner_guest_agent::mux::MuxFrame>, String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn suspend(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn reconnect(&mut self, _uds_path: &Path) -> Result<MuxWelcome, String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+
+    pub async fn close(&mut self) -> Result<(), String> {
+        Err("unsupported on Windows: vsock transport".to_string())
+    }
+}
+
+/// Knobs for [`drive_mux_interactive`] (Windows stub shape).
+#[cfg(windows)]
+pub struct MuxDriveConfig {
+    /// Pane under drive.
+    pub pane: u16,
+    /// Winch sizes.
+    pub resize_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u16, u16)>>,
+    /// Power transitions.
+    pub power_rx: Option<tokio::sync::broadcast::Receiver<runner_core::power::PowerEvent>>,
+    /// UDS path to re-dial on reconnect.
+    pub uds_path: std::path::PathBuf,
+    /// Per-leg poll quantum.
+    pub poll: Duration,
+    /// Whole-drive deadline.
+    pub overall_timeout: Duration,
+}
+
+#[cfg(windows)]
+pub async fn drive_mux_interactive<R, W>(
+    _session: &mut MuxSession,
+    _stdin: &mut R,
+    _stdout: &mut W,
+    _config: MuxDriveConfig,
+) -> Result<MuxExit, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    Err("unsupported on Windows: vsock transport".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,5 +1934,427 @@ mod tests {
         // may report the kill or a closed-socket send — either
         // way the thread must come home.
         let _outcome = guest.join().unwrap();
+    }
+
+    // -- mux/v1 client --------------------------------------------------------
+
+    #[cfg(unix)]
+    fn mux_params(client_id: &str) -> MuxHelloParams {
+        MuxHelloParams {
+            client_id: client_id.to_string(),
+            read_only: false,
+            cols: 80,
+            rows: 24,
+            pane: None,
+            last_gen: 0,
+            last_seq: 0,
+        }
+    }
+
+    /// Bind a mux session with the REAL guest agent thread on the
+    /// other end (the persistent loop serves mux hellos): returns
+    /// the session, greeting, agent join handle, and uds path.
+    #[cfg(unix)]
+    async fn connected_mux(
+        path: &Path,
+        params: &MuxHelloParams,
+    ) -> (
+        MuxSession,
+        MuxWelcome,
+        std::thread::JoinHandle<Result<(), String>>,
+    ) {
+        let guest = spawn_guest_dialer(guest_listen_path(path));
+        let (session, welcome) = MuxSession::connect(path, Duration::from_secs(10), params)
+            .await
+            .unwrap();
+        (session, welcome, guest)
+    }
+
+    /// Dial `listen_path` once bound and serve one mux-capable agent
+    /// loop on the connection (mirrors the in-guest dial-out).
+    #[cfg(unix)]
+    fn spawn_guest_dialer(listen_path: PathBuf) -> std::thread::JoinHandle<Result<(), String>> {
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !listen_path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mux listener never bound"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stream = std::os::unix::net::UnixStream::connect(&listen_path).unwrap();
+            runner_guest_agent::run_persistent_agent_loop(stream)
+        })
+    }
+
+    /// Collect frames until `done` (10 s budget each).
+    #[cfg(unix)]
+    async fn collect_until(
+        session: &mut MuxSession,
+        mut done: impl FnMut(&runner_guest_agent::mux::MuxFrame) -> bool,
+    ) -> Vec<runner_guest_agent::mux::MuxFrame> {
+        let mut frames = Vec::new();
+        for _ in 0..200 {
+            let frame = session
+                .recv_frame(Duration::from_secs(10))
+                .await
+                .unwrap()
+                .expect("guest went quiet mid-test");
+            let stop = done(&frame);
+            frames.push(frame);
+            if stop {
+                break;
+            }
+        }
+        frames
+    }
+
+    // Hello, spawn, streamed output, verified exit, detach — against
+    // the real guest agent over UDS.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mux_session_hello_create_echo_detach() {
+        use runner_guest_agent::mux::{ActivityState, ControlMsg, FrameKind};
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-e2e").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, welcome, guest) = connected_mux(&path, &mux_params("mux-t1")).await;
+        assert_eq!(welcome.slot_token.len(), 32);
+        session
+            .create_pane(
+                80,
+                24,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf hi; exit 3".to_string(),
+                ],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let frames = collect_until(&mut session, |frame| {
+            frame.kind == FrameKind::Control
+                && matches!(
+                    ControlMsg::decode(&frame.payload),
+                    Ok(ControlMsg::ActivityUpdate { detail, .. }) if detail == "exit 3"
+                )
+        })
+        .await;
+        // Create resyncs, output streams, the exit broadcasts.
+        assert!(matches!(
+            ControlMsg::decode(&frames[0].payload).unwrap(),
+            ControlMsg::Resync { .. }
+        ));
+        let data: Vec<u8> = frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Data)
+            .flat_map(|frame| frame.payload.clone())
+            .collect();
+        assert_eq!(data, b"hi");
+        let last = ControlMsg::decode(&frames.last().unwrap().payload).unwrap();
+        assert!(matches!(
+            last,
+            ControlMsg::ActivityUpdate {
+                state: ActivityState::Errored,
+                ..
+            }
+        ));
+        assert!(session.cursor().1 > 0);
+        session.detach().await.unwrap();
+        session.close().await.unwrap();
+        guest.join().unwrap().unwrap();
+    }
+
+    // Reconnect with a stale cursor replays the journal (no gaps);
+    // the slot token rotates on re-hello.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mux_session_reconnect_replays_from_stale_cursor() {
+        use runner_guest_agent::mux::{ControlMsg, FrameKind};
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-re").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, welcome, guest) = connected_mux(&path, &mux_params("mux-t2")).await;
+        session
+            .create_pane(
+                80,
+                24,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf hello; sleep 30".to_string(),
+                ],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut pane = None;
+        let frames = collect_until(&mut session, |frame| frame.kind == FrameKind::Data).await;
+        for frame in &frames {
+            if let Ok(ControlMsg::Resync { pane: id, .. }) = ControlMsg::decode(&frame.payload) {
+                pane = Some(id);
+            }
+        }
+        let pane = pane.expect("create resyncs a pane id");
+        assert_eq!(frames.last().unwrap().payload, b"hello");
+        // Drop the transport; the guest thread ends on EOF.
+        session.suspend().await.unwrap();
+        guest.join().unwrap().unwrap();
+        // Re-dial and re-hello stale on the same pane: the
+        // journal replays (a lobby hello would attach nothing).
+        let guest2 = spawn_guest_dialer(guest_listen_path(&path));
+        let mut rejoin = mux_params("mux-t2");
+        rejoin.pane = Some(pane);
+        let (mut session2, welcome2) = MuxSession::connect(&path, Duration::from_secs(10), &rejoin)
+            .await
+            .unwrap();
+        assert_ne!(welcome.slot_token, welcome2.slot_token);
+        assert!(welcome2.panes.contains(&pane));
+        let replay = session2
+            .recv_frame(Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("replay must arrive");
+        assert_eq!(replay.kind, FrameKind::Data);
+        assert_eq!(replay.payload, b"hello");
+        session2.kill_pane(pane).await.unwrap();
+        session2.close().await.unwrap();
+        session.close().await.unwrap();
+        guest2.join().unwrap().unwrap();
+    }
+
+    // A resize applies server-side and redraws the client.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mux_session_resize_applies_and_resyncs() {
+        use runner_guest_agent::mux::{ControlMsg, FrameKind};
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-rsz").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, _, guest) = connected_mux(&path, &mux_params("mux-t6")).await;
+        session
+            .create_pane(
+                80,
+                24,
+                vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut pane = None;
+        collect_until(&mut session, |frame| {
+            if let Ok(ControlMsg::Resync { pane: id, .. }) = ControlMsg::decode(&frame.payload) {
+                pane = Some(id);
+                return true;
+            }
+            false
+        })
+        .await;
+        let pane = pane.unwrap();
+        session.send_resize(pane, 100, 30).await.unwrap();
+        let mut dims = None;
+        collect_until(&mut session, |frame| {
+            if frame.kind == FrameKind::Control {
+                if let Ok(ControlMsg::Resync { snapshot, .. }) = ControlMsg::decode(&frame.payload)
+                {
+                    dims = Some((snapshot.cols, snapshot.rows));
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(dims, Some((100, 30)));
+        session.kill_pane(pane).await.unwrap();
+        session.close().await.unwrap();
+        guest.join().unwrap().unwrap();
+    }
+
+    // Stdin EOF detaches the driven session (panes survive).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drive_mux_interactive_detaches_on_stdin_eof() {
+        use runner_guest_agent::mux::ControlMsg;
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-det").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, _, guest) = connected_mux(&path, &mux_params("mux-t3")).await;
+        session
+            .create_pane(
+                80,
+                24,
+                vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut pane = None;
+        collect_until(&mut session, |frame| {
+            if let Ok(ControlMsg::Resync { pane: id, .. }) = ControlMsg::decode(&frame.payload) {
+                pane = Some(id);
+                return true;
+            }
+            false
+        })
+        .await;
+        let mut stdin = tokio::io::empty();
+        let mut stdout = Vec::new();
+        let exit = drive_mux_interactive(
+            &mut session,
+            &mut stdin,
+            &mut stdout,
+            MuxDriveConfig {
+                pane: pane.unwrap(),
+                resize_rx: None,
+                power_rx: None,
+                uds_path: path.clone(),
+                poll: Duration::from_millis(50),
+                overall_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, MuxExit::Detached);
+        session.kill_pane(pane.unwrap()).await.unwrap();
+        session.close().await.unwrap();
+        guest.join().unwrap().unwrap();
+    }
+
+    // A pane exit surfaces its code through the driver.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drive_mux_interactive_reports_pane_exit() {
+        use runner_guest_agent::mux::ControlMsg;
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-exit").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, _, guest) = connected_mux(&path, &mux_params("mux-t4")).await;
+        session
+            .create_pane(
+                80,
+                24,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf hi; exit 3".to_string(),
+                ],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut pane = None;
+        collect_until(&mut session, |frame| {
+            if let Ok(ControlMsg::Resync { pane: id, .. }) = ControlMsg::decode(&frame.payload) {
+                pane = Some(id);
+                return true;
+            }
+            false
+        })
+        .await;
+        let (_stdin_w, mut stdin_r) = tokio::io::duplex(64);
+        let mut stdout = Vec::new();
+        let exit = drive_mux_interactive(
+            &mut session,
+            &mut stdin_r,
+            &mut stdout,
+            MuxDriveConfig {
+                pane: pane.unwrap(),
+                resize_rx: None,
+                power_rx: None,
+                uds_path: path.clone(),
+                poll: Duration::from_millis(50),
+                overall_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, MuxExit::Exited(3));
+        assert!(stdout.windows(2).any(|window| window == b"hi"));
+        session.close().await.unwrap();
+        guest.join().unwrap().unwrap();
+    }
+
+    // Sleep suspends the transport; resume reconnects and the pane
+    // continues (output and exit both land).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drive_mux_interactive_survives_sleep_resume() {
+        use runner_core::power::PowerEvent;
+        use runner_guest_agent::mux::ControlMsg;
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-mux-slp").unwrap();
+        let path = dir.path().join("mux.sock");
+        let (mut session, _, guest) = connected_mux(&path, &mux_params("mux-t5")).await;
+        session
+            .create_pane(
+                80,
+                24,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 2; printf woke; exit 7".to_string(),
+                ],
+                "/".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut pane = None;
+        collect_until(&mut session, |frame| {
+            if let Ok(ControlMsg::Resync { pane: id, .. }) = ControlMsg::decode(&frame.payload) {
+                pane = Some(id);
+                return true;
+            }
+            false
+        })
+        .await;
+        let (power_tx, power_rx) = tokio::sync::broadcast::channel::<PowerEvent>(8);
+        let dial_path = guest_listen_path(&path);
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            power_tx
+                .send(PowerEvent::PreparingSleep { delay_ms: 0 })
+                .unwrap();
+            // Wait for the suspend to free the path, so the dialer
+            // can only observe the rebound listener (connecting to
+            // the stale file would refuse).
+            while dial_path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let guest2 = spawn_guest_dialer(dial_path);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            power_tx.send(PowerEvent::Resumed).unwrap();
+            guest2
+        });
+        let (_stdin_w, mut stdin_r) = tokio::io::duplex(64);
+        let mut stdout = Vec::new();
+        let exit = drive_mux_interactive(
+            &mut session,
+            &mut stdin_r,
+            &mut stdout,
+            MuxDriveConfig {
+                pane: pane.unwrap(),
+                resize_rx: None,
+                power_rx: Some(power_rx),
+                uds_path: path.clone(),
+                poll: Duration::from_millis(50),
+                overall_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let guest2 = sender.await.unwrap();
+        assert_eq!(exit, MuxExit::Exited(7));
+        assert!(stdout.windows(4).any(|window| window == b"woke"));
+        session.close().await.unwrap();
+        guest.join().unwrap().unwrap();
+        guest2.join().unwrap().unwrap();
     }
 }

@@ -223,11 +223,15 @@ fn is_loopback_host(host: &str) -> bool {
         || host == "::1"
 }
 
-/// Non-routable or internal IP literals a token realm must never
-/// point at: RFC 1918 ranges, loopback, link-local (the classic
-/// cloud-metadata SSRF target), and unique-local / unspecified.
-/// Manual octet matching keeps this free of toolchain-gated APIs.
-fn is_blocked_realm_ip(ip: std::net::IpAddr) -> bool {
+/// Extended SSRF IP blocklist for OCI fetches: the realm ranges
+/// (RFC 1918, loopback, link-local, unique-local, unspecified)
+/// plus CGNAT `100.64.0.0/10`, benchmarking `198.18.0.0/15`,
+/// IETF-protocol `192.0.0.0/24`, site-local `fec0::/10`, NAT64
+/// `64:ff9b::/96` + `64:ff9b:1::/48`, Teredo `2001::/32`, and 6to4
+/// `2002::/16`. IPv4-mapped IPv6 (`::ffff:0:0/96`) unwraps through
+/// the full IPv4 check, so mapped loopback cannot smuggle past.
+/// Manual segment matching keeps this free of toolchain-gated APIs.
+pub(crate) fn is_blocked_oci_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -237,12 +241,160 @@ fn is_blocked_realm_ip(ip: std::net::IpAddr) -> bool {
                 || o[0] == 127
                 || (o[0] == 169 && o[1] == 254)
                 || v4.is_unspecified()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_oci_ip(std::net::IpAddr::V4(mapped));
+            }
             let s = v6.segments();
-            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || v6.is_loopback()
+            (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || v6.is_loopback()
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x0064
+                    && s[1] == 0xff9b
+                    && (s[2] == 1 || (s[2] == 0 && s[3] == 0 && s[4] == 0)))
+                || (s[0] == 0x2001 && s[1] == 0)
+                || s[0] == 0x2002
         }
     }
+}
+
+/// Non-routable or internal IP literals a token realm must never
+/// point at (delegates to the extended OCI blocklist).
+fn is_blocked_realm_ip(ip: std::net::IpAddr) -> bool {
+    is_blocked_oci_ip(ip)
+}
+
+/// True when `host` spells an IPv4 literal in a non-canonical form:
+/// leading-zero octal (`0177.0.0.1`), `0x` hex parts, short dotted
+/// forms, or a bare integer (`2130706433`). WHATWG URL parsers and
+/// resolvers accept these, so `2130706433` would otherwise smuggle
+/// loopback past string checks. Canonical dotted quads and DNS
+/// names return false.
+fn is_obscured_ipv4_literal(host: &str) -> bool {
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    let canonical_quad = |text: &str| {
+        let parts: Vec<&str> = text.split('.').collect();
+        parts.len() == 4
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && (part.len() == 1 || !part.starts_with('0'))
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && part.parse::<u8>().is_ok()
+            })
+    };
+    if canonical_quad(host) {
+        return false;
+    }
+    // Bare integer form.
+    if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit()) {
+        return host.parse::<u32>().is_ok();
+    }
+    // Dotted forms with hex, octal, or short parts (1-3 parts all
+    // parse as IPv4 under WHATWG rules when numeric).
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|part| part.is_empty()) {
+        return false;
+    }
+    parts.iter().all(|part| {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u32>().is_ok()
+        } else {
+            false
+        }
+    })
+}
+
+/// Split `host[:port]` / `[v6][:port]` into a bare host plus an
+/// explicit port, defaulting to 443. Empty hosts and garbage ports
+/// fail; unbracketed IPv6 literals carry no port.
+fn split_host_port(registry_host: &str) -> Result<(&str, u16), String> {
+    let trimmed = registry_host.trim();
+    if trimmed.is_empty() {
+        return Err("registry host is empty".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("registry host has an unterminated bracket: '{trimmed}'"))?;
+        if inner.is_empty() {
+            return Err(format!("registry host is empty: '{trimmed}'"));
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(port) if !port.is_empty() => port
+                .parse::<u16>()
+                .map_err(|_| format!("registry port is not numeric: '{trimmed}'"))?,
+            Some(_) => {
+                return Err(format!("registry port is empty: '{trimmed}'"));
+            }
+            None if tail.is_empty() => 443,
+            None => {
+                return Err(format!("registry host has trailing garbage: '{trimmed}'"));
+            }
+        };
+        return Ok((inner, port));
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            if host.is_empty() || port.is_empty() {
+                return Err(format!("registry host is malformed: '{trimmed}'"));
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("registry port is not numeric: '{trimmed}'"))?;
+            Ok((host, port))
+        }
+        // No colon at all, or an unbracketed IPv6 literal: no port.
+        Some(_) | None => Ok((trimmed, 443)),
+    }
+}
+
+/// Origin triple for redirect auth-stripping: `(scheme,
+/// lowercase host, effective port)`. Two URLs share an origin only
+/// when all three match, so `https`→`http` downgrades and port
+/// changes both drop credentials.
+fn redirect_origin(url: &str) -> Result<(String, String, u16), String> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| format!("registry URL is not a URL: '{url}'"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("registry URL has no host: '{url}'"))?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        format!(
+            "registry URL scheme '{}' has no known port",
+            parsed.scheme()
+        )
+    })?;
+    Ok((parsed.scheme().to_string(), host.to_ascii_lowercase(), port))
+}
+
+/// Raw authority host of a URL string, without parsing (and
+/// therefore without WHATWG normalization): scheme split, first
+/// path segment cut, userinfo dropped, port unbracketed away.
+/// Returns `None` when the string has no `://` authority at all.
+fn raw_authority_host(url: &str) -> Option<&str> {
+    let authority = url.trim().split("://").nth(1)?.split('/').next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        return rest.split(']').next();
+    }
+    // One colon means host:port; more means an unbracketed IPv6
+    // literal that must stay whole (splitting "::1" to "1" would
+    // misread loopback as an integer literal).
+    if host_port.chars().filter(|c| *c == ':').count() == 1 {
+        return host_port.split(':').next();
+    }
+    Some(host_port)
 }
 
 /// Strip an explicit port from a registry host (`host:port`,
@@ -312,6 +464,14 @@ fn aliyun_auth_pair(realm: &str, reg: &str) -> bool {
 /// host or be a known split-host auth pair (see
 /// `realm_host_allowed`).
 pub fn validate_token_realm(realm: &str, registry_host: &str) -> Result<reqwest::Url, String> {
+    // Raw-authority scan first: WHATWG parsers normalize obscured
+    // literals (`2130706433` becomes `127.0.0.1`), so the spelling
+    // must be rejected before parsing erases the evidence.
+    if let Some(raw) = raw_authority_host(realm) {
+        if is_obscured_ipv4_literal(raw) {
+            return Err("token realm uses a non-canonical IP literal".to_string());
+        }
+    }
     let parsed =
         reqwest::Url::parse(realm.trim()).map_err(|_| "token realm is not a URL".to_string())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -395,6 +555,49 @@ fn verify_pinned_manifest(bytes: &[u8], pinned: &str, header: Option<&str>) -> R
     Ok(())
 }
 
+/// Jittered backoff from a `Retry-After` header: delta-seconds
+/// capped at 30 (HTTP-date form and garbage degrade to 1s),
+/// scaled by a uniform 0.5–1.0 draw so throttled herds do not
+/// synchronize. Randomness comes from the OS, never the clock.
+fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> std::time::Duration {
+    use rand::RngCore;
+
+    let secs = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(1)
+        .min(30);
+    let mut buf = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let frac = (u64::from_le_bytes(buf) % 1000) as f64 / 1000.0;
+    let millis = (secs as f64 * (0.5 + frac * 0.5) * 1000.0) as u64;
+    std::time::Duration::from_millis(millis)
+}
+
+/// Parse `rootfs.diff_ids` from verified config bytes: every entry
+/// must be a well-shaped `sha256:` digest, in layer order. A
+/// missing `rootfs` or non-array `diff_ids` fails loud — unpack
+/// verification depends on this chain.
+pub(crate) fn parse_rootfs_diff_ids(config: &[u8]) -> Result<Vec<String>, String> {
+    let doc: serde_json::Value =
+        serde_json::from_slice(config).map_err(|e| format!("config is not JSON: {e}"))?;
+    let ids = doc
+        .get("rootfs")
+        .and_then(|rootfs| rootfs.get("diff_ids"))
+        .and_then(|ids| ids.as_array())
+        .ok_or_else(|| "config has no rootfs.diff_ids array".to_string())?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let id = id
+            .as_str()
+            .filter(|id| valid_digest(id))
+            .ok_or_else(|| format!("config diff_ids[{index}] is not a sha256 digest"))?;
+        out.push(id.to_string());
+    }
+    Ok(out)
+}
+
 /// Retry a token request anonymously exactly when credentials were
 /// sent and rejected (401/403). Anonymous rejections and other
 /// statuses fail loud (no retry loops: the anonymous attempt is
@@ -434,6 +637,11 @@ pub struct OciDescriptor {
     pub media_type: String,
     pub digest: String,
     pub size: u64,
+    /// Optional descriptor annotations (absent on older manifests).
+    /// Carries the seekable-layer TOC digest when the publisher
+    /// stamped one; ignored everywhere else.
+    #[serde(default)]
+    pub annotations: std::collections::HashMap<String, String>,
 }
 
 /// Container platform selector.
@@ -443,12 +651,18 @@ pub struct OciPlatform {
     pub os: String,
     #[serde(default)]
     pub architecture: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default, rename = "os.version")]
+    pub os_version: String,
 }
 
 /// One index entry (OCI image index / Docker manifest list).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct OciIndexEntry {
     pub digest: String,
+    #[serde(default, rename = "mediaType")]
+    pub media_type: String,
     #[serde(default)]
     pub platform: Option<OciPlatform>,
 }
@@ -479,6 +693,109 @@ pub fn host_platform() -> Result<(String, String), String> {
         other => return Err(format!("unsupported container architecture '{other}'")),
     };
     Ok(("linux".to_string(), arch.to_string()))
+}
+
+/// True for entries that can actually boot: OCI/Docker manifest
+/// and index documents. Empty media types (common in manifest
+/// lists) pass through; attestation and other artifact entries
+/// never win platform selection.
+fn is_selectable_entry(entry: &OciIndexEntry) -> bool {
+    entry.media_type.is_empty()
+        || matches!(
+            entry.media_type.as_str(),
+            "application/vnd.oci.image.manifest.v1+json"
+                | "application/vnd.oci.image.index.v1+json"
+                | "application/vnd.docker.distribution.manifest.v2+json"
+                | "application/vnd.docker.distribution.manifest.list.v2+json"
+        )
+}
+
+/// Variant-aware platform selection: exact `(os, architecture,
+/// variant)` first, then variant-insensitive `(os, architecture)`,
+/// skipping attestation and non-manifest entries throughout. An
+/// empty wanted variant prefers variant-less entries first, then
+/// any variant of the same `os/architecture`.
+#[derive(Debug, Clone, Default)]
+pub struct OciIndexPlatformMatcher {
+    /// Wanted operating system (`linux`).
+    pub os: String,
+    /// Wanted architecture (`amd64`, `arm64`).
+    pub architecture: String,
+    /// Wanted variant (`v8`), if the caller pins one.
+    pub variant: Option<String>,
+}
+
+impl OciIndexPlatformMatcher {
+    /// Match `os/architecture`, preferring variant-less entries.
+    pub fn new(os: &str, arch: &str) -> Self {
+        Self {
+            os: os.to_string(),
+            architecture: arch.to_string(),
+            variant: None,
+        }
+    }
+
+    /// Additionally prefer one variant (exact triple first).
+    pub fn with_variant(mut self, variant: &str) -> Self {
+        self.variant = Some(variant.to_string());
+        self
+    }
+
+    /// Pick the winning index digest, naming every available
+    /// platform when nothing matches.
+    pub fn select(&self, index: &OciIndex) -> Result<String, String> {
+        let wanted_variant = self.variant.as_deref().unwrap_or("");
+        let candidates = index.manifests.iter().filter(|entry| {
+            is_selectable_entry(entry)
+                && entry.platform.as_ref().is_some_and(|platform| {
+                    platform.os == self.os && platform.architecture == self.architecture
+                })
+        });
+        // Exact triple before variant-insensitive fallback.
+        let mut fallback = None;
+        for entry in candidates {
+            let entry_variant = entry
+                .platform
+                .as_ref()
+                .map(|platform| platform.variant.as_str())
+                .unwrap_or("");
+            if entry_variant == wanted_variant {
+                return Ok(entry.digest.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(entry.digest.clone());
+            }
+        }
+        if let Some(digest) = fallback {
+            return Ok(digest);
+        }
+        let available: Vec<String> = index
+            .manifests
+            .iter()
+            .filter_map(|entry| {
+                entry.platform.as_ref().map(|platform| {
+                    if platform.variant.is_empty() {
+                        format!("{}/{}", platform.os, platform.architecture)
+                    } else {
+                        format!(
+                            "{}/{}/{}",
+                            platform.os, platform.architecture, platform.variant
+                        )
+                    }
+                })
+            })
+            .collect();
+        Err(format!(
+            "no {}/{} image in index (available: {})",
+            self.os,
+            self.architecture,
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
+        ))
+    }
 }
 
 /// Pick the index digest matching `os/architecture`, naming every
@@ -568,11 +885,20 @@ async fn read_capped_body(
 /// dance itself (deliberately no `Debug`: the password is a forge
 /// device token). Token fetches use a redirect-free client: a
 /// validated realm must not bounce at a second, unvalidated URL.
+#[derive(Clone)]
 pub struct RegistryClient {
     http: reqwest::Client,
     token_http: reqwest::Client,
-    cached: tokio::sync::Mutex<Option<(String, String)>>,
+    /// Shared across clones: pool workers reuse one bearer token
+    /// instead of hammering the realm per layer.
+    cached: std::sync::Arc<tokio::sync::Mutex<Option<(String, String)>>>,
     basic: Option<(String, String)>,
+    /// Pinned clients disable reqwest redirects and follow them
+    /// manually with per-hop validation instead.
+    manual_redirects: bool,
+    /// Redirect hops may resolve to loopback only when the
+    /// configured registry host is itself loopback.
+    redirect_loopback_ok: bool,
 }
 
 impl Default for RegistryClient {
@@ -602,9 +928,66 @@ impl RegistryClient {
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new())
                 }),
-            cached: tokio::sync::Mutex::new(None),
+            cached: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             basic: None,
+            manual_redirects: false,
+            redirect_loopback_ok: false,
         }
+    }
+
+    /// Pin one registry host: resolve `(host, port)` exactly once,
+    /// reject blocked addresses (loopback only when the configured
+    /// host is loopback), pin the resolved addresses into both
+    /// clients, and disable reqwest redirects everywhere so every
+    /// hop passes through the validated manual follower. Default
+    /// port is 443 when the host carries none.
+    pub fn new_pinned(registry_host: &str) -> Result<Self, String> {
+        use std::net::ToSocketAddrs;
+
+        let (bare, port) = split_host_port(registry_host)?;
+        if is_obscured_ipv4_literal(bare) {
+            return Err(format!(
+                "registry host uses a non-canonical IP literal: '{bare}'"
+            ));
+        }
+        let configured_loopback = is_loopback_host(bare)
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let addrs: Vec<std::net::SocketAddr> = (bare, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("registry host '{bare}' does not resolve: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("registry host '{bare}' resolves to no addresses"));
+        }
+        for addr in &addrs {
+            let ip = addr.ip();
+            if ip.is_loopback() {
+                if !configured_loopback {
+                    return Err(format!("registry host '{bare}' resolves to loopback {ip}"));
+                }
+            } else if is_blocked_oci_ip(ip) {
+                return Err(format!(
+                    "registry host '{bare}' resolves to blocked address {ip}"
+                ));
+            }
+        }
+        let build = |base: reqwest::ClientBuilder| {
+            base.user_agent("runner")
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(bare, &addrs)
+                .build()
+                .map_err(|e| format!("registry client build failed: {e}"))
+        };
+        Ok(Self {
+            http: build(reqwest::Client::builder())?,
+            token_http: build(reqwest::Client::builder())?,
+            cached: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            basic: None,
+            manual_redirects: true,
+            redirect_loopback_ok: configured_loopback,
+        })
     }
 
     /// Attach Basic credentials (forge username + device token) for
@@ -705,6 +1088,41 @@ impl RegistryClient {
         Ok(token)
     }
 
+    /// One GET send: pinned clients route through the validated
+    /// manual redirect follower, default clients send directly
+    /// (reqwest follows redirects for them).
+    async fn send_get(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        token: Option<String>,
+        range: Option<&str>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        if self.manual_redirects {
+            self.get_following_validated_redirects(url, accept, token.as_deref(), range, if_range)
+                .await
+        } else {
+            let mut request = self.http.get(url);
+            if let Some(accept) = accept {
+                request = request.header(reqwest::header::ACCEPT, accept);
+            }
+            if let Some(token) = token {
+                request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some(range) = range {
+                request = request.header(reqwest::header::RANGE, range);
+            }
+            if let Some(if_range) = if_range {
+                request = request.header(reqwest::header::IF_RANGE, if_range);
+            }
+            request
+                .send()
+                .await
+                .map_err(|e| format!("registry request failed: {e}"))
+        }
+    }
+
     /// GET with the bearer dance: one anonymous attempt, then a single
     /// challenged retry. Returns the live response; the caller maps
     /// statuses and streams the body.
@@ -713,26 +1131,19 @@ impl RegistryClient {
         url: &str,
         accept: Option<&str>,
     ) -> Result<reqwest::Response, String> {
-        let attempt = |token: Option<String>| {
-            let http = &self.http;
-            let url = url.to_string();
-            let accept = accept.map(str::to_string);
-            async move {
-                let mut request = http.get(&url);
-                if let Some(accept) = accept {
-                    request = request.header(reqwest::header::ACCEPT, accept);
-                }
-                if let Some(token) = token {
-                    request =
-                        request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-                }
-                request
-                    .send()
-                    .await
-                    .map_err(|e| format!("registry request failed: {e}"))
-            }
-        };
-        let response = attempt(None).await?;
+        self.get_authed_with(url, accept, None, None).await
+    }
+
+    /// [`get_authed`] carrying an optional `Range` header through both
+    /// the anonymous and the challenged attempt.
+    async fn get_authed_with(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        range: Option<&str>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        let response = self.send_get(url, accept, None, range, if_range).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let challenge = response
                 .headers()
@@ -747,10 +1158,143 @@ impl RegistryClient {
                 .and_then(|parsed| parsed.host_str().map(str::to_string))
                 .ok_or_else(|| format!("registry URL has no host: '{url}'"))?;
             let token = self.token_for(&challenge, &registry_host).await?;
-            attempt(Some(token)).await
+            self.send_get(url, accept, Some(token), range, if_range)
+                .await
         } else {
             Ok(response)
         }
+    }
+
+    /// Maximum manual redirect follows (pinned clients only).
+    const MAX_REDIRECT_HOPS: usize = 5;
+
+    /// GET with hop-by-hop validated redirect following: every hop's
+    /// scheme and resolved addresses pass the SSRF check, and
+    /// `Authorization` is dropped (requests are rebuilt fresh each
+    /// hop, so no `Cookie` can survive either) whenever `(scheme,
+    /// host, port)` changes origins. Relative `Location` values
+    /// resolve against the current hop.
+    async fn get_following_validated_redirects(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        token: Option<&str>,
+        range: Option<&str>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        let mut current = url.to_string();
+        let mut auth = token.map(str::to_string);
+        let mut origin = redirect_origin(&current)?;
+        let mut hops = 0usize;
+        loop {
+            self.check_hop_url(&current).await?;
+            let mut request = self.http.get(&current);
+            if let Some(accept) = accept {
+                request = request.header(reqwest::header::ACCEPT, accept);
+            }
+            if let Some(token) = &auth {
+                request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some(range) = range {
+                request = request.header(reqwest::header::RANGE, range);
+            }
+            // Validators are not credentials (they ride public
+            // response headers), so they forward across origins
+            // like `Range` — unlike `Authorization`.
+            if let Some(if_range) = if_range {
+                request = request.header(reqwest::header::IF_RANGE, if_range);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| format!("registry request failed: {e}"))?;
+            if !matches!(
+                response.status(),
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT
+            ) {
+                return Ok(response);
+            }
+            hops += 1;
+            if hops > Self::MAX_REDIRECT_HOPS {
+                return Err(format!(
+                    "registry redirect exceeds {} hops: '{current}'",
+                    Self::MAX_REDIRECT_HOPS
+                ));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| format!("registry redirect without Location: '{current}'"))?;
+            let next = reqwest::Url::parse(&current)
+                .ok()
+                .and_then(|base| base.join(location).ok())
+                .map(|joined| joined.to_string())
+                .ok_or_else(|| format!("registry redirect Location is not a URL: '{location}'"))?;
+            let next_origin = redirect_origin(&next)?;
+            if next_origin != origin {
+                auth = None;
+                origin = next_origin;
+            }
+            current = next;
+        }
+    }
+
+    /// Validate one redirect-hop URL: `http(s)` scheme, no obscured
+    /// literals, and every resolved address outside the SSRF
+    /// blocklist (loopback only when the pinned host is loopback).
+    async fn check_hop_url(&self, url: &str) -> Result<(), String> {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|_| format!("registry URL is not a URL: '{url}'"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "registry redirect scheme '{}' is not http(s)",
+                parsed.scheme()
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| format!("registry URL has no host: '{url}'"))?;
+        if is_obscured_ipv4_literal(host) {
+            return Err(format!(
+                "registry redirect uses a non-canonical IP literal: '{host}'"
+            ));
+        }
+        // Literals check directly; names resolve (blocking DNS off
+        // the async runtime) and every answer is checked, so a
+        // rebinding name fails on its first bad address.
+        let addrs = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![ip]
+        } else {
+            let host = host.to_string();
+            tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (host.as_str(), 443)
+                    .to_socket_addrs()
+                    .map(|iter| iter.map(|addr| addr.ip()).collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|e| format!("registry redirect DNS join failed: {e}"))?
+            .map_err(|e| format!("registry redirect host does not resolve: {e}"))?
+        };
+        if addrs.is_empty() {
+            return Err("registry redirect host resolves to no addresses".to_string());
+        }
+        for ip in addrs {
+            if ip.is_loopback() {
+                if !self.redirect_loopback_ok {
+                    return Err("registry redirect targets loopback".to_string());
+                }
+            } else if is_blocked_oci_ip(ip) {
+                return Err(format!("registry redirect targets blocked address {ip}"));
+            }
+        }
+        Ok(())
     }
 
     /// GET one manifest document with Accept + bearer dance, bounded.
@@ -809,6 +1353,84 @@ impl RegistryClient {
             return Err(format!("blob request failed: HTTP {}", response.status()));
         }
         Ok(response)
+    }
+
+    /// GET one blob (or byte range) with the bearer dance, retrying
+    /// `429`/`503` up to 3 attempts with bounded jittered
+    /// `Retry-After` backoff. Returns the live response; the caller
+    /// distinguishes `200` from `206` and streams the body.
+    pub(crate) async fn get_blob_range(
+        &self,
+        url: &str,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        self.get_blob_range_inner(url, range, None, false).await
+    }
+
+    /// [`get_blob_range`] with an `If-Range` validator for stall
+    /// resume, passing `412` (validator drift) and `416` through as
+    /// live responses so the caller can restart or fail closed
+    /// itself. Every other non-success still errors here.
+    pub(crate) async fn get_blob_range_conditional(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        self.get_blob_range_inner(url, range, if_range, true).await
+    }
+
+    async fn get_blob_range_inner(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        if_range: Option<&str>,
+        pass_precondition: bool,
+    ) -> Result<reqwest::Response, String> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let response = self.get_authed_with(url, None, range, if_range).await?;
+            match response.status() {
+                reqwest::StatusCode::TOO_MANY_REQUESTS
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    if attempt < 3 =>
+                {
+                    tokio::time::sleep(retry_after_delay(response.headers())).await;
+                }
+                reqwest::StatusCode::NOT_FOUND => {
+                    return Err(format!("blob not found: {url}"));
+                }
+                reqwest::StatusCode::PRECONDITION_FAILED
+                | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    if pass_precondition =>
+                {
+                    return Ok(response);
+                }
+                status if !status.is_success() => {
+                    return Err(format!("blob range request failed: HTTP {status}"));
+                }
+                _ => return Ok(response),
+            }
+        }
+    }
+
+    /// Fetch and verify one config blob: digest-shape check, bounded
+    /// fetch, SHA-256 verification against the descriptor. Configs
+    /// are small manifests-class documents, so the manifest cap and
+    /// the pinned-manifest verifier apply unchanged.
+    pub(crate) async fn read_config_blob(
+        &self,
+        reference: &OciReference,
+        config: &OciDescriptor,
+    ) -> Result<Vec<u8>, String> {
+        Self::check_descriptor(config, "config")?;
+        let url = format!("{}/blobs/{}", reference.base_url(), config.digest);
+        let response = self.get_blob(&url).await?;
+        let bytes = read_capped_body(response, MAX_MANIFEST_BYTES, "config").await?;
+        verify_manifest_bytes(&bytes, &config.digest)
+            .map_err(|e| format!("config blob digest mismatch for {}: {e}", config.digest))?;
+        Ok(bytes)
     }
 
     fn check_descriptor(descriptor: &OciDescriptor, role: &str) -> Result<(), String> {
@@ -1156,6 +1778,7 @@ mod tests {
             media_type: String::new(),
             digest: "sha256:xyz".to_string(),
             size: 1,
+            annotations: std::collections::HashMap::new(),
         };
         assert!(RegistryClient::check_descriptor(&bad, "layer").is_err());
     }
@@ -1641,5 +2264,402 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    #[test]
+    fn oci_ip_blocklist_matrix() {
+        use std::net::IpAddr;
+        let blocked = [
+            "10.0.0.9",
+            "172.16.4.4",
+            "172.31.255.255",
+            "192.168.1.7",
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "100.127.255.255",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.9",
+            "fc00::1",
+            "fd00::1",
+            "fe80::1",
+            "fec0::1",
+            "::1",
+            "64:ff9b::0800:0001",
+            "64:ff9b:1::0800:0001",
+            "2001::1",
+            "2002:cb00:7100::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.9",
+            "::ffff:169.254.169.254",
+        ];
+        for text in blocked {
+            let ip: IpAddr = text.parse().unwrap();
+            assert!(is_blocked_oci_ip(ip), "{text}");
+        }
+        let allowed = [
+            "203.0.113.9",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "192.0.1.9",
+            "172.15.255.255",
+            "172.32.0.1",
+            "2001:db8::1",
+            "2606:4700:4700::1111",
+            "::ffff:203.0.113.9",
+        ];
+        for text in allowed {
+            let ip: IpAddr = text.parse().unwrap();
+            assert!(!is_blocked_oci_ip(ip), "{text}");
+        }
+    }
+
+    #[test]
+    fn obscured_ipv4_spellings_never_pass_as_names() {
+        for obscured in [
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "0X7F000001",
+            "2130706433",
+            "127.1",
+            "0x7f000001",
+            "3232235521",
+            "10.0.1",
+        ] {
+            assert!(is_obscured_ipv4_literal(obscured), "{obscured}");
+        }
+        for plain in [
+            "127.0.0.1",
+            "10.0.0.9",
+            "ghcr.io",
+            "registry.corp.com",
+            "localhost",
+            "::1",
+            "[::1]",
+            "",
+            "999.1.1.1.1.1",
+        ] {
+            assert!(!is_obscured_ipv4_literal(plain), "{plain}");
+        }
+        // Realms reject obscured loopback with its own message.
+        let err = validate_token_realm("http://2130706433:5000/token", "127.0.0.1:5000")
+            .expect_err("obscured realm fails");
+        assert!(err.contains("non-canonical"), "{err}");
+    }
+
+    #[test]
+    fn split_host_port_matrix() {
+        assert_eq!(split_host_port("ghcr.io").unwrap(), ("ghcr.io", 443));
+        assert_eq!(
+            split_host_port("127.0.0.1:5000").unwrap(),
+            ("127.0.0.1", 5000)
+        );
+        assert_eq!(split_host_port("[::1]").unwrap(), ("::1", 443));
+        assert_eq!(split_host_port("[::1]:5000").unwrap(), ("::1", 5000));
+        assert_eq!(split_host_port("::1").unwrap(), ("::1", 443));
+        assert_eq!(
+            split_host_port("  registry.corp:8443  ").unwrap(),
+            ("registry.corp", 8443)
+        );
+        for bad in [
+            "",
+            "[]",
+            "[::1",
+            "[::1]:",
+            "host:",
+            ":5000",
+            "host:notaport",
+            "[::1]x",
+        ] {
+            assert!(split_host_port(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pinned_client_pins_loopback_and_rejects_the_rest() {
+        // Loopback configured host: loopback resolution allowed.
+        let pinned = RegistryClient::new_pinned("127.0.0.1:5000").unwrap();
+        assert!(pinned.manual_redirects);
+        assert!(pinned.redirect_loopback_ok);
+        // Blocked literals, obscured spellings, garbage, and dead
+        // names all fail before any socket opens.
+        for bad in [
+            "10.0.0.9",
+            "169.254.169.254",
+            "100.64.0.1",
+            "2130706433",
+            "0177.0.0.1",
+            "",
+            "host:notaport",
+            "nonexistent.invalid",
+        ] {
+            assert!(RegistryClient::new_pinned(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Serve canned routes on loopback, recording per-path hits and
+    /// whether each request carried an Authorization header.
+    async fn spawn_redirect_mock() -> (
+        String,
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route = seen.clone();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let base_a = format!("127.0.0.1:{port_a}");
+        let base_b = format!("127.0.0.1:{port_b}");
+        let handler = move |mut sock: tokio::net::TcpStream, base_a: String, base_b: String| {
+            let route = route.clone();
+            async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while head.len() < 8192 {
+                    match sock.read(&mut byte).await {
+                        Ok(1) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let authed = head.to_ascii_lowercase().contains("authorization: bearer ");
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                route.lock().unwrap().push((path.clone(), authed));
+                let raw = if path == "/cross" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\nLocation: http://{base_b}/landed\r\n\r\n"
+                    )
+                } else if path == "/same" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\nLocation: http://{base_a}/landed\r\n\r\n"
+                    )
+                } else if path == "/loop" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\nLocation: http://{base_a}/loop\r\n\r\n"
+                    )
+                } else if path == "/blocked" {
+                    "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\nLocation: http://169.254.169.254/landed\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                let _ = sock.write_all(raw.as_bytes()).await;
+            }
+        };
+        let serve = |listener: tokio::net::TcpListener, base_a: String, base_b: String| {
+            let handler = handler.clone();
+            async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let hop = handler(sock, base_a.clone(), base_b.clone());
+                    tokio::spawn(hop);
+                }
+            }
+        };
+        tokio::spawn(serve(listener_a, base_a.clone(), base_b.clone()));
+        tokio::spawn(serve(listener_b, base_a.clone(), base_b.clone()));
+        (base_a, base_b, seen)
+    }
+
+    #[tokio::test]
+    async fn redirect_follower_strips_auth_only_across_origins() {
+        let (base_a, _base_b, seen) = spawn_redirect_mock().await;
+        let client = RegistryClient::new_pinned(&base_a).unwrap();
+        // Cross-origin hop (port change): auth must not survive.
+        let response = client
+            .get_following_validated_redirects(
+                &format!("http://{base_a}/cross"),
+                None,
+                Some("tok"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![("/cross".to_string(), true), ("/landed".to_string(), false),]
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_follower_keeps_auth_same_origin() {
+        let (base_a, _base_b, seen) = spawn_redirect_mock().await;
+        let client = RegistryClient::new_pinned(&base_a).unwrap();
+        let response = client
+            .get_following_validated_redirects(
+                &format!("http://{base_a}/same"),
+                None,
+                Some("tok"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![("/same".to_string(), true), ("/landed".to_string(), true),]
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_follower_caps_hops_and_blocks_ssrf() {
+        let (base_a, _base_b, _seen) = spawn_redirect_mock().await;
+        let client = RegistryClient::new_pinned(&base_a).unwrap();
+        let err = client
+            .get_following_validated_redirects(
+                &format!("http://{base_a}/loop"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("hop cap must fail");
+        assert!(err.contains("exceeds 5 hops"), "{err}");
+        let err = client
+            .get_following_validated_redirects(
+                &format!("http://{base_a}/blocked"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("blocked hop must fail");
+        assert!(err.contains("blocked address"), "{err}");
+    }
+
+    #[test]
+    fn retry_after_delay_bounds_and_scales() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+            retry_after_delay(&headers)
+        };
+        // Delta 2s: uniform 1.0–2.0s window.
+        let delay = with("2");
+        assert!(delay >= std::time::Duration::from_millis(1000), "{delay:?}");
+        assert!(delay <= std::time::Duration::from_millis(2000), "{delay:?}");
+        // Huge values clamp to the 15–30s window.
+        let delay = with("9999");
+        assert!(
+            delay >= std::time::Duration::from_millis(15000),
+            "{delay:?}"
+        );
+        assert!(
+            delay <= std::time::Duration::from_millis(30000),
+            "{delay:?}"
+        );
+        // Garbage and HTTP-date form degrade to the 0.5–1s window.
+        for value in ["soon", "Wed, 21 Oct 2015 07:28:00 GMT", ""] {
+            let delay = with(value);
+            assert!(delay >= std::time::Duration::from_millis(500), "{delay:?}");
+            assert!(delay <= std::time::Duration::from_millis(1000), "{delay:?}");
+        }
+    }
+
+    #[test]
+    fn platform_matcher_prefers_exact_variant_skips_attestation() {
+        let index: OciIndex = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {"mediaType": "application/vnd.in-toto+json",
+                 "digest": digest(9), "size": 10,
+                 "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                 "digest": digest(1), "size": 100,
+                 "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                 "digest": digest(2), "size": 100,
+                 "platform": {"os": "linux", "architecture": "arm64"}},
+            ],
+        }))
+        .unwrap();
+        // Exact triple wins even though attestation sorts first.
+        assert_eq!(
+            OciIndexPlatformMatcher::new("linux", "arm64")
+                .with_variant("v8")
+                .select(&index)
+                .unwrap(),
+            digest(1)
+        );
+        // Unspecified variant prefers the variant-less entry.
+        assert_eq!(
+            OciIndexPlatformMatcher::new("linux", "arm64")
+                .select(&index)
+                .unwrap(),
+            digest(2)
+        );
+        // Unknown variant falls back variant-insensitively.
+        assert_eq!(
+            OciIndexPlatformMatcher::new("linux", "arm64")
+                .with_variant("v9")
+                .select(&index)
+                .unwrap(),
+            digest(1)
+        );
+        // Nothing but attestation: loud error naming platforms.
+        let only: OciIndex = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {"mediaType": "application/vnd.in-toto+json",
+                 "digest": digest(9), "size": 10,
+                 "platform": {"os": "linux", "architecture": "arm64"}},
+            ],
+        }))
+        .unwrap();
+        let err = OciIndexPlatformMatcher::new("linux", "arm64")
+            .select(&only)
+            .expect_err("attestation never wins");
+        assert!(err.contains("linux/arm64"), "{err}");
+    }
+
+    #[test]
+    fn rootfs_diff_ids_parse_and_reject() {
+        let good = serde_json::json!({
+            "rootfs": {"diff_ids": [digest(1), digest(2)]},
+        })
+        .to_string();
+        assert_eq!(
+            parse_rootfs_diff_ids(good.as_bytes()).unwrap(),
+            vec![digest(1), digest(2)]
+        );
+        for bad in [
+            serde_json::json!({}).to_string(),
+            serde_json::json!({"rootfs": {}}).to_string(),
+            serde_json::json!({"rootfs": {"diff_ids": "nope"}}).to_string(),
+            serde_json::json!({"rootfs": {"diff_ids": [digest(1), "bogus"]}}).to_string(),
+            "not json".to_string(),
+        ] {
+            assert!(parse_rootfs_diff_ids(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

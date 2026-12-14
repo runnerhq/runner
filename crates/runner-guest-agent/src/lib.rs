@@ -9,6 +9,9 @@
 //! The agent is blocking std (no async runtime) so the guest binary stays
 //! tiny. vsock connect uses raw libc syscalls instead of a vsock crate.
 
+pub mod mux;
+pub mod vt;
+
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -44,6 +47,9 @@ pub enum AgentSession {
     Warmup,
     /// A real command finished.
     Executed,
+    /// A mux client detached. Panes survive in the process broker;
+    /// the caller dials again for the next client.
+    MuxDetached,
 }
 
 /// Decode a seed and apply a hostname before a real guest command.
@@ -437,22 +443,35 @@ impl CloneStream for std::os::unix::net::UnixStream {
 
 /// Serve one exec session on an established stream: read the request, run
 /// it, stream chunks, send the result. Blocking; call on a thread.
-pub fn run_agent<S: Read + Write + ShutdownWrite + CloneStream + Send + 'static>(
-    mut stream: S,
-) -> Result<AgentSession, String> {
+/// A mux hello on the first line takes over the stream instead
+/// (the exec path below it stays byte-identical).
+pub fn run_agent<S>(mut stream: S) -> Result<AgentSession, String>
+where
+    S: Read + Write + ShutdownWrite + CloneStream + Send + mux::ShutdownBoth + 'static,
+{
     let mut reader = BufReader::new(&mut stream);
-    let request = read_request(&mut reader)?
+    let first = read_session_hello(&mut reader)?
         .ok_or_else(|| "host closed the stream before sending a request".to_string())?;
-    let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
-    serve_request(reader.into_inner(), request, true, pending)
+    match first {
+        SessionHello::Mux(hello) => {
+            let pending = drain_pty_pending(&mut reader, true);
+            drop(reader);
+            mux::serve_mux_session(stream, &hello, pending)?;
+            Ok(AgentSession::MuxDetached)
+        }
+        SessionHello::Exec(request) => {
+            let pending = drain_pty_pending(&mut reader, request.stream_stdin == Some(true));
+            serve_request(reader.into_inner(), request, true, pending)
+        }
+    }
 }
 
-/// Read one request frame through a caller-held buffered reader.
+/// Read one raw line through a caller-held buffered reader.
 /// The reader MUST outlive a keep-alive session: pipelined requests
 /// arrive in one fill, and a fresh buffer per read would swallow the
 /// next request line and deadlock both sides. `Ok(None)` is a clean
-/// host EOF (no partial line); any undecodable line is an error.
-fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<ExecRequest>, String> {
+/// host EOF (no partial line).
+fn read_raw_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut line = String::new();
     reader
         .read_line(&mut line)
@@ -460,12 +479,34 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<ExecRequest>, Strin
     if line.is_empty() {
         return Ok(None);
     }
-    decode_line(&line).map(Some)
+    Ok(Some(line))
+}
+
+/// A session's first line: a legacy exec request, or a mux hello
+/// taking over the stream with the binary protocol.
+enum SessionHello {
+    Exec(ExecRequest),
+    Mux(mux::MuxHello),
+}
+
+/// Read one session line, dispatching mux hellos BEFORE
+/// [`ExecRequest`] decoding (a hello would fail the request's
+/// `deny_unknown_fields`, so the check must come first). Legacy
+/// request lines never match [`mux::is_mux_hello`], so they decode
+/// exactly as before — byte-identical callers included.
+fn read_session_hello<R: BufRead>(reader: &mut R) -> Result<Option<SessionHello>, String> {
+    let Some(line) = read_raw_line(reader)? else {
+        return Ok(None);
+    };
+    if mux::is_mux_hello(&line) {
+        return mux::decode_mux_hello(&line).map(|hello| Some(SessionHello::Mux(hello)));
+    }
+    decode_line(&line).map(|request| Some(SessionHello::Exec(request)))
 }
 
 /// Drain bytes the request fill already pulled past a
 /// streaming-PTY request line: pipelined input frames belong
-/// to the PTY stdin thread, not the next `read_request`
+/// to the PTY stdin thread, not the next `read_session_hello`
 /// (dropping the buffer here would swallow them and deadlock
 /// the session). Non-streaming requests leave the buffer
 /// untouched — a pipelined request N+1 stays for the loop,
@@ -1067,11 +1108,12 @@ fn serve_status_query<S: Write>(
 /// Dial, serve, and on a warmup session dial again. Connect errors
 /// back off from 1 ms to 10 ms and give up after 5 seconds so a
 /// resume that never publishes a listener cannot spin. A real exec
-/// returns; PID 1 poweroff stays the caller's job.
+/// returns; mux detaches dial again (panes survive); PID 1 poweroff
+/// stays the caller's job.
 pub fn run_until_executed<F, S>(mut connect: F) -> Result<(), String>
 where
     F: FnMut() -> std::io::Result<S>,
-    S: Read + Write + ShutdownWrite + CloneStream + Send + 'static,
+    S: Read + Write + ShutdownWrite + CloneStream + Send + mux::ShutdownBoth + 'static,
 {
     let mut backoff = Duration::from_millis(1);
     let mut deadline = Instant::now() + Duration::from_secs(5);
@@ -1081,6 +1123,11 @@ where
                 backoff = Duration::from_millis(1);
                 match run_agent(stream)? {
                     AgentSession::Warmup => {
+                        deadline = Instant::now() + Duration::from_secs(5);
+                    }
+                    // Mux panes survive in the process broker: dial
+                    // again for the next client, like warmup.
+                    AgentSession::MuxDetached => {
                         deadline = Instant::now() + Duration::from_secs(5);
                     }
                     AgentSession::Executed => return Ok(()),
@@ -1412,16 +1459,35 @@ fn reap_orphaned_children_if_init() {
 /// non-keep-alive request or clean host EOF. Service units from
 /// the first request that declares any are supervised for the
 /// session (warmup requests never start services) and torn down
-/// gracefully on stop. Blocking; call on a thread.
-pub fn run_persistent_agent_loop<S: Read + Write + ShutdownWrite + CloneStream + Send>(
-    mut stream: S,
-) -> Result<(), String> {
+/// gracefully on stop. A mux hello on any line takes over the
+/// stream instead (the session ends when that client detaches;
+/// panes survive in the process broker). Blocking; call on a
+/// thread.
+pub fn run_persistent_agent_loop<S>(mut stream: S) -> Result<(), String>
+where
+    S: Read + Write + ShutdownWrite + CloneStream + Send + mux::ShutdownBoth + 'static,
+{
     let mut supervisor: Option<ServiceSupervisor> = None;
-    // One buffer for the whole session (see `read_request`): the
+    // One buffer for the whole session (see `read_session_hello`): the
     // host pipelines requests, and only a persistent reader keeps
     // a request that arrived alongside its predecessor.
     let mut reader = BufReader::new(&mut stream);
-    while let Some(request) = read_request(&mut reader)? {
+    while let Some(hello) = read_session_hello(&mut reader)? {
+        let request = match hello {
+            SessionHello::Mux(mux_hello) => {
+                // Binary frames take over the stream: drain any
+                // over-buffered bytes, tear down exec-session
+                // state, and serve until the client detaches. The
+                // stream is consumed; there is no next request.
+                let pending = drain_pty_pending(&mut reader, true);
+                drop(reader);
+                drop(supervisor);
+                mux::serve_mux_session(stream, &mux_hello, pending)?;
+                reap_orphaned_children_if_init();
+                return Ok(());
+            }
+            SessionHello::Exec(request) => request,
+        };
         if request.argv.is_empty() {
             return Err("empty argv in exec request".to_string());
         }
@@ -2473,5 +2539,182 @@ mod tests {
             matches!(outcome, Err(ref error) if error.contains("persistent")),
             "sentinel must be refused single-shot: {outcome:?}"
         );
+    }
+
+    // A mux hello on a keep-alive stream takes over the wire: the
+    // client detaches, panes survive, and the loop ends cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn persistent_loop_serves_mux_hello_then_ends() {
+        use std::os::unix::net::UnixStream;
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        mux::test_reset_mux_state();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let agent = std::thread::spawn(move || run_persistent_agent_loop(guest));
+        let mut host_write = host.try_clone().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let line = serde_json::to_string(&mux::ControlMsg::Hello {
+            mux_protocol: mux::MUX_PROTOCOL.to_string(),
+            client_id: "persist-mux".to_string(),
+            read_only: false,
+            cols: 80,
+            rows: 24,
+            pane: None,
+            last_gen: 0,
+            last_seq: 0,
+        })
+        .unwrap()
+            + "\n";
+        std::io::Write::write_all(&mut host_write, line.as_bytes()).unwrap();
+        // Welcome arrives as the first binary frame.
+        let mut header = [0u8; mux::MUX_HEADER_LEN];
+        std::io::Read::read_exact(&mut (&host), &mut header).unwrap();
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut rest = vec![0u8; len - mux::MUX_HEADER_LEN];
+        std::io::Read::read_exact(&mut (&host), &mut rest).unwrap();
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&rest);
+        let (welcome, _) = mux::MuxFrame::decode(&bytes).unwrap();
+        assert!(matches!(
+            mux::ControlMsg::decode(&welcome.payload).unwrap(),
+            mux::ControlMsg::Welcome { .. }
+        ));
+        // Detach ends the mux session and the persistent loop.
+        let detach = mux::ControlMsg::Detach {};
+        let frame = detach.frame(0, 0).unwrap().encode();
+        std::io::Write::write_all(&mut host_write, &frame).unwrap();
+        drop(host_write);
+        agent.join().unwrap().unwrap();
+        mux::test_reset_mux_state();
+    }
+
+    // Full PTY round trip through the process broker: hello,
+    // spawn, streamed output, verified exit, detach, rejoin.
+    #[cfg(unix)]
+    #[test]
+    fn mux_session_echo_detach_rejoin_over_unix_pair() {
+        use std::os::unix::net::UnixStream;
+
+        fn read_frame(host: &UnixStream) -> mux::MuxFrame {
+            let mut header = [0u8; mux::MUX_HEADER_LEN];
+            std::io::Read::read_exact(&mut &*host, &mut header).unwrap();
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let mut rest = vec![0u8; len - mux::MUX_HEADER_LEN];
+            std::io::Read::read_exact(&mut &*host, &mut rest).unwrap();
+            let mut bytes = header.to_vec();
+            bytes.extend_from_slice(&rest);
+            mux::MuxFrame::decode(&bytes).unwrap().0
+        }
+
+        fn send(host: &mut UnixStream, msg: &mux::ControlMsg, pane: u16) {
+            let frame = msg.frame(pane, 0).unwrap().encode();
+            std::io::Write::write_all(host, &frame).unwrap();
+            host.flush().unwrap();
+        }
+
+        let _guard = CHILD_TEST_MUTEX.lock().unwrap();
+        mux::test_reset_mux_state();
+        let (host, guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let hello = mux::decode_mux_hello(
+            &serde_json::to_string(&mux::ControlMsg::Hello {
+                mux_protocol: mux::MUX_PROTOCOL.to_string(),
+                client_id: "e2e".to_string(),
+                read_only: false,
+                cols: 80,
+                rows: 24,
+                pane: None,
+                last_gen: 0,
+                last_seq: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || mux::serve_mux_session(guest, &hello, Vec::new()));
+        let first = read_frame(&host);
+        assert!(matches!(
+            mux::ControlMsg::decode(&first.payload).unwrap(),
+            mux::ControlMsg::Welcome { .. }
+        ));
+        let mut host_write = host.try_clone().unwrap();
+        send(
+            &mut host_write,
+            &mux::ControlMsg::CreatePane {
+                cols: 80,
+                rows: 24,
+                argv: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf hi; exit 3".to_string(),
+                ],
+                cwd: "/".to_string(),
+                env: Vec::new(),
+            },
+            0,
+        );
+        // Collect until the streamed bytes and the verified exit land.
+        let mut saw_hi = false;
+        let mut saw_errored = false;
+        for _ in 0..1000 {
+            if saw_hi && saw_errored {
+                break;
+            }
+            let frame = read_frame(&host);
+            if frame.kind == mux::FrameKind::Data {
+                if frame.payload.windows(2).any(|window| window == b"hi") {
+                    saw_hi = true;
+                }
+                continue;
+            }
+            if let mux::ControlMsg::ActivityUpdate { state, detail, .. } =
+                mux::ControlMsg::decode(&frame.payload).unwrap()
+            {
+                if detail == "exit 3" {
+                    assert_eq!(state, mux::ActivityState::Errored);
+                    saw_errored = true;
+                }
+            }
+        }
+        assert!(saw_hi, "expected streamed pane output");
+        assert!(saw_errored, "expected verified exit broadcast");
+        // Detach ends the session; the pane survives for rejoiners.
+        send(&mut host_write, &mux::ControlMsg::Detach {}, 0);
+        drop(host_write);
+        server.join().unwrap().unwrap();
+        // Rejoin: the Welcome lists the surviving pane.
+        let (host2, guest2) = UnixStream::pair().unwrap();
+        host2
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let hello2 = mux::decode_mux_hello(
+            &serde_json::to_string(&mux::ControlMsg::Hello {
+                mux_protocol: mux::MUX_PROTOCOL.to_string(),
+                client_id: "e2e-rejoin".to_string(),
+                read_only: true,
+                cols: 80,
+                rows: 24,
+                pane: None,
+                last_gen: 0,
+                last_seq: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let server2 =
+            std::thread::spawn(move || mux::serve_mux_session(guest2, &hello2, Vec::new()));
+        let welcome = read_frame(&host2);
+        let mux::ControlMsg::Welcome { panes, .. } =
+            mux::ControlMsg::decode(&welcome.payload).unwrap()
+        else {
+            panic!("want Welcome on rejoin");
+        };
+        assert_eq!(panes.len(), 1);
+        let mut host2_write = host2.try_clone().unwrap();
+        send(&mut host2_write, &mux::ControlMsg::Detach {}, 0);
+        drop(host2_write);
+        server2.join().unwrap().unwrap();
+        mux::test_reset_mux_state();
     }
 }

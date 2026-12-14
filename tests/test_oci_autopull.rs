@@ -13,8 +13,10 @@ fn hex_digest(bytes: &[u8]) -> String {
     )
 }
 
-/// One gzip layer holding a single file.
-fn make_layer(path: &str, contents: &[u8]) -> Vec<u8> {
+/// One gzip layer holding a single file: `(uncompressed tar, gzip
+/// blob)` — the tar hashes are the config `diff_ids`, the gzip
+/// hashes are the manifest layer digests.
+fn make_layer(path: &str, contents: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut tar_buf = Vec::new();
     {
         let mut tar = tar::Builder::new(&mut tar_buf);
@@ -28,7 +30,7 @@ fn make_layer(path: &str, contents: &[u8]) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     use std::io::Write;
     gz.write_all(&tar_buf).unwrap();
-    gz.finish().unwrap()
+    (tar_buf, gz.finish().unwrap())
 }
 
 struct MockRegistry {
@@ -49,20 +51,27 @@ async fn respond_bytes(sock: &mut tokio::net::TcpStream, status: &str, extra: &s
 /// Loopback registry serving one two-layer image (no auth dance:
 /// anonymous 200s exercise resolve + download + unpack).
 async fn spawn_mock_registry() -> MockRegistry {
-    let layer_one = make_layer("autopull-marker.txt", b"pulled");
-    let layer_two = make_layer("nested/second.txt", b"stacked");
+    let (tar_one, layer_one) = make_layer("autopull-marker.txt", b"pulled");
+    let (tar_two, layer_two) = make_layer("nested/second.txt", b"stacked");
     let digest_one = hex_digest(&layer_one);
     let digest_two = hex_digest(&layer_two);
     let size_one = layer_one.len() as u64;
     let size_two = layer_two.len() as u64;
-    let config = format!("sha256:{}", "c".repeat(64));
+    // Real config: the verified pull path fetches it and checks
+    // every unpacked layer against these `diff_ids`.
+    let config_body = serde_json::json!({
+        "rootfs": {"diff_ids": [hex_digest(&tar_one), hex_digest(&tar_two)]},
+    })
+    .to_string();
+    let config = hex_digest(config_body.as_bytes());
+    let config_size = config_body.len() as u64;
     // Manifest bodies are built once so the index advertises their
     // real digests and every response carries a verifiable header.
     let manifest_body = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
-                   "digest": config, "size": 100},
+                   "digest": config, "size": config_size},
         "layers": [
             {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
              "digest": digest_one, "size": size_one},
@@ -124,6 +133,9 @@ async fn spawn_mock_registry() -> MockRegistry {
             } else if head.contains(&digest_two) {
                 served.fetch_add(1, Ordering::SeqCst);
                 respond_bytes(&mut sock, "200 OK", "", &layer_two).await;
+            } else if head.contains(&config) {
+                // Config fetches don't count as layer pulls.
+                respond_bytes(&mut sock, "200 OK", "", config_body.as_bytes()).await;
             } else {
                 respond_bytes(&mut sock, "404 Not Found", "", b"").await;
             }

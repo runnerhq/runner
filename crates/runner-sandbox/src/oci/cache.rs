@@ -38,6 +38,139 @@ pub(crate) fn ensure_signpost(cache_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write cache signpost {}: {e}", signpost.display()))
 }
 
+/// Pin-lease lifetime: a lease untouched for longer than this
+/// is a crashed holder's leftover, not protection. Twice the
+/// snapshot grace: pins outlive any legitimate snapshot pass, so
+/// only genuinely dead holders lose protection.
+pub const PIN_LEASE_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(2 * super::snapshot::STALE_SNAPSHOT_GRACE.as_secs());
+
+/// RAII pin: while alive, GC must not evict the pinned digest
+/// (blob bytes mid-pull, or a snapshot mid-publish). The lease is
+/// a file `<leases>/<hex>.<pid>.<rand>` holding the digest;
+/// dropping releases it, and crashed holders leave files that
+/// expire by [`PIN_LEASE_GRACE`] (plus a dead-pid check on Unix)
+/// instead of pinning forever.
+#[derive(Debug)]
+pub struct PinLease {
+    path: PathBuf,
+}
+
+impl Drop for PinLease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl PinLease {
+    /// Acquire a pin for one digest in `leases_dir` (created when
+    /// missing): exclusive creation (`create_new`, retried with
+    /// fresh randomness on the freak collision) records the
+    /// holder's pid in the name for the dead-pid reaper.
+    pub fn acquire(leases_dir: &std::path::Path, digest: &str) -> Result<PinLease, String> {
+        let hex = LayerCache::hex_of(digest)?;
+        std::fs::create_dir_all(leases_dir)
+            .map_err(|e| format!("cannot create lease dir {}: {e}", leases_dir.display()))?;
+        let pid = std::process::id();
+        for _ in 0..3 {
+            let rand: u32 = rand::random();
+            let path = leases_dir.join(format!("{hex}.{pid}.{rand:08x}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(digest.as_bytes())
+                        .map_err(|e| format!("cannot write lease {}: {e}", path.display()))?;
+                    return Ok(PinLease { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("cannot create lease {}: {e}", path.display()));
+                }
+            }
+        }
+        Err("cannot mint a unique lease name after 3 tries".to_string())
+    }
+
+    /// Heartbeat: bump the lease mtime so long operations (slow
+    /// pulls, big publishes) keep their pin past the grace.
+    pub fn touch(&self) -> Result<(), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| format!("cannot touch lease {}: {e}", self.path.display()))?;
+        file.set_modified(std::time::SystemTime::now())
+            .map_err(|e| format!("cannot touch lease {}: {e}", self.path.display()))
+    }
+
+    /// The owned lease file (for diagnostics and tests).
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// Split a lease file name into `(hex, pid)`: strict shape
+/// (`<64 hex>.<pid>.<rand>`), anything else is not a lease.
+fn parse_lease_name(name: &str) -> Option<(String, u32)> {
+    let mut parts = name.split('.');
+    let (hex, pid, rand, extra) = (parts.next()?, parts.next()?, parts.next()?, parts.next());
+    if extra.is_some() || rand.is_empty() {
+        return None;
+    }
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    Some((hex.to_string(), pid))
+}
+
+/// A lease pins while its mtime is fresh and (on Unix) its holder
+/// pid is alive. Unreadable clocks fail toward protection, never
+/// eviction; only a clean ESRCH proves death (EPERM means alive
+/// but unpermitted).
+fn pin_is_live(path: &std::path::Path, pid: u32) -> bool {
+    let fresh = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|mtime| {
+            std::time::SystemTime::now()
+                .duration_since(mtime)
+                .map(|age| age < PIN_LEASE_GRACE)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    if !fresh {
+        return false;
+    }
+    // Unprobable pids (outside pid_t range) are stale, never
+    // holders — and the cast below must not wrap (pid `-1` would
+    // address every permitted process).
+    if pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(pid, 0) performs no action — it only probes
+        // existence. pid > 0 is guaranteed by the parser (0 would
+        // address the process group, never a holder).
+        let probed = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if probed != 0 {
+            return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Content-addressed blob store rooted at one directory.
 #[derive(Debug, Clone)]
 pub struct LayerCache {
@@ -117,6 +250,98 @@ impl LayerCache {
         Ok(self.dir.join(format!("{}.tmp", Self::hex_of(digest)?)))
     }
 
+    /// Collision-proof staging path for parallel pulls of one
+    /// digest: `<hex>.<pid>.<counter>.tmp`. Distinct workers never
+    /// share a staging file, so no pull can truncate another's.
+    pub fn tmp_path_unique(&self, digest: &str) -> Result<PathBuf, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let lane = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.dir.join(format!(
+            "{}.{}.{lane}.tmp",
+            Self::hex_of(digest)?,
+            std::process::id()
+        )))
+    }
+
+    /// Resume staging file for one digest: `<hex>.part`. Survives
+    /// stall timeouts (with its sidecar) and is scrubbed on any
+    /// size/digest/overrun failure.
+    pub fn part_path(&self, digest: &str) -> Result<PathBuf, String> {
+        Ok(self.dir.join(format!("{}.part", Self::hex_of(digest)?)))
+    }
+
+    /// Resume sidecar for one digest: `<hex>.resume.json` (captured
+    /// length; the blob digest validates the resumed bytes at
+    /// commit). Written beside the `.part` file.
+    pub fn resume_path(&self, digest: &str) -> Result<PathBuf, String> {
+        Ok(self
+            .dir
+            .join(format!("{}.resume.json", Self::hex_of(digest)?)))
+    }
+
+    /// Pin-lease directory (`<dir>/leases`); the lease itself
+    /// creates it on first acquisition.
+    pub fn leases_dir(&self) -> std::path::PathBuf {
+        self.dir.join("leases")
+    }
+
+    /// Pin one digest against GC eviction: the returned guard
+    /// owns the lease file, and dropping it releases the pin. Pins
+    /// cover the pull-to-record window and snapshot publishes;
+    /// crashed holders leave files that expire by
+    /// [`PIN_LEASE_GRACE`]. Acquisition also reaps stale leases,
+    /// so the directory stays proportional to live pulls.
+    pub fn acquire_pin(&self, digest: &str) -> Result<PinLease, String> {
+        self.reap_stale_pins();
+        PinLease::acquire(&self.leases_dir(), digest)
+    }
+
+    /// Digests holding at least one live pin: advisory pins GC
+    /// honors. Expired, pid-dead, and misshapen lease files pin
+    /// nothing.
+    pub fn live_pins(&self) -> std::collections::HashSet<String> {
+        let mut live = std::collections::HashSet::new();
+        let Ok(entries) = std::fs::read_dir(self.leases_dir()) else {
+            return live;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if let Some((hex, pid)) = parse_lease_name(name) {
+                if pin_is_live(&path, pid) {
+                    live.insert(format!("sha256:{hex}"));
+                }
+            }
+        }
+        live
+    }
+
+    /// Delete stale lease files (expired or pid-dead). Returns the
+    /// count reaped; failures to delete — and files that never
+    /// looked like leases — are left for the next pass.
+    pub fn reap_stale_pins(&self) -> usize {
+        let mut reaped = 0;
+        let Ok(entries) = std::fs::read_dir(self.leases_dir()) else {
+            return reaped;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if let Some((_, pid)) = parse_lease_name(name) {
+                if !pin_is_live(&path, pid) && std::fs::remove_file(&path).is_ok() {
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
+    }
+
     /// Hit check: the blob exists with exactly the declared size.
     /// Content hashes verify at download time, so a size match on an
     /// intact filesystem is a valid hit; anything else re-downloads.
@@ -143,7 +368,9 @@ impl LayerCache {
     }
 
     /// Staging files older than `grace` (crashed downloads; the grace
-    /// keeps a concurrent pull's live `.tmp` safe).
+    /// keeps a concurrent pull's live `.tmp` safe). Covers plain
+    /// `.tmp` files, `.part` resume bodies, and `.resume.json`
+    /// sidecars — never bare blobs or manifests.
     pub fn stale_tmps(&self, grace: std::time::Duration) -> Vec<PathBuf> {
         let mut stale = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -151,8 +378,11 @@ impl LayerCache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_tmp = path.extension().is_some_and(|ext| ext == "tmp");
-            if !is_tmp {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_staging = path.extension().is_some_and(|ext| ext == "tmp")
+                || name.ends_with(".part")
+                || name.ends_with(".resume.json");
+            if !is_staging {
                 continue;
             }
             let old = entry
@@ -307,8 +537,13 @@ impl ImageStore {
         }
         let bytes = serde_json::to_string_pretty(manifest)
             .map_err(|e| format!("cannot encode manifest: {e}"))?;
-        std::fs::write(self.manifest_path(reference), bytes)
-            .map_err(|e| format!("cannot write manifest: {e}"))
+        // Escaped references are bare `[a-z0-9._%-]` names, so the
+        // atomic writer accepts them; the staged temp lives beside
+        // the destination and can never strand a torn manifest.
+        let file_name = format!("{}.json", escape_ref(reference));
+        runner_core::fs::cow::atomic_write_in_dir(&self.dir, &file_name, bytes.as_bytes())
+            .map_err(|e| format!("cannot write manifest: {e}"))?;
+        Ok(())
     }
 
     /// All readable records (corrupt files skipped).
@@ -654,6 +889,151 @@ mod tests {
         let outcome = store.remove_image(&cache, "thin:1").unwrap();
         assert_eq!(outcome.blobs_removed, 0);
         assert_eq!(outcome.bytes_reclaimed, 0);
+    }
+
+    #[test]
+    fn pin_lifecycle_pins_until_drop() {
+        let dir = runner_core::test_support::TempDir::new("layer-pin").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let digest = digest();
+        // No leases: nothing pinned (missing dir reads empty).
+        assert!(cache.live_pins().is_empty());
+        let lease = cache.acquire_pin(&digest).unwrap();
+        assert!(lease.path().starts_with(cache.leases_dir()));
+        // Filename shape: `<hex>.<pid>.<rand>`.
+        let name = lease.path().file_name().unwrap().to_str().unwrap();
+        let mut parts = name.split('.');
+        assert_eq!(parts.next().unwrap(), &digest["sha256:".len()..]);
+        assert_eq!(
+            parts.next().unwrap().parse::<u32>().unwrap(),
+            std::process::id()
+        );
+        assert!(parts.next().is_some());
+        assert!(parts.next().is_none());
+        assert_eq!(
+            cache.live_pins(),
+            std::collections::HashSet::from([digest.clone()])
+        );
+        // Distinct holders pin independently.
+        let second = cache.acquire_pin(&digest).unwrap();
+        assert_ne!(lease.path(), second.path());
+        drop(lease);
+        assert!(cache.live_pins().contains(&digest));
+        drop(second);
+        assert!(cache.live_pins().is_empty());
+        // Garbage digests never pin.
+        assert!(cache.acquire_pin("bogus").is_err());
+    }
+
+    #[test]
+    fn touch_refreshes_heartbeat() {
+        let dir = runner_core::test_support::TempDir::new("layer-pintouch").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let digest = digest();
+        let lease = cache.acquire_pin(&digest).unwrap();
+        assert!(cache.live_pins().contains(&digest));
+        // Age the lease past the grace: the pin lapses ...
+        let old = std::time::SystemTime::now()
+            .checked_sub(PIN_LEASE_GRACE + std::time::Duration::from_secs(1))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(lease.path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(cache.live_pins().is_empty());
+        // ... until the holder heartbeats.
+        lease.touch().unwrap();
+        assert!(cache.live_pins().contains(&digest));
+    }
+
+    #[test]
+    fn stale_and_foreign_files_pin_nothing() {
+        let dir = runner_core::test_support::TempDir::new("layer-pinrot").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        std::fs::create_dir_all(cache.leases_dir()).unwrap();
+        let hex = "c".repeat(64);
+        let old = std::time::SystemTime::now()
+            .checked_sub(PIN_LEASE_GRACE + std::time::Duration::from_secs(1))
+            .unwrap();
+        // Expired holder (own pid, ancient mtime).
+        let stale = cache
+            .leases_dir()
+            .join(format!("{hex}.{}.deadbeef", std::process::id()));
+        std::fs::write(&stale, format!("sha256:{hex}")).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // Unprobable pid (fresh mtime, dead by construction).
+        let nopid = cache
+            .leases_dir()
+            .join(format!("{hex}.{}.12345678", u32::MAX));
+        std::fs::write(&nopid, format!("sha256:{hex}")).unwrap();
+        // Misshapen names are not leases at all.
+        for name in [
+            "note.txt",
+            "short.123.abcd",
+            &format!("{hex}.0.abcd"),
+            &format!("{hex}.123"),
+            &format!("{hex}.123.abcd.extra"),
+        ] {
+            std::fs::write(cache.leases_dir().join(name), b"x").unwrap();
+        }
+        assert!(cache.live_pins().is_empty());
+        // The reaper clears the two stale leases and keeps every
+        // foreign file.
+        assert_eq!(cache.reap_stale_pins(), 2);
+        assert!(cache.leases_dir().join("note.txt").exists());
+        // A fresh pin survives the reaper.
+        let digest = format!("sha256:{hex}");
+        let lease = cache.acquire_pin(&digest).unwrap();
+        assert_eq!(cache.reap_stale_pins(), 0);
+        assert!(lease.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_pid_releases_pin() {
+        let dir = runner_core::test_support::TempDir::new("layer-pinesrch").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        std::fs::create_dir_all(cache.leases_dir()).unwrap();
+        // A pid that just exited: the kernel reports ESRCH.
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let hex = "c".repeat(64);
+        let lease = cache.leases_dir().join(format!("{hex}.{pid}.12345678"));
+        std::fs::write(&lease, format!("sha256:{hex}")).unwrap();
+        assert!(cache.live_pins().is_empty());
+        assert_eq!(cache.reap_stale_pins(), 1);
+    }
+
+    #[test]
+    fn parse_lease_name_accepts_and_rejects() {
+        let hex = "c".repeat(64);
+        assert_eq!(
+            parse_lease_name(&format!("{hex}.1234.abcdef01")),
+            Some((hex.clone(), 1234))
+        );
+        for bad in [
+            "note.txt".to_string(),
+            "short.123.abcd".to_string(),
+            format!("{hex}.0.abcd"),
+            format!("{hex}.abc.abcd"),
+            format!("{hex}.123"),
+            format!("{hex}.123.abcd.extra"),
+            format!("{}.123.abcd", "g".repeat(64)),
+        ] {
+            assert!(parse_lease_name(&bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

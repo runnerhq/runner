@@ -639,6 +639,18 @@ enum MachineCommands {
         /// Shell for interactive attach (Unix TTY only)
         #[arg(long)]
         shell: Option<String>,
+        /// Sleep-proof multiplexed attach (mux/v1 panes, Unix TTY only)
+        #[arg(long)]
+        mux: bool,
+        /// Mux pane to attach (creates one when absent)
+        #[arg(long)]
+        pane: Option<u16>,
+        /// Mux observer: output only, no writes
+        #[arg(long)]
+        read_only: bool,
+        /// Mux claim: revoke any writer lease holder on attach
+        #[arg(long)]
+        takeover: bool,
     },
     /// List machines
     Ls {
@@ -2017,7 +2029,12 @@ async fn cmd_image_pull(config: &RunnerConfig, image: &str) -> Result<()> {
     let snapshots = runner_sandbox::oci::snapshot::SnapshotCache::beside_layer_cache(&cache);
     let policy = runner_sandbox::oci::gc::GcPolicy::from_config(&config.storage.gc);
     let now = std::time::SystemTime::now();
-    runner_sandbox::oci::gc::evict_snapshots_if_pressured(&snapshots, policy, now);
+    runner_sandbox::oci::gc::evict_snapshots_if_pressured(
+        &snapshots,
+        policy,
+        now,
+        &cache.live_pins(),
+    );
     runner_sandbox::oci::gc::evict_if_pressured(&cache, &store, policy, now);
     let auth_store = runner_core::auth::store::AuthStore::default_store();
     match pull_image(&cache, &store, image, auth_store.as_ref()).await {
@@ -2280,12 +2297,24 @@ fn cmd_machine_inspect(config: &RunnerConfig, name: &str, format: &str) -> Resul
     Ok(())
 }
 
-/// `runner machine attach`: endpoints or an interactive shell.
+/// Mux flags for `machine attach` (bundled: eight loose params
+/// would trip the arity lint).
+#[derive(Debug, Clone, Copy)]
+struct AttachMuxOpts {
+    mux: bool,
+    pane: Option<u16>,
+    read_only: bool,
+    takeover: bool,
+}
+
+/// `runner machine attach`: endpoints, an interactive shell, or a
+/// sleep-proof multiplexed pane (`--mux`).
 async fn cmd_machine_attach(
     config: &RunnerConfig,
     name: &str,
     endpoints: bool,
     shell: Option<&str>,
+    mux_opts: AttachMuxOpts,
 ) -> Result<()> {
     use runner_cli::commands::machine::{
         format_state, open_machine_runtime, render_attach_text, should_print_attach_endpoints,
@@ -2321,6 +2350,23 @@ async fn cmd_machine_attach(
         return Ok(());
     }
     let shell = shell.unwrap_or("/bin/sh");
+    if mux_opts.mux {
+        if record.backend != runner_core::fs::machine::MachineBackend::Microvm {
+            anyhow::bail!(
+                "machine '{name}' uses the {:?} backend: mux attach needs a microvm",
+                record.backend
+            );
+        }
+        return cmd_machine_attach_mux(
+            &runtime,
+            name,
+            shell,
+            mux_opts.pane,
+            mux_opts.read_only,
+            mux_opts.takeover,
+        )
+        .await;
+    }
     cmd_machine_attach_interactive(&runtime, name, record.backend, shell).await
 }
 
@@ -2437,6 +2483,129 @@ async fn cmd_machine_attach_interactive(
     _shell: &str,
 ) -> Result<()> {
     anyhow::bail!("interactive machine attach needs a Unix TTY; re-run with --endpoints");
+}
+
+/// Sleep-proof multiplexed attach (Unix): hello the broker (joining
+/// `pane` or spawning `$shell`), optionally take over the writer
+/// lease, then drive stdin/stdout with chord detach, debounced
+/// resizes, and power-sleep handover until EOF, exit, or timeout.
+#[cfg(unix)]
+async fn cmd_machine_attach_mux(
+    runtime: &runner_sandbox::machine_runtime::MachineRuntime,
+    name: &str,
+    shell: &str,
+    pane: Option<u16>,
+    read_only: bool,
+    takeover: bool,
+) -> Result<()> {
+    use runner_sandbox::machine_runtime::{
+        host_winsize_pty_spec, AttachSurvivalMode, PtyTermiosGuard,
+    };
+    use runner_sandbox::vsock::{drive_mux_interactive, MuxExit, MuxSession};
+
+    const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+    let winsize = host_winsize_pty_spec();
+    let client_id = format!("cli-{}-{}", name, std::process::id());
+    let (uds, hello) = runtime
+        .microvm_mux_attach_parts(
+            name,
+            &client_id,
+            winsize.cols,
+            winsize.rows,
+            pane,
+            read_only,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let guard = PtyTermiosGuard::new(libc::STDIN_FILENO).map_err(|e| anyhow::anyhow!(e))?;
+    guard.make_raw().map_err(|e| anyhow::anyhow!(e))?;
+    let (mut session, _) = MuxSession::connect(&uds, std::time::Duration::from_secs(10), &hello)
+        .await
+        .map_err(|e| anyhow::anyhow!("mux attach failed: {e}"))?;
+    // The session borrow ends with this block so teardown below
+    // runs through the guard (which still restores the terminal).
+    let outcome = async {
+        let pane = match pane {
+            Some(pane) => pane,
+            None => {
+                // No pane named: spawn the shell and learn the id
+                // from the create resync.
+                session
+                    .create_pane_wait(
+                        winsize.cols,
+                        winsize.rows,
+                        vec![shell.to_string()],
+                        "/".to_string(),
+                        Vec::new(),
+                    )
+                    .await?
+            }
+        };
+        if takeover && !read_only {
+            session.takeover(pane).await?;
+        }
+        let resize_rx = runner_cli::commands::machine::spawn_winch_forwarder();
+        let power_rx = AttachSurvivalMode::Resilient.power_channel();
+        // Cancellable fd reader wrapped in the chord filter: its
+        // drop stops the pump thread, and `Ctrl-\` EOFs the drive
+        // (panes survive either way).
+        let stdin = runner_cli::commands::machine::FdPollReader::stdin();
+        let mut stdin = runner_cli::commands::machine::DetachChordReader::new(stdin);
+        let exit = drive_mux_interactive(
+            &mut session,
+            &mut stdin,
+            &mut tokio::io::stdout(),
+            runner_sandbox::vsock::MuxDriveConfig {
+                pane,
+                resize_rx: Some(resize_rx),
+                power_rx,
+                uds_path: uds.clone(),
+                poll: std::time::Duration::from_millis(50),
+                overall_timeout: ATTACH_TIMEOUT,
+            },
+        )
+        .await?;
+        Ok::<_, String>((exit, stdin.chord_seen(), pane))
+    }
+    .await;
+    // Teardown noise must never mask the attach outcome.
+    let _ = session.close().await;
+    // Restore the host terminal before the exit diagnostic.
+    drop(guard);
+    let (exit, chord_seen, pane) =
+        outcome.map_err(|e| anyhow::anyhow!("mux attach failed: {e}"))?;
+    match exit {
+        MuxExit::Detached if chord_seen => {
+            eprintln!(
+                "mux attach detached (Ctrl-\\); pane {pane} survives; rejoin with --mux --pane {pane}"
+            );
+        }
+        MuxExit::Detached => {
+            eprintln!("mux attach detached; pane {pane} survives; rejoin with --mux --pane {pane}");
+        }
+        MuxExit::Exited(code) => {
+            if code != 0 {
+                eprintln!("mux attach exited with status {code}");
+            }
+        }
+        MuxExit::PaneGone => {
+            anyhow::bail!("mux pane {pane} is gone server-side");
+        }
+    }
+    Ok(())
+}
+
+/// Mux attach has no PTY stack on Windows: fail closed with a
+/// pointer at `--endpoints`.
+#[cfg(windows)]
+async fn cmd_machine_attach_mux(
+    _runtime: &runner_sandbox::machine_runtime::MachineRuntime,
+    _name: &str,
+    _shell: &str,
+    _pane: Option<u16>,
+    _read_only: bool,
+    _takeover: bool,
+) -> Result<()> {
+    anyhow::bail!("mux machine attach needs a Unix TTY; re-run with --endpoints");
 }
 
 /// `runner image prune`: drop unreferenced blobs and stale staging files.
@@ -3628,8 +3797,24 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                         name,
                         endpoints,
                         shell,
+                        mux,
+                        pane,
+                        read_only,
+                        takeover,
                     } => {
-                        cmd_machine_attach(&config, &name, endpoints, shell.as_deref()).await?;
+                        cmd_machine_attach(
+                            &config,
+                            &name,
+                            endpoints,
+                            shell.as_deref(),
+                            AttachMuxOpts {
+                                mux,
+                                pane,
+                                read_only,
+                                takeover,
+                            },
+                        )
+                        .await?;
                     }
                     MachineCommands::Ls { format } => {
                         cmd_machine_ls(&config, &format)?;
@@ -4103,6 +4288,49 @@ mod tests {
             "gen"
         );
         assert_eq!(resolve_console_token(None, None, "gen".to_string()), "gen");
+    }
+
+    #[test]
+    fn machine_attach_mux_flags_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "runner",
+            "machine",
+            "attach",
+            "vm",
+            "--mux",
+            "--pane",
+            "7",
+            "--read-only",
+            "--takeover",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Machine {
+                command: MachineCommands::Attach {
+                    mux: true,
+                    pane: Some(7),
+                    read_only: true,
+                    takeover: true,
+                    ..
+                },
+            }
+        ));
+        // Defaults stay off (legacy attach unchanged).
+        let cli = Cli::try_parse_from(["runner", "machine", "attach", "vm"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Machine {
+                command: MachineCommands::Attach {
+                    mux: false,
+                    pane: None,
+                    read_only: false,
+                    takeover: false,
+                    ..
+                },
+            }
+        ));
     }
 
     #[test]

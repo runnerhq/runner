@@ -8,6 +8,131 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::mounts::{validate_canonical_sensitive_mount, validate_no_sensitive_mount};
 
+use sha2::Digest;
+
+use super::nfd::nfd_normalize;
+use super::toc::expect_sha256_hex;
+
+/// RFC 8878 zstd frame magic (little-endian `0xFD2FB528`): layers
+/// opening with these four bytes fail closed — this runner
+/// unpacks gzip and plain tar only.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// Cap for a zstd decoder's sliding window: a future real decoder
+/// reads through [`ZstdWindowBoundedReader`] so a hostile window
+/// size cannot balloon memory. (The current stub fails before
+/// decoding; this pins the bound it must honor.)
+pub const ZSTD_WINDOW_CAP_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Per-layer PAX extension budget: the key + value bytes drained
+/// from every entry's extended headers must fit. PAX floods are a
+/// cheap opaque flood; the budget fails them closed.
+const PAX_BUDGET_BYTES: u64 = 1024 * 1024;
+
+/// Streaming decompressor for one layer codec.
+pub trait ChunkDecoder {
+    fn name(&self) -> &'static str;
+    fn decode<'a, R: Read + 'a>(&self, reader: R) -> Result<Box<dyn Read + 'a>, String>;
+}
+
+/// gzip layers: every concatenated member decodes (multi-member
+/// gzip is one stream per the format; stopping after the first
+/// would silently truncate seekable layers).
+pub struct GzipChunkDecoder;
+
+impl ChunkDecoder for GzipChunkDecoder {
+    fn name(&self) -> &'static str {
+        "gzip"
+    }
+
+    fn decode<'a, R: Read + 'a>(&self, reader: R) -> Result<Box<dyn Read + 'a>, String> {
+        Ok(Box::new(flate2::read::MultiGzDecoder::new(reader)))
+    }
+}
+
+/// zstd layers: recognized by magic, rejected with a clear message
+/// (no decoder ships in this runner).
+pub struct ZstdChunkDecoder;
+
+impl ChunkDecoder for ZstdChunkDecoder {
+    fn name(&self) -> &'static str {
+        "zstd"
+    }
+
+    fn decode<'a, R: Read + 'a>(&self, _reader: R) -> Result<Box<dyn Read + 'a>, String> {
+        Err("unsupported layer compression: zstd (RFC 8878 magic); \
+             this runner unpacks gzip and plain tar only"
+            .to_string())
+    }
+}
+
+/// Sliding-window cap for zstd decoding: reads fail once the
+/// window budget is spent. Tested standalone; the future real
+/// [`ZstdChunkDecoder`] reads through this.
+pub struct ZstdWindowBoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> ZstdWindowBoundedReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: ZSTD_WINDOW_CAP_BYTES,
+        }
+    }
+}
+
+impl<R: Read> Read for ZstdWindowBoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other(format!(
+                "zstd window exceeds the {ZSTD_WINDOW_CAP_BYTES}-byte cap"
+            )));
+        }
+        let capped = buf
+            .len()
+            .min(self.remaining.min(usize::MAX as u64) as usize);
+        let n = self.inner.read(&mut buf[..capped])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Read tee hashing every decoded byte: verified unpacks compare
+/// the whole uncompressed tar stream against the config diff ID
+/// without a second pass. Always armed (hashing is ~GB/s against
+/// gunzip); only verified unpacks compare.
+struct DiffIdReader<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R: Read> Read for DiffIdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Fold one cleaned entry path for the case/NFD collision set:
+/// lowercase each segment, NFD-normalize, rejoin. Non-UTF-8 names
+/// fail closed (unfoldable bytes cannot prove distinctness).
+fn fold_entry_path(clean: &Path) -> Result<String, String> {
+    let mut folded = Vec::new();
+    for segment in clean.components() {
+        let text = segment
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| format!("tar entry name is not UTF-8: '{}'", clean.display()))?;
+        folded.push(nfd_normalize(&text.to_lowercase()));
+    }
+    Ok(folded.join("/"))
+}
+
 /// Cumulative unpacked-bytes ceiling per stacking run (zip-bomb
 /// defense; two orders above realistic images).
 pub const MAX_UNPACKED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -551,15 +676,19 @@ pub(crate) fn copy_diagnostic(
 /// root, enforcing `limits`: the content byte budget (global
 /// remainder), the entry count (all kinds, global via `stats`), a
 /// per-layer decoded-stream ceiling (content + tar padding + PAX
-/// reads, capped at the entering remainder), and a streaming gzip
+/// reads, capped at the entering remainder), a streaming gzip
 /// ratio tripwire past `ratio_floor` (tripped inside the reader,
-/// mid-copy).
+/// mid-copy), and — for verified unpacks — the whole-stream diff ID
+/// (`expected_diff_id`). `seen_folded` is the per-run case/NFD
+/// collision set (folded path → first original spelling).
 fn unpack_archive<R: Read>(
     reader: R,
     canonical_root: &Path,
     budget: &mut u64,
     stats: &mut UnpackStats,
     limits: &UnpackLimits,
+    expected_diff_id: Option<&str>,
+    seen_folded: &mut std::collections::HashMap<String, PathBuf>,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
     let budget_before = *budget;
@@ -569,24 +698,45 @@ fn unpack_archive<R: Read>(
         inner: reader,
         count: &compressed,
     });
-    let gzipped =
-        matches!(peek.fill_buf(), Ok(buf) if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b);
-    let decoded: Box<dyn Read> = if gzipped {
-        Box::new(flate2::read::GzDecoder::new(peek))
-    } else {
-        Box::new(peek)
+    // Codec dispatch on magic: zstd first (four bytes), then gzip
+    // (two), else plain tar. Short or unreadable streams fall
+    // through to the checks their length supports (and fail in tar
+    // parsing when they are not tar at all).
+    enum Codec {
+        Plain,
+        Gzip,
+        Zstd,
+    }
+    let codec = match peek.fill_buf() {
+        Ok(buf) if buf.len() >= 4 && buf[0..4] == ZSTD_MAGIC => Codec::Zstd,
+        Ok(buf) if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b => Codec::Gzip,
+        _ => Codec::Plain,
+    };
+    let decoded: Box<dyn Read> = match codec {
+        // Wired through the stub so the fail-closed verdict is the
+        // decoder's own, not a copy of its message.
+        Codec::Zstd => return ZstdChunkDecoder.decode(peek).map(|_| ()),
+        Codec::Gzip => GzipChunkDecoder.decode(peek)?,
+        Codec::Plain => Box::new(peek),
+    };
+    // Hashing sits beside the capped reader: every decoded byte —
+    // headers, padding, content — feeds the diff-ID comparison.
+    let hashed = DiffIdReader {
+        inner: decoded,
+        hasher: sha2::Sha256::new(),
     };
     // Decoded-stream cap is the entering remainder (not the
     // configured max): headers, padding, and PAX reads spend the
     // same budget as content.
     let capped = CappedReader {
-        inner: decoded,
+        inner: hashed,
         consumed: &decoded_bytes,
         cap: *budget,
         compressed: &compressed,
         ratio_floor: limits.ratio_floor,
         max_ratio: limits.max_ratio,
     };
+    let mut pax_remaining = PAX_BUDGET_BYTES;
     let mut archive = tar::Archive::new(capped);
     let entries = archive
         .entries()
@@ -608,9 +758,55 @@ fn unpack_archive<R: Read>(
             .path()
             .map_err(|e| format!("cannot decode entry path: {e}"))?
             .into_owned();
+        // PAX drain: every entry's extensions are read (spending
+        // the per-layer PAX budget) and `security.*` xattrs fail
+        // closed — a hostile archive must not smuggle
+        // `security.*` attributes past extraction, even though
+        // this unpacker never applies xattrs at all.
+        if let Some(extensions) = entry
+            .pax_extensions()
+            .map_err(|e| format!("cannot read PAX extensions: {e}"))?
+        {
+            for extension in extensions {
+                let extension = extension.map_err(|e| format!("cannot read PAX extension: {e}"))?;
+                let cost =
+                    extension.key_bytes().len() as u64 + extension.value_bytes().len() as u64;
+                pax_remaining = pax_remaining
+                    .checked_sub(cost)
+                    .ok_or_else(|| "layer exceeds the PAX extension budget".to_string())?;
+                let key = extension.key_bytes();
+                if key.starts_with(b"SCHILY.xattr.security.")
+                    || key.starts_with(b"LIBARCHIVE.xattr.security.")
+                {
+                    return Err(format!(
+                        "layer carries forbidden security xattr '{}'",
+                        String::from_utf8_lossy(key)
+                    ));
+                }
+            }
+        }
         let clean = clean_entry_path(&raw)?;
         if clean.as_os_str().is_empty() {
             continue; // Lone "." entry: the root itself.
+        }
+        // Case/NFD collision set: case-insensitive or normalizing
+        // checkouts fold distinct spellings onto one file, so two
+        // entries folding alike fail closed — unless they ARE the
+        // same path restated (upper layers legitimately restate).
+        // Whiteout names participate as spelled (`.wh.`/`.WH.`).
+        let folded = fold_entry_path(&clean)?;
+        match seen_folded.get(&folded) {
+            None => {
+                seen_folded.insert(folded, clean.clone());
+            }
+            Some(first) if first == &clean => {}
+            Some(first) => {
+                return Err(format!(
+                    "layer entries '{}' and '{}' collide under case/NFD folding",
+                    first.display(),
+                    clean.display()
+                ));
+            }
         }
         // Whiteouts first: name-matched, never emitted.
         if let Some(name) = clean.file_name().and_then(|name| name.to_str()) {
@@ -817,6 +1013,28 @@ fn unpack_archive<R: Read>(
     let content = budget_before.saturating_sub(*budget);
     let overhead = decoded_bytes.get().saturating_sub(content);
     *budget = budget.saturating_sub(overhead);
+    // Diff-ID verification (verified unpacks only): drain the
+    // stream tail (tar end-markers the entry loop never reads)
+    // through the hashing reader — bypassing the capped meter,
+    // whose budget semantics stay exactly as the plain path
+    // observes them — so the hash covers the whole uncompressed
+    // blob the diff ID pins. A mismatch fails the unpack
+    // (provisioning treats it as fatal: staging is dropped, never
+    // published).
+    if let Some(expected) = expected_diff_id {
+        let capped = archive.into_inner();
+        let mut hashed = capped.inner;
+        std::io::copy(&mut hashed, &mut std::io::sink())
+            .map_err(|e| format!("cannot drain layer stream: {e}"))?;
+        let DiffIdReader { hasher, .. } = hashed;
+        let actual = format!("{:x}", hasher.finalize());
+        let want = expect_sha256_hex(expected, "layer diff ID")?;
+        if actual != want {
+            return Err(format!(
+                "layer uncompressed digest mismatch (tar hashed to sha256:{actual})"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -850,6 +1068,42 @@ pub fn unpack_layers_with_limits(
     rootfs: &Path,
     limits: UnpackLimits,
 ) -> Result<UnpackStats, String> {
+    unpack_layers_inner(layer_files, rootfs, limits, None)
+}
+
+/// [`unpack_layers`] verifying each layer's uncompressed tar
+/// stream against the config `diff_ids` chain: layer `i` hashes to
+/// `expected_diff_ids[i]`, else the unpack fails. `None` skips
+/// verification (the plain path). A length mismatch fails before
+/// any byte unpacks.
+pub fn unpack_layers_verified(
+    layer_files: &[PathBuf],
+    rootfs: &Path,
+    expected_diff_ids: Option<&[String]>,
+) -> Result<UnpackStats, String> {
+    unpack_layers_inner(
+        layer_files,
+        rootfs,
+        UnpackLimits::default(),
+        expected_diff_ids,
+    )
+}
+
+fn unpack_layers_inner(
+    layer_files: &[PathBuf],
+    rootfs: &Path,
+    limits: UnpackLimits,
+    expected_diff_ids: Option<&[String]>,
+) -> Result<UnpackStats, String> {
+    if let Some(ids) = expected_diff_ids {
+        if ids.len() != layer_files.len() {
+            return Err(format!(
+                "diff ID count {} does not match layer count {}",
+                ids.len(),
+                layer_files.len()
+            ));
+        }
+    }
     validate_no_sensitive_mount(&[rootfs])?;
     std::fs::create_dir_all(rootfs)
         .map_err(|e| format!("cannot create {}: {e}", rootfs.display()))?;
@@ -858,10 +1112,24 @@ pub fn unpack_layers_with_limits(
     validate_no_sensitive_mount(&[&canonical_root])?;
     let mut remaining = limits.max_bytes;
     let mut stats = UnpackStats::default();
-    for layer in layer_files {
+    // One collision set spans the whole run: entries colliding
+    // across layers fail exactly like same-layer collisions.
+    let mut seen_folded = std::collections::HashMap::new();
+    for (index, layer) in layer_files.iter().enumerate() {
         let file = std::fs::File::open(layer)
             .map_err(|e| format!("cannot open layer {}: {e}", layer.display()))?;
-        unpack_archive(file, &canonical_root, &mut remaining, &mut stats, &limits)?;
+        let expected = expected_diff_ids
+            .and_then(|ids| ids.get(index))
+            .map(String::as_str);
+        unpack_archive(
+            file,
+            &canonical_root,
+            &mut remaining,
+            &mut stats,
+            &limits,
+            expected,
+            &mut seen_folded,
+        )?;
     }
     Ok(stats)
 }
@@ -1413,5 +1681,205 @@ mod tests {
         assert!(err.contains("budget"), "{err}");
         // Partial file removed, not left behind.
         assert!(!rootfs.join("big.bin").exists());
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        format!("sha256:{:x}", hasher.finalize())
+    }
+
+    fn gzip_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn verified_unpack_accepts_matching_diff_ids() {
+        let dir = runner_core::test_support::TempDir::new("unpack-diffids").unwrap();
+        // One plain tar layer, one gzipped: diff IDs pin the
+        // UNCOMPRESSED bytes in both cases.
+        let tar0 = raw_tar(&[("a.txt", b"zero")]);
+        let tar1 = raw_tar(&[("b.txt", b"one")]);
+        let l0 = dir.path().join("l0.tar");
+        let l1 = dir.path().join("l1.tgz");
+        std::fs::write(&l0, &tar0).unwrap();
+        std::fs::write(&l1, gzip_bytes(&tar1)).unwrap();
+        let ids = vec![sha256_hex(&tar0), sha256_hex(&tar1)];
+        let rootfs = dir.path().join("rootfs");
+        let stats = unpack_layers_verified(&[l0, l1], &rootfs, Some(&ids)).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(std::fs::read(rootfs.join("a.txt")).unwrap(), b"zero");
+        assert_eq!(std::fs::read(rootfs.join("b.txt")).unwrap(), b"one");
+    }
+
+    #[test]
+    fn verified_unpack_rejects_tampered_stream() {
+        let dir = runner_core::test_support::TempDir::new("unpack-difflie").unwrap();
+        let tar = raw_tar(&[("app", b"genuine")]);
+        let other = raw_tar(&[("app", b"forged")]);
+        let l0 = dir.path().join("l0.tar");
+        std::fs::write(&l0, &tar).unwrap();
+        // Pin the WRONG stream: deterministic digest failure (no
+        // gzip fragility involved).
+        let ids = vec![sha256_hex(&other)];
+        let rootfs = dir.path().join("rootfs");
+        let err =
+            unpack_layers_verified(std::slice::from_ref(&l0), &rootfs, Some(&ids)).unwrap_err();
+        assert!(err.contains("uncompressed digest mismatch"), "{err}");
+        // `None` skips verification entirely (the plain path).
+        let rootfs = dir.path().join("rootfs-plain");
+        let stats = unpack_layers_verified(std::slice::from_ref(&l0), &rootfs, None).unwrap();
+        assert_eq!(stats.files, 1);
+    }
+
+    #[test]
+    fn verified_unpack_requires_matching_id_count() {
+        let dir = runner_core::test_support::TempDir::new("unpack-diffcount").unwrap();
+        let l0 = dir.path().join("l0.tar");
+        std::fs::write(&l0, raw_tar(&[("a", b"x")])).unwrap();
+        let ids = vec![sha256_hex(b"one"), sha256_hex(b"two")];
+        let rootfs = dir.path().join("rootfs");
+        let err =
+            unpack_layers_verified(std::slice::from_ref(&l0), &rootfs, Some(&ids)).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        // Fails before any unpack: the rootfs was never created.
+        assert!(!rootfs.exists());
+    }
+
+    #[test]
+    fn zstd_layers_fail_closed_with_message() {
+        let dir = runner_core::test_support::TempDir::new("unpack-zstd").unwrap();
+        let mut blob = vec![0x28, 0xb5, 0x2f, 0xfd];
+        blob.extend_from_slice(&[0u8; 64]);
+        let l0 = dir.path().join("l0.tar.zst");
+        std::fs::write(&l0, &blob).unwrap();
+        let rootfs = dir.path().join("rootfs");
+        let err = unpack_layers(std::slice::from_ref(&l0), &rootfs).unwrap_err();
+        assert!(err.contains("zstd"), "{err}");
+        // The stub decoder itself always fails (wired, not dead).
+        assert_eq!(ZstdChunkDecoder.name(), "zstd");
+        assert_eq!(GzipChunkDecoder.name(), "gzip");
+        let err = match ZstdChunkDecoder.decode(&blob[..]) {
+            Ok(_) => panic!("zstd stub decoded"),
+            Err(err) => err,
+        };
+        assert!(err.contains("zstd"), "{err}");
+    }
+
+    #[test]
+    fn gzip_decoder_reads_all_members() {
+        let dir = runner_core::test_support::TempDir::new("unpack-multi").unwrap();
+        // One tar split across two gzip members: single-member
+        // decode would truncate; the layer decoder reads the whole
+        // stream.
+        let tar = raw_tar(&[("a.txt", b"aye"), ("b.txt", b"bee")]);
+        let (first, second) = tar.split_at(tar.len() / 2);
+        let l0 = dir.path().join("l0.tgz");
+        std::fs::write(&l0, [gzip_bytes(first), gzip_bytes(second)].concat()).unwrap();
+        let rootfs = dir.path().join("rootfs");
+        let stats = unpack_layers(std::slice::from_ref(&l0), &rootfs).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(std::fs::read(rootfs.join("a.txt")).unwrap(), b"aye");
+        assert_eq!(std::fs::read(rootfs.join("b.txt")).unwrap(), b"bee");
+    }
+
+    #[test]
+    fn zstd_window_reader_enforces_cap() {
+        use std::io::Read as _;
+        let mut small = ZstdWindowBoundedReader::new(&b"hello"[..]);
+        let mut out = Vec::new();
+        small.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello");
+        let big = vec![0u8; ZSTD_WINDOW_CAP_BYTES as usize + 1];
+        let mut capped = ZstdWindowBoundedReader::new(&big[..]);
+        let mut out = Vec::new();
+        let err = capped.read_to_end(&mut out).unwrap_err();
+        assert!(err.to_string().contains("window"), "{err}");
+        assert_eq!(out.len() as u64, ZSTD_WINDOW_CAP_BYTES);
+    }
+
+    fn pax_layer(dir: &std::path::Path, name: &str, pairs: &[(&str, &[u8])]) -> PathBuf {
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions(pairs.iter().copied())
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "pax.txt", &b"data"[..])
+            .unwrap();
+        let layer = dir.join(name);
+        std::fs::write(&layer, builder.into_inner().unwrap()).unwrap();
+        layer
+    }
+
+    #[test]
+    fn pax_security_xattr_rejected() {
+        let dir = runner_core::test_support::TempDir::new("unpack-paxsec").unwrap();
+        for (name, key) in [
+            ("schily.tar", "SCHILY.xattr.security.capability"),
+            ("libarchive.tar", "LIBARCHIVE.xattr.security.selinux"),
+        ] {
+            let layer = pax_layer(dir.path(), name, &[(key, b"evil")]);
+            let rootfs = dir.path().join(format!("rootfs-{name}"));
+            let err = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap_err();
+            assert!(err.contains("security"), "{err}");
+        }
+        // Benign extensions unpack untouched.
+        let layer = pax_layer(dir.path(), "ok.tar", &[("comment", b"fine")]);
+        let rootfs = dir.path().join("rootfs-ok");
+        let stats = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap();
+        assert_eq!(stats.files, 1);
+        assert_eq!(std::fs::read(rootfs.join("pax.txt")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn pax_budget_exhaustion_fails() {
+        let dir = runner_core::test_support::TempDir::new("unpack-paxflood").unwrap();
+        let big = vec![b'x'; 600 * 1024];
+        let layer = pax_layer(
+            dir.path(),
+            "flood.tar",
+            &[("comment", big.as_slice()), ("comment2", big.as_slice())],
+        );
+        let rootfs = dir.path().join("rootfs");
+        let err = unpack_layers(std::slice::from_ref(&layer), &rootfs).unwrap_err();
+        assert!(err.contains("PAX"), "{err}");
+    }
+
+    #[test]
+    fn case_nfd_collisions_fail_closed() {
+        let dir = runner_core::test_support::TempDir::new("unpack-fold").unwrap();
+        // Distinct spellings, same fold: case.
+        let l0 = dir.path().join("case.tar");
+        std::fs::write(&l0, raw_tar(&[("a", b"x"), ("A", b"y")])).unwrap();
+        let err =
+            unpack_layers(std::slice::from_ref(&l0), &dir.path().join("rootfs-case")).unwrap_err();
+        assert!(err.contains("collide"), "{err}");
+        // Distinct spellings, same fold: NFD (composed vs decomposed é).
+        let l1 = dir.path().join("nfd.tar");
+        std::fs::write(&l1, raw_tar(&[("caf\u{e9}", b"x"), ("cafe\u{301}", b"y")])).unwrap();
+        let err =
+            unpack_layers(std::slice::from_ref(&l1), &dir.path().join("rootfs-nfd")).unwrap_err();
+        assert!(err.contains("collide"), "{err}");
+        // Same path restated across layers is upper-wins, not a collision.
+        let lower = dir.path().join("l0.tar");
+        let upper = dir.path().join("l1.tar");
+        std::fs::write(&lower, raw_tar(&[("app", b"v1")])).unwrap();
+        std::fs::write(&upper, raw_tar(&[("app", b"v2")])).unwrap();
+        let rootfs = dir.path().join("rootfs-stack");
+        let stats = unpack_layers(&[lower, upper], &rootfs).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(std::fs::read(rootfs.join("app")).unwrap(), b"v2");
+        // Whiteout spellings participate as spelled.
+        let l3 = dir.path().join("wh.tar");
+        std::fs::write(&l3, raw_tar(&[(".wh.foo", b""), (".WH.FOO", b"")])).unwrap();
+        let err =
+            unpack_layers(std::slice::from_ref(&l3), &dir.path().join("rootfs-wh")).unwrap_err();
+        assert!(err.contains("collide"), "{err}");
     }
 }

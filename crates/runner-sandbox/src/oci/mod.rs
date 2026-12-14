@@ -10,6 +10,7 @@ pub mod nfd;
 pub mod pull;
 pub mod registry;
 pub mod snapshot;
+pub mod toc;
 pub mod unpack;
 
 use std::collections::HashMap;
@@ -3678,7 +3679,11 @@ async fn launch_container(
     );
     let store = cache::ImageStore::new(cache.dir());
     let snapshots = snapshot::SnapshotCache::beside_layer_cache(&cache);
-    let pulled: Option<(String, Vec<PathBuf>)> = if launch.auto_pull {
+    // Launch-pinned layers: held from pull until the rootfs is
+    // provisioned, so a concurrent collector cannot evict a cold
+    // hit-blob out from under the unpack.
+    let mut pins: Vec<cache::PinLease> = Vec::new();
+    let pulled: Option<(String, Vec<PathBuf>, Vec<String>)> = if launch.auto_pull {
         let reference = registry::OciReference::parse(&launch.image)?;
         let client = registry::RegistryClient::new();
         // Opportunistic pre-pull eviction (fail-open: sensing
@@ -3686,34 +3691,48 @@ async fn launch_container(
         // baselines rebuild locally while blobs re-download.
         if let Some(policy) = launch.gc_policy {
             let now = std::time::SystemTime::now();
-            gc::evict_snapshots_if_pressured(&snapshots, policy, now);
+            gc::evict_snapshots_if_pressured(&snapshots, policy, now, &cache.live_pins());
             gc::evict_if_pressured(&cache, &store, policy, now);
         }
-        let resolved = pull::ensure_image(&client, &cache, &store, &reference).await?;
-        let layers = resolved
+        let verified = pull::ensure_image_with_diffs(
+            &client,
+            &cache,
+            &store,
+            &reference,
+            pull::PullOptions::default(),
+        )
+        .await?;
+        for layer in &verified.image.layers {
+            pins.push(cache.acquire_pin(&layer.digest)?);
+        }
+        let layers = verified
+            .image
             .layers
             .iter()
             .map(|layer| cache.path_for(&layer.digest))
             .collect::<Result<_, _>>()?;
-        Some((resolved.manifest_digest, layers))
+        Some((verified.image.manifest_digest, layers, verified.diff_ids))
     } else {
         None
     };
     let dir = assemble_bundle_at(bundle_parent, &id, &spec)?;
     let mut guard = OciBundleGuard::new(runtime.clone(), id.clone(), dir.clone());
-    if let Some((digest, layers)) = &pulled {
+    if let Some((digest, layers, diff_ids)) = &pulled {
         // Snapshot baselines provision the rootfs in ~0ms; misses
-        // unpack once and publish for the next launch.
+        // unpack once — verifying every layer against the config's
+        // diff IDs — and publish for the next launch.
         if let Err(e) = snapshot::provision_rootfs(
             &snapshots,
             digest,
-            |target| unpack::unpack_layers(layers, target),
+            |target| unpack::unpack_layers_verified(layers, target, Some(diff_ids)),
             &dir.join("rootfs"),
+            Some(diff_ids),
         ) {
             guard.teardown().await;
             return Err(e);
         }
     }
+    drop(pins);
     let argv = match runtime_argv(&runtime, &dir, &id) {
         Ok(argv) => argv,
         Err(e) => {
