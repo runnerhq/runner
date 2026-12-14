@@ -1329,6 +1329,8 @@ mod tests {
                     hostname: "host".to_string(),
                     capacity: 4,
                     supported_providers: vec!["github".to_string()],
+                    compute_units: None,
+                    gpu_slice_count: None,
                 },
                 cpu_usage: 0.25,
                 psi_pressure: 3.0,
@@ -1403,6 +1405,8 @@ mod tests {
                     hostname: format!("host-{index}"),
                     capacity: 2,
                     supported_providers: vec!["github".to_string()],
+                    compute_units: None,
+                    gpu_slice_count: None,
                 })
                 .await;
             if index == 0 {
@@ -1414,6 +1418,8 @@ mod tests {
                     cpu_usage: 0.1,
                     psi_pressure: 1.0,
                     active_jobs: 0,
+                    compute_units: None,
+                    gpu_slice_count: None,
                 })
                 .await
                 .unwrap();
@@ -1555,6 +1561,8 @@ mod tests {
                     hostname: "host".to_string(),
                     capacity: 2,
                     supported_providers: vec!["github".to_string()],
+                    compute_units: None,
+                    gpu_slice_count: None,
                 },
                 cpu_usage: 0.2,
                 psi_pressure: 1.5,
@@ -1711,6 +1719,8 @@ mod tests {
                 hostname: "host-a".to_string(),
                 capacity: 2,
                 supported_providers: vec!["github".to_string()],
+                compute_units: None,
+                gpu_slice_count: None,
             })
             .await;
         let fleet_a = std::sync::Arc::clone(&state_a.fleet);

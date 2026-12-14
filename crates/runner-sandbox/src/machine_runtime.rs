@@ -18,6 +18,8 @@ use runner_core::fs::machine::{
     MachineControlAction, MachineRecord, MachineState, MachineStore, NewMachineSpec, RootMode,
     MACHINE_BUNDLE_SUBDIR, MACHINE_WORKSPACE_SUBDIR,
 };
+use runner_core::governor::topology::{detect_extended_topology, CoreClass, ExtendedCpuTopology};
+use runner_core::governor::vram::{plan_gpu_slice_fit, SliceCandidate, DEFAULT_SLICE_HEADROOM_MIB};
 use runner_guest_agent::PtySpec;
 
 use crate::microvm::{FirecrackerClient, MicroVmConfig, MicroVmSupervisor, RELATIVE_ROOTFS};
@@ -385,6 +387,18 @@ impl MachineRuntime {
             .map_err(|_| format!("machine {fork_name:?} vcpu_count exceeds 255"))?;
         config.mem_size_mib = usize::try_from(fork.mem_size_mib)
             .map_err(|_| format!("machine {fork_name:?} mem_size_mib overflows"))?;
+        if let Some(template) = self.config.microvm_cpu_template.as_deref() {
+            // Re-validated at boot so a hand-edited config that
+            // skipped `validate()` still fails closed here.
+            crate::microvm::validate_cpu_template(template)?;
+            config = config.with_cpu_template(template);
+        }
+        if self.config.microvm_pin_vcpus {
+            let topo = detect_extended_topology()
+                .map_err(|e| format!("microvm vcpu pinning needs host topology: {e}"))?;
+            let pins = select_pinned_cpus(&topo, config.vcpu_count)?;
+            config = config.with_vcpu_pins(pins);
+        }
         let mut supervisor = MicroVmSupervisor::new(config).with_persistent_run_dir(slot.clone());
         supervisor
             .launch_restored(firecracker_bin, &snapshot, &mem, &vsock_uds)
@@ -677,6 +691,68 @@ impl MachineRuntime {
         }
     }
 
+    /// Resolve the vsock UDS path plus the guest request for a
+    /// streaming interactive attach: running microvm slot, guest
+    /// PTY sized by the caller, record env merged under an empty
+    /// caller env, and profile services. Unknown machines,
+    /// non-microvm backends, unrunning slots, offline
+    /// supervisors, and invalid PTY specs fail closed without
+    /// touching any session.
+    pub fn microvm_attach_parts(
+        &self,
+        name: &str,
+        shell: &str,
+        pty: PtySpec,
+        timeout: Duration,
+    ) -> Result<(PathBuf, runner_guest_agent::ExecRequest), String> {
+        let record = self.store.load_machine(name)?;
+        if record.backend != MachineBackend::Microvm {
+            return Err(format!(
+                "machine {:?} uses the {:?} backend: streaming attach needs a microvm",
+                record.name, record.backend
+            ));
+        }
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "machine {:?} is {:?}, need running for attach",
+                record.name, record.state
+            ));
+        }
+        runner_guest_agent::validate_pty_spec(&pty)?;
+        if shell.trim().is_empty() {
+            return Err("machine attach needs a shell".to_string());
+        }
+        let vsock_uds = self
+            .slot_path(&record.name)
+            .join(MACHINE_RUN_SUBDIR)
+            .join(MACHINE_VSOCK_UDS);
+        if !vsock_uds.exists() {
+            return Err(format!(
+                "machine {:?} supervisor socket is offline ({} is missing); start the machine before attach",
+                record.name,
+                vsock_uds.display()
+            ));
+        }
+        let env = sanitize_exec_env(&record.env, &[])?;
+        let services = self.profile_service_units(&record)?;
+        Ok((
+            vsock_uds,
+            runner_guest_agent::ExecRequest {
+                pty: Some(pty),
+                stdin_b64: None,
+                argv: vec![shell.to_string()],
+                cwd: "/".to_string(),
+                env,
+                timeout_secs: timeout.as_secs().max(1),
+                entropy_seed_b64: None,
+                instance_hostname: None,
+                keep_alive: None,
+                services,
+                stream_stdin: Some(true),
+            },
+        ))
+    }
+
     /// Profile service units for a microvm exec request: only when
     /// the record enables services AND the operator config allows
     /// them; anything else (including a profile that resolves to no
@@ -760,12 +836,28 @@ impl MachineRuntime {
                 (probe_runtime(), slot_rootfs_dir(&self.slot_path(name)))
             {
                 let spec = self.persistent_start_spec(&record, &rootfs)?;
-                crate::oci::start_persistent_container(
-                    &runtime,
-                    &crate::oci::machine_container_id(&record.name)?,
-                    &spec,
-                )
-                .await?;
+                let id = crate::oci::machine_container_id(&record.name)?;
+                crate::oci::start_persistent_container(&runtime, &id, &spec).await?;
+                // Post-start hardware enforcement, only when the
+                // spec carries placement: resolve the init pid,
+                // open its live slice, and apply. Unset
+                // placements no-op (no pid query, no writes).
+                // `cpu.max` quota follows the record's declared
+                // vCPUs (100 = one CPU, capped at ten) with the
+                // spec's low-latency period: never a blind
+                // single-CPU cap.
+                let quota_pct = record.vcpu_count.max(1).saturating_mul(100).min(1000);
+                let placement = crate::oci::SlicePlacement {
+                    cpuset_cpus: spec.cpuset_cpus.clone(),
+                    cpuset_mems: spec.cpuset_mems.clone(),
+                    cpu_max: spec.cpu_period_us.map(|period_us| (quota_pct, period_us)),
+                    dmem_limit: spec.dmem_limit.clone(),
+                };
+                if placement.any() {
+                    let pid = crate::oci::persistent_container_pid(&runtime, &id).await?;
+                    let slice = runner_core::governor::cgroup::CgroupSlice::for_pid(pid)?;
+                    crate::oci::apply_slice_placement(&slice, &placement, Some(pid))?;
+                }
             }
         }
         if record.backend == MachineBackend::Container
@@ -839,10 +931,18 @@ impl MachineRuntime {
             userns_root,
             services_enabled: record.services_enabled && self.config.allow_services,
             gpus: container_start_gpus(record),
-            strict_devices: false,
+            strict_devices: self.config.strict_hw_slices,
             cdi_dirs: None,
             limits: Some(container_start_limits(record)),
             no_network: false,
+            // Unset: the record carries no cpuset/period/dmem
+            // request, so bundles stay byte-identical and the
+            // post-start enforcer below no-ops. A future
+            // scheduler sets these fields to place slices.
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            cpu_period_us: None,
+            dmem_limit: None,
         })
     }
 }
@@ -882,6 +982,98 @@ fn container_start_gpus(record: &MachineRecord) -> Vec<String> {
 /// Exit code for a timed-out machine exec (the `timeout(1)`
 /// convention; `timed_out` disambiguates from exit 124).
 const EXEC_TIMEOUT_CODE: i32 = 124;
+
+/// Deterministically pick `count` host CPUs for vCPU pinning:
+/// Performance and Standard classes first (shared L3 / NUMA
+/// locality wins inside a class), Efficiency next, and
+/// LowPowerEfficiency last. The pick is validated by
+/// [`microvm::validate_vcpu_pins`](crate::microvm::validate_vcpu_pins),
+/// so short topologies and unknown hosts fail closed.
+pub fn select_pinned_cpus(topo: &ExtendedCpuTopology, count: u8) -> Result<Vec<usize>, String> {
+    fn rank(class: CoreClass) -> u32 {
+        match class {
+            CoreClass::Performance | CoreClass::Standard => 0,
+            CoreClass::Efficiency => 1,
+            CoreClass::LowPowerEfficiency => 2,
+        }
+    }
+    fn class_of(topo: &ExtendedCpuTopology, cpu: u32) -> CoreClass {
+        topo.class_by_cpu
+            .iter()
+            .find(|(id, _)| *id == cpu)
+            .map(|(_, class)| *class)
+            .unwrap_or(CoreClass::Standard)
+    }
+    fn cluster_of(topo: &ExtendedCpuTopology, cpu: u32) -> usize {
+        topo.l3_clusters
+            .iter()
+            .position(|cluster| cluster.contains(&cpu))
+            .unwrap_or(usize::MAX)
+    }
+    fn numa_of(topo: &ExtendedCpuTopology, cpu: u32) -> u32 {
+        topo.numa_nodes
+            .iter()
+            .find(|(_, members)| members.contains(&cpu))
+            .map(|(node, _)| *node)
+            .unwrap_or(u32::MAX)
+    }
+    if topo.logical == 0 {
+        return Err("vcpu pinning needs a known host CPU count".to_string());
+    }
+    if count == 0 {
+        return Err("vcpu pinning needs at least one vCPU".to_string());
+    }
+    if u32::from(count) > topo.logical {
+        return Err(format!(
+            "vcpu pinning wants {count} CPUs but the host only has {}",
+            topo.logical
+        ));
+    }
+    let mut cpus: Vec<u32> = (0..topo.logical).collect();
+    cpus.sort_by_key(|cpu| {
+        (
+            rank(class_of(topo, *cpu)),
+            numa_of(topo, *cpu),
+            cluster_of(topo, *cpu),
+            *cpu,
+        )
+    });
+    let pins: Vec<usize> = cpus
+        .into_iter()
+        .take(usize::from(count))
+        .map(|cpu| cpu as usize)
+        .collect();
+    crate::microvm::validate_vcpu_pins(&pins, count, topo.logical as usize)?;
+    Ok(pins)
+}
+
+/// Plan one hardware-isolated GPU slice for a slice-constrained
+/// launch: `vram_mib == 0` is a GPU-less launch (`Ok(None)`,
+/// no inventory consulted, so legacy GPU/GPU-less unit tests
+/// need no CDI fixtures); otherwise
+/// [`plan_gpu_slice_fit`] runs with
+/// [`DEFAULT_SLICE_HEADROOM_MIB`] and strict gating unless
+/// `strict_hw_slices` is off (`advisory_ok`). Profile misses,
+/// oversized requests, and strict-mode soft-only inventories
+/// fail closed.
+pub fn validate_or_plan_gpu_slice(
+    vram_mib: u64,
+    slice_profile: Option<&str>,
+    strict_hw_slices: bool,
+    slices: &[SliceCandidate],
+) -> Result<Option<SliceCandidate>, String> {
+    if vram_mib == 0 {
+        return Ok(None);
+    }
+    plan_gpu_slice_fit(
+        vram_mib,
+        slice_profile,
+        DEFAULT_SLICE_HEADROOM_MIB,
+        !strict_hw_slices,
+        slices,
+    )
+    .map(Some)
+}
 
 /// One command to run inside a machine slot.
 #[derive(Debug, Clone)]
@@ -1383,6 +1575,204 @@ mod tests {
             timeout: Duration::from_secs(10),
             pty: None,
         }
+    }
+
+    fn hetero_topo() -> ExtendedCpuTopology {
+        ExtendedCpuTopology {
+            logical: 8,
+            physical: 8,
+            class_by_cpu: vec![
+                (0, CoreClass::Performance),
+                (1, CoreClass::Performance),
+                (2, CoreClass::Performance),
+                (3, CoreClass::Performance),
+                (4, CoreClass::Efficiency),
+                (5, CoreClass::Efficiency),
+                (6, CoreClass::LowPowerEfficiency),
+                (7, CoreClass::LowPowerEfficiency),
+            ],
+            sibling_count_by_cpu: Vec::new(),
+            capacity_by_cpu: Vec::new(),
+            l3_clusters: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+            numa_nodes: vec![(0, vec![0, 1, 2, 3]), (1, vec![4, 5, 6, 7])],
+            processor_groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pinned_cpus_prefer_performance_and_locality() {
+        let topo = hetero_topo();
+        assert_eq!(select_pinned_cpus(&topo, 2).unwrap(), vec![0, 1]);
+        assert_eq!(select_pinned_cpus(&topo, 4).unwrap(), vec![0, 1, 2, 3]);
+        // Spill crosses to Efficiency only after Performance is
+        // exhausted, staying inside one L3/NUMA island first.
+        assert_eq!(
+            select_pinned_cpus(&topo, 6).unwrap(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        // Deterministic across calls.
+        assert_eq!(
+            select_pinned_cpus(&topo, 6).unwrap(),
+            select_pinned_cpus(&topo, 6).unwrap()
+        );
+    }
+
+    #[test]
+    fn pinned_cpus_fail_closed_on_bad_counts() {
+        let topo = hetero_topo();
+        assert!(select_pinned_cpus(&topo, 0).is_err());
+        assert!(select_pinned_cpus(&topo, 9).is_err());
+        let bare = ExtendedCpuTopology::default();
+        assert!(select_pinned_cpus(&bare, 1).is_err());
+        // Homogeneous hosts (no class lists) pin the low CPUs.
+        let homo = ExtendedCpuTopology {
+            logical: 4,
+            physical: 2,
+            ..ExtendedCpuTopology::default()
+        };
+        assert_eq!(select_pinned_cpus(&homo, 2).unwrap(), vec![0, 1]);
+    }
+
+    fn slice(
+        device: &str,
+        kind: runner_core::governor::vram::SliceKind,
+        vram_mib: u64,
+        isolated: bool,
+        profile: Option<&str>,
+    ) -> SliceCandidate {
+        SliceCandidate {
+            device: device.to_string(),
+            kind,
+            vram_mib,
+            isolated,
+            profile: profile.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn gpu_slice_helper_skips_gpu_less_and_gates_strict() {
+        use runner_core::governor::vram::SliceKind;
+        // GPU-less launches never consult the inventory.
+        assert_eq!(
+            validate_or_plan_gpu_slice(0, None, true, &[]).unwrap(),
+            None
+        );
+        let mig = slice(
+            "cuda:0",
+            SliceKind::Mig { gi: 1, ci: 0 },
+            5120,
+            true,
+            Some("1g.5gb"),
+        );
+        let soft = slice(
+            "cuda:1",
+            SliceKind::WholeDevice { dmem_walled: false },
+            8192,
+            false,
+            None,
+        );
+        // Strict: isolated best-fit wins (headroom applies).
+        let picked = validate_or_plan_gpu_slice(4096, None, true, &[soft.clone(), mig.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.device, "cuda:0");
+        // Strict soft-only inventory fails closed; advisory admits.
+        assert!(validate_or_plan_gpu_slice(4096, None, true, std::slice::from_ref(&soft)).is_err());
+        let picked = validate_or_plan_gpu_slice(4096, None, false, std::slice::from_ref(&soft))
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.device, "cuda:1");
+        // Profile pins and headroom math hold.
+        assert!(validate_or_plan_gpu_slice(
+            4096,
+            Some("2g.10gb"),
+            true,
+            std::slice::from_ref(&mig)
+        )
+        .is_err());
+        assert!(validate_or_plan_gpu_slice(8192, None, true, std::slice::from_ref(&soft)).is_err());
+    }
+
+    #[test]
+    fn cpu_template_parity_with_sandbox_validator() {
+        use runner_core::config::validate_microvm_cpu_template;
+        let mut tokens = vec![
+            "T2".to_string(),
+            "V1N1".to_string(),
+            "a-_0".to_string(),
+            String::new(),
+            "has space".to_string(),
+            "a/b".to_string(),
+            "x".repeat(64),
+            "x".repeat(65),
+        ];
+        tokens.push("ü".to_string());
+        for token in &tokens {
+            assert_eq!(
+                crate::microvm::validate_cpu_template(token).is_ok(),
+                validate_microvm_cpu_template(token).is_ok(),
+                "parity for {token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_parts_refuse_before_touching_any_session() {
+        let (_dir, runtime) = runtime("rt-attach-parts");
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "proc",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        runtime
+            .create_machine(&NewMachineSpec::named(
+                "vm",
+                MachineBackend::Microvm,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let pty = PtySpec { cols: 80, rows: 24 };
+        let timeout = Duration::from_secs(30);
+        assert!(runtime
+            .microvm_attach_parts("ghost", "/bin/sh", pty, timeout)
+            .is_err());
+        let err = runtime
+            .microvm_attach_parts("proc", "/bin/sh", pty, timeout)
+            .unwrap_err();
+        assert!(err.contains("needs a microvm"), "{err}");
+        let err = runtime
+            .microvm_attach_parts("vm", "/bin/sh", pty, timeout)
+            .unwrap_err();
+        assert!(err.contains("need running"), "{err}");
+        runtime
+            .store()
+            .update_state("vm", MachineState::Running)
+            .unwrap();
+        let err = runtime
+            .microvm_attach_parts("vm", "/bin/sh", PtySpec { cols: 0, rows: 24 }, timeout)
+            .unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(runtime
+            .microvm_attach_parts("vm", "  ", pty, timeout)
+            .is_err());
+        let err = runtime
+            .microvm_attach_parts("vm", "/bin/sh", pty, timeout)
+            .unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        // Online supervisor: parts resolve with a streaming PTY
+        // request carrying the shell.
+        let run = runtime.slot_path("vm").join(MACHINE_RUN_SUBDIR);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(MACHINE_VSOCK_UDS), b"").unwrap();
+        let (uds, request) = runtime
+            .microvm_attach_parts("vm", "/bin/sh", pty, timeout)
+            .unwrap();
+        assert_eq!(uds, run.join(MACHINE_VSOCK_UDS));
+        assert_eq!(request.argv, vec!["/bin/sh".to_string()]);
+        assert_eq!(request.pty, Some(pty));
+        assert_eq!(request.stream_stdin, Some(true));
     }
 
     #[cfg(unix)]

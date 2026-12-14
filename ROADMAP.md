@@ -132,6 +132,36 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
 - Supply-chain patch: `publish = false` workspace protection
   satisfying `cargo deny` under the commercial license (v2.12.1).
 
+## Planned (v2.29.0, unreleased — v2.28.0 stays latest release)
+
+### Candidate W — Hardware placement, live attach & enterprise hardware telemetry
+
+- **Phase 1** (`d5130dd`, follow-ups `16ebc4a`, `3342b2b`,
+  `f427047`): extended CPU topology (P/E/LP-E classes, L3/NUMA
+  locality, compute units), GPU slice inventory (MIG/AMD/Xe
+  kinds, best-fit planner with strict gating), `dmem`/cache-QoS
+  sensing, and CDI slice plumbing that refuses device nodes off
+  Unix.
+- **Phase 2** (same commits): lockstep `PtyStream` transport
+  over the guest UDS channel — byte-wise stdin pump, end-marker
+  protocol, opt-in `stream_stdin`, PID-1-gated orphan reaping —
+  with the session left reusable after each result frame.
+- **Phase 3** (unreleased work on `main` past `f427047`):
+  `[sandbox.machines]` CPU-template/pin/strict-slice knobs,
+  deterministic vCPU pin selection, pure GPU-slice planning for
+  slice-constrained launches, OCI cpuset/period bundle keys,
+  post-start cgroup-slice enforcement (cpuset, low-latency
+  `cpu.max`, core-scheduling cookie, `dmem`), and live
+  bidirectional `runner machine attach` for MicroVMs over
+  `PtyStream` with stdin forwarding, chunked output, and
+  `SIGWINCH` resizes.
+- **Phase 4** (same): `runner doctor` hardware-slicing report
+  (topology, cache QoS, `dmem`, driver model, UMA budget, slice
+  counts), fleet `compute_units`/`gpu_slice_count` telemetry, an
+  authenticated `GET /api/v1/hardware` route plus `hardware` leg
+  in `/api/v1/stream`, a live Host Hardware & ComputeUnits
+  dashboard panel, and this roadmap entry.
+
 ## Shipped (v2.28.0 and prior)
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the

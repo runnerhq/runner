@@ -408,6 +408,13 @@ try {
       <tbody id="tenants"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
     </table></div>
   </section>
+  <section>
+    <h2>Host Hardware &amp; ComputeUnits <span class="note">(live)</span></h2>
+    <div class="card table-card"><table>
+      <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+      <tbody id="hardware"><tr><td colspan="2" class="empty">waiting for stream…</td></tr></tbody>
+    </table></div>
+  </section>
   <footer><span>runner fleet console</span><span class="dotsep">single-file air-gapped bundle</span><span class="dotsep">live event stream</span></footer>
 </main>
 <script>
@@ -903,6 +910,52 @@ function renderTenants(tenants) {
       esc(usage) + "</td><td>" + esc(profiles) + "</td></tr>";
   }).join("");
 }
+function renderHardware(hw) {
+  var tb = document.getElementById("hardware");
+  if (hw == null) {
+    tb.innerHTML = '<tr><td colspan="2" class="empty">control plane unreachable (unobserved)</td></tr>';
+    return;
+  }
+  function qos(hw) {
+    var q = hw.cache_qos || {};
+    var bits = [];
+    if (q.intel_rdt) bits.push("RDT");
+    if (q.amd_pqos) bits.push("PQOS");
+    if (q.arm_mpam) bits.push("MPAM");
+    return bits.length ? bits.join("/") : "none";
+  }
+  function classes(hw) {
+    var c = hw.core_classes;
+    if (c == null) return "–";
+    return "P" + (c.performance == null ? "–" : c.performance) +
+      " / E" + (c.efficiency == null ? "–" : c.efficiency) +
+      " / LP" + (c.low_power == null ? "–" : c.low_power) +
+      " / S" + (c.standard == null ? "–" : c.standard);
+  }
+  function slices(hw) {
+    var s = hw.slices || {};
+    return "mig=" + (s.mig == null ? 0 : s.mig) +
+      " amd=" + (s.amd_partition == null ? 0 : s.amd_partition) +
+      " xe_vf=" + (s.xe_vf == null ? 0 : s.xe_vf);
+  }
+  var rows = [
+    ["Compute units", hw.compute_units],
+    ["CPUs (logical / physical)", (hw.logical_cpus == null ? "–" : hw.logical_cpus) +
+      " / " + (hw.physical_cpus == null ? "–" : hw.physical_cpus)],
+    ["Core classes (P/E/LP/S)", classes(hw)],
+    ["NUMA nodes", hw.numa_nodes],
+    ["Processor groups", hw.processor_groups == null ? null : hw.processor_groups.join(", ")],
+    ["Cache QoS", qos(hw)],
+    ["DMEM", hw.dmem_available == null ? null : (hw.dmem_available ? "available" : "unavailable")],
+    ["Driver model", hw.driver_model],
+    ["UMA wired (MiB)", hw.uma_wired_mib],
+    ["Slices", slices(hw)],
+  ];
+  tb.innerHTML = rows.map(function (r) {
+    var v = (r[1] == null || r[1] === "") ? "–" : r[1];
+    return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(v) + "</td></tr>";
+  }).join("");
+}
 function renderTables(evt) {
   var psi = evt.psi || {};
   gauge("g-cpu", psi.cpu); gauge("g-mem", psi.memory); gauge("g-io", psi.io);
@@ -916,6 +969,7 @@ function renderTables(evt) {
   renderCloud(evt.cloud);
   renderMachines(evt.machines);
   renderTenants(evt.tenants);
+  renderHardware(evt.hardware);
   setText("tick", (evt.ts_secs == null)
     ? null : new Date(evt.ts_secs * 1000).toLocaleTimeString());
 }

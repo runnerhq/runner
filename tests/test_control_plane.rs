@@ -12,6 +12,8 @@ fn registration(id: &str) -> RunnerRegistration {
         hostname: "node-1".to_string(),
         capacity: 4,
         supported_providers: vec!["github".to_string(), "gitlab".to_string()],
+        compute_units: None,
+        gpu_slice_count: None,
     }
 }
 
@@ -25,6 +27,8 @@ async fn fleet_register_heartbeat_evict() {
             cpu_usage: 0.4,
             psi_pressure: 18.5,
             active_jobs: 1,
+            compute_units: None,
+            gpu_slice_count: None,
         })
         .await
         .unwrap();
@@ -133,6 +137,8 @@ async fn http_health_fleet_register_heartbeat() {
             cpu_usage: 0.1,
             psi_pressure: 5.0,
             active_jobs: 0,
+            compute_units: None,
+            gpu_slice_count: None,
         })
         .send()
         .await
@@ -157,6 +163,8 @@ async fn http_health_fleet_register_heartbeat() {
             cpu_usage: 0.0,
             psi_pressure: 0.0,
             active_jobs: 0,
+            compute_units: None,
+            gpu_slice_count: None,
         })
         .send()
         .await

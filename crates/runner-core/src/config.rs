@@ -1510,6 +1510,18 @@ pub struct SandboxMachinesConfig {
     /// Allow supervised guest service units.
     #[serde(default)]
     pub allow_services: bool,
+    /// Firecracker CPU template token (`T2`, `C3`, `V1N1`,
+    /// ...). `None` takes Firecracker's default.
+    #[serde(default)]
+    pub microvm_cpu_template: Option<String>,
+    /// Pin MicroVM vCPUs to host CPUs selected from the
+    /// extended topology (performance/standard classes first).
+    #[serde(default)]
+    pub microvm_pin_vcpus: bool,
+    /// Strict hardware-slice gating for slice-constrained
+    /// launches: only hardware-isolated slices admit.
+    #[serde(default)]
+    pub strict_hw_slices: bool,
 }
 
 impl Default for SandboxMachinesConfig {
@@ -1526,6 +1538,9 @@ impl Default for SandboxMachinesConfig {
             subid_count: default_subid_count(),
             allow_nested_docker: false,
             allow_services: false,
+            microvm_cpu_template: None,
+            microvm_pin_vcpus: false,
+            strict_hw_slices: false,
         }
     }
 }
@@ -1559,8 +1574,34 @@ impl SandboxMachinesConfig {
         if self.allow_nested_docker && !self.allow_services {
             return Err("sandbox.machines.allow_nested_docker requires allow_services".to_string());
         }
+        if let Some(template) = self.microvm_cpu_template.as_deref() {
+            validate_microvm_cpu_template(template)?;
+        }
         Ok(())
     }
+}
+
+/// Validate a Firecracker CPU template token: `1..=64`
+/// ASCII `[A-Za-z0-9_-]` bytes. Mirrors the sandbox
+/// `validate_cpu_template` rule (`runner-core` cannot depend
+/// on `runner-sandbox`); the parity test below pins the two
+/// together.
+pub fn validate_microvm_cpu_template(template: &str) -> Result<(), String> {
+    if template.is_empty() || template.len() > 64 {
+        return Err(format!(
+            "sandbox.machines.microvm_cpu_template has invalid length {} (want 1..=64)",
+            template.len()
+        ));
+    }
+    if !template
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "sandbox.machines.microvm_cpu_template '{template}' uses characters outside [A-Za-z0-9_-]"
+        ));
+    }
+    Ok(())
 }
 
 /// Effective strict mode: the explicit CLI flag, the sandbox config,
@@ -2752,5 +2793,27 @@ mod tests {
             ..base
         };
         assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn machines_cpu_template_defaults_and_validation() {
+        let defaults = SandboxMachinesConfig::default();
+        assert_eq!(defaults.microvm_cpu_template, None);
+        assert!(!defaults.microvm_pin_vcpus);
+        assert!(!defaults.strict_hw_slices);
+        for good in ["T2", "C3", "V1N1", "a-_0", &"x".repeat(64)] {
+            let config = SandboxMachinesConfig {
+                microvm_cpu_template: Some(good.to_string()),
+                ..SandboxMachinesConfig::default()
+            };
+            assert!(config.validate().is_ok(), "{good}");
+        }
+        for bad in ["", "has space", "a/b", "a.b", "ünï", &"x".repeat(65)] {
+            let config = SandboxMachinesConfig {
+                microvm_cpu_template: Some(bad.to_string()),
+                ..SandboxMachinesConfig::default()
+            };
+            assert!(config.validate().is_err(), "{bad}");
+        }
     }
 }

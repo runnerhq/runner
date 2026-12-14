@@ -2352,6 +2352,91 @@ pub fn parse_mig_device_name(name: &str) -> Result<(u32, u32), String> {
     Ok((gi, ci))
 }
 
+/// Hardware slice inventory counts by kind (MIG GPU/CI
+/// pairs, AMD partitioned cards, Intel `xe` VFs). Display
+/// only (`runner doctor`, fleet telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SliceInventoryCounts {
+    pub mig: u32,
+    pub amd_partition: u32,
+    pub xe_vf: u32,
+}
+
+impl SliceInventoryCounts {
+    /// Whether any slice was counted.
+    pub fn any(self) -> bool {
+        self.mig > 0 || self.amd_partition > 0 || self.xe_vf > 0
+    }
+}
+
+/// Count hardware slices from a `/proc`-shaped NVIDIA driver
+/// root plus a `/sys`-shaped DRM class dir (production:
+/// `/proc/driver/nvidia` + `/sys/class/drm`; tests pass
+/// fixtures). Fail-open: unreadable roots and unparseable
+/// nodes count zero, never error — sensing must not fail a
+/// diagnostic.
+#[cfg(target_os = "linux")]
+pub fn count_gpu_slices_from(
+    proc_driver_nvidia: &Path,
+    sys_class_drm: &Path,
+) -> SliceInventoryCounts {
+    let mig = std::fs::read_dir(proc_driver_nvidia.join("capabilities/mig"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        name.starts_with("gi") && name[2..].parse::<u32>().is_ok()
+                    })
+                })
+                .map(|gi| {
+                    std::fs::read_dir(gi.path())
+                        .map(|cis| {
+                            cis.flatten()
+                                .filter(|entry| {
+                                    entry.file_name().to_str().is_some_and(|name| {
+                                        name.starts_with("ci") && name[2..].parse::<u32>().is_ok()
+                                    })
+                                })
+                                .count() as u32
+                        })
+                        .unwrap_or(0)
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let mut amd_partition = 0u32;
+    let mut xe_vf = 0u32;
+    if let Ok(cards) = std::fs::read_dir(sys_class_drm) {
+        for card in cards.flatten() {
+            let device = card.path().join("device");
+            if read_amd_partitions_from(&device).is_ok() {
+                amd_partition += 1;
+            }
+            if let Ok(raw) = std::fs::read_to_string(device.join("sriov_numvfs")) {
+                if let Ok(num) = parse_intel_numvfs(&raw) {
+                    xe_vf += num;
+                }
+            }
+        }
+    }
+    SliceInventoryCounts {
+        mig,
+        amd_partition,
+        xe_vf,
+    }
+}
+
+/// Hardware slice inventory is Linux sysfs-shaped: every other
+/// platform counts zero slices.
+#[cfg(not(target_os = "linux"))]
+pub fn count_gpu_slices_from(
+    _proc_driver_nvidia: &Path,
+    _sys_class_drm: &Path,
+) -> SliceInventoryCounts {
+    SliceInventoryCounts::default()
+}
+
 /// One schedulable hardware slice (or whole device).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceCandidate {
@@ -4807,6 +4892,48 @@ drm-memory-vram:\t2 GiB
         // Missing quota for an enabled VF fails closed.
         std::fs::remove_file(pf.join("virtfn1").join("vram_quota")).unwrap();
         assert!(read_intel_vf_layout_from(&pf).is_err());
+    }
+
+    #[test]
+    fn slice_counts_walk_mig_amd_and_xe_fixtures() {
+        use super::{count_gpu_slices_from, SliceInventoryCounts};
+        let dir = crate::test_support::TempDir::new("vram-slices").unwrap();
+        let proc = dir.path().join("proc");
+        let sys = dir.path().join("sys");
+        for leaf in ["gi0/ci0", "gi0/ci1", "gi1/ci0", "giX/ci0", "notes"] {
+            std::fs::create_dir_all(proc.join("capabilities/mig").join(leaf)).unwrap();
+        }
+        let card0 = sys.join("card0/device");
+        std::fs::create_dir_all(&card0).unwrap();
+        std::fs::write(card0.join("compute_partition"), "SPX\n").unwrap();
+        std::fs::write(card0.join("memory_partition"), "NPS1\n").unwrap();
+        let card1 = sys.join("card1/device");
+        std::fs::create_dir_all(&card1).unwrap();
+        std::fs::write(card1.join("sriov_numvfs"), "4\n").unwrap();
+        std::fs::write(card1.join("compute_partition"), "bogus\n").unwrap();
+        let counts = count_gpu_slices_from(&proc, &sys);
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                counts,
+                SliceInventoryCounts {
+                    mig: 3,
+                    amd_partition: 1,
+                    xe_vf: 4,
+                }
+            );
+            assert!(counts.any());
+        } else {
+            assert_eq!(counts, SliceInventoryCounts::default());
+            assert!(!counts.any());
+        }
+        // Missing roots fail open to zero, never error.
+        assert_eq!(
+            count_gpu_slices_from(
+                dir.path().join("nope").as_path(),
+                dir.path().join("nada").as_path()
+            ),
+            SliceInventoryCounts::default()
+        );
     }
 
     #[test]

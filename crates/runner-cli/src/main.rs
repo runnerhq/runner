@@ -1692,6 +1692,8 @@ async fn hydrate_ha_fleet() -> Result<()> {
                 hostname: format!("h-{index}"),
                 capacity: 1,
                 supported_providers: vec!["github".to_string()],
+                compute_units: None,
+                gpu_slice_count: None,
             })
             .await;
         fleet
@@ -1700,6 +1702,8 @@ async fn hydrate_ha_fleet() -> Result<()> {
                 cpu_usage: 0.1,
                 psi_pressure: 1.0,
                 active_jobs: 0,
+                compute_units: None,
+                gpu_slice_count: None,
             })
             .await
             .map_err(anyhow::Error::msg)?;
@@ -2317,18 +2321,24 @@ async fn cmd_machine_attach(
         return Ok(());
     }
     let shell = shell.unwrap_or("/bin/sh");
-    cmd_machine_attach_interactive(&runtime, name, shell).await
+    cmd_machine_attach_interactive(&runtime, name, record.backend, shell).await
 }
 
-/// Interactive attach (Unix): host terminal raw under a RAII guard
-/// while the shell runs under a backend PTY sized from the host
-/// winsize; termios restores unconditionally on drop.
+/// Interactive attach (Unix): MicroVM backends stream live over
+/// the vsock PTY driver; every other backend runs the shell
+/// under a backend PTY sized from the host winsize with the
+/// host terminal raw under a RAII guard (termios restores
+/// unconditionally on drop).
 #[cfg(unix)]
 async fn cmd_machine_attach_interactive(
     runtime: &runner_sandbox::machine_runtime::MachineRuntime,
     name: &str,
+    backend: runner_core::fs::machine::MachineBackend,
     shell: &str,
 ) -> Result<()> {
+    if backend == runner_core::fs::machine::MachineBackend::Microvm {
+        return cmd_machine_attach_microvm_streaming(runtime, name, shell).await;
+    }
     use runner_sandbox::machine_runtime::{
         host_winsize_pty_spec, MachineExecOptions, PtyTermiosGuard,
     };
@@ -2360,12 +2370,66 @@ async fn cmd_machine_attach_interactive(
     Ok(())
 }
 
+/// Streaming MicroVM attach (Unix): live stdin bytes forward
+/// while output chunks stream back and `SIGWINCH` resizes ride
+/// along, all under a raw-terminal RAII guard that restores
+/// cooked mode unconditionally on drop — before the final exit
+/// diagnostic prints.
+#[cfg(unix)]
+async fn cmd_machine_attach_microvm_streaming(
+    runtime: &runner_sandbox::machine_runtime::MachineRuntime,
+    name: &str,
+    shell: &str,
+) -> Result<()> {
+    use runner_sandbox::machine_runtime::{host_winsize_pty_spec, PtyTermiosGuard};
+    use runner_sandbox::vsock::{drive_pty_stream_interactive, VsockSession};
+
+    const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+    let (uds, request) = runtime
+        .microvm_attach_parts(name, shell, host_winsize_pty_spec(), ATTACH_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let guard = PtyTermiosGuard::new(libc::STDIN_FILENO).map_err(|e| anyhow::anyhow!(e))?;
+    guard.make_raw().map_err(|e| anyhow::anyhow!(e))?;
+    let mut session = VsockSession::connect(&uds, std::time::Duration::from_secs(10))
+        .await
+        .map_err(|e| anyhow::anyhow!("machine attach failed: {e}"))?;
+    // The stream borrow ends with this block so the session
+    // can close below (failures `?` out through the guard,
+    // which still restores the terminal).
+    let code = {
+        let mut stream = session
+            .open_pty_stream(&request)
+            .await
+            .map_err(|e| anyhow::anyhow!("machine attach failed: {e}"))?;
+        let resize_rx = runner_cli::commands::machine::spawn_winch_forwarder();
+        drive_pty_stream_interactive(
+            &mut stream,
+            &mut tokio::io::stdin(),
+            &mut tokio::io::stdout(),
+            Some(resize_rx),
+            std::time::Duration::from_millis(50),
+            ATTACH_TIMEOUT,
+        )
+        .await
+    };
+    // Teardown noise must never mask the guest exit code.
+    let _ = session.close().await;
+    // Restore the host terminal before the exit diagnostic.
+    drop(guard);
+    let code = code.map_err(|e| anyhow::anyhow!("machine attach failed: {e}"))?;
+    if code != 0 {
+        eprintln!("machine attach exited with status {code}");
+    }
+    Ok(())
+}
+
 /// Interactive attach has no PTY stack on Windows: fail closed
 /// with a pointer at `--endpoints`.
 #[cfg(windows)]
 async fn cmd_machine_attach_interactive(
     _runtime: &runner_sandbox::machine_runtime::MachineRuntime,
     _name: &str,
+    _backend: runner_core::fs::machine::MachineBackend,
     _shell: &str,
 ) -> Result<()> {
     anyhow::bail!("interactive machine attach needs a Unix TTY; re-run with --endpoints");

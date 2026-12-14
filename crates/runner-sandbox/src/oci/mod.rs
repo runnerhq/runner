@@ -216,10 +216,22 @@ pub struct OciIdMapping {
     pub size: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OciLinuxCpu {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u64>,
+    /// OCI `cpus` cpuset (`0-3,8`): omitted unless
+    /// [`OciBundleSpec::with_cpuset`] set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    /// OCI `mems` cpuset: omitted unless `with_cpuset` set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mems: Option<String>,
+    /// OCI `period` in microseconds (`10_000` low-latency or
+    /// `100_000` default): omitted unless
+    /// [`OciBundleSpec::with_cpu_period_us`] set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -378,6 +390,46 @@ pub struct OciVolume {
     pub source: PathBuf,
     pub destination: String,
     pub readonly: bool,
+}
+
+/// Validate a cpuset list (`0-3,8`): non-empty, digits with
+/// `,`/`-` separators only, no empty/malformed/inverted
+/// ranges. Pure; mirrors the cgroup mask rule.
+fn validate_cpuset_list(list: &str, field: &str) -> Result<(), String> {
+    let trimmed = list.trim();
+    if trimmed.is_empty() {
+        return Err(format!("container {field} cpuset must not be empty"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+    {
+        return Err(format!(
+            "container {field} cpuset '{list}' has escaped characters"
+        ));
+    }
+    for part in trimmed.split(',') {
+        if let Some((lo, hi)) = part.split_once('-') {
+            let (lo, hi): (u32, u32) = match (lo.parse(), hi.parse()) {
+                (Ok(lo), Ok(hi)) => (lo, hi),
+                _ => {
+                    return Err(format!(
+                        "container {field} cpuset '{list}' has a malformed range"
+                    ));
+                }
+            };
+            if lo > hi {
+                return Err(format!(
+                    "container {field} cpuset '{list}' has an inverted range"
+                ));
+            }
+        } else if part.parse::<u32>().is_err() {
+            return Err(format!(
+                "container {field} cpuset '{list}' has a malformed cpu"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl OciBundleSpec {
@@ -552,22 +604,80 @@ impl OciBundleSpec {
                 i64::MAX as u64
             ));
         }
-        let (pids, devices) = self
-            .linux
-            .resources
-            .as_ref()
-            .map(|resources| (resources.pids.clone(), resources.devices.clone()))
-            .unwrap_or((None, Vec::new()));
+        let (cpu, pids, devices) = self.linux.resources.as_ref().map_or_else(
+            || (OciLinuxCpu::default(), None, Vec::new()),
+            |resources| {
+                (
+                    resources.cpu.clone().unwrap_or_default(),
+                    resources.pids.clone(),
+                    resources.devices.clone(),
+                )
+            },
+        );
+        // Merge: placement (`cpus`/`mems`/`period`) set by an
+        // earlier builder survives, so call order against
+        // `with_cpuset`/`with_cpu_period_us` never matters.
+        let mut cpu = cpu;
+        cpu.weight = Some(cpu_weight);
         self.linux.resources = Some(OciLinuxResources {
-            cpu: Some(OciLinuxCpu {
-                weight: Some(cpu_weight),
-            }),
+            cpu: Some(cpu),
             memory: Some(OciLinuxMemory {
                 limit: Some(memory_max_bytes as i64),
             }),
             pids,
             devices,
         });
+        Ok(self)
+    }
+
+    /// Pin container CPUs/NUMA nodes (OCI `cpus`/`mems`
+    /// cpusets, `0-3,8` syntax). `None` leaves that cpuset
+    /// unset; empty or malformed lists fail closed. Merges
+    /// with existing weight/period, so call order against
+    /// [`with_limits`](Self::with_limits) never matters.
+    pub fn with_cpuset(mut self, cpus: Option<&str>, mems: Option<&str>) -> Result<Self, String> {
+        if let Some(cpus) = cpus {
+            validate_cpuset_list(cpus, "cpus")?;
+        }
+        if let Some(mems) = mems {
+            validate_cpuset_list(mems, "mems")?;
+        }
+        let resources = self.linux.resources.get_or_insert(OciLinuxResources {
+            cpu: None,
+            memory: None,
+            pids: None,
+            devices: Vec::new(),
+        });
+        let cpu = resources.cpu.get_or_insert_with(OciLinuxCpu::default);
+        if let Some(cpus) = cpus {
+            cpu.cpus = Some(cpus.trim().to_string());
+        }
+        if let Some(mems) = mems {
+            cpu.mems = Some(mems.trim().to_string());
+        }
+        Ok(self)
+    }
+
+    /// Set the OCI CFS `period` (`10_000` us low-latency or
+    /// `100_000` us default — the only periods the slice
+    /// enforcer accepts, so bundle and slice can never
+    /// disagree). Merges with existing weight/cpusets.
+    pub fn with_cpu_period_us(mut self, period_us: u64) -> Result<Self, String> {
+        if period_us != 10_000 && period_us != 100_000 {
+            return Err(format!(
+                "container cpu period must be 10000 or 100000 us, got {period_us}"
+            ));
+        }
+        let resources = self.linux.resources.get_or_insert(OciLinuxResources {
+            cpu: None,
+            memory: None,
+            pids: None,
+            devices: Vec::new(),
+        });
+        resources
+            .cpu
+            .get_or_insert_with(OciLinuxCpu::default)
+            .period = Some(period_us);
         Ok(self)
     }
 
@@ -3763,6 +3873,16 @@ fn persistent_kill_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String>
     ])
 }
 
+fn persistent_state_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
+    refuse_engine_runtime(runtime)?;
+    validate_persistent_id(id)?;
+    Ok(vec![
+        runtime.display().to_string(),
+        "state".to_string(),
+        id.to_string(),
+    ])
+}
+
 fn persistent_delete_argv(runtime: &Path, id: &str) -> Result<Vec<String>, String> {
     refuse_engine_runtime(runtime)?;
     validate_persistent_id(id)?;
@@ -3799,6 +3919,34 @@ async fn run_runtime_control(argv: &[String], what: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Run one runtime query (`state`) and capture stdout: same
+/// spawn discipline as [`run_runtime_control`] (null stdin,
+/// piped outputs, `kill_on_drop`, teardown timeout), but the
+/// caller parses stdout. Nonzero exits and timeouts fail
+/// closed.
+async fn run_runtime_query(argv: &[String], what: &str) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn OCI runtime for {what}: {e}"))?;
+    let output = tokio::time::timeout(TEARDOWN_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| format!("OCI runtime {what} timed out"))?
+        .map_err(|e| format!("OCI runtime {what} wait failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "OCI runtime {what} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 /// Persistent machine-container bundle inputs. The bundle lives in
 /// the machine slot (`bundle_dir`, never scrubbed on start
 /// failure — the slot owns it); `rootfs_dir` is the slot's
@@ -3818,6 +3966,18 @@ pub struct PersistentContainerSpec {
     pub cdi_dirs: Option<Vec<PathBuf>>,
     pub limits: Option<(u64, u64)>,
     pub no_network: bool,
+    /// OCI `cpus` cpuset (`None` leaves the bundle
+    /// byte-identical to a placement-free spec).
+    pub cpuset_cpus: Option<String>,
+    /// OCI `mems` cpuset (`None` omits it).
+    pub cpuset_mems: Option<String>,
+    /// OCI CFS `period` in us (`10_000`/`100_000`; `None`
+    /// omits it).
+    pub cpu_period_us: Option<u64>,
+    /// `dmem` region + byte cap, enforced on the live slice
+    /// after start (OCI has no `dmem` key, so this never
+    /// touches `config.json`).
+    pub dmem_limit: Option<(String, u64)>,
 }
 
 /// Write `config.json` for a persistent machine container and
@@ -3866,6 +4026,12 @@ pub async fn start_persistent_container(
     merge_env_once(&mut bundle.process.env, devices.env)?;
     if let Some((cpu_weight, memory_max)) = spec.limits {
         bundle = bundle.with_limits(cpu_weight, memory_max)?;
+    }
+    if spec.cpuset_cpus.is_some() || spec.cpuset_mems.is_some() {
+        bundle = bundle.with_cpuset(spec.cpuset_cpus.as_deref(), spec.cpuset_mems.as_deref())?;
+    }
+    if let Some(period_us) = spec.cpu_period_us {
+        bundle = bundle.with_cpu_period_us(period_us)?;
     }
     bundle = bundle.with_offline_network(spec.no_network);
     create_owned_dir(&spec.bundle_dir).map_err(|e| {
@@ -4050,6 +4216,103 @@ pub async fn stop_persistent_container(runtime: &Path, id: &str) -> Result<(), S
     run_runtime_control(&delete, "delete").await
 }
 
+/// Query a persistent container's init pid (`runtime state
+/// <id>` → `.pid`). Unknown ids, dead containers, and
+/// unparseable output fail closed.
+pub async fn persistent_container_pid(runtime: &Path, id: &str) -> Result<u32, String> {
+    let argv = persistent_state_argv(runtime, id)?;
+    let stdout = run_runtime_query(&argv, "state").await?;
+    parse_container_pid(&stdout)
+}
+
+/// Parse the init pid out of `runtime state` JSON (`{"pid":
+/// N, ...}`). Pure: zero/missing/non-numeric pids fail
+/// closed, never default to pid 1.
+pub fn parse_container_pid(stdout: &str) -> Result<u32, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(stdout).map_err(|e| format!("parse container state: {e}"))?;
+    let pid = value
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "container state has no numeric pid".to_string())?;
+    let pid = u32::try_from(pid).map_err(|_| format!("container pid {pid} overflows u32"))?;
+    if pid == 0 {
+        return Err("container state reports pid 0".to_string());
+    }
+    Ok(pid)
+}
+
+/// Hardware placement enforced on a live container slice
+/// after start. Every field is optional; unset fields are
+/// skipped, never zeroed.
+#[derive(Debug, Clone, Default)]
+pub struct SlicePlacement {
+    /// `cpuset.cpus` mask (`0-3,8`).
+    pub cpuset_cpus: Option<String>,
+    /// `cpuset.mems` mask.
+    pub cpuset_mems: Option<String>,
+    /// `cpu.max` as (`percent`, `period_us`): percent is
+    /// 1..=1000 (100 = one CPU), period is `10_000`
+    /// (low-latency) or `100_000`.
+    pub cpu_max: Option<(u32, u64)>,
+    /// `dmem` region + byte cap (applied only when the
+    /// slice offers the `dmem` controller).
+    pub dmem_limit: Option<(String, u64)>,
+}
+
+impl SlicePlacement {
+    /// Whether any knob is set (unset placements skip the
+    /// pid query and slice writes entirely).
+    pub fn any(&self) -> bool {
+        self.cpuset_cpus.is_some()
+            || self.cpuset_mems.is_some()
+            || self.cpu_max.is_some()
+            || self.dmem_limit.is_some()
+    }
+}
+
+/// Enforce `placement` on `slice`: cpuset masks, the
+/// low-latency `cpu.max` period, a best-effort core-scheduling
+/// cookie for `pid` (`PR_SCHED_CORE`; refused cookies degrade
+/// silently — old kernels and unprivileged callers are
+/// expected), and the `dmem` cap when the slice offers the
+/// controller and a limit is configured. Slice write failures
+/// fail closed.
+pub fn apply_slice_placement(
+    slice: &runner_core::governor::cgroup::CgroupSlice,
+    placement: &SlicePlacement,
+    pid: Option<u32>,
+) -> Result<(), String> {
+    if let Some(pid) = pid {
+        // Best-effort: cookie refusal (old kernel, EPERM) is a
+        // downgrade, never a start failure.
+        let _ = runner_core::governor::cgroup::assign_core_sched_cookie(pid);
+    }
+    if let Some(cpus) = placement.cpuset_cpus.as_deref() {
+        slice
+            .set_cpuset_cpus(cpus)
+            .map_err(|e| format!("set cpuset.cpus: {e}"))?;
+    }
+    if let Some(mems) = placement.cpuset_mems.as_deref() {
+        slice
+            .set_cpuset_mems(mems)
+            .map_err(|e| format!("set cpuset.mems: {e}"))?;
+    }
+    if let Some((pct, period_us)) = placement.cpu_max {
+        slice
+            .set_cpu_max_period_us(pct, period_us)
+            .map_err(|e| format!("set cpu.max: {e}"))?;
+    }
+    if let Some((region, limit)) = placement.dmem_limit.as_ref() {
+        if slice.dmem_available() {
+            slice
+                .set_dmem_max(region, &limit.to_string())
+                .map_err(|e| format!("set dmem.max: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4070,6 +4333,198 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn placement_builders_merge_and_keep_default_json_identical() {
+        let plain = OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+            .with_limits(100, 1024)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let cpu = &plain["linux"]["resources"]["cpu"];
+        assert_eq!(cpu["weight"], serde_json::json!(100));
+        assert!(cpu.get("cpus").is_none(), "{cpu}");
+        assert!(cpu.get("mems").is_none(), "{cpu}");
+        assert!(cpu.get("period").is_none(), "{cpu}");
+        // `None` cpusets are a no-op: still omitted.
+        let noop = OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+            .with_cpuset(None, None)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        assert!(noop["linux"]["resources"]["cpu"].get("cpus").is_none());
+        // Set placement serializes under OCI cpu keys and merges
+        // with weight regardless of call order.
+        for bundle in [
+            OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+                .with_cpuset(Some("0-1"), Some("0"))
+                .unwrap()
+                .with_cpu_period_us(10_000)
+                .unwrap()
+                .with_limits(100, 1024)
+                .unwrap(),
+            OciBundleSpec::new(vec!["sleep".to_string()], Vec::new())
+                .with_limits(100, 1024)
+                .unwrap()
+                .with_cpuset(Some("0-1"), Some("0"))
+                .unwrap()
+                .with_cpu_period_us(10_000)
+                .unwrap(),
+        ] {
+            let json = bundle.to_json().unwrap();
+            let cpu = &json["linux"]["resources"]["cpu"];
+            assert_eq!(cpu["weight"], serde_json::json!(100));
+            assert_eq!(cpu["cpus"], serde_json::json!("0-1"));
+            assert_eq!(cpu["mems"], serde_json::json!("0"));
+            assert_eq!(cpu["period"], serde_json::json!(10_000));
+            // Round-trip: legacy JSON without the new keys still
+            // parses (serde defaults), and back again.
+            let parsed: OciBundleSpec = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                parsed
+                    .linux
+                    .resources
+                    .as_ref()
+                    .unwrap()
+                    .cpu
+                    .as_ref()
+                    .unwrap()
+                    .cpus,
+                Some("0-1".to_string())
+            );
+        }
+        let parsed: OciBundleSpec = serde_json::from_value(plain).unwrap();
+        let cpu = parsed
+            .linux
+            .resources
+            .as_ref()
+            .unwrap()
+            .cpu
+            .as_ref()
+            .unwrap();
+        assert_eq!(cpu.cpus, None);
+        assert_eq!(cpu.period, None);
+    }
+
+    #[test]
+    fn placement_builders_refuse_malformed_input() {
+        let base = || OciBundleSpec::new(vec!["sleep".to_string()], Vec::new());
+        for bad in ["", "  ", "0,,1", "3-1", "a", "0-1;2"] {
+            assert!(base().with_cpuset(Some(bad), None).is_err(), "{bad}");
+            assert!(base().with_cpuset(None, Some(bad)).is_err(), "{bad}");
+        }
+        for bad in [0, 1, 9999, 50_000, u64::MAX] {
+            assert!(base().with_cpu_period_us(bad).is_err(), "{bad}");
+        }
+        assert!(base().with_cpu_period_us(100_000).is_ok());
+    }
+
+    #[test]
+    fn container_pid_parse_fails_closed() {
+        assert_eq!(parse_container_pid(r#"{"pid": 4242}"#).unwrap(), 4242);
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"pid": 0}"#,
+            r#"{"pid": "4242"}"#,
+            r#"{"pid": -1}"#,
+            r#"{"pid": 4294967296}"#,
+        ] {
+            assert!(parse_container_pid(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn slice_placement_any_tracks_set_knobs() {
+        assert!(!SlicePlacement::default().any());
+        assert!(SlicePlacement {
+            cpuset_cpus: Some("0".to_string()),
+            ..SlicePlacement::default()
+        }
+        .any());
+        assert!(SlicePlacement {
+            dmem_limit: Some(("gpu0".to_string(), 1024)),
+            ..SlicePlacement::default()
+        }
+        .any());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slice_placement_enforces_all_knobs_hermetically() {
+        use runner_core::governor::cgroup::CgroupSlice;
+        let dir = runner_core::test_support::TempDir::new("oci-placement").unwrap();
+        let slice_path = dir.path().join("slice");
+        std::fs::create_dir_all(&slice_path).unwrap();
+        // Knob files pre-exist (the kernel owns them on a live
+        // slice; the setters refuse missing controllers).
+        for knob in ["cpuset.cpus", "cpuset.mems", "cpu.max", "dmem.max"] {
+            std::fs::write(slice_path.join(knob), b"").unwrap();
+        }
+        let slice = CgroupSlice::new(slice_path.clone());
+        apply_slice_placement(
+            &slice,
+            &SlicePlacement {
+                cpuset_cpus: Some("0-1".to_string()),
+                cpuset_mems: Some("0".to_string()),
+                cpu_max: Some((200, 10_000)),
+                dmem_limit: Some(("gpu0".to_string(), 1073741824)),
+            },
+            Some(std::process::id()),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("cpuset.cpus")).unwrap(),
+            "0-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("cpuset.mems")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("cpu.max")).unwrap(),
+            "20000 10000"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slice_path.join("dmem.max")).unwrap(),
+            "gpu0 1073741824"
+        );
+        // Unset knobs are skipped, never zeroed; a missing dmem
+        // controller skips the cap without failing.
+        let bare = dir.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        apply_slice_placement(
+            &CgroupSlice::new(bare.clone()),
+            &SlicePlacement {
+                dmem_limit: Some(("gpu0".to_string(), 64)),
+                ..SlicePlacement::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!bare.join("dmem.max").exists());
+        assert!(!bare.join("cpu.max").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_pid_query_parses_state_output() {
+        let dir = runner_core::test_support::TempDir::new("oci-state").unwrap();
+        let path = dir.path().join("runc");
+        std::fs::write(&path, b"#!/bin/sh\necho '{\"pid\": 4242}'\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            persistent_container_pid(&path, "runner-mach-web")
+                .await
+                .unwrap(),
+            4242
+        );
+        assert!(persistent_container_pid(&path, "../evil").await.is_err());
     }
 
     fn path_var(dirs: &[PathBuf]) -> String {
@@ -5077,6 +5532,10 @@ mod tests {
             cdi_dirs: None,
             limits: Some((100, 512 * 1024 * 1024)),
             no_network: true,
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            cpu_period_us: None,
+            dmem_limit: None,
         }
     }
 

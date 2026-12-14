@@ -252,6 +252,29 @@ pub fn should_print_attach_endpoints(
         || ((!stdin_tty || !stdout_tty) && !shell_override)
 }
 
+/// Forward host `SIGWINCH` terminal resizes to a streaming
+/// MicroVM attach: each signal re-reads the host winsize and
+/// queues it for the PTY driver. Unix-only; the sender task
+/// ends when the receiver drops (or signals are unavailable).
+#[cfg(unix)]
+pub fn spawn_winch_forwarder() -> tokio::sync::mpsc::UnboundedReceiver<(u16, u16)> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut wins = match signal(SignalKind::window_change()) {
+            Ok(wins) => wins,
+            Err(_) => return,
+        };
+        while wins.recv().await.is_some() {
+            let size = runner_sandbox::machine_runtime::host_winsize_pty_spec();
+            if tx.send((size.cols, size.rows)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

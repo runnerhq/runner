@@ -82,6 +82,57 @@ impl CgroupSlice {
         &self.path
     }
 
+    /// Open the cgroup v2 slice holding `pid`, resolved from
+    /// `/proc/<pid>/cgroup` (`0::/...` line) under the system
+    /// cgroup root. Missing procs, non-v2 hierarchies, and
+    /// escaping paths fail closed.
+    pub fn for_pid(pid: u32) -> Result<Self, String> {
+        let root = env::var(CGROUP_ROOT_ENV).unwrap_or_else(|_| CGROUP_ROOT_DEFAULT.to_string());
+        Self::for_pid_from(Path::new("/proc"), Path::new(&root), pid)
+    }
+
+    /// [`for_pid`](Self::for_pid) with injectable roots
+    /// (hermetic tests pin fixtures — no live `/proc`
+    /// required). Windows has no `/proc`: always fails closed.
+    #[cfg(unix)]
+    pub fn for_pid_from(proc_root: &Path, cgroup_root: &Path, pid: u32) -> Result<Self, String> {
+        if pid == 0 {
+            return Err("cannot resolve the cgroup of pid 0".to_string());
+        }
+        let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup"))
+            .map_err(|e| format!("read cgroup of pid {pid}: {e}"))?;
+        for line in raw.lines() {
+            let mut parts = line.splitn(2, ':');
+            let (hierarchy, rest) = (parts.next(), parts.next());
+            if hierarchy != Some("0") {
+                continue;
+            }
+            let path = rest.unwrap_or("").strip_prefix(':').unwrap_or("");
+            if path.is_empty() {
+                continue;
+            }
+            let relative = path.trim_start_matches('/');
+            if relative.is_empty()
+                || relative
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return Err(format!(
+                    "cgroup of pid {pid} escapes the hierarchy: {path:?}"
+                ));
+            }
+            return Ok(Self::new(cgroup_root.join(relative)));
+        }
+        Err(format!("pid {pid} has no cgroup v2 entry"))
+    }
+
+    /// Windows has no `/proc`: pid-to-slice resolution always
+    /// fails closed (callers degrade to unenforced starts).
+    #[cfg(windows)]
+    pub fn for_pid_from(_proc_root: &Path, _cgroup_root: &Path, pid: u32) -> Result<Self, String> {
+        Err(format!("cannot resolve the cgroup of pid {pid} on Windows"))
+    }
+
     /// Create the slice if missing. Does not touch weights.
     #[cfg(unix)]
     pub fn ensure(&self) -> io::Result<()> {
@@ -633,6 +684,33 @@ pub fn assign_core_sched_cookie(_pid: u32) -> Result<bool, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn for_pid_resolves_v2_slice_and_rejects_escapes() {
+        let dir = crate::test_support::TempDir::new("cgroup-pid").unwrap();
+        let proc = dir.path().join("proc");
+        let root = dir.path().join("cgroup");
+        fs::create_dir_all(proc.join("4242")).unwrap();
+        fs::write(
+            proc.join("4242/cgroup"),
+            "2:cpu,cpuacct:/docker/xyz\n0::/runner.slice/runner-mach-web\n",
+        )
+        .unwrap();
+        let slice = CgroupSlice::for_pid_from(&proc, &root, 4242).unwrap();
+        assert_eq!(
+            slice.path(),
+            root.join("runner.slice/runner-mach-web").as_path()
+        );
+        assert!(CgroupSlice::for_pid_from(&proc, &root, 0).is_err());
+        assert!(CgroupSlice::for_pid_from(&proc, &root, 9999).is_err());
+        fs::create_dir_all(proc.join("1")).unwrap();
+        fs::write(proc.join("1/cgroup"), "2:cpu:/init\n").unwrap();
+        assert!(CgroupSlice::for_pid_from(&proc, &root, 1).is_err());
+        fs::create_dir_all(proc.join("2")).unwrap();
+        fs::write(proc.join("2/cgroup"), "0::/../../etc\n").unwrap();
+        assert!(CgroupSlice::for_pid_from(&proc, &root, 2).is_err());
+    }
 
     #[test]
     fn weight_ladder_matches_spec() {

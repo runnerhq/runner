@@ -594,6 +594,106 @@ async fn whoami(
     }
 }
 
+/// Host hardware summary (Viewer+): compute units, core-class
+/// counts, NUMA nodes, processor groups, cache QoS, `dmem`,
+/// driver model, UMA budget, and slice counts. Routing
+/// telemetry only — no secrets, no file paths.
+async fn hardware(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    match authorize(&headers, &state, Role::Viewer).await {
+        Ok(_) => (StatusCode::OK, Json(hardware_summary())).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Build the host hardware summary. Every leg fails open to
+/// null/zero: unreadable topology, missing sysfs, and absent
+/// tooling degrade the report, never the route.
+fn hardware_summary() -> serde_json::Value {
+    use runner_core::governor::topology::{compute_units, detect_extended_topology, CoreClass};
+    let topo = detect_extended_topology().ok();
+    let (compute, logical, physical, classes, numa_nodes, groups) = match topo.as_ref() {
+        Some(topo) => {
+            let mut counts = [0u32; 4];
+            for (_, class) in &topo.class_by_cpu {
+                counts[match class {
+                    CoreClass::Performance => 0,
+                    CoreClass::Efficiency => 1,
+                    CoreClass::LowPowerEfficiency => 2,
+                    CoreClass::Standard => 3,
+                }] += 1;
+            }
+            (
+                serde_json::json!(compute_units(topo)),
+                serde_json::json!(topo.logical),
+                serde_json::json!(topo.physical),
+                serde_json::json!({
+                    "performance": counts[0],
+                    "efficiency": counts[1],
+                    "low_power": counts[2],
+                    "standard": counts[3],
+                }),
+                serde_json::json!(topo.numa_nodes.len()),
+                serde_json::to_value(&topo.processor_groups).unwrap_or(serde_json::Value::Null),
+            )
+        }
+        None => (
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    };
+    let qos = runner_core::governor::cgroup::probe_hw_cache_qos_from(std::path::Path::new("/sys"));
+    let dmem = runner_core::governor::cgroup::CgroupSlice::system_default().dmem_available();
+    #[cfg(windows)]
+    let driver_model = {
+        use runner_core::governor::vram::GpuDriverModel;
+        match runner_core::governor::windows::detect_gpu_driver_model() {
+            GpuDriverModel::Tcc => serde_json::json!("TCC"),
+            GpuDriverModel::Wddm => serde_json::json!("WDDM"),
+            GpuDriverModel::Unknown => serde_json::json!("Unknown"),
+        }
+    };
+    #[cfg(not(windows))]
+    let driver_model = serde_json::Value::Null;
+    #[cfg(target_os = "macos")]
+    let uma_wired_mib = runner_core::governor::darwin::read_iogpu_wired_limit_mb()
+        .ok()
+        .map_or(serde_json::Value::Null, |wired| serde_json::json!(wired));
+    #[cfg(not(target_os = "macos"))]
+    let uma_wired_mib = serde_json::Value::Null;
+    let slices = runner_core::governor::vram::count_gpu_slices_from(
+        std::path::Path::new("/proc/driver/nvidia"),
+        std::path::Path::new("/sys/class/drm"),
+    );
+    serde_json::json!({
+        "compute_units": compute,
+        "logical_cpus": logical,
+        "physical_cpus": physical,
+        "core_classes": classes,
+        "numa_nodes": numa_nodes,
+        "processor_groups": groups,
+        "cache_qos": {
+            "intel_rdt": qos.intel_rdt,
+            "amd_pqos": qos.amd_pqos,
+            "arm_mpam": qos.arm_mpam,
+        },
+        "dmem_available": dmem,
+        "driver_model": driver_model,
+        "uma_wired_mib": uma_wired_mib,
+        "slices": {
+            "mig": slices.mig,
+            "amd_partition": slices.amd_partition,
+            "xe_vf": slices.xe_vf,
+        },
+    })
+}
+
 /// Daemon IPC call budget: a hung daemon degrades one source
 /// to null instead of stalling the whole event.
 const IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
@@ -648,6 +748,7 @@ struct FleetAdditives {
     cloud: serde_json::Value,
     machines: serde_json::Value,
     tenants: serde_json::Value,
+    hardware: serde_json::Value,
 }
 
 /// Sanitized machine summary for the stream (no env, no paths).
@@ -755,6 +856,7 @@ async fn fleet_additives(snapshot: &Option<serde_json::Value>, state: &AppState)
         cloud,
         machines,
         tenants,
+        hardware: hardware_summary(),
     }
 }
 
@@ -859,6 +961,7 @@ async fn metrics_payload(state: &AppState) -> serde_json::Value {
         "cloud": fleet.cloud,
         "machines": fleet.machines,
         "tenants": fleet.tenants,
+        "hardware": fleet.hardware,
     })
 }
 
@@ -2609,6 +2712,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/health", get(health))
         .route("/api/v1/stream", get(metrics_stream))
         .route("/api/v1/whoami", get(whoami))
+        .route("/api/v1/hardware", get(hardware))
         .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/jobs/:id/cancel", post(cancel_job))
         .route("/api/v1/cache/prune", post(prune_cache))
@@ -3697,6 +3801,96 @@ mod tests {
         // (the console session token is a separate surface).
         for banned in ["api_key", "secret_sha256", "enr_", "enrollment"] {
             assert!(!html.contains(banned), "dashboard leaks {banned}");
+        }
+    }
+
+    #[test]
+    fn hardware_summary_reports_expected_keys_without_secrets() {
+        let summary = super::hardware_summary();
+        for key in [
+            "compute_units",
+            "logical_cpus",
+            "physical_cpus",
+            "core_classes",
+            "numa_nodes",
+            "processor_groups",
+            "cache_qos",
+            "dmem_available",
+            "driver_model",
+            "uma_wired_mib",
+            "slices",
+        ] {
+            assert!(summary.get(key).is_some(), "{summary}");
+        }
+        assert!(summary["cache_qos"].get("intel_rdt").is_some(), "{summary}");
+        assert!(summary["slices"].get("mig").is_some(), "{summary}");
+        assert!(
+            summary["slices"].get("amd_partition").is_some(),
+            "{summary}"
+        );
+        assert!(summary["slices"].get("xe_vf").is_some(), "{summary}");
+        let raw = serde_json::to_string(&summary).unwrap();
+        for banned in [
+            "api_key",
+            "secret_sha256",
+            "enr_",
+            "enrollment",
+            "/sys",
+            "/proc",
+        ] {
+            assert!(!raw.contains(banned), "hardware leaks {banned}: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hardware_route_requires_viewer_and_serves_summary() {
+        let dir = runner_core::test_support::TempDir::new("srv-hardware").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let viewer = session_token(&state, &[]).await;
+        let (status, _) = response_json(
+            super::hardware(
+                axum::extract::State(state.clone()),
+                axum::http::HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        let (status, body) = response_json(
+            super::hardware(axum::extract::State(state.clone()), bearer(&viewer)).await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body.get("compute_units").is_some(), "{body}");
+        assert!(body["slices"].get("xe_vf").is_some(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn stream_hardware_leg_rides_fleet_additives() {
+        let dir = runner_core::test_support::TempDir::new("srv-hw-stream").unwrap();
+        let state = test_state(dir.path(), crate::ha::HaCoordinator::disabled());
+        let fleet = fleet_additives(&None, &state).await;
+        assert!(
+            fleet.hardware.get("compute_units").is_some(),
+            "{}",
+            fleet.hardware
+        );
+        assert!(
+            fleet.hardware["cache_qos"].is_object(),
+            "{}",
+            fleet.hardware
+        );
+    }
+
+    #[test]
+    fn dashboard_renders_hardware_panel() {
+        let html = super::DASHBOARD_HTML;
+        for needle in [
+            "Host Hardware",
+            "id=\"hardware\"",
+            "renderHardware(evt.hardware)",
+        ] {
+            assert!(html.contains(needle), "dashboard missing {needle}");
         }
     }
 }

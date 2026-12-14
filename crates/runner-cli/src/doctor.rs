@@ -263,17 +263,59 @@ fn check_kvm() -> Check {
 
 /// Read-only accelerator report (routing telemetry only — never
 /// enforcement): VRAM totals plus capability tokens, or unknown.
+/// Platform extras ride along: the Windows driver model
+/// (TCC/WDDM), the macOS UMA wired limit, and Linux
+/// hardware-slice counts.
 fn check_gpu() -> Check {
     let caps = runner_core::governor::vram::detect_host_capabilities();
-    gpu_verdict(&caps)
+    let mut extras = GpuVerdictExtras::default();
+    #[cfg(windows)]
+    {
+        extras.driver_model = Some(runner_core::governor::windows::detect_gpu_driver_model());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extras.uma_wired_mib = runner_core::governor::darwin::read_iogpu_wired_limit_mb().ok();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extras.slices = runner_core::governor::vram::count_gpu_slices_from(
+            std::path::Path::new("/proc/driver/nvidia"),
+            std::path::Path::new("/sys/class/drm"),
+        );
+    }
+    gpu_verdict_with(&caps, &extras)
+}
+
+/// Platform extras for the GPU verdict: driver model (Windows
+/// TCC/WDDM sensing), Apple UMA wired limit (macOS sysctl),
+/// and parsed hardware-slice counts (Linux sysfs walks).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuVerdictExtras {
+    pub driver_model: Option<runner_core::governor::vram::GpuDriverModel>,
+    pub uma_wired_mib: Option<u64>,
+    pub slices: runner_core::governor::vram::SliceInventoryCounts,
 }
 
 /// Pure GPU verdict over sensed capabilities: known totals show
 /// free/total, totals without host-free (macOS) say so plainly
 /// instead of echoing total/total, and bare tokens show alone.
 /// Sensed SKU slugs append so `gpu-<sku>` pins are auditable.
+/// Test-only shorthand: production always routes through
+/// [`gpu_verdict_with`] with live platform extras.
+#[cfg(test)]
 fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
-    use runner_core::governor::vram::HostCapabilities;
+    gpu_verdict_with(caps, &GpuVerdictExtras::default())
+}
+
+/// [`gpu_verdict`] plus platform extras: the driver model
+/// label (TCC/WDDM; unknown omits), the UMA wired limit, and
+/// nonzero hardware-slice counts.
+fn gpu_verdict_with(
+    caps: &runner_core::governor::vram::HostCapabilities,
+    extras: &GpuVerdictExtras,
+) -> Check {
+    use runner_core::governor::vram::{GpuDriverModel, HostCapabilities};
     let tokens = |caps: &HostCapabilities| {
         if caps.capabilities.is_empty() {
             "generic".to_string()
@@ -282,34 +324,139 @@ fn gpu_verdict(caps: &runner_core::governor::vram::HostCapabilities) -> Check {
         }
     };
     let skus = caps.sku_inventory().join(",");
-    let with_skus = |detail: String| {
-        if skus.is_empty() {
+    let mut bits = Vec::new();
+    match extras.driver_model {
+        Some(GpuDriverModel::Tcc) => bits.push("driver: TCC".to_string()),
+        Some(GpuDriverModel::Wddm) => bits.push("driver: WDDM".to_string()),
+        Some(GpuDriverModel::Unknown) | None => {}
+    }
+    if let Some(wired) = extras.uma_wired_mib {
+        bits.push(format!("uma wired {wired} MiB"));
+    }
+    let slices = [
+        ("mig", extras.slices.mig),
+        ("amd_partition", extras.slices.amd_partition),
+        ("xe_vf", extras.slices.xe_vf),
+    ];
+    let kinds: Vec<String> = slices
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect();
+    if !kinds.is_empty() {
+        bits.push(format!("slices: {}", kinds.join(" ")));
+    }
+    let with_extras = |detail: String| {
+        let mut detail = if skus.is_empty() {
             detail
         } else {
             format!("{detail}; skus: {skus}")
+        };
+        for bit in &bits {
+            detail.push_str("; ");
+            detail.push_str(bit);
         }
+        detail
     };
     match (caps.vram_mb, caps.vram_free_mb) {
         (Some(total), Some(free)) => Check::pass(
             "gpu",
-            with_skus(format!("VRAM {free}/{total} MB free ({})", tokens(caps))),
+            with_extras(format!("VRAM {free}/{total} MB free ({})", tokens(caps))),
         ),
         (Some(total), None) => Check::pass(
             "gpu",
-            with_skus(format!(
+            with_extras(format!(
                 "VRAM {total} MB total, host free unknown ({})",
                 tokens(caps)
             )),
         ),
         (None, _) if caps.capabilities.is_empty() => Check::warn(
             "gpu",
-            "no accelerator sensed; GPU jobs route elsewhere".to_string(),
+            with_extras("no accelerator sensed; GPU jobs route elsewhere".to_string()),
         ),
         (None, _) => Check::pass(
             "gpu",
-            with_skus(format!("no VRAM reading ({})", caps.capabilities.join(","))),
+            with_extras(format!("no VRAM reading ({})", caps.capabilities.join(","))),
         ),
     }
+}
+
+/// Read-only hardware-slicing report: extended CPU topology
+/// (compute units, P/E/LP-E split, NUMA nodes, processor
+/// groups), cache-QoS availability, and the `dmem`
+/// controller. Informational — never enforcement.
+fn check_hardware_slicing() -> Check {
+    let topo = runner_core::governor::topology::detect_extended_topology().ok();
+    let qos = runner_core::governor::cgroup::probe_hw_cache_qos_from(std::path::Path::new("/sys"));
+    let dmem = runner_core::governor::cgroup::CgroupSlice::system_default().dmem_available();
+    hardware_slicing_verdict(topo.as_ref(), qos, dmem)
+}
+
+/// Pure hardware-slicing verdict: topology, cache-QoS
+/// mechanisms, and `dmem` in one line. Unreadable topology
+/// warns (placement falls back to logical counts); the QoS
+/// and `dmem` legs are fail-open by construction.
+fn hardware_slicing_verdict(
+    topo: Option<&runner_core::governor::topology::ExtendedCpuTopology>,
+    qos: runner_core::governor::cgroup::CacheQos,
+    dmem_available: bool,
+) -> Check {
+    use runner_core::governor::topology::{compute_units, CoreClass};
+    let Some(topo) = topo else {
+        return Check::warn(
+            "hardware-slicing",
+            "CPU topology unreadable; placement falls back to logical counts".to_string(),
+        );
+    };
+    let mut classes = [0u32; 4];
+    for (_, class) in &topo.class_by_cpu {
+        classes[match class {
+            CoreClass::Performance => 0,
+            CoreClass::Efficiency => 1,
+            CoreClass::LowPowerEfficiency => 2,
+            CoreClass::Standard => 3,
+        }] += 1;
+    }
+    let mut detail = format!(
+        "{} logical / {} physical CPUs, {:.1} compute units (P{}/E{}/LP{}/S{})",
+        topo.logical,
+        topo.physical,
+        compute_units(topo),
+        classes[0],
+        classes[1],
+        classes[2],
+        classes[3],
+    );
+    if !topo.numa_nodes.is_empty() {
+        detail.push_str(&format!(", {} NUMA nodes", topo.numa_nodes.len()));
+    }
+    if !topo.processor_groups.is_empty() {
+        detail.push_str(&format!("; processor groups {:?}", topo.processor_groups));
+    }
+    let mut qos_bits = Vec::new();
+    if qos.intel_rdt {
+        qos_bits.push("RDT");
+    }
+    if qos.amd_pqos {
+        qos_bits.push("PQOS");
+    }
+    if qos.arm_mpam {
+        qos_bits.push("MPAM");
+    }
+    detail.push_str(&format!(
+        "; cache-qos: {}; dmem: {}",
+        if qos_bits.is_empty() {
+            "none".to_string()
+        } else {
+            qos_bits.join("/")
+        },
+        if dmem_available {
+            "available"
+        } else {
+            "unavailable"
+        },
+    ));
+    Check::pass("hardware-slicing", detail)
 }
 
 /// Pure scheduling verdict: the fleet selection default jobs use
@@ -1318,6 +1465,7 @@ pub async fn run_all(
         check_kvm(),
         check_tool_cache(),
         check_gpu(),
+        check_hardware_slicing(),
         check_scheduling(config),
         check_ebpf(),
         check_container_runtime(&runner_sandbox::oci::probe_oci_runtime(
@@ -1601,6 +1749,141 @@ mod tests {
             capabilities: vec!["gpu".to_string(), "cuda".to_string()],
         });
         assert!(!bare.detail.contains("skus:"), "{}", bare.detail);
+    }
+
+    #[test]
+    fn gpu_verdict_with_appends_platform_extras() {
+        use runner_core::governor::vram::{GpuDriverModel, HostCapabilities, SliceInventoryCounts};
+        let caps = HostCapabilities {
+            generic_devices: Vec::new(),
+            vram_mb: Some(81920),
+            vram_free_mb: Some(80000),
+            cuda_devices: Vec::new(),
+            rocm_devices: Vec::new(),
+            rocm_ordinals: Vec::new(),
+            capabilities: vec!["gpu".to_string(), "cuda".to_string()],
+        };
+        let check = gpu_verdict_with(
+            &caps,
+            &GpuVerdictExtras {
+                driver_model: Some(GpuDriverModel::Tcc),
+                uma_wired_mib: None,
+                slices: SliceInventoryCounts {
+                    mig: 2,
+                    amd_partition: 0,
+                    xe_vf: 4,
+                },
+            },
+        );
+        assert!(check.detail.contains("driver: TCC"), "{}", check.detail);
+        assert!(
+            check.detail.contains("slices: mig=2 xe_vf=4"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains("amd_partition"), "{}", check.detail);
+        let check = gpu_verdict_with(
+            &caps,
+            &GpuVerdictExtras {
+                driver_model: Some(GpuDriverModel::Wddm),
+                uma_wired_mib: Some(12288),
+                slices: SliceInventoryCounts::default(),
+            },
+        );
+        assert!(check.detail.contains("driver: WDDM"), "{}", check.detail);
+        assert!(
+            check.detail.contains("uma wired 12288 MiB"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains("slices:"), "{}", check.detail);
+        // Unknown driver and empty extras render nothing extra.
+        let plain = gpu_verdict(&caps);
+        let check = gpu_verdict_with(
+            &caps,
+            &GpuVerdictExtras {
+                driver_model: Some(GpuDriverModel::Unknown),
+                ..GpuVerdictExtras::default()
+            },
+        );
+        assert_eq!(check.detail, plain.detail);
+    }
+
+    #[test]
+    fn hardware_slicing_verdict_reports_topology_qos_and_dmem() {
+        use runner_core::governor::cgroup::CacheQos;
+        use runner_core::governor::topology::{CoreClass, ExtendedCpuTopology};
+        let topo = ExtendedCpuTopology {
+            logical: 8,
+            physical: 6,
+            class_by_cpu: vec![
+                (0, CoreClass::Performance),
+                (1, CoreClass::Performance),
+                (2, CoreClass::Efficiency),
+                (3, CoreClass::Efficiency),
+                (4, CoreClass::LowPowerEfficiency),
+                (5, CoreClass::Standard),
+                (6, CoreClass::Standard),
+                (7, CoreClass::Standard),
+            ],
+            sibling_count_by_cpu: Vec::new(),
+            capacity_by_cpu: Vec::new(),
+            l3_clusters: Vec::new(),
+            numa_nodes: vec![(0, vec![0, 1, 2, 3]), (1, vec![4, 5, 6, 7])],
+            processor_groups: vec![8],
+        };
+        let check = hardware_slicing_verdict(
+            Some(&topo),
+            CacheQos {
+                intel_rdt: true,
+                arm_mpam: false,
+                amd_pqos: false,
+            },
+            true,
+        );
+        assert_eq!(check.name, "hardware-slicing");
+        assert!(matches!(check.status, Status::Pass));
+        assert!(
+            check.detail.contains("8 logical / 6 physical"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("P2/E2/LP1/S3"), "{}", check.detail);
+        assert!(check.detail.contains("compute units"), "{}", check.detail);
+        assert!(check.detail.contains("2 NUMA nodes"), "{}", check.detail);
+        assert!(
+            check.detail.contains("processor groups [8]"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("cache-qos: RDT"), "{}", check.detail);
+        assert!(check.detail.contains("dmem: available"), "{}", check.detail);
+        // Bare topology: no NUMA/groups legs, QoS none, dmem off.
+        let check = hardware_slicing_verdict(
+            Some(&ExtendedCpuTopology {
+                logical: 4,
+                physical: 4,
+                ..ExtendedCpuTopology::default()
+            }),
+            CacheQos::default(),
+            false,
+        );
+        assert!(matches!(check.status, Status::Pass));
+        assert!(!check.detail.contains("NUMA"), "{}", check.detail);
+        assert!(
+            !check.detail.contains("processor groups"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("cache-qos: none"), "{}", check.detail);
+        assert!(
+            check.detail.contains("dmem: unavailable"),
+            "{}",
+            check.detail
+        );
+        // Unreadable topology warns.
+        let check = hardware_slicing_verdict(None, CacheQos::default(), false);
+        assert!(matches!(check.status, Status::Warn));
     }
 
     #[test]

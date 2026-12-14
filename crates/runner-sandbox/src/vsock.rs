@@ -516,6 +516,78 @@ impl PtyStream<'_> {
     }
 }
 
+/// Drive one interactive PTY stream to completion: forward
+/// stdin bytes to the guest, apply queued resizes, and copy
+/// output chunks to `stdout` until the result frame lands.
+///
+/// Poll-based, never `select!`: cancelling
+/// [`PtyStream::next_chunk`] mid-line would drop bytes already
+/// pulled into its line buffer, so each leg runs to its own
+/// `poll` timeout in turn (`poll` bounds idle latency, not the
+/// session). Host stdin EOF ends the input leg only — the drain
+/// continues until the guest exits or `overall_timeout`
+/// (checked per lap) expires.
+#[cfg(unix)]
+pub async fn drive_pty_stream_interactive<R, W>(
+    stream: &mut PtyStream<'_>,
+    stdin: &mut R,
+    stdout: &mut W,
+    resize_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u16, u16)>>,
+    poll: Duration,
+    overall_timeout: Duration,
+) -> Result<i32, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = std::time::Instant::now() + overall_timeout;
+    let mut stdin_done = false;
+    let mut resize_rx = resize_rx;
+    let mut input = vec![0u8; 4096];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "pty attach timed out after {}s",
+                overall_timeout.as_secs()
+            ));
+        }
+        if !stdin_done {
+            match tokio::time::timeout(poll, stdin.read(&mut input)).await {
+                Ok(Ok(0)) => stdin_done = true,
+                Ok(Ok(n)) => stream.write_stdin(&input[..n]).await?,
+                Ok(Err(e)) => return Err(format!("read attach stdin: {e}")),
+                Err(_) => {}
+            }
+        }
+        if let Some(rx) = resize_rx.as_mut() {
+            while let Ok((cols, rows)) = rx.try_recv() {
+                stream.resize(cols, rows).await?;
+            }
+        }
+        match stream.next_chunk(poll).await {
+            Ok(None) => {
+                return stream
+                    .exit_code()
+                    .ok_or_else(|| "pty stream ended without a result".to_string());
+            }
+            Ok(Some(bytes)) => {
+                stdout
+                    .write_all(&bytes)
+                    .await
+                    .map_err(|e| format!("write attach stdout: {e}"))?;
+                stdout
+                    .flush()
+                    .await
+                    .map_err(|e| format!("write attach stdout: {e}"))?;
+            }
+            // Idle poll lap: no guest output yet, keep driving.
+            Err(error) if error.contains("timed out") => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Windows has no vsock/UDS transport; the session constructor
 /// fails loudly like [`dispatch`].
 #[cfg(windows)]
@@ -949,5 +1021,89 @@ mod tests {
         session.close().await.unwrap();
         assert!(!listen_path.exists());
         guest.join().unwrap().unwrap();
+    }
+
+    // Interactive driver against the real persistent agent loop:
+    // duplex stdin unblocks `head -c 5`, a queued resize lands
+    // mid-session, and streamed echo reaches the output writer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_driver_forwards_stdin_streams_output_and_resizes() {
+        use tokio::io::AsyncWriteExt;
+
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-pty-drive").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let (mut session, guest, listen_path) =
+            connected_session_with(&path, runner_guest_agent::run_persistent_agent_loop).await;
+        let (mut stdin_w, mut stdin_r) = tokio::io::duplex(64);
+        stdin_w.write_all(b"hello\n").await.unwrap();
+        drop(stdin_w);
+        let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        resize_tx.send((100, 30)).unwrap();
+        let mut out = Vec::new();
+        // The stream borrow ends with this block so the session
+        // can close below.
+        let code = {
+            let mut stream = session.open_pty_stream(&pty_request()).await.unwrap();
+            drive_pty_stream_interactive(
+                &mut stream,
+                &mut stdin_r,
+                &mut out,
+                Some(resize_rx),
+                Duration::from_millis(25),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&out).contains("hello"),
+            "output: {out:?}"
+        );
+        session.close().await.unwrap();
+        assert!(!listen_path.exists());
+        guest.join().unwrap().unwrap();
+    }
+
+    // Overall deadline fires when the guest never exits (the
+    // per-chunk timeout alone would spin idle laps forever).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_driver_times_out_when_guest_never_exits() {
+        let _guard = CHILD_TEST_MUTEX.lock().await;
+        let dir = runner_core::test_support::TempDir::new("vsock-pty-timeout").unwrap();
+        let path = dir.path().join("vsock.sock");
+        let (mut session, guest, _listen) =
+            connected_session_with(&path, runner_guest_agent::run_persistent_agent_loop).await;
+        let mut request = pty_request();
+        // `sleep` ignores stdin: no result frame ever arrives,
+        // and the guest-side timeout reaps it after teardown.
+        request.argv = vec!["sleep".to_string(), "30".to_string()];
+        request.timeout_secs = 2;
+        let (_stdin_w, mut stdin_r) = tokio::io::duplex(64);
+        let mut out = Vec::new();
+        // The stream borrow ends with this block so the session
+        // can close below.
+        let err = {
+            let mut stream = session.open_pty_stream(&request).await.unwrap();
+            drive_pty_stream_interactive(
+                &mut stream,
+                &mut stdin_r,
+                &mut out,
+                None,
+                Duration::from_millis(10),
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err()
+        };
+        assert!(err.contains("timed out"), "{err}");
+        session.close().await.unwrap();
+        // Teardown races the guest's own timeout kill: the loop
+        // may report the kill or a closed-socket send — either
+        // way the thread must come home.
+        let _outcome = guest.join().unwrap();
     }
 }
