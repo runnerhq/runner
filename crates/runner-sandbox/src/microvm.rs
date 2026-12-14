@@ -1096,11 +1096,30 @@ enum LazyMemError {
     Fatal(String),
 }
 
+/// Fail-closed golden-backing check, shared by every host:
+/// the backing must exist and must cover `len`, so a missing
+/// or truncated snapshot refuses under both lazy policies on
+/// Linux and on hosts without `userfaultfd` alike. The Linux
+/// backend re-checks after mapping as TOCTOU defense.
+fn validate_lazy_backing(backing_file: &Path, len: u64) -> Result<(), String> {
+    let meta = std::fs::metadata(backing_file)
+        .map_err(|err| format!("open lazy backing {}: {err}", backing_file.display()))?;
+    if len > meta.len() {
+        return Err(format!(
+            "lazy length {len} exceeds the {}-byte golden backing",
+            meta.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare lazy snapshot memory under `policy`: `Disabled`
 /// stays eager; `PreferUffd` serves lazily when setup succeeds
 /// and falls back to the standard CoW `vm.mem` mapping on
 /// capability gaps (recording `fallback_reason`); `RequireUffd`
 /// refuses the restore fail-closed instead of falling back.
+/// Both lazy policies validate the golden backing up front, so
+/// missing or truncated snapshots refuse on every host.
 pub fn prepare_lazy_mem(
     backing_file: &Path,
     len: u64,
@@ -1115,6 +1134,7 @@ pub fn prepare_lazy_mem(
             stats: UffdStats::default(),
         });
     }
+    validate_lazy_backing(backing_file, len)?;
     match try_spawn_lazy_mapping(backing_file, len) {
         Ok(mapping) => {
             let stats = mapping.stats();
