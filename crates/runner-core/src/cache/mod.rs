@@ -4,6 +4,7 @@
 //! (and LAN peers, in a later milestone) resolve `actions/cache` hits
 //! over loopback instead of the internet, with zero workflow edits.
 
+pub mod cdc;
 pub mod server;
 pub mod store;
 

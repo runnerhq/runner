@@ -5,12 +5,15 @@
 //! * `index.json` — entries + aggregate stats (atomic temp+rename writes).
 //! * `<sha256(version,key)>` — committed archives.
 //! * `<id>.tmp` — in-progress chunked uploads.
+//! * `chunks/<aa>/<sha256>` — shared FastCDC pieces of CAS objects.
+//! * `recipes/<sha256>.json` — one recipe per chunked CAS object.
+//! * `assemblies/<sha256>` — flat reassembly of a multi-chunk object.
 //!
 //! All operations are synchronous behind one short mutex (LAN-scale
 //! critical sections; no async locks across file IO). A corrupt index
 //! starts fresh with a loud log: cache loss means misses, never money.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,6 +58,10 @@ pub struct CacheEntryMeta {
     /// indexes keep parsing; old peers simply skip verification).
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Relative path of the FastCDC recipe (`recipes/<sha>.json`).
+    /// `None` for flat archives and legacy CAS rows.
+    #[serde(default)]
+    pub recipe: Option<String>,
 }
 
 /// Aggregate counters (persisted with the index). New fields must
@@ -115,6 +122,8 @@ struct StoreInner {
     next_id: u64,
     stats: CacheStatsData,
     cas_op: crate::latency::LatencyHistogram,
+    /// Live references to shared chunk files, keyed by chunk digest.
+    chunk_refs: HashMap<String, u32>,
 }
 
 /// Upload-stage failures (mapped to HTTP statuses by the server).
@@ -187,6 +196,291 @@ fn entry_filename(scope: &str, version: &str, key: &str) -> String {
     hasher.update([0]);
     hasher.update(key.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// How [`CacheStore::cas_read_plan`] wants a CAS object served.
+#[derive(Debug)]
+pub enum CasReadPlan {
+    /// Legacy flat file, or one chunk that is the whole object.
+    File { path: PathBuf, size: u64 },
+    /// Ordered chunk files. Each file is at most one FastCDC piece.
+    Chunks { parts: Vec<CasChunkPart>, size: u64 },
+}
+
+/// One chunk file in a [`CasReadPlan::Chunks`] body.
+#[derive(Debug)]
+pub struct CasChunkPart {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+struct CasLocated {
+    size: u64,
+    file: String,
+    recipe: Option<String>,
+}
+
+fn chunk_disk_path(dir: &Path, sha: &str) -> Option<PathBuf> {
+    let prefix = sha.get(..2)?;
+    if prefix.len() != 2 {
+        return None;
+    }
+    Some(dir.join("chunks").join(prefix).join(sha))
+}
+
+fn recipe_object_sha(rel: &str) -> Option<&str> {
+    let name = rel.rsplit(['/', '\\']).next()?;
+    name.strip_suffix(".json")
+}
+
+fn read_recipe(dir: &Path, rel: &str) -> Option<super::cdc::Recipe> {
+    let text = std::fs::read_to_string(dir.join(rel)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn retain_recipe(refs: &mut HashMap<String, u32>, recipe: &super::cdc::Recipe) {
+    for chunk in &recipe.chunks {
+        *refs.entry(chunk.sha256.clone()).or_insert(0) += 1;
+    }
+}
+
+fn chunk_refs_from<'a>(
+    dir: &Path,
+    entries: impl Iterator<Item = &'a CacheEntryMeta>,
+) -> HashMap<String, u32> {
+    let mut refs = HashMap::new();
+    for entry in entries {
+        let Some(rel) = entry.recipe.as_deref() else {
+            continue;
+        };
+        let Some(recipe) = read_recipe(dir, rel) else {
+            continue;
+        };
+        retain_recipe(&mut refs, &recipe);
+    }
+    refs
+}
+
+/// Drop a committed row's bytes. Shared chunks and a recipe file
+/// that another live row still names stay on disk. Legacy rows
+/// unlink their flat file. `entries` is the map after this row
+/// was removed.
+fn release_entry(
+    dir: &Path,
+    refs: &mut HashMap<String, u32>,
+    keep_recipe: bool,
+    entry: &CacheEntryMeta,
+) {
+    let Some(rel) = entry.recipe.as_deref() else {
+        let _ = std::fs::remove_file(dir.join(&entry.file));
+        return;
+    };
+    if let Some(recipe) = read_recipe(dir, rel) {
+        for chunk in &recipe.chunks {
+            let left = refs.get(&chunk.sha256).copied().unwrap_or(0);
+            if left <= 1 {
+                refs.remove(&chunk.sha256);
+                if left == 1 {
+                    if let Some(path) = chunk_disk_path(dir, &chunk.sha256) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            } else {
+                refs.insert(chunk.sha256.clone(), left - 1);
+            }
+        }
+    }
+    if !keep_recipe {
+        let _ = std::fs::remove_file(dir.join(rel));
+        if let Some(sha) = recipe_object_sha(rel) {
+            let _ = std::fs::remove_file(dir.join("assemblies").join(sha));
+        }
+    }
+}
+
+fn write_bytes_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = tmp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(tmp)?;
+        file.write_all(bytes)?;
+    }
+    commit_new_file(tmp, dest)
+}
+
+/// Publish `tmp` as `dest` without replacing an existing chunk.
+fn commit_new_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    if dest.is_file() {
+        let _ = std::fs::remove_file(tmp);
+        return Ok(());
+    }
+    match std::fs::hard_link(tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(_) if dest.is_file() => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(_) => {
+            if dest.exists() {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(());
+            }
+            std::fs::rename(tmp, dest).or_else(|err| {
+                if dest.is_file() {
+                    let _ = std::fs::remove_file(tmp);
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            })
+        }
+    }
+}
+
+fn write_chunk_once(dir: &Path, sha: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest =
+        chunk_disk_path(dir, sha).ok_or_else(|| "cas commit: bad chunk digest".to_string())?;
+    if dest.is_file() {
+        return Ok(());
+    }
+    let tmp = dest.with_file_name(format!("{sha}.tmp"));
+    write_bytes_atomic(&tmp, &dest, bytes).map_err(|err| format!("cas commit: {err}"))
+}
+
+fn write_recipe_file(dir: &Path, recipe: &super::cdc::Recipe) -> Result<String, String> {
+    let rel = format!("recipes/{}.json", recipe.object_sha256);
+    let dest = dir.join(&rel);
+    let tmp = dir
+        .join("recipes")
+        .join(format!("{}.json.tmp", recipe.object_sha256));
+    let text = serde_json::to_string(recipe).map_err(|err| format!("cas commit: {err}"))?;
+    // A recipe belongs to one object. Replacing it with the same JSON
+    // is safe; `commit_new_file` keeps an existing file when present.
+    write_bytes_atomic(&tmp, &dest, text.as_bytes()).map_err(|err| format!("cas commit: {err}"))?;
+    Ok(rel)
+}
+
+fn assemble_object(dir: &Path, recipe: &super::cdc::Recipe) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir.join("assemblies"))?;
+    let dest = dir.join("assemblies").join(&recipe.object_sha256);
+    if std::fs::metadata(&dest)
+        .map(|meta| meta.len() == recipe.total_len)
+        .unwrap_or(false)
+    {
+        return Ok(dest);
+    }
+    let tmp = dir
+        .join("assemblies")
+        .join(format!("{}.tmp", recipe.object_sha256));
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        for chunk in &recipe.chunks {
+            let path = chunk_disk_path(dir, &chunk.sha256).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing chunk digest")
+            })?;
+            let bytes = std::fs::read(&path)?;
+            file.write_all(&bytes)?;
+        }
+    }
+    std::fs::rename(&tmp, &dest)?;
+    let len = std::fs::metadata(&dest)?.len();
+    if len != recipe.total_len {
+        let _ = std::fs::remove_file(&dest);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "assembled length does not match the recipe",
+        ));
+    }
+    Ok(dest)
+}
+
+fn write_empty_assembly(dir: &Path, sha: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir.join("assemblies"))?;
+    let dest = dir.join("assemblies").join(sha);
+    if std::fs::metadata(&dest)
+        .map(|meta| meta.len() == 0)
+        .unwrap_or(false)
+    {
+        return Ok(dest);
+    }
+    let tmp = dir.join("assemblies").join(format!("{sha}.tmp"));
+    {
+        let _file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+    }
+    std::fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
+
+fn sweep_chunk_debris(dir: &Path, refs: &HashMap<String, u32>, live_recipes: &HashSet<&str>) {
+    let chunks_root = dir.join("chunks");
+    if let Ok(buckets) = std::fs::read_dir(&chunks_root) {
+        for bucket in buckets.flatten() {
+            let path = bucket.path();
+            if path.is_file() {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for file in files.flatten() {
+                    let file_path = file.path();
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".tmp") || !refs.contains_key(name.as_ref()) {
+                        let _ = std::fs::remove_file(file_path);
+                    }
+                }
+            }
+        }
+    }
+    sweep_named_dir(dir, "recipes", |name| {
+        if name.ends_with(".tmp") {
+            return false;
+        }
+        live_recipes.contains(format!("recipes/{name}").as_str())
+    });
+    let live_objects: HashSet<&str> = live_recipes
+        .iter()
+        .copied()
+        .filter_map(recipe_object_sha)
+        .collect();
+    sweep_named_dir(dir, "assemblies", |name| {
+        if name.ends_with(".tmp") {
+            return false;
+        }
+        live_objects.contains(name)
+    });
+}
+
+fn sweep_named_dir(dir: &Path, child: &str, keep: impl Fn(&str) -> bool) {
+    let root = dir.join(child);
+    let Ok(files) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if !keep(&name) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
 }
 
 impl CacheStore {
@@ -271,15 +565,28 @@ impl CacheStore {
                 }
             }
         }
+        let entries: HashMap<u64, CacheEntryMeta> = index
+            .entries
+            .into_iter()
+            .map(|entry| (entry.id, entry))
+            .collect();
+        let chunk_refs = chunk_refs_from(dir, entries.values());
+        let live_recipes: HashSet<&str> = entries
+            .values()
+            .filter_map(|entry| entry.recipe.as_deref())
+            .collect();
+        sweep_chunk_debris(dir, &chunk_refs, &live_recipes);
+        drop(live_recipes);
         let store = Self {
             dir: dir.to_path_buf(),
             max_bytes,
             inner: std::sync::Arc::new(Mutex::new(StoreInner {
-                entries: index.entries.into_iter().map(|e| (e.id, e)).collect(),
+                entries,
                 pending: HashMap::new(),
                 next_id: index.next_id.max(1),
                 stats: index.stats,
                 cas_op: crate::latency::LatencyHistogram::default(),
+                chunk_refs,
             })),
         };
         store.persist()?;
@@ -539,7 +846,7 @@ impl CacheStore {
             .collect();
         for id in displaced {
             if let Some(old) = inner.entries.remove(&id) {
-                let _ = std::fs::remove_file(self.dir.join(&old.file));
+                self.release_removed(&mut inner, &old);
             }
         }
         inner.entries.insert(
@@ -555,6 +862,7 @@ impl CacheStore {
                 accessed_unix_secs: now,
                 hits: 0,
                 sha256: Some(sha256),
+                recipe: None,
             },
         );
         inner.stats.bytes_uploaded += size;
@@ -574,7 +882,7 @@ impl CacheStore {
                 break;
             };
             if let Some(evicted) = inner.entries.remove(&victim) {
-                let _ = std::fs::remove_file(self.dir.join(&evicted.file));
+                self.release_removed(&mut inner, &evicted);
             }
         }
         let entry = inner.entries.get(&id).cloned();
@@ -688,7 +996,7 @@ impl CacheStore {
             .collect();
         for id in ids {
             if let Some(entry) = inner.entries.remove(&id) {
-                let _ = std::fs::remove_file(self.dir.join(&entry.file));
+                self.release_removed(&mut inner, &entry);
             }
         }
         drop(inner);
@@ -723,12 +1031,11 @@ impl CacheStore {
     }
 
     /// Commit a staged file as the CAS object `expected`: budget
-    /// check, on-disk SHA-256 verification, atomic rename, LRU
+    /// check, on-disk SHA-256 verification, FastCDC chunk store, LRU
     /// eviction. `Ok(false)` means that digest was already present
     /// (no clobber). `actual_sha256`, when given, must agree with
     /// the re-hashed bytes (streaming callers pass their pumped
-    /// digest). The staged file is removed on every path except a
-    /// successful commit (which renames it away).
+    /// digest). The staged file is removed on every path.
     pub fn put_cas_from_staged(
         &self,
         scope: &str,
@@ -760,50 +1067,54 @@ impl CacheStore {
             let _ = std::fs::remove_file(staged);
             return Err("cas digest mismatch".to_string());
         }
-        let already = self.inner.lock().ok().is_some_and(|inner| {
-            inner.entries.values().any(|entry| {
-                entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
-            })
-        });
+        let already = self.cas_key_present(scope, expected);
         if already {
             let _ = std::fs::remove_file(staged);
             return Ok(false);
         }
-        let file = entry_filename(scope, CAS_VERSION, expected);
-        if let Err(err) = std::fs::rename(staged, self.dir.join(&file)) {
-            let _ = std::fs::remove_file(staged);
-            // A lost commit race (concurrent same-digest PUT) reads
-            // as already-present instead of a 500 — including on
-            // platforms where rename refuses to overwrite.
-            let raced = self.inner.lock().ok().is_some_and(|inner| {
-                inner.entries.values().any(|entry| {
-                    entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
-                })
-            });
-            if raced {
-                return Ok(false);
+        let staged_file = match std::fs::File::open(staged) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = std::fs::remove_file(staged);
+                return Err(format!("cas commit: {err}"));
             }
-            return Err(format!("cas commit: {err}"));
+        };
+        let recipe = match super::cdc::chunk_reader(staged_file, |piece| {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(piece);
+            let sha = format!("{:x}", hasher.finalize());
+            write_chunk_once(&self.dir, &sha, piece).map_err(std::io::Error::other)
+        }) {
+            Ok(recipe) => recipe,
+            Err(err) => {
+                let _ = std::fs::remove_file(staged);
+                return Err(format!("cas commit: {err}"));
+            }
+        };
+        if recipe.object_sha256 != expected || recipe.total_len != size {
+            let _ = std::fs::remove_file(staged);
+            return Err("cas digest mismatch".to_string());
         }
+        let rel = match write_recipe_file(&self.dir, &recipe) {
+            Ok(rel) => rel,
+            Err(err) => {
+                let _ = std::fs::remove_file(staged);
+                return Err(err);
+            }
+        };
+        let _ = std::fs::remove_file(staged);
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "cache index lock poisoned".to_string())?;
+        if inner.entries.values().any(|entry| {
+            entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
+        }) {
+            return Ok(false);
+        }
         let id = inner.next_id;
         inner.next_id = inner.next_id.saturating_add(1);
-        let displaced: Vec<u64> = inner
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for old_id in displaced {
-            if let Some(old) = inner.entries.remove(&old_id) {
-                let _ = std::fs::remove_file(self.dir.join(&old.file));
-            }
-        }
+        retain_recipe(&mut inner.chunk_refs, &recipe);
         let now = now_unix_secs();
         inner.entries.insert(
             id,
@@ -812,12 +1123,13 @@ impl CacheStore {
                 scope: scope.to_string(),
                 key: expected.to_string(),
                 version: CAS_VERSION.to_string(),
-                file: file.clone(),
+                file: rel,
                 size,
                 created_unix_secs: now,
                 accessed_unix_secs: now,
                 hits: 0,
                 sha256: Some(expected.to_string()),
+                recipe: Some(format!("recipes/{}.json", recipe.object_sha256)),
             },
         );
         inner.stats.cas_puts += 1;
@@ -836,7 +1148,7 @@ impl CacheStore {
                 break;
             };
             if let Some(evicted) = inner.entries.remove(&victim) {
-                let _ = std::fs::remove_file(self.dir.join(&evicted.file));
+                self.release_removed(&mut inner, &evicted);
             }
         }
         drop(inner);
@@ -844,9 +1156,66 @@ impl CacheStore {
         Ok(true)
     }
 
+    fn release_removed(&self, inner: &mut StoreInner, entry: &CacheEntryMeta) {
+        let keep_recipe = entry.recipe.as_deref().is_some_and(|rel| {
+            inner
+                .entries
+                .values()
+                .any(|other| other.recipe.as_deref() == Some(rel))
+        });
+        release_entry(&self.dir, &mut inner.chunk_refs, keep_recipe, entry);
+    }
+
+    fn cas_key_present(&self, scope: &str, digest: &str) -> bool {
+        self.inner.lock().ok().is_some_and(|inner| {
+            inner.entries.values().any(|entry| {
+                entry.scope == scope && entry.version == CAS_VERSION && entry.key == digest
+            })
+        })
+    }
+
     /// Read a stored object. A hit increments `cas_gets`.
+    ///
+    /// Legacy rows and single-chunk objects return that file directly.
+    /// Multi-chunk objects are streamed into `assemblies/<sha256>` so
+    /// the returned path has length `size`.
     pub fn get_cas(&self, scope: &str, digest: &str) -> Option<(PathBuf, u64)> {
         let _sample = self.sample_cas();
+        let located = self.locate_cas(scope, digest, true)?;
+        self.readable_cas_path(&located)
+    }
+
+    /// Bytes to serve for one CAS object. Multi-chunk recipes do not
+    /// assemble a flat file here; the caller streams `parts` in order.
+    pub fn cas_read_plan(&self, scope: &str, digest: &str) -> Option<CasReadPlan> {
+        let _sample = self.sample_cas();
+        let located = self.locate_cas(scope, digest, true)?;
+        let Some(rel) = located.recipe.as_deref() else {
+            return Some(CasReadPlan::File {
+                path: self.dir.join(&located.file),
+                size: located.size,
+            });
+        };
+        let recipe = read_recipe(&self.dir, rel)?;
+        if recipe.chunks.len() <= 1 {
+            let (path, size) = self.readable_cas_path(&located)?;
+            return Some(CasReadPlan::File { path, size });
+        }
+        let mut parts = Vec::with_capacity(recipe.chunks.len());
+        for chunk in &recipe.chunks {
+            let path = chunk_disk_path(&self.dir, &chunk.sha256)?;
+            parts.push(CasChunkPart {
+                path,
+                sha256: chunk.sha256.clone(),
+            });
+        }
+        Some(CasReadPlan::Chunks {
+            parts,
+            size: located.size,
+        })
+    }
+
+    fn locate_cas(&self, scope: &str, digest: &str, count_get: bool) -> Option<CasLocated> {
         let mut inner = self.inner.lock().ok()?;
         let id = inner
             .entries
@@ -855,13 +1224,39 @@ impl CacheStore {
                 entry.scope == scope && entry.version == CAS_VERSION && entry.key == digest
             })
             .map(|entry| entry.id)?;
-        inner.stats.cas_gets += 1;
-        if let Some(entry) = inner.entries.get_mut(&id) {
-            entry.accessed_unix_secs = now_unix_secs();
+        if count_get {
+            inner.stats.cas_gets += 1;
+            if let Some(entry) = inner.entries.get_mut(&id) {
+                entry.accessed_unix_secs = now_unix_secs();
+            }
         }
-        let size = inner.entries.get(&id)?.size;
-        let file = inner.entries.get(&id)?.file.clone();
-        Some((self.dir.join(file), size))
+        let entry = inner.entries.get(&id)?;
+        Some(CasLocated {
+            size: entry.size,
+            file: entry.file.clone(),
+            recipe: entry.recipe.clone(),
+        })
+    }
+
+    fn readable_cas_path(&self, located: &CasLocated) -> Option<(PathBuf, u64)> {
+        let Some(rel) = located.recipe.as_deref() else {
+            return Some((self.dir.join(&located.file), located.size));
+        };
+        let recipe = read_recipe(&self.dir, rel)?;
+        match recipe.chunks.as_slice() {
+            [] => {
+                let path = write_empty_assembly(&self.dir, &recipe.object_sha256).ok()?;
+                Some((path, located.size))
+            }
+            [only] => {
+                let path = chunk_disk_path(&self.dir, &only.sha256)?;
+                Some((path, located.size))
+            }
+            _ => {
+                let path = assemble_object(&self.dir, &recipe).ok()?;
+                Some((path, located.size))
+            }
+        }
     }
 
     /// Object length without counting a get.
@@ -913,7 +1308,7 @@ impl CacheStore {
         for id in &victims {
             if let Some(entry) = inner.entries.remove(id) {
                 freed += entry.size;
-                let _ = std::fs::remove_file(self.dir.join(&entry.file));
+                self.release_removed(&mut inner, &entry);
             }
         }
         if older_than_days.is_none() {
@@ -945,7 +1340,7 @@ impl CacheStore {
         for id in &victims {
             if let Some(entry) = inner.entries.remove(id) {
                 freed += entry.size;
-                let _ = std::fs::remove_file(self.dir.join(&entry.file));
+                self.release_removed(&mut inner, &entry);
             }
         }
         let removed = victims.len();
@@ -1703,5 +2098,141 @@ mod tests {
         drop(store);
         let reopened = CacheStore::open(&cache_dir, 1 << 20).unwrap();
         assert!(reopened.get_cas(GLOBAL_SCOPE, &hex_of(b"a")).is_some());
+    }
+
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 17) ^ (i >> 8)) as u8).collect()
+    }
+
+    #[test]
+    fn multi_chunk_put_round_trips_full_bytes() {
+        let (dir, store) = store(8 << 20);
+        let bytes = patterned(512 * 1024);
+        let digest = hex_of(&bytes);
+        let staged = store.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, &bytes).unwrap();
+        assert!(store
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &digest,
+                &staged,
+                bytes.len() as u64,
+                Some(&digest)
+            )
+            .unwrap());
+        let (path, size) = store.get_cas(GLOBAL_SCOPE, &digest).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got, bytes);
+        assert_eq!(hex_of(&got), digest);
+        let recipe: super::super::cdc::Recipe = serde_json::from_str(
+            &std::fs::read_to_string(
+                dir.path()
+                    .join("cache")
+                    .join("recipes")
+                    .join(format!("{digest}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(recipe.chunks.len() >= 2, "{}", recipe.chunks.len());
+        for chunk in &recipe.chunks[..recipe.chunks.len() - 1] {
+            let len = chunk.len as usize;
+            assert!((super::super::cdc::CDC_MIN..=super::super::cdc::CDC_MAX).contains(&len));
+        }
+    }
+
+    #[test]
+    fn evicting_one_object_keeps_a_shared_chunk_readable() {
+        let (dir, store) = store(8 << 20);
+        let first = patterned(512 * 1024);
+        let mut second = first.clone();
+        second[8] ^= 0x5A;
+        let digest_a = hex_of(&first);
+        let digest_b = hex_of(&second);
+        assert!(store.put_cas(GLOBAL_SCOPE, &digest_a, &first).unwrap());
+        assert!(store.put_cas(GLOBAL_SCOPE, &digest_b, &second).unwrap());
+        let recipe_a: super::super::cdc::Recipe = serde_json::from_str(
+            &std::fs::read_to_string(
+                dir.path()
+                    .join("cache/recipes")
+                    .join(format!("{digest_a}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let recipe_b: super::super::cdc::Recipe = serde_json::from_str(
+            &std::fs::read_to_string(
+                dir.path()
+                    .join("cache/recipes")
+                    .join(format!("{digest_b}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let shared = recipe_b.chunks.iter().find(|chunk| {
+            recipe_a
+                .chunks
+                .iter()
+                .any(|other| other.sha256 == chunk.sha256)
+        });
+        let shared = shared.expect("suffix chunk should be shared");
+        let shared_path = dir
+            .path()
+            .join("cache/chunks")
+            .join(&shared.sha256[..2])
+            .join(&shared.sha256);
+        store.evict_cas(GLOBAL_SCOPE, &digest_a);
+        assert!(store.get_cas(GLOBAL_SCOPE, &digest_a).is_none());
+        assert!(
+            shared_path.is_file(),
+            "shared chunk was deleted with object A"
+        );
+        let (path, size) = store.get_cas(GLOBAL_SCOPE, &digest_b).unwrap();
+        assert_eq!(size, second.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+    }
+
+    #[test]
+    fn legacy_flat_cas_row_still_reads() {
+        let dir = TempDir::new("cache-legacy-cas").unwrap();
+        let bytes = b"legacy-cas-bytes";
+        let digest = hex_of(bytes);
+        std::fs::write(dir.path().join("flat-cas"), bytes).unwrap();
+        std::fs::write(
+            dir.path().join("index.json"),
+            serde_json::json!({
+                "version": 1,
+                "next_id": 2,
+                "entries": [{
+                    "id": 1,
+                    "scope": "global",
+                    "key": digest,
+                    "version": "cas",
+                    "file": "flat-cas",
+                    "size": bytes.len(),
+                    "created_unix_secs": 1,
+                    "accessed_unix_secs": 1,
+                    "hits": 0
+                }],
+                "stats": {
+                    "hits": 0,
+                    "misses": 0,
+                    "bytes_served": 0,
+                    "bytes_uploaded": 0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        let (path, size) = store.get_cas(GLOBAL_SCOPE, &digest).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let entry = store
+            .lookup(GLOBAL_SCOPE, "cas", &[digest])
+            .expect("legacy row is still a lookup hit");
+        assert!(entry.recipe.is_none());
+        assert_eq!(std::fs::read(dir.path().join(&entry.file)).unwrap(), bytes);
     }
 }

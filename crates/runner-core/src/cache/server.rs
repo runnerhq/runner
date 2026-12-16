@@ -1560,36 +1560,108 @@ async fn cas_read_for(
         )
             .into_response();
     }
-    let Some((path, size)) = state.store.get_cas(scope, sha256) else {
+    let Some(plan) = state.store.cas_read_plan(scope, sha256) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "cas object not found" })),
         )
             .into_response();
     };
-    if let Err(err) = crate::cache::store::CacheStore::verify_file_digest(&path, sha256) {
-        state.store.evict_cas(scope, sha256);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response();
+    match plan {
+        crate::cache::store::CasReadPlan::File { path, size } => {
+            if !path.is_file() {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "cas object not found" })),
+                )
+                    .into_response();
+            }
+            if let Err(err) = crate::cache::store::CacheStore::verify_file_digest(&path, sha256) {
+                state.store.evict_cas(scope, sha256);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response();
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [
+                        (axum::http::header::CONTENT_LENGTH, size.to_string()),
+                        (axum::http::header::ETAG, etag),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        crate::cache::store::CasReadPlan::Chunks { parts, size } => {
+            for part in &parts {
+                if !part.path.is_file() {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "cas object not found" })),
+                    )
+                        .into_response();
+                }
+            }
+            for part in &parts {
+                if let Err(err) =
+                    crate::cache::store::CacheStore::verify_file_digest(&part.path, &part.sha256)
+                {
+                    state.store.evict_cas(scope, sha256);
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": err })),
+                    )
+                        .into_response();
+                }
+            }
+            let paths = parts.into_iter().map(|part| part.path).collect();
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_LENGTH, size.to_string())
+                .header(axum::http::header::ETAG, etag)
+                .body(axum::body::Body::from_stream(ChunkFileStream {
+                    paths,
+                    next: 0,
+                }))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (axum::http::header::CONTENT_LENGTH, size.to_string()),
-                (axum::http::header::ETAG, etag),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+}
+
+/// One FastCDC chunk file per poll. A single piece is at most 256 KiB,
+/// so the full object is never assembled in RAM.
+struct ChunkFileStream {
+    paths: Vec<std::path::PathBuf>,
+    next: usize,
+}
+
+impl futures_util::Stream for ChunkFileStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.next >= this.paths.len() {
+            return std::task::Poll::Ready(None);
+        }
+        let path = this.paths[this.next].clone();
+        this.next += 1;
+        let item = match std::fs::read(&path) {
+            Ok(bytes) => Ok(bytes::Bytes::from(bytes)),
+            Err(err) => Err(err),
+        };
+        std::task::Poll::Ready(Some(item))
     }
 }
 
@@ -1796,16 +1868,10 @@ mod tests {
         assert_eq!(created.status(), reqwest::StatusCode::CREATED);
         let head = http.head(&url).bearer_auth(&token).send().await.unwrap();
         assert_eq!(head.status(), reqwest::StatusCode::OK);
-        let object = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name != "index.json" && name != "index.json.corrupt")
-            })
-            .unwrap();
+        // Single-chunk objects live at chunks/<aa>/<digest>, not as a
+        // flat file beside index.json.
+        let object = dir.path().join("chunks").join(&digest[..2]).join(&digest);
+        assert!(object.is_file());
         std::fs::write(&object, b"tampered").unwrap();
         let head_after = http.head(&url).bearer_auth(&token).send().await.unwrap();
         assert_eq!(head_after.status(), reqwest::StatusCode::OK);
@@ -3082,6 +3148,67 @@ mod tests {
         .await;
         assert_eq!(res.status(), axum::http::StatusCode::OK);
         no_staged_tmps(dir.path());
+    }
+
+    #[tokio::test]
+    async fn cas_get_streams_the_survivor_of_two_overlapping_puts() {
+        let dir = crate::test_support::TempDir::new("cas-cdc-stream").unwrap();
+        let store = CacheStore::open(dir.path(), 4 << 20).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        let mut first = vec![0u8; 512 * 1024];
+        for (i, byte) in first.iter_mut().enumerate() {
+            *byte = ((i * 17) ^ (i >> 8)) as u8;
+        }
+        // Flip inside the first chunk's skipped window so later chunks
+        // stay shared, then evict the first object.
+        let mut second = first.clone();
+        second[8] ^= 0x5A;
+        let first_digest = hex_digest(&first);
+        let second_digest = hex_digest(&second);
+        for (payload, digest) in [(&first, &first_digest), (&second, &second_digest)] {
+            let body = chunk_body(vec![payload.as_slice()]);
+            let res = cas_put_for(
+                &state,
+                cas_headers(&token, Some(payload.len() as u64)),
+                body,
+                GLOBAL_SCOPE,
+                digest,
+            )
+            .await;
+            assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+        }
+        state.store.evict_cas(GLOBAL_SCOPE, &first_digest);
+        let missing = cas_read_for(
+            &state,
+            cas_headers(&token, None),
+            GLOBAL_SCOPE,
+            &first_digest,
+            true,
+        )
+        .await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        let res = cas_read_for(
+            &state,
+            cas_headers(&token, None),
+            GLOBAL_SCOPE,
+            &second_digest,
+            true,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let expected_len = second.len().to_string();
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_len.as_str())
+        );
+        let body = axum::body::to_bytes(res.into_body(), second.len() + 64)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), second.as_slice());
+        assert_eq!(hex_digest(body.as_ref()), second_digest);
     }
 
     #[tokio::test]
