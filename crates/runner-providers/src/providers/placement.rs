@@ -408,6 +408,156 @@ pub fn merge_placement_env(
     merged
 }
 
+/// Multi-resource usage/allocation vector: CPU cores, RAM MiB,
+/// accelerator cards, accelerator MiB. The shared shape behind
+/// dominant-share fairness and bin-packing alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DrfUsageVector {
+    pub cpu_cores: f64,
+    pub ram_mb: f64,
+    pub gpu_count: f64,
+    pub vram_mb: f64,
+}
+
+impl DrfUsageVector {
+    /// Dominant share of `total`: the max over dimensions of
+    /// `used / capacity`. Dimensions with zero/unknown capacity
+    /// are skipped (unknown capacity never blocks); all-zero
+    /// totals share `0.0`. NaN-free: a NaN dimension compares
+    /// below every real share.
+    pub fn dominant_share(&self, total: &DrfUsageVector) -> f64 {
+        let mut share = 0.0f64;
+        for (used, capacity) in [
+            (self.cpu_cores, total.cpu_cores),
+            (self.ram_mb, total.ram_mb),
+            (self.gpu_count, total.gpu_count),
+            (self.vram_mb, total.vram_mb),
+        ] {
+            if capacity > 0.0 {
+                // `max` returns the non-NaN operand, so a NaN
+                // dimension can never poison the share.
+                share = share.max(used / capacity);
+            }
+        }
+        share
+    }
+
+    /// Dot product: bin-packing alignment between consumed
+    /// resources and a request. Higher packs tighter; an idle
+    /// peer scores `0.0` against any request.
+    pub fn dot(&self, other: &DrfUsageVector) -> f64 {
+        self.cpu_cores * other.cpu_cores
+            + self.ram_mb * other.ram_mb
+            + self.gpu_count * other.gpu_count
+            + self.vram_mb * other.vram_mb
+    }
+
+    /// Peer capacity: cores/RAM known; card count defaults to one
+    /// (pre-S records route as one card); VRAM unknown (`None`)
+    /// reads as zero known capacity.
+    pub fn capacity_of(peer: &PeerRecord) -> DrfUsageVector {
+        DrfUsageVector {
+            cpu_cores: f64::from(peer.max_cores),
+            ram_mb: peer.max_ram_mb as f64,
+            gpu_count: f64::from(peer.gpu_count.unwrap_or(1)),
+            vram_mb: peer.max_vram_mb.unwrap_or(0) as f64,
+        }
+    }
+
+    /// True when `request` fits the headroom left after `used`
+    /// (`self` is capacity) on every dimension. Over-consumed
+    /// dimensions clamp to zero headroom instead of going
+    /// negative.
+    pub fn fits_request(&self, used: &DrfUsageVector, request: &DrfUsageVector) -> bool {
+        let headroom = |cap: f64, taken: f64| (cap - taken).max(0.0);
+        request.cpu_cores <= headroom(self.cpu_cores, used.cpu_cores)
+            && request.ram_mb <= headroom(self.ram_mb, used.ram_mb)
+            && request.gpu_count <= headroom(self.gpu_count, used.gpu_count)
+            && request.vram_mb <= headroom(self.vram_mb, used.vram_mb)
+    }
+}
+
+/// Order candidate peers for one request (best first). Feasible
+/// peers rank by the requesting tenant's post-placement dominant
+/// share DESC — consolidate onto the tenant's fullest node so
+/// small requests pack tightly instead of stranding whole empty
+/// servers — with ties broken by the bin-packing dot product
+/// DESC (partially used beats idle) and final ties in input
+/// order. Peers the request does not fit sink last in input
+/// order. Pure and advisory only: admission re-verifies live.
+/// Missing usage rows read as zero.
+pub fn rank_peers_drf(
+    peers: &[PeerRecord],
+    peer_used: &HashMap<String, DrfUsageVector>,
+    tenant_used: &HashMap<String, DrfUsageVector>,
+    request: &DrfUsageVector,
+) -> Vec<String> {
+    let zero = DrfUsageVector::default();
+    // (peer, post-placement tenant share, pack dot-product, input index).
+    let mut feasible: Vec<(&PeerRecord, f64, f64, usize)> = Vec::new();
+    let mut infeasible: Vec<&PeerRecord> = Vec::new();
+    for (index, peer) in peers.iter().enumerate() {
+        let capacity = DrfUsageVector::capacity_of(peer);
+        let used = peer_used.get(&peer.node_id).unwrap_or(&zero);
+        if !capacity.fits_request(used, request) {
+            infeasible.push(peer);
+            continue;
+        }
+        let tenant = tenant_used.get(&peer.node_id).unwrap_or(&zero);
+        let placed = DrfUsageVector {
+            cpu_cores: tenant.cpu_cores + request.cpu_cores,
+            ram_mb: tenant.ram_mb + request.ram_mb,
+            gpu_count: tenant.gpu_count + request.gpu_count,
+            vram_mb: tenant.vram_mb + request.vram_mb,
+        };
+        feasible.push((
+            peer,
+            placed.dominant_share(&capacity),
+            used.dot(request),
+            index,
+        ));
+    }
+    // `total_cmp` keeps the order total (deterministic) even for
+    // non-finite shares.
+    feasible.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    feasible
+        .into_iter()
+        .map(|(peer, _, _, _)| peer.node_id.clone())
+        .chain(infeasible.into_iter().map(|peer| peer.node_id.clone()))
+        .collect()
+}
+
+/// Waited seconds per earned priority rank (anti-starvation aging).
+pub const PRIORITY_AGING_STEP_SECS: u64 = 300;
+
+/// Cap on earned ranks: aging lifts a waiter at most two ranks,
+/// so an ancient Low ties a fresh High at best and never
+/// outranks Critical.
+pub const PRIORITY_AGING_MAX_BOOST: u64 = 2;
+
+/// Effective scheduling rank with bounded anti-starvation aging:
+/// base rank (Low 0 … Critical 3) plus one per
+/// [`PRIORITY_AGING_STEP_SECS`] waited, capped at
+/// `+PRIORITY_AGING_MAX_BOOST`. Higher runs first; ties break
+/// FIFO at the caller.
+pub fn effective_priority_score(
+    priority: runner_core::governor::supervisor::ReservationPriority,
+    waited_secs: u64,
+) -> u64 {
+    use runner_core::governor::supervisor::ReservationPriority;
+    let base = match priority {
+        ReservationPriority::Low => 0,
+        ReservationPriority::Normal => 1,
+        ReservationPriority::High => 2,
+        ReservationPriority::Critical => 3,
+    };
+    base + (waited_secs / PRIORITY_AGING_STEP_SECS).min(PRIORITY_AGING_MAX_BOOST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +738,158 @@ mod tests {
         let guard = state.read().await;
         assert_eq!(guard.in_flight(), 1);
         assert!(guard.committed_vram_mb() > 0);
+    }
+
+    fn usage(cpu: f64, ram_mb: f64, gpus: f64, vram_mb: f64) -> DrfUsageVector {
+        DrfUsageVector {
+            cpu_cores: cpu,
+            ram_mb,
+            gpu_count: gpus,
+            vram_mb,
+        }
+    }
+
+    fn peer(node: &str, cores: u32, ram_mb: u64, gpus: u32, vram_mb: u64) -> PeerRecord {
+        PeerRecord {
+            node_id: node.to_string(),
+            public_key: "key".to_string(),
+            endpoint: None,
+            max_cores: cores,
+            max_ram_mb: ram_mb,
+            max_vram_mb: Some(vram_mb),
+            capabilities: Vec::new(),
+            gpu_skus: Vec::new(),
+            gpu_count: Some(gpus),
+            status: "active".to_string(),
+            host_id: None,
+            node_origin: runner_core::mesh::proto::NodeOrigin::OwnHardware,
+            last_seen_unix: None,
+        }
+    }
+
+    #[test]
+    fn dominant_share_orders_by_tightest_resource() {
+        let total = usage(16.0, 65536.0, 8.0, 655360.0);
+        // CPU-bound beats RAM-bound beats idle.
+        let cpu_heavy = usage(8.0, 8192.0, 1.0, 81920.0);
+        let ram_heavy = usage(2.0, 32768.0, 1.0, 81920.0);
+        assert_eq!(cpu_heavy.dominant_share(&total), 0.5);
+        assert_eq!(ram_heavy.dominant_share(&total), 0.5);
+        let gpu_heavy = usage(1.0, 4096.0, 6.0, 81920.0);
+        assert_eq!(gpu_heavy.dominant_share(&total), 0.75);
+        assert_eq!(DrfUsageVector::default().dominant_share(&total), 0.0);
+        // Zero-capacity dimensions are skipped, never divide.
+        let no_vram = usage(16.0, 65536.0, 8.0, 0.0);
+        assert_eq!(usage(16.0, 0.0, 0.0, 0.0).dominant_share(&no_vram), 1.0);
+        assert_eq!(
+            usage(1.0, 1.0, 1.0, 1.0).dominant_share(&DrfUsageVector::default()),
+            0.0
+        );
+    }
+
+    #[test]
+    fn rank_packs_small_gpu_requests_onto_partial_hosts() {
+        // Fresh tenant: nothing used anywhere by the requester.
+        let tenant_used = HashMap::new();
+        let request = usage(2.0, 8192.0, 1.0, 16384.0);
+        // Idle empty 8-GPU server vs half-used 4-GPU peer.
+        let big = peer("big-empty", 32, 131072, 8, 655360);
+        let small = peer("small-partial", 16, 65536, 4, 327680);
+        let mut peer_used = HashMap::new();
+        peer_used.insert(
+            "small-partial".to_string(),
+            usage(8.0, 32768.0, 2.0, 163840.0),
+        );
+        // Post-placement shares: 0.125 on the big box, 0.25 on
+        // the small one — consolidation ranks the partial host
+        // first instead of stranding the empty server.
+        assert_eq!(
+            rank_peers_drf(&[big, small], &peer_used, &tenant_used, &request),
+            vec!["small-partial".to_string(), "big-empty".to_string()]
+        );
+    }
+
+    #[test]
+    fn rank_breaks_share_ties_by_pack_dot_product() {
+        // Identical twins, tenant idle on both: shares tie, so the
+        // peer already holding other work wins over the idle twin.
+        let tenant_used = HashMap::new();
+        let request = usage(2.0, 8192.0, 1.0, 16384.0);
+        let busy = peer("twin-busy", 16, 65536, 4, 327680);
+        let idle = peer("twin-idle", 16, 65536, 4, 327680);
+        let mut peer_used = HashMap::new();
+        peer_used.insert("twin-busy".to_string(), usage(4.0, 16384.0, 1.0, 81920.0));
+        assert_eq!(
+            rank_peers_drf(&[idle, busy], &peer_used, &tenant_used, &request),
+            vec!["twin-busy".to_string(), "twin-idle".to_string()]
+        );
+    }
+
+    #[test]
+    fn rank_consolidates_repeat_tenant_placements() {
+        // Tenant already warm on A: the same request ranks A above
+        // identical-but-cold B (higher post-placement share).
+        let request = usage(2.0, 8192.0, 1.0, 16384.0);
+        let warm = peer("warm", 16, 65536, 4, 327680);
+        let cold = peer("cold", 16, 65536, 4, 327680);
+        let peer_used = HashMap::new();
+        let mut tenant_used = HashMap::new();
+        tenant_used.insert("warm".to_string(), usage(2.0, 8192.0, 1.0, 16384.0));
+        assert_eq!(
+            rank_peers_drf(&[cold, warm], &peer_used, &tenant_used, &request),
+            vec!["warm".to_string(), "cold".to_string()]
+        );
+    }
+
+    #[test]
+    fn rank_sinks_infeasible_peers_last_in_input_order() {
+        let full = peer("full", 16, 65536, 4, 327680);
+        let roomy = peer("roomy", 16, 65536, 4, 327680);
+        let tiny = peer("tiny", 1, 1024, 1, 2048);
+        // `full` has no GPU headroom left; `tiny` cannot hold the
+        // request at all; only `roomy` is feasible.
+        let mut peer_used = HashMap::new();
+        peer_used.insert("full".to_string(), usage(0.0, 0.0, 4.0, 0.0));
+        let tenant_used = HashMap::new();
+        let request = usage(1.0, 512.0, 1.0, 4096.0);
+        assert_eq!(
+            rank_peers_drf(&[full, tiny, roomy], &peer_used, &tenant_used, &request),
+            vec!["roomy".to_string(), "full".to_string(), "tiny".to_string()]
+        );
+        // Missing usage rows read as zero: unknown peers stay
+        // feasible candidates instead of vanishing.
+        let unknown = peer("unknown", 16, 65536, 4, 327680);
+        assert_eq!(
+            rank_peers_drf(&[unknown], &HashMap::new(), &HashMap::new(), &request),
+            vec!["unknown".to_string()]
+        );
+    }
+
+    #[test]
+    fn priority_aging_is_monotone_and_bounded() {
+        use runner_core::governor::supervisor::ReservationPriority::*;
+        assert_eq!(PRIORITY_AGING_STEP_SECS, 300);
+        assert_eq!(PRIORITY_AGING_MAX_BOOST, 2);
+        // Fresh waiters keep base order.
+        assert_eq!(effective_priority_score(Low, 0), 0);
+        assert_eq!(effective_priority_score(Normal, 0), 1);
+        assert_eq!(effective_priority_score(High, 0), 2);
+        assert_eq!(effective_priority_score(Critical, 0), 3);
+        // +1 per 5 minutes waited...
+        assert_eq!(effective_priority_score(Low, 299), 0);
+        assert_eq!(effective_priority_score(Low, 300), 1);
+        assert_eq!(effective_priority_score(Low, 600), 2);
+        // ...capped at +2 no matter how long the wait, so an
+        // ancient Low ties fresh High but never outranks Critical.
+        assert_eq!(effective_priority_score(Low, 3_600), 2);
+        assert_eq!(effective_priority_score(Low, u64::MAX), 2);
+        assert!(effective_priority_score(Low, u64::MAX) < effective_priority_score(Critical, 0));
+        // Monotone in waiting time at every rank.
+        for waited in [0, 1, 299, 300, 599, 600, 601, 10_000] {
+            assert!(
+                effective_priority_score(Normal, waited)
+                    <= effective_priority_score(Normal, waited.saturating_add(1))
+            );
+        }
     }
 }

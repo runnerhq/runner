@@ -25,6 +25,7 @@
 //!   are the pure charging inputs a future `SpendLedger::record_*`
 //!   entry will consume. No ledger writes in Phase 1.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -304,6 +305,69 @@ impl TryFrom<&ReserveHostResourcesArgs> for ReservationRequest {
     }
 }
 
+/// Eviction score for one live reservation (lower evicted
+/// first): the primary key is the priority rank ascending — the
+/// smallest rank delta below the incomer loses first, matching
+/// [`select_preemption_victims`] lowest-first order — and the
+/// secondary key is sunk elapsed work ascending (evict the
+/// least-progressed job). Near-completion protection falls out
+/// of the sunk term: the most-sunk job sorts last. `elapsed_secs`
+/// clamps to `now_secs` (a job cannot have run longer than the
+/// epoch age) and to `u32::MAX` for packing. Pure: no clock
+/// reads, no I/O.
+pub fn score_preemption_victim(reservation: &Reservation, now_secs: u64, elapsed_secs: u64) -> u64 {
+    let rank = match reservation.priority {
+        ReservationPriority::Low => 0u64,
+        ReservationPriority::Normal => 1,
+        ReservationPriority::High => 2,
+        ReservationPriority::Critical => 3,
+    };
+    let sunk = elapsed_secs.min(now_secs).min(u64::from(u32::MAX));
+    (rank << 32) | sunk
+}
+
+/// Seconds after a preemption event during which the same key
+/// cannot trigger another: hysteresis against ping-pong
+/// eviction oscillation between competing tenants.
+pub const PREEMPT_COOLDOWN_SECS: u64 = 120;
+
+/// Cooldown ledger against preemption ping-pong: each
+/// preemption event stamps its caller-supplied key (tenant or
+/// job id), and keys inside their cooldown window sit out the
+/// next round. Pure epoch-second math: deterministic under test.
+#[derive(Debug, Clone, Default)]
+pub struct PreemptCooldownTracker {
+    last_preempt_at: HashMap<String, u64>,
+}
+
+impl PreemptCooldownTracker {
+    pub fn new() -> Self {
+        Self {
+            last_preempt_at: HashMap::new(),
+        }
+    }
+
+    /// Record a preemption event for `key` at `now_secs`.
+    pub fn note_preemption(&mut self, key: &str, now_secs: u64) {
+        self.last_preempt_at.insert(key.to_string(), now_secs);
+    }
+
+    /// True when `key` last preempted less than
+    /// [`PREEMPT_COOLDOWN_SECS`] ago (unknown keys are free).
+    /// Future stamps count as cooling (fail-closed on skew).
+    pub fn in_cooldown(&self, key: &str, now_secs: u64) -> bool {
+        self.last_preempt_at
+            .get(key)
+            .is_some_and(|last| now_secs.saturating_sub(*last) < PREEMPT_COOLDOWN_SECS)
+    }
+
+    /// Drop expired entries to bound memory.
+    pub fn prune(&mut self, now_secs: u64) {
+        self.last_preempt_at
+            .retain(|_, last| now_secs.saturating_sub(*last) < PREEMPT_COOLDOWN_SECS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +541,81 @@ mod tests {
         let request = ReservationRequest::try_from(&v1_args(2.0, 4.0, 60)).unwrap();
         assert_eq!(request.billable_core_hours(), 2.0);
         assert_eq!(request.estimated_cost_usd(0.05), 0.1);
+    }
+
+    #[test]
+    fn victim_score_prefers_lowest_rank_then_least_sunk_work() {
+        let now = 10_000u64;
+        let low_old = reservation("low-old", 1.0, 512, Low);
+        let normal_fresh = reservation("normal-fresh", 1.0, 512, Normal);
+        let critical = reservation("critical", 1.0, 512, Critical);
+        // Rank dominates sunk work: any Low sorts before any Normal.
+        assert!(
+            score_preemption_victim(&low_old, now, 9_000)
+                < score_preemption_victim(&normal_fresh, now, 0)
+        );
+        assert!(
+            score_preemption_victim(&normal_fresh, now, 0)
+                < score_preemption_victim(&critical, now, 0)
+        );
+        // Same rank: least elapsed work sorts first.
+        let young = reservation("young", 1.0, 512, Normal);
+        let old = reservation("old", 1.0, 512, Normal);
+        assert!(
+            score_preemption_victim(&young, now, 10) < score_preemption_victim(&old, now, 5_000)
+        );
+    }
+
+    #[test]
+    fn victim_score_protects_near_completion_and_clamps() {
+        let now = 10_000u64;
+        let fresh = reservation("fresh", 1.0, 512, Normal);
+        let done = reservation("done", 1.0, 512, Normal);
+        // Maximal sunk work sorts last: the nearest-complete job
+        // is the last one evicted.
+        assert!(score_preemption_victim(&fresh, now, 1) < score_preemption_victim(&done, now, now));
+        // Incoherent elapsed (past the epoch age) clamps to now.
+        assert_eq!(
+            score_preemption_victim(&done, now, now + 1),
+            score_preemption_victim(&done, now, now)
+        );
+        // Packing saturates at u32::MAX, never spilling into rank.
+        let packed = score_preemption_victim(&done, u64::MAX, u64::MAX);
+        assert_eq!(packed & 0xffff_ffff, u64::from(u32::MAX));
+        assert_eq!(packed >> 32, 1);
+    }
+
+    #[test]
+    fn cooldown_blocks_ping_pong_then_expires() {
+        assert_eq!(PREEMPT_COOLDOWN_SECS, 120);
+        let mut tracker = PreemptCooldownTracker::new();
+        assert!(!tracker.in_cooldown("tenant-a", 1_000));
+        tracker.note_preemption("tenant-a", 1_000);
+        // Same key sits out the window...
+        assert!(tracker.in_cooldown("tenant-a", 1_000));
+        assert!(tracker.in_cooldown("tenant-a", 1_119));
+        assert!(!tracker.in_cooldown("tenant-a", 1_120));
+        // ...while a competing key stays free (no global lock).
+        assert!(!tracker.in_cooldown("tenant-b", 1_001));
+        tracker.note_preemption("tenant-b", 1_001);
+        assert!(tracker.in_cooldown("tenant-b", 1_100));
+        // A repeat event restarts the window (ping-pong stalls).
+        tracker.note_preemption("tenant-a", 1_200);
+        assert!(tracker.in_cooldown("tenant-a", 1_319));
+        assert!(!tracker.in_cooldown("tenant-a", 1_320));
+        // Future stamps count as cooling (fail-closed on skew).
+        assert!(tracker.in_cooldown("tenant-a", 1_000));
+    }
+
+    #[test]
+    fn cooldown_prune_drops_only_expired_keys() {
+        let mut tracker = PreemptCooldownTracker::new();
+        tracker.note_preemption("old", 1_000);
+        tracker.note_preemption("fresh", 1_100);
+        tracker.prune(1_120);
+        assert!(!tracker.in_cooldown("old", 1_120));
+        assert!(tracker.in_cooldown("fresh", 1_120));
+        tracker.prune(10_000);
+        assert!(!tracker.in_cooldown("fresh", 10_000));
     }
 }

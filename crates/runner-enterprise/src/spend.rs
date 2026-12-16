@@ -31,6 +31,16 @@ pub struct ReservationSpendEntry {
     /// Unix epoch seconds, or `None` while the lease runs.
     #[serde(default)]
     pub released_at: Option<u64>,
+    /// Accelerator cards held (`0` on pre-GPU entries).
+    #[serde(default)]
+    pub gpu_count: u32,
+    /// Accelerator memory held, MiB (`0` on pre-GPU entries).
+    #[serde(default)]
+    pub vram_mb: u64,
+    /// Set when the grant ends by preemption rather than release
+    /// or natural expiry (`false` on legacy entries).
+    #[serde(default)]
+    pub preempted: bool,
 }
 
 impl ReservationSpendEntry {
@@ -49,6 +59,12 @@ impl ReservationSpendEntry {
     /// Accrued USD through `now_secs` at an explicit rate.
     pub fn accrued_cost_usd(&self, now_secs: u64, rate_usd_per_core_hour: f64) -> f64 {
         self.accrued_core_hours(now_secs) * rate_usd_per_core_hour
+    }
+
+    /// Accrued cost in fixed-point microdollars (exact rollups;
+    /// the `f64` APIs above stay the serialized form).
+    pub fn accrued_cost_microdollars(&self, now_secs: u64, rate_usd_per_core_hour: f64) -> i128 {
+        usd_to_microdollars(self.accrued_cost_usd(now_secs, rate_usd_per_core_hour))
     }
 
     /// Estimated total cost if held for the full duration.
@@ -127,6 +143,23 @@ impl ReservationSpendLedger {
             .find(|e| e.reservation_id == reservation_id)
         {
             entry.released_at = Some(at);
+            self.persist(&entries)?;
+        }
+        Ok(())
+    }
+
+    /// Stamp a preemption eviction: freezes accrual like
+    /// [`Self::record_release`] and flags the entry `preempted`
+    /// (no-op for unknown ids).
+    pub fn record_preempt(&self, reservation_id: &str, at: u64) -> Result<(), String> {
+        let _lock = lock_ledger(&self.path, "spend ledger")?;
+        let mut entries = self.load()?;
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.reservation_id == reservation_id)
+        {
+            entry.released_at = Some(at);
+            entry.preempted = true;
             self.persist(&entries)?;
         }
         Ok(())
@@ -254,6 +287,8 @@ impl ReservationHooks for EnterpriseReservationHooks {
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "normal".to_string());
         if let Some(ledger) = &self.ledger {
+            // GPU dimensions stay zero: the grant carries no
+            // accelerator shape, so nothing billable is claimed.
             ledger.record_grant(ReservationSpendEntry {
                 reservation_id: reservation.id.clone(),
                 cores: reservation.cores,
@@ -262,6 +297,9 @@ impl ReservationHooks for EnterpriseReservationHooks {
                 granted_at: now_secs(),
                 duration_secs: request.duration_secs,
                 released_at: None,
+                gpu_count: 0,
+                vram_mb: 0,
+                preempted: false,
             })?;
         }
         self.audit(
@@ -304,6 +342,17 @@ impl ReservationHooks for EnterpriseReservationHooks {
         victim_ids: &[String],
         incoming: &ReservationRequest,
     ) -> Result<(), String> {
+        // Freeze every victim's accrual the moment it is evicted:
+        // without this stamp a preempted grant accrues phantom
+        // core-hours forever. Stamps land before the audit line so
+        // a failed write never logs a lie, and the error
+        // propagates fail-closed (the caller rolls the grant back).
+        if let Some(ledger) = &self.ledger {
+            let now = now_secs();
+            for victim_id in victim_ids {
+                ledger.record_preempt(victim_id, now)?;
+            }
+        }
         self.audit(
             LogLevel::Warn,
             format!(
@@ -331,6 +380,40 @@ pub struct ChargebackEntry {
     pub cloud_usd: f64,
     pub total_usd: f64,
     pub recorded_at_secs: u64,
+    /// Accelerator cards consumed (`0` on pre-GPU entries).
+    #[serde(default)]
+    pub gpu_count: u32,
+    /// Accelerator memory consumed, MiB (`0` on pre-GPU entries).
+    #[serde(default)]
+    pub vram_mb: u64,
+    /// Set when the job ended by preemption (`false` on legacy
+    /// entries).
+    #[serde(default)]
+    pub preempted: bool,
+}
+
+impl ChargebackEntry {
+    /// Total cost in fixed-point microdollars (exact rollups;
+    /// the `f64` fields stay the serialized form).
+    pub fn total_microdollars(&self) -> i128 {
+        usd_to_microdollars(self.total_usd)
+    }
+}
+
+/// Microdollars per USD: the fixed-point factor behind
+/// [`usd_to_microdollars`] and [`microdollars_to_usd`].
+pub const MICRODOLLARS_PER_USD: i128 = 1_000_000;
+
+/// Convert USD to fixed-point microdollars (rounded). The
+/// saturating float-to-int cast maps NaN to `0` and infinities
+/// to the `i128` extremes instead of trapping.
+pub fn usd_to_microdollars(usd: f64) -> i128 {
+    (usd * MICRODOLLARS_PER_USD as f64).round() as i128
+}
+
+/// Convert fixed-point microdollars back to USD.
+pub fn microdollars_to_usd(microdollars: i128) -> f64 {
+    microdollars as f64 / MICRODOLLARS_PER_USD as f64
 }
 
 /// One tenant's rollup for a single UTC month.
@@ -649,6 +732,9 @@ mod tests {
             granted_at,
             duration_secs,
             released_at: None,
+            gpu_count: 0,
+            vram_mb: 0,
+            preempted: false,
         }
     }
 
@@ -847,6 +933,121 @@ mod tests {
         assert!(trail.contains("released res-7"), "{trail}");
     }
 
+    #[test]
+    fn preempt_freezes_victim_accrual_and_flags_preempted() {
+        let dir = temp_dir("spend-preempt");
+        let hooks = hooks_with_cap(&dir, 0.0);
+        let ledger = ReservationSpendLedger::new(dir.path().join("spend.json"));
+        ledger
+            .record_grant(entry("victim", 2.0, NOV_16, 7200))
+            .unwrap();
+        hooks
+            .on_preempt(&["victim".to_string()], &request(4.0, 60))
+            .unwrap();
+        let entries = ledger.load().unwrap();
+        assert_eq!(entries.len(), 1);
+        let victim = &entries[0];
+        assert!(victim.released_at.is_some());
+        assert!(victim.preempted);
+        // Accrual froze at eviction: the far future costs no more
+        // than the release instant (no phantom core-hours).
+        let frozen = victim.released_at.unwrap();
+        assert_eq!(
+            victim.accrued_cost_usd(u64::MAX, DEFAULT_HOST_CORE_HOUR_USD),
+            victim.accrued_cost_usd(frozen, DEFAULT_HOST_CORE_HOUR_USD)
+        );
+        let trail = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(trail.contains("preempted [victim]"), "{trail}");
+    }
+
+    #[test]
+    fn preempt_of_unknown_victim_is_a_noop() {
+        let dir = temp_dir("spend-preempt-ghost");
+        let hooks = hooks_with_cap(&dir, 0.0);
+        hooks
+            .on_preempt(&["ghost".to_string()], &request(4.0, 60))
+            .unwrap();
+        let ledger = ReservationSpendLedger::new(dir.path().join("spend.json"));
+        assert!(ledger.load().unwrap().is_empty());
+        let trail = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(trail.contains("preempted [ghost]"), "{trail}");
+    }
+
+    #[test]
+    fn preempt_propagates_ledger_failures_fail_closed() {
+        let dir = temp_dir("spend-preempt-corrupt");
+        std::fs::write(dir.path().join("spend.json"), "{not json").unwrap();
+        let hooks = hooks_with_cap(&dir, 0.0);
+        let err = hooks
+            .on_preempt(&["victim".to_string()], &request(4.0, 60))
+            .unwrap_err();
+        assert!(err.contains("spend ledger parse"), "{err}");
+        // Stamps land before the audit line: a failed write logs
+        // nothing at all rather than a lie.
+        assert!(!dir.path().join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn legacy_entries_deserialize_with_zeroed_dimensions() {
+        let spend: ReservationSpendEntry = serde_json::from_value(serde_json::json!({
+            "reservation_id": "r-legacy",
+            "cores": 2.0,
+            "memory_mb": 1024,
+            "priority": "low",
+            "granted_at": NOV_16,
+            "duration_secs": 3600,
+            "released_at": null,
+        }))
+        .unwrap();
+        assert_eq!(spend.gpu_count, 0);
+        assert_eq!(spend.vram_mb, 0);
+        assert!(!spend.preempted);
+        // Identical accrual to a fully-specified twin.
+        let mut twin = entry("r-legacy", 2.0, NOV_16, 3600);
+        twin.priority = "low".to_string();
+        assert_eq!(
+            spend.accrued_cost_usd(NOV_16 + 3600, DEFAULT_HOST_CORE_HOUR_USD),
+            twin.accrued_cost_usd(NOV_16 + 3600, DEFAULT_HOST_CORE_HOUR_USD)
+        );
+        let chargeback: ChargebackEntry = serde_json::from_value(serde_json::json!({
+            "entry_id": "e-legacy",
+            "tenant": "acme",
+            "job_id": "job-e-legacy",
+            "provider": "github",
+            "cores": 2.0,
+            "duration_secs": 3600,
+            "compute_usd": 4.0,
+            "cloud_usd": 1.0,
+            "total_usd": 5.0,
+            "recorded_at_secs": NOV_16,
+        }))
+        .unwrap();
+        assert_eq!(chargeback.gpu_count, 0);
+        assert_eq!(chargeback.vram_mb, 0);
+        assert!(!chargeback.preempted);
+        assert_eq!(chargeback.total_microdollars(), 5_000_000);
+    }
+
+    #[test]
+    fn microdollar_conversions_round_trip_and_clamp() {
+        assert_eq!(MICRODOLLARS_PER_USD, 1_000_000);
+        assert_eq!(usd_to_microdollars(0.05), 50_000);
+        assert_eq!(usd_to_microdollars(1.0), 1_000_000);
+        assert_eq!(usd_to_microdollars(0.0000004), 0);
+        assert_eq!(microdollars_to_usd(50_000), 0.05);
+        assert_eq!(microdollars_to_usd(-1_000_000), -1.0);
+        // Non-finite inputs clamp instead of trapping.
+        assert_eq!(usd_to_microdollars(f64::NAN), 0);
+        assert_eq!(usd_to_microdollars(f64::INFINITY), i128::MAX);
+        assert_eq!(usd_to_microdollars(f64::NEG_INFINITY), i128::MIN);
+        // Entry helpers agree with the f64 math.
+        let e = entry("r1", 2.0, NOV_16, 7200);
+        assert_eq!(
+            e.accrued_cost_microdollars(NOV_16 + 3600, DEFAULT_HOST_CORE_HOUR_USD),
+            usd_to_microdollars(2.0 * DEFAULT_HOST_CORE_HOUR_USD)
+        );
+    }
+
     fn charge(
         id: &str,
         tenant: &str,
@@ -867,6 +1068,9 @@ mod tests {
             cloud_usd: cloud,
             total_usd: compute + cloud,
             recorded_at_secs: at,
+            gpu_count: 0,
+            vram_mb: 0,
+            preempted: false,
         }
     }
 
