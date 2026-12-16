@@ -40,6 +40,82 @@ pub const DEFAULT_WORKER_VERSION: &str = "2.338.2";
 pub const MAX_WORKER_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 /// Idle watchdog per download chunk (mirrors the blob stanzas).
 const WORKER_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Connect budget for worker downloads (mirrors the forge clients).
+const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Worker-download HTTP client. Redirects are disabled: a `302`
+/// from a mirror must surface as an error, never send the fetch to
+/// the redirect target. No total timeout (real archives stream for
+/// minutes); the per-chunk watchdog in [`stream_download_capped`]
+/// keeps a stalled socket from wedging the fetch.
+fn build_worker_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(WORKER_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|err| format!("worker http client build failed: {err}"))
+}
+
+/// Worker-mirror URL hygiene: `https` everywhere, `http` strictly
+/// for loopback (hermetic mocks). Empty hosts and embedded
+/// userinfo fail closed. All errors are static: echoing the URL
+/// would print embedded credentials into logs.
+fn validate_worker_download_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|_| "worker download URL is not a URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("worker download URL must not contain user credentials".to_string());
+    }
+    match parsed.scheme() {
+        "https" => {}
+        // host_str keeps IPv6 brackets; anything else here is a
+        // real remote host, userinfo games included.
+        "http" => match parsed.host_str() {
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]") => {}
+            _ => {
+                return Err(
+                    "worker download URL must use https (http is loopback-only)".to_string()
+                );
+            }
+        },
+        _ => return Err("worker download URL must use http(s)".to_string()),
+    }
+    if parsed.host_str().is_none_or(|host| host.is_empty()) {
+        return Err("worker download URL has no host".to_string());
+    }
+    Ok(())
+}
+
+/// Digest-pin hygiene: 64 ASCII hex chars, checked before any
+/// download a malformed pin could never verify.
+fn validate_worker_sha256(digest: &str) -> Result<(), String> {
+    let digest = digest.trim();
+    if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    Err("worker expected_sha256 must be 64 hexadecimal characters".to_string())
+}
+
+/// Refuse symlinks at a worker cache dir and its launcher: a
+/// planted link must fail the fetch, never serve or receive a
+/// hijacked launcher script. Only the leaves are inspected, so a
+/// symlinked cache root ancestor keeps working.
+fn refuse_worker_cache_symlink(dir: &Path) -> Result<(), String> {
+    if is_symlink(dir) {
+        return Err(format!(
+            "worker cache path is a symlink, refusing: {}",
+            dir.display()
+        ));
+    }
+    let launcher = dir.join(launcher_file_name());
+    if is_symlink(&launcher) {
+        return Err(format!(
+            "worker launcher is a symlink, refusing: {}",
+            launcher.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Unprivileged cache root (`~/.runner/cache/worker/`,
 /// `%APPDATA%\runner\cache\worker` on Windows).
@@ -919,9 +995,13 @@ pub async fn ensure_cached_from_url_in(
     url: &str,
 ) -> Result<PathBuf, String> {
     let dir = cache_dir_in(root, version);
+    refuse_worker_cache_symlink(&dir)?;
     if dir.join(launcher_file_name()).exists() {
         return Ok(dir);
     }
+    // Hygiene before logging or dialing: an unclean URL never
+    // reaches the log line or the socket.
+    validate_worker_download_url(url)?;
     eprintln!("runner: downloading worker {version} ({url})");
     let staging = root.join(format!(
         "staging-{}-{}-{}",
@@ -944,10 +1024,14 @@ pub async fn ensure_cached_from_url_in(
             return Err(format!("worker package missing {launcher} after extract"));
         }
         // Atomic promotion; a lost race validates the winner (its
-        // launcher must exist) instead of failing the fetch.
+        // launcher must exist, unlinked) instead of failing the fetch.
+        refuse_worker_cache_symlink(&dir)?;
         match std::fs::rename(&tree, &dir) {
             Ok(()) => Ok(dir.clone()),
-            Err(_) if dir.join(launcher).exists() => Ok(dir.clone()),
+            Err(_) if dir.join(launcher).exists() => {
+                refuse_worker_cache_symlink(&dir)?;
+                Ok(dir.clone())
+            }
             Err(e) => Err(format!("worker promote {}: {e}", dir.display())),
         }
     })
@@ -962,10 +1046,28 @@ pub async fn ensure_cached_from_url_in(
 async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
+    validate_worker_download_url(url)?;
+    // A planted staging link must fail here, never steer the
+    // download into an attacker-chosen path.
+    if is_symlink(stage) {
+        return Err(format!(
+            "worker stage is a symlink, refusing: {}",
+            stage.display()
+        ));
+    }
     let mut hasher = Sha256::new();
-    let mut response = reqwest::get(url)
+    let response = build_worker_http_client()?
+        .get(url)
+        .send()
         .await
-        .map_err(|e| format!("worker download failed: {e}"))?
+        .map_err(|e| format!("worker download failed: {e}"))?;
+    if response.status().is_redirection() {
+        return Err(format!(
+            "worker download refused redirect: HTTP {}",
+            response.status()
+        ));
+    }
+    let mut response = response
         .error_for_status()
         .map_err(|e| format!("worker download: {e}"))?;
     if let Some(declared) = response.content_length() {
@@ -984,34 +1086,45 @@ async fn stream_download_capped(url: &str, stage: &Path, cap: u64) -> Result<Str
         .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
     let mut writer = tokio::io::BufWriter::new(file);
     let mut staged: u64 = 0;
-    loop {
-        let chunk = match tokio::time::timeout(WORKER_CHUNK_TIMEOUT, response.chunk()).await {
-            Ok(Ok(Some(bytes))) => bytes,
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(format!("worker download body: {e}")),
-            Err(_) => {
-                return Err(format!(
+    let streamed: Result<(), String> = async {
+        loop {
+            let chunk = match tokio::time::timeout(WORKER_CHUNK_TIMEOUT, response.chunk()).await {
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => Err(format!("worker download body: {e}"))?,
+                Err(_) => Err(format!(
                     "worker download stalled: no bytes for {WORKER_CHUNK_TIMEOUT:?}"
-                ))
+                ))?,
+            };
+            let ahead = staged.saturating_add(chunk.len() as u64);
+            if ahead > cap {
+                Err(format!(
+                    "worker archive overrun: staging {ahead} bytes would exceed cap {cap}"
+                ))?;
             }
-        };
-        let ahead = staged.saturating_add(chunk.len() as u64);
-        if ahead > cap {
-            return Err(format!(
-                "worker archive overrun: staging {ahead} bytes would exceed cap {cap}"
-            ));
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
+            staged = ahead;
         }
-        hasher.update(&chunk);
         writer
-            .write_all(&chunk)
+            .flush()
             .await
             .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
-        staged = ahead;
+        Ok(())
     }
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("worker stage {}: {e}", stage.display()))?;
+    .await;
+    // Release the stage handle before any unlink: on Windows an open
+    // handle would block `remove_file` below.
+    drop(writer);
+    if let Err(err) = streamed {
+        // Failed streams never leave a partial stage file behind
+        // for a later fetch to mistake for a download.
+        let _ = std::fs::remove_file(stage);
+        return Err(err);
+    }
     Ok(runner_core::mesh::cloud::redact::hex_encode(
         &hasher.finalize(),
     ))
@@ -1025,8 +1138,14 @@ async fn fetch_worker(
     expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
     let dir = cache_dir_in(root, version);
+    refuse_worker_cache_symlink(&dir)?;
     if dir.join(launcher_file_name()).exists() {
         return Ok(dir);
+    }
+    // A malformed pin can never verify: fail before staging or
+    // dialing, never after a wasted download.
+    if let Some(expected) = expected_sha256 {
+        validate_worker_sha256(expected)?;
     }
     let staging = root.join(format!(
         "staging-{}-{}-{}",
@@ -1057,9 +1176,13 @@ async fn fetch_worker(
         if !tree.join(launcher).exists() {
             return Err(format!("worker package missing {launcher} after extract"));
         }
+        refuse_worker_cache_symlink(&dir)?;
         match std::fs::rename(&tree, &dir) {
             Ok(()) => Ok(dir.clone()),
-            Err(_) if dir.join(launcher).exists() => Ok(dir.clone()),
+            Err(_) if dir.join(launcher).exists() => {
+                refuse_worker_cache_symlink(&dir)?;
+                Ok(dir.clone())
+            }
             Err(e) => Err(format!("worker promote {}: {e}", dir.display())),
         }
     })
@@ -2439,5 +2562,245 @@ mod tests {
             "'C:\\Users\\Ada Runner\\App\\worker.zip'"
         );
         assert_eq!(ps_quote(Path::new("C:\\o'ne")), "'C:\\o''ne'");
+    }
+
+    #[test]
+    fn worker_download_url_validation_matrix() {
+        for url in [
+            "https://github.com/actions/runner/releases/download/v1/x",
+            "https://host:8443/x",
+            "http://localhost/x",
+            "http://localhost:9/x",
+            "http://127.0.0.1/x",
+            "http://127.0.0.1:9/x",
+            "http://[::1]/x",
+            "http://[::1]:9/x",
+        ] {
+            assert!(validate_worker_download_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "",
+            "not a url",
+            "ftp://host/x",
+            "http://host/x",
+            "http://localhost.evil.com/x",
+            "http://127.0.0.10/x",
+            "http://10.0.0.2/x",
+            "http://user@localhost:9/x",
+            "http://user:pass@127.0.0.1:9/x",
+            "http://",
+            "https://",
+        ] {
+            assert!(validate_worker_download_url(url).is_err(), "{url}");
+        }
+        // The userinfo error names the rule, never the URL: the
+        // embedded secret must not echo into logs.
+        let err = validate_worker_download_url("http://user:s3krit@127.0.0.1:9/x").unwrap_err();
+        assert!(err.contains("user credentials"), "{err}");
+        assert!(!err.contains("s3krit"), "{err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn worker_download_rejects_unclean_url_before_dialing() {
+        let dir = runner_core::test_support::TempDir::new("worker-url").unwrap();
+        let stage = dir.path().join("s.part");
+        for url in [
+            "ftp://mirror.test/pkg",
+            "http://user:s3krit@127.0.0.1:9/pkg",
+            "http://remote.test/pkg",
+        ] {
+            let err = stream_download_capped(url, &stage, 1024).await.unwrap_err();
+            assert!(err.contains("worker download URL"), "{url}: {err}");
+            assert!(!err.contains("s3krit"), "{url}: {err}");
+            assert!(!stage.exists());
+        }
+        // The cached-fetch path validates before logging or staging.
+        let err = ensure_cached_from_url_in(
+            dir.path(),
+            "9.9.9-test",
+            "http://user:s3krit@127.0.0.1:9/pkg",
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("s3krit"), "{err}");
+        assert!(!cache_dir_in(dir.path(), "9.9.9-test").exists());
+        assert_no_staging_leftovers(dir.path());
+    }
+
+    /// Loopback mirror answering `status` (302/307) redirects to
+    /// `/trap`; returns the `host:port` base and the trap counter.
+    async fn serve_redirect_trap(status: &str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trap_hits = hits.clone();
+        let status = status.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while head.len() < 8192 {
+                    match sock.read(&mut byte).await {
+                        Ok(1) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                if head.contains("/trap") {
+                    trap_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nlocation: /trap\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, hits)
+    }
+
+    #[tokio::test]
+    async fn worker_download_refuses_redirects_without_following() {
+        for (status, digits) in [("302 Found", "302"), ("307 Temporary Redirect", "307")] {
+            let dir = runner_core::test_support::TempDir::new("worker-redir").unwrap();
+            let (base, hits) = serve_redirect_trap(status).await;
+            let stage = dir.path().join("s.part");
+            let err = stream_download_capped(&format!("http://{base}/pkg"), &stage, 1024)
+                .await
+                .unwrap_err();
+            assert!(err.contains("refused redirect"), "{err}");
+            assert!(err.contains(digits), "{err}");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "redirect followed"
+            );
+            assert!(!stage.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_worker_rejects_malformed_sha_before_dialing() {
+        let dir = runner_core::test_support::TempDir::new("worker-pin").unwrap();
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let nonhex = "g".repeat(64);
+        for pin in [
+            "",
+            "zzz",
+            "ab",
+            short.as_str(),
+            long.as_str(),
+            nonhex.as_str(),
+        ] {
+            let err = super::fetch_worker(
+                dir.path(),
+                "9.9.9-test",
+                "http://127.0.0.1:1/pkg",
+                Some(pin),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("64 hexadecimal"), "{pin}: {err}");
+        }
+        // Well-formed pins (case-insensitive, padded) reach the
+        // network instead: the dead port fails closed on dial.
+        let padded = format!("  {}  ", "A".repeat(64));
+        let err = super::fetch_worker(
+            dir.path(),
+            "9.9.9-test",
+            "http://127.0.0.1:1/pkg",
+            Some(&padded),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("download failed"), "{err}");
+        assert!(!cache_dir_in(dir.path(), "9.9.9-test").exists());
+        assert_no_staging_leftovers(dir.path());
+    }
+
+    #[tokio::test]
+    async fn worker_stream_unlinks_partial_stage_on_error() {
+        let dir = runner_core::test_support::TempDir::new("worker-partial").unwrap();
+        // Chunked: no upfront length, so the stream starts, writes
+        // nothing past the cap, and must unlink the stage file.
+        let base = serve_bytes(vec![5u8; 1024], true).await;
+        let stage = dir.path().join("s.part");
+        let err = stream_download_capped(&format!("http://{base}/pkg"), &stage, 16)
+            .await
+            .unwrap_err();
+        assert!(err.contains("overrun"), "{err}");
+        assert!(!stage.exists(), "partial stage left behind");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn worker_cache_refuses_symlinked_dir_and_launcher() {
+        let dir = runner_core::test_support::TempDir::new("worker-link").unwrap();
+        // A symlinked version dir refuses the cache-hit fast path.
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(launcher_file_name()), b"#!/bin/sh\n").unwrap();
+        let link = cache_dir_in(dir.path(), "9.9.9-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_cached_from_url_in(dir.path(), "9.9.9-link", "http://127.0.0.1:1/pkg")
+            .await
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        let err = super::fetch_worker(dir.path(), "9.9.9-link", "http://127.0.0.1:1/pkg", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        std::fs::remove_file(&link).unwrap();
+        // Real dir, symlinked launcher: refuses too.
+        let version_dir = cache_dir_in(dir.path(), "9.9.9-link");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::os::unix::fs::symlink(
+            real.join(launcher_file_name()),
+            version_dir.join(launcher_file_name()),
+        )
+        .unwrap();
+        let err = ensure_cached_from_url_in(dir.path(), "9.9.9-link", "http://127.0.0.1:1/pkg")
+            .await
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(real.join(launcher_file_name()).exists());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn worker_stream_refuses_symlinked_stage_before_dialing() {
+        let dir = runner_core::test_support::TempDir::new("worker-stage").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
+        let stage = dir.path().join("s.part");
+        std::os::unix::fs::symlink(&target, &stage).unwrap();
+        // Valid loopback URL: the refusal is the stage link, and it
+        // fires before any socket is opened.
+        let err = stream_download_capped("http://127.0.0.1:1/pkg", &stage, 1024)
+            .await
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
     }
 }

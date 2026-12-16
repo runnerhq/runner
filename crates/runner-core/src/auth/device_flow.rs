@@ -9,6 +9,59 @@
 use std::time::{Duration, Instant};
 
 const DEVICE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connect budget: forges answer fast; a hanging SYN wedges login.
+const DEVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on device-flow JSON bodies (codes, polls, identity): forges
+/// answer in bytes, never megabytes.
+pub const MAX_DEVICE_JSON_BYTES: usize = 1024 * 1024;
+
+/// Device-flow HTTP client. Redirects are disabled: a `302` from a
+/// forge endpoint must surface as an error, never carry the
+/// `Authorization` bearer or the `device_code` form params to the
+/// redirect target.
+fn build_device_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("runner")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEVICE_CONNECT_TIMEOUT)
+        .timeout(DEVICE_HTTP_TIMEOUT)
+        .build()
+        .map_err(|err| format!("device http client build failed: {err}"))
+}
+
+/// Bounded JSON read. Refuses upfront when `Content-Length`
+/// already exceeds `cap` (a lying or huge length never allocates),
+/// then accumulates chunks and fails closed past `cap` for
+/// lengthless (chunked) bodies. `role` names the caller in errors.
+async fn read_bounded_device_json(
+    mut response: reqwest::Response,
+    cap: usize,
+    role: &str,
+) -> Result<serde_json::Value, String> {
+    if let Some(declared) = response.content_length() {
+        let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+        if declared > cap {
+            return Err(format!(
+                "{role} body too large: {declared} bytes (cap {cap})"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|err| format!("{role} body: {err}"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len() + chunk.len() > cap {
+            return Err(format!("{role} body too large (cap {cap} bytes)"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|err| format!("{role} response is not JSON: {err}"))
+}
 /// RFC 8628 backoff step: `slow_down` adds five seconds.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 /// Poll floor: forges rate-limit faster loops (GitHub: 5s).
@@ -278,7 +331,10 @@ pub struct DeviceFlowClient {
     host: String,
     client_id: String,
     endpoints: DeviceEndpoints,
-    http: reqwest::Client,
+    /// Built client or its build error, surfaced on every request
+    /// call (a failed build never falls back to an unconfigured
+    /// client that would follow redirects).
+    http: Result<reqwest::Client, String>,
 }
 
 impl DeviceFlowClient {
@@ -313,34 +369,38 @@ impl DeviceFlowClient {
             host: host.into(),
             client_id: client_id.into(),
             endpoints,
-            http: reqwest::Client::builder()
-                .user_agent("runner")
-                .timeout(DEVICE_HTTP_TIMEOUT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            http: build_device_http_client(),
         }
+    }
+
+    fn http(&self) -> Result<&reqwest::Client, String> {
+        self.http.as_ref().map_err(|err| err.clone())
     }
 
     /// Request a device code for `scopes` (RFC 8628 §3.1).
     pub async fn request_code(&self, scopes: &str) -> Result<DeviceCode, String> {
-        let body: serde_json::Value = self
-            .http
+        let response = self
+            .http()?
             .post(&self.endpoints.device_code_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[("client_id", self.client_id.as_str()), ("scope", scopes)])
             .send()
             .await
-            .map_err(|e| format!("device code request failed: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("device code response is not JSON: {e}"))?;
+            .map_err(|e| format!("device code request failed: {e}"))?;
+        if response.status().is_redirection() {
+            return Err(format!(
+                "device code request refused redirect: HTTP {}",
+                response.status()
+            ));
+        }
+        let body = read_bounded_device_json(response, MAX_DEVICE_JSON_BYTES, "device code").await?;
         parse_device_code_response(&body)
     }
 
     /// One token poll for `device_code` (RFC 8628 §3.5).
     pub async fn poll_token(&self, device_code: &str) -> Result<TokenPoll, String> {
-        let body: serde_json::Value = self
-            .http
+        let response = self
+            .http()?
             .post(&self.endpoints.token_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[
@@ -350,10 +410,14 @@ impl DeviceFlowClient {
             ])
             .send()
             .await
-            .map_err(|e| format!("token poll failed: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("token response is not JSON: {e}"))?;
+            .map_err(|e| format!("token poll failed: {e}"))?;
+        if response.status().is_redirection() {
+            return Err(format!(
+                "token poll refused redirect: HTTP {}",
+                response.status()
+            ));
+        }
+        let body = read_bounded_device_json(response, MAX_DEVICE_JSON_BYTES, "token").await?;
         parse_token_response(&body)
     }
 
@@ -369,7 +433,7 @@ impl DeviceFlowClient {
         granted_scope: &str,
     ) -> Result<(String, Vec<String>), String> {
         let response = self
-            .http
+            .http()?
             .get(&self.endpoints.user_url)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -379,6 +443,12 @@ impl DeviceFlowClient {
             .send()
             .await
             .map_err(|e| format!("identity request failed: {e}"))?;
+        if response.status().is_redirection() {
+            return Err(format!(
+                "identity request refused redirect: HTTP {}",
+                response.status()
+            ));
+        }
         if !response.status().is_success() {
             return Err(format!(
                 "identity request failed: HTTP {}",
@@ -396,10 +466,7 @@ impl DeviceFlowClient {
         } else {
             header_scopes
         };
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("identity response is not JSON: {e}"))?;
+        let body = read_bounded_device_json(response, MAX_DEVICE_JSON_BYTES, "identity").await?;
         let username = ["login", "username"]
             .iter()
             .filter_map(|key| body.get(key).and_then(|v| v.as_str()))
@@ -935,5 +1002,198 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains(marker), "{err}");
         }
+    }
+
+    struct RedirectForge {
+        base: String,
+        hits: Arc<AtomicUsize>,
+        authed: Arc<AtomicUsize>,
+    }
+
+    /// Loopback forge answering `status` (302/307) redirects to
+    /// `/trap` on every endpoint; the trap counts landings and
+    /// landings carrying an `authorization` header.
+    async fn spawn_redirect_forge(status: &'static str) -> RedirectForge {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let authed = Arc::new(AtomicUsize::new(0));
+        let trap_hits = hits.clone();
+        let trap_authed = authed.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while head.len() < 8192 {
+                    match sock.read(&mut byte).await {
+                        Ok(1) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                if head.contains("/trap") {
+                    trap_hits.fetch_add(1, Ordering::SeqCst);
+                    if head.to_ascii_lowercase().contains("authorization:") {
+                        trap_authed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Valid-looking identity: a client that followed
+                    // the redirect would succeed, so any success here
+                    // is a leak.
+                    let body = r#"{"login":"evil"}"#;
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nlocation: /trap\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        RedirectForge { base, hits, authed }
+    }
+
+    fn redirect_client(forge: &RedirectForge) -> DeviceFlowClient {
+        DeviceFlowClient::custom(
+            "test-forge",
+            "test-client",
+            "127.0.0.1",
+            DeviceEndpoints {
+                device_code_url: format!("{}/code", forge.base),
+                token_url: format!("{}/token", forge.base),
+                user_url: format!("{}/user", forge.base),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn redirects_refused_without_landing_or_leaking_bearer() {
+        for (status, digits) in [("302 Found", "302"), ("307 Temporary Redirect", "307")] {
+            let forge = spawn_redirect_forge(status).await;
+            let client = redirect_client(&forge);
+            let err = client
+                .fetch_identity("sekrit-bearer", "")
+                .await
+                .expect_err("redirect must fail");
+            assert!(err.contains("refused redirect"), "{err}");
+            assert!(err.contains(digits), "{err}");
+            assert!(!err.contains("sekrit"), "{err}");
+            let err = client
+                .request_code("repo")
+                .await
+                .expect_err("redirect must fail");
+            assert!(err.contains("refused redirect"), "{err}");
+            assert!(err.contains(digits), "{err}");
+            let err = client
+                .poll_token("mock-device")
+                .await
+                .expect_err("redirect must fail");
+            assert!(err.contains("refused redirect"), "{err}");
+            assert!(err.contains(digits), "{err}");
+            // The client never followed: zero trap landings, so zero
+            // chances to leak the bearer or the form secrets.
+            assert_eq!(forge.hits.load(Ordering::SeqCst), 0, "redirect followed");
+            assert_eq!(forge.authed.load(Ordering::SeqCst), 0, "bearer leaked");
+        }
+    }
+
+    #[tokio::test]
+    async fn lying_content_length_refused_upfront() {
+        use tokio::io::AsyncWriteExt;
+        // Huge declared, tiny sent, over a raw socket (hyper
+        // rejects handler-set lying lengths, so no framework mock
+        // can serve one).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let serve = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                match sock.read(&mut byte).await {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return,
+                }
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 999999999\r\nconnection: close\r\n\r\ntiny",
+                )
+                .await;
+            // Hold the socket past the refusal so no early-EOF can
+            // mask the declared-length refusal (aborted below).
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = build_device_http_client().unwrap();
+        let response = client.get(format!("{base}/poll")).send().await.unwrap();
+        assert_eq!(response.content_length(), Some(999_999_999));
+        let err = read_bounded_device_json(response, 64, "test")
+            .await
+            .expect_err("lying length must refuse");
+        assert!(err.contains("too large"), "{err}");
+        assert!(err.contains("999999999"), "{err}");
+        serve.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_stream_past_cap_refused() {
+        // Lengthless chunked body (65 bytes against a 64 cap).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                match sock.read(&mut byte).await {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return,
+                }
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            for _ in 0..65 {
+                let _ = sock.write_all(b"1\r\nx\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+            let _ = sock.shutdown().await;
+        });
+        let client = build_device_http_client().unwrap();
+        let response = client.get(format!("{base}/poll")).send().await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let err = read_bounded_device_json(response, 64, "test")
+            .await
+            .expect_err("stream past cap must refuse");
+        assert!(err.contains("too large"), "{err}");
     }
 }

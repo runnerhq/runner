@@ -97,6 +97,77 @@ pub fn mask_token(token: &str) -> String {
     format!("{}••••••", &token[..prefix_len])
 }
 
+/// Cap on credential-store file reads (env secrets, auth JSON):
+/// stores hold credentials, never megabytes.
+pub const MAX_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Guard for credential paths: symlinks and non-regular files
+/// (FIFO, directory, socket) fail closed with `InvalidInput`.
+/// `Ok(false)` is the missing-path case the callers treat as their
+/// normal empty state. Only the leaf is inspected, so symlinked
+/// ancestors (macOS `/var` temp dirs) keep working.
+fn refuse_symlink_or_non_regular(path: &Path, context: &str) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{context} is a symlink, refusing: {}", path.display()),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{context} is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(true)
+}
+
+/// Bounded private read: the symlink guard, then an `O_NOFOLLOW`
+/// open on Unix (a link swapped in after the guard fails the open
+/// itself), an `is_file` re-verification (open and check are two
+/// syscalls), then at most `cap + 1` bytes, failing closed past
+/// `cap`. Missing files read `Ok(None)`.
+fn read_regular_private_file(
+    path: &Path,
+    cap: usize,
+    context: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if !refuse_symlink_or_non_regular(path, context)? {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{context} is not a regular file: {}", path.display()),
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{context} exceeds {cap} bytes: {}", path.display()),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 /// Token store backed by one env file.
 #[derive(Debug, Clone)]
 pub struct TokenStore {
@@ -131,7 +202,16 @@ impl TokenStore {
             std::fs::create_dir_all(parent)?;
         }
         let _guard = StoreLock::acquire(&self.lock_path())?;
-        let current = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let current =
+            match read_regular_private_file(&self.path, MAX_STORE_FILE_BYTES, "token store")? {
+                Some(bytes) => String::from_utf8(bytes).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("token store is not UTF-8: {e}"),
+                    )
+                })?,
+                None => String::new(),
+            };
         atomic_private_write(
             &self.path,
             upsert_env_var(&current, slot.env_var(), token.trim()).as_bytes(),
@@ -147,7 +227,10 @@ impl TokenStore {
     /// Masked token for `auth status` display (`ghp_••••••`), or None
     /// when the slot is empty. The full value never leaves this call.
     pub fn masked_token(&self, slot: ProviderSlot) -> Option<String> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
+        let bytes = read_regular_private_file(&self.path, MAX_STORE_FILE_BYTES, "token store")
+            .ok()
+            .flatten()?;
+        let text = String::from_utf8(bytes).ok()?;
         crate::config::parse_env_file(&text)
             .iter()
             .find(|(k, v)| k == slot.env_var() && !v.trim().is_empty())
@@ -240,6 +323,11 @@ static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// atomic rename. Any failure scrubs the temp; nothing is left
 /// behind and the destination is never half-written.
 pub fn atomic_private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Refuse symlinked or non-regular destinations before staging:
+    // a planted link must fail here, never steer the rename, and
+    // no temp sibling is left behind (missing is the normal
+    // first-write case).
+    refuse_symlink_or_non_regular(path, "credential store")?;
     let tmp = path.with_extension(format!(
         "tmp-{}-{}-{}",
         std::process::id(),
@@ -336,12 +424,30 @@ impl StoreLock {
     /// it (retry), `Some(err)` on fatal errors.
     #[cfg(unix)]
     fn try_acquire(lock_path: &Path) -> Result<std::fs::File, Option<std::io::Error>> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)
-            .map_err(Some)?;
+        // A planted lock link fails fatal (no retry): locking
+        // through it would serialize on the wrong file.
+        refuse_symlink_or_non_regular(lock_path, "lock").map_err(Some)?;
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(lock_path)
+                .map_err(Some)?
+        };
+        if !file
+            .metadata()
+            .map(|meta| meta.file_type().is_file())
+            .map_err(Some)?
+        {
+            return Err(Some(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("lock is not a regular file: {}", lock_path.display()),
+            )));
+        }
         // SAFETY: flock on a live fd; return code checked.
         let rc = unsafe {
             libc::flock(
@@ -362,6 +468,7 @@ impl StoreLock {
     #[cfg(not(unix))]
     fn try_acquire(lock_path: &Path) -> Result<std::fs::File, Option<std::io::Error>> {
         use std::os::windows::fs::OpenOptionsExt;
+        refuse_symlink_or_non_regular(lock_path, "lock").map_err(Some)?;
         match std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -393,9 +500,9 @@ impl AuthStore {
     }
 
     fn read_store(&self) -> StoreRead {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => StoreRead::Bytes(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreRead::Missing,
+        match read_regular_private_file(&self.path, MAX_STORE_FILE_BYTES, "credential store") {
+            Ok(None) => StoreRead::Missing,
+            Ok(Some(bytes)) => StoreRead::Bytes(bytes),
             Err(e) => StoreRead::Unreadable(e.to_string()),
         }
     }
@@ -1034,5 +1141,97 @@ mod tests {
         AuthStore::new(path.clone()).save(&credential()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode is {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_store_refuses_symlinks_without_touching_target() {
+        let dir = crate::test_support::TempDir::new("auth-link").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "RUNNER_GITHUB_TOKEN=ghp_real\n").unwrap();
+        let link = dir.path().join("env");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let store = TokenStore::new(link);
+        // Writes fail closed instead of following the link ...
+        let err = store
+            .set_token(ProviderSlot::Gitlab, "glpat_x")
+            .expect_err("link must refuse");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // ... reads see nothing, and the target is byte-identical.
+        assert!(store.masked_token(ProviderSlot::Github).is_none());
+        assert!(!store.has_token(ProviderSlot::Github));
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"RUNNER_GITHUB_TOKEN=ghp_real\n"
+        );
+    }
+
+    #[test]
+    fn token_store_refuses_non_regular_files() {
+        let dir = crate::test_support::TempDir::new("auth-dir").unwrap();
+        // A directory at the env path fails closed on every platform.
+        let sub = dir.path().join("env");
+        std::fs::create_dir(&sub).unwrap();
+        let store = TokenStore::new(sub);
+        let err = store
+            .set_token(ProviderSlot::Github, "ghp_x")
+            .expect_err("dir must refuse");
+        assert!(err.to_string().contains("regular file"), "{err}");
+        assert!(store.masked_token(ProviderSlot::Github).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_store_refuses_symlinks_without_touching_target() {
+        let dir = crate::test_support::TempDir::new("auth-alink").unwrap();
+        let target = dir.path().join("target.json");
+        AuthStore::new(target.clone()).save(&credential()).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        let link = dir.path().join("auth.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let store = AuthStore::new(link);
+        // Readers treat the refused link as signed-out ...
+        assert!(store.load_all().is_empty());
+        assert!(store.load_forge("github.com").is_none());
+        // ... writers fail closed, and the target survives intact.
+        assert!(store.save(&credential()).is_err());
+        assert!(store.clear_forge("github.com").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_private_write_refuses_symlink_dest_without_staging() {
+        let dir = crate::test_support::TempDir::new("auth-wlink").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
+        let link = dir.path().join("auth.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = atomic_private_write(&link, b"new").expect_err("link must refuse");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // Refused before staging: no tmp siblings, target intact.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_lock_refuses_symlinks_without_locking_target() {
+        let dir = crate::test_support::TempDir::new("auth-locklink").unwrap();
+        let target = dir.path().join("target.lock");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("env.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Fatal immediately (no 2s retry loop): the refusal is not
+        // contention, so `acquire` surfaces it on the first attempt.
+        let err = StoreLock::acquire(&link).err().expect("link must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
     }
 }
