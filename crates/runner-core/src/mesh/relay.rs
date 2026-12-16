@@ -650,23 +650,48 @@ async fn handle_relay(
 
 impl RelayState {
     fn auth_blocked(&self, ip: IpAddr) -> bool {
-        let table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
+        let mut table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
         let Some(window) = table.get(&ip) else {
             return false;
         };
-        window
-            .blocked_until
-            .is_some_and(|until| Instant::now() < until)
+        if let Some(until) = window.blocked_until {
+            if now < until {
+                return true;
+            }
+            // Expired block: purge this row so dead entries cannot
+            // pin the table.
+            table.remove(&ip);
+            return false;
+        }
+        false
     }
 
     /// Record one auth failure. Returns true when the IP is now blocked.
     fn note_auth_failure(&self, ip: IpAddr) -> bool {
         let mut table = self.auth.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
+        // Purge expired blocks and decayed windows before enforcing
+        // the cap, so dead rows never squeeze out live tracking.
+        table.retain(|_, window| {
+            if let Some(until) = window.blocked_until {
+                return now < until;
+            }
+            window
+                .hits
+                .retain(|hit| now.saturating_duration_since(*hit) < AUTH_WINDOW);
+            !window.hits.is_empty()
+        });
         if table.len() >= AUTH_TABLE_CAP && !table.contains_key(&ip) {
+            // Evict tracking windows before live blocks (evicting a
+            // live block would unblock an attacker early): oldest
+            // first hit first, then earliest-expiring block.
             let oldest = table
                 .iter()
-                .min_by_key(|(_, window)| window.hits.first().copied().unwrap_or(now))
+                .min_by_key(|(_, window)| match window.blocked_until {
+                    Some(until) if now < until => (1, until),
+                    _ => (0, window.hits.first().copied().unwrap_or(now)),
+                })
                 .map(|(ip, _)| *ip);
             if let Some(old) = oldest {
                 table.remove(&old);
@@ -716,7 +741,7 @@ async fn admit_session(
             if slot.opening || slot.rx.is_none() {
                 return Admit::Conflict;
             }
-            if slot.nonce != nonce {
+            if !nonce_eq(&slot.nonce, nonce) {
                 return Admit::Conflict;
             }
             if admit_seq(slot.last_seq, seq).is_err() {
@@ -824,12 +849,26 @@ fn accept_frame(
     Ok(())
 }
 
+/// Constant-time nonce comparison: length and content fold
+/// into one accumulator with no short-circuit, so mismatches
+/// reveal neither where nor how the nonces differ (only the
+/// iteration count, bounded by the longer input).
+fn nonce_eq(expected: &str, presented: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = presented.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for index in 0..a.len().max(b.len()) {
+        diff |= (a.get(index).unwrap_or(&0) ^ b.get(index).unwrap_or(&0)) as usize;
+    }
+    diff == 0
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = value
         .strip_prefix("Bearer ")
         .or_else(|| value.strip_prefix("bearer "))?;
-    if token.is_empty() {
+    if token.is_empty() || super::invite::check_token_shape(token).is_err() {
         None
     } else {
         Some(token)
@@ -1167,5 +1206,179 @@ mod tests {
         }
         let table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
         assert_eq!(table.len(), AUTH_TABLE_CAP);
+    }
+
+    #[test]
+    fn nonce_comparison_matches_only_identical_nonces() {
+        assert!(nonce_eq("abc", "abc"));
+        assert!(nonce_eq("", ""));
+        assert!(!nonce_eq("abc", "abd"));
+        assert!(!nonce_eq("abc", "ab"));
+        assert!(!nonce_eq("ab", "abc"));
+        assert!(!nonce_eq("abc", ""));
+        assert!(!nonce_eq("", "abc"));
+        assert!(!nonce_eq("a", "b"));
+    }
+
+    #[tokio::test]
+    async fn admit_session_rejects_nonce_mismatch_regardless_of_length() {
+        let state = Arc::new(RelayState {
+            authority: InviteAuthority::new(vec![7u8; 32]).unwrap(),
+            transport: quiet_transport().await,
+            sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
+        });
+        let session_id = [3u8; 32];
+        // First admission installs the nonce; put the receiver back
+        // so later attempts reach the nonce check.
+        let rx = match admit_session(&state, session_id, "correct-nonce-001", 1).await {
+            Admit::Ready(rx, _) => rx,
+            _ => panic!("first admission must succeed"),
+        };
+        lock_sessions(&state.sessions)
+            .get_mut(&session_id)
+            .unwrap()
+            .rx = Some(rx);
+        // Equal-length mismatch.
+        assert!(matches!(
+            admit_session(&state, session_id, "correct-nonce-002", 2).await,
+            Admit::Conflict
+        ));
+        // Mismatched-length mismatch.
+        assert!(matches!(
+            admit_session(&state, session_id, "short", 2).await,
+            Admit::Conflict
+        ));
+        // Matching nonce still admits with a higher seq.
+        assert!(matches!(
+            admit_session(&state, session_id, "correct-nonce-001", 2).await,
+            Admit::Ready(_, _)
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_table_purges_expired_rows_before_eviction() {
+        let state = RelayState {
+            authority: InviteAuthority::new(vec![7u8; 32]).unwrap(),
+            transport: quiet_transport().await,
+            sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
+        };
+        let addr = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(n));
+        // Full table: one expired block (empty hits, as cleared at
+        // block time) plus live tracking windows.
+        let expired: IpAddr = [10, 9, 9, 9].into();
+        {
+            let mut table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            table.insert(
+                expired,
+                AuthWindow {
+                    hits: Vec::new(),
+                    blocked_until: Some(Instant::now() - Duration::from_secs(1)),
+                },
+            );
+            for n in 0..(AUTH_TABLE_CAP - 1) {
+                table.insert(
+                    addr((n as u32).saturating_add(1)),
+                    AuthWindow {
+                        hits: vec![Instant::now()],
+                        blocked_until: None,
+                    },
+                );
+            }
+        }
+        let fresh: IpAddr = [10, 9, 9, 10].into();
+        assert!(!state.note_auth_failure(fresh));
+        {
+            let table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(table.contains_key(&fresh));
+            assert!(
+                !table.contains_key(&expired),
+                "expired block squeezed out live tracking"
+            );
+            assert_eq!(table.len(), AUTH_TABLE_CAP);
+        }
+        // A queried expired block unblocks and leaves the table.
+        {
+            let mut table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            table.insert(
+                expired,
+                AuthWindow {
+                    hits: Vec::new(),
+                    blocked_until: Some(Instant::now() - Duration::from_secs(1)),
+                },
+            );
+        }
+        assert!(!state.auth_blocked(expired));
+        {
+            let table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(!table.contains_key(&expired));
+        }
+        // Full table of live blocks: the earliest-expiring block
+        // yields to the newcomer; live blocks still outrank nothing
+        // because no tracking windows remain.
+        {
+            let mut table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            table.clear();
+            for n in 0..AUTH_TABLE_CAP {
+                table.insert(
+                    addr((n as u32).saturating_add(1)),
+                    AuthWindow {
+                        hits: Vec::new(),
+                        blocked_until: Some(Instant::now() + Duration::from_secs(60 + n as u64)),
+                    },
+                );
+            }
+        }
+        state.note_auth_failure(fresh);
+        {
+            let table = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            assert_eq!(table.len(), AUTH_TABLE_CAP);
+            assert!(table.contains_key(&fresh));
+            assert!(
+                !table.contains_key(&addr(1)),
+                "earliest-expiring live block was not evicted first"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_relay_rejects_malformed_bearers() {
+        let (authority, token) = minted("bearer-guard");
+        let state = Arc::new(RelayState {
+            authority,
+            transport: quiet_transport().await,
+            sessions: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
+        });
+        let post = |headers: HeaderMap| {
+            handle_relay(
+                State(Arc::clone(&state)),
+                ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))),
+                headers,
+                axum::body::Bytes::new(),
+            )
+        };
+        let bearer_headers = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        // Oversized bearer: rejected before any HMAC work.
+        let huge = format!("runner1.{}.{}", "a".repeat(2048), "b".repeat(2048));
+        let denied = post(bearer_headers(&huge)).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        // Embedded whitespace: rejected the same way.
+        let mut spaced = token.clone();
+        spaced.insert(20, ' ');
+        let denied = post(bearer_headers(&spaced)).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        // A well-formed token passes the bearer gate (it fails later
+        // on the missing session headers instead).
+        let gated = post(bearer_headers(&token)).await;
+        assert_eq!(gated.status(), StatusCode::BAD_REQUEST);
     }
 }

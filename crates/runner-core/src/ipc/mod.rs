@@ -15,7 +15,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-#[cfg(windows)]
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(windows)]
@@ -775,29 +774,137 @@ pub fn throttle_weight_for_level(level: &str) -> Option<u32> {
     }
 }
 
+/// Maximum bytes buffered in RAM for one inbound IPC frame.
+/// Overlong frames are drained unbuffered and answered `-32600`
+/// (server) or rejected as invalid data (client).
+pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Bound for one client request/response exchange so a stalled
+/// daemon cannot hang CLI callers forever.
+pub const IPC_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One frame read from an IPC byte stream.
+enum IpcFrame {
+    /// A complete newline-terminated (or EOF-terminated) frame.
+    Complete(Vec<u8>),
+    /// A frame past the byte cap, already drained through its
+    /// terminator.
+    Overlong,
+    /// Clean EOF with zero buffered bytes.
+    Eof,
+}
+
+/// Read one newline-delimited frame without ever buffering more
+/// than [`MAX_IPC_FRAME_BYTES`] for it: overlong frames are
+/// drained unbuffered through their newline (or EOF) and reported
+/// as [`IpcFrame::Overlong`] instead of being accumulated.
+async fn read_bounded_frame<R>(reader: &mut BufReader<R>) -> io::Result<IpcFrame>
+where
+    R: AsyncRead + Unpin,
+{
+    enum Step {
+        Eof,
+        Take { take: usize, newline: bool },
+    }
+    let mut frame: Vec<u8> = Vec::new();
+    let mut overlong = false;
+    loop {
+        let step = {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                Step::Eof
+            } else {
+                let (take, newline) = match chunk.iter().position(|&byte| byte == b'\n') {
+                    Some(index) => (index + 1, true),
+                    None => (chunk.len(), false),
+                };
+                if !overlong && frame.len() + take <= MAX_IPC_FRAME_BYTES {
+                    frame.extend_from_slice(&chunk[..take]);
+                } else {
+                    overlong = true;
+                    frame.clear();
+                }
+                Step::Take { take, newline }
+            }
+        };
+        match step {
+            Step::Eof => {
+                if overlong {
+                    return Ok(IpcFrame::Overlong);
+                }
+                if frame.is_empty() {
+                    return Ok(IpcFrame::Eof);
+                }
+                return Ok(IpcFrame::Complete(frame));
+            }
+            Step::Take { take, newline } => {
+                reader.consume(take);
+                if newline {
+                    if overlong {
+                        return Ok(IpcFrame::Overlong);
+                    }
+                    return Ok(IpcFrame::Complete(frame));
+                }
+            }
+        }
+    }
+}
+
+/// Write one JSON-RPC response line.
+async fn write_ipc_response<W>(writer: &mut W, response: &Value) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer
+        .write_all(serde_json::to_string(response)?.as_bytes())
+        .await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 /// One accepted connection: newline-delimited JSON-RPC in, single
 /// JSON line per request out. Generic over the byte stream so Unix
-/// sockets and Windows named pipes share framing.
+/// sockets and Windows named pipes share framing. Overlong frames
+/// and non-UTF-8 bytes are answered with an error while the
+/// connection keeps serving later lines.
 async fn serve_conn<S>(stream: S, state: SharedState) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+    let mut reader = BufReader::new(reader);
+    loop {
+        match read_bounded_frame(&mut reader).await? {
+            IpcFrame::Eof => break,
+            IpcFrame::Overlong => {
+                let response = serde_json::json!({ "jsonrpc": "2.0", "id": Value::Null,
+                    "error": { "code": -32600,
+                        "message": "ipc frame exceeds 1048576 byte limit" } });
+                write_ipc_response(&mut writer, &response).await?;
+            }
+            IpcFrame::Complete(bytes) => {
+                let line = match String::from_utf8(bytes) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        let response = serde_json::json!({ "jsonrpc": "2.0", "id": Value::Null,
+                            "error": { "code": -32700,
+                                "message": "parse error: frame is not valid UTF-8" } });
+                        write_ipc_response(&mut writer, &response).await?;
+                        continue;
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let response = match serde_json::from_str::<Value>(&line) {
+                    Ok(value) => handle_ipc_request(value, &state).await,
+                    Err(e) => serde_json::json!({ "jsonrpc": "2.0", "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {e}") } }),
+                };
+                write_ipc_response(&mut writer, &response).await?;
+            }
         }
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(value) => handle_ipc_request(value, &state).await,
-            Err(e) => serde_json::json!({ "jsonrpc": "2.0", "id": Value::Null,
-                "error": { "code": -32700, "message": format!("parse error: {e}") } }),
-        };
-        writer
-            .write_all(serde_json::to_string(&response)?.as_bytes())
-            .await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
     }
     Ok(())
 }
@@ -819,14 +926,53 @@ pub struct IpcServer {
     state: SharedState,
 }
 
+#[cfg(unix)]
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 impl IpcServer {
     /// Bind `path` (removing a stale socket first) with `0600` permissions.
+    /// Symlinks at `path` or its parent, and directories at `path`,
+    /// fail closed instead of being followed or unlinked.
     #[cfg(unix)]
     pub async fn bind(path: &Path, state: SharedState) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            if is_symlink(parent) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ipc socket parent is a symlink, refusing: {}",
+                        parent.display()
+                    ),
+                ));
+            }
         }
-        let _ = std::fs::remove_file(path);
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ipc socket path is a symlink, refusing: {}", path.display()),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ipc socket path is a directory, refusing: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
@@ -933,7 +1079,7 @@ pub async fn ipc_call_with(path: &Path, method: &str, params: Option<Value>) -> 
             Err(e) => return Err(e),
         }
     };
-    ipc_roundtrip(stream, method, params).await
+    ipc_roundtrip_with_timeout(stream, method, params, IPC_CALL_TIMEOUT).await
 }
 
 #[cfg(unix)]
@@ -943,11 +1089,32 @@ async fn ipc_call_with_inner(
     params: Option<Value>,
 ) -> io::Result<Value> {
     let stream = UnixStream::connect(path).await?;
-    ipc_roundtrip(stream, method, params).await
+    ipc_roundtrip_with_timeout(stream, method, params, IPC_CALL_TIMEOUT).await
+}
+
+/// One JSON-RPC exchange bounded by `timeout`; a stalled daemon
+/// surfaces `TimedOut` instead of hanging the caller forever.
+async fn ipc_roundtrip_with_timeout<S>(
+    stream: S,
+    method: &str,
+    params: Option<Value>,
+    timeout: Duration,
+) -> io::Result<Value>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, ipc_roundtrip(stream, method, params)).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "ipc request timed out",
+        )),
+    }
 }
 
 /// One JSON-RPC exchange over any byte stream; shared by the Unix
-/// and Windows clients so framing can never drift apart.
+/// and Windows clients so framing can never drift apart. The
+/// response frame is byte-bounded and must be valid UTF-8 JSON.
 async fn ipc_roundtrip<S>(stream: S, method: &str, params: Option<Value>) -> io::Result<Value>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -962,11 +1129,28 @@ where
         .await?;
     writer.write_all(b"\n").await?;
     writer.flush().await?;
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "ipc: no response"))?;
+    let mut reader = BufReader::new(reader);
+    let bytes = match read_bounded_frame(&mut reader).await? {
+        IpcFrame::Eof => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ipc: no response",
+            ));
+        }
+        IpcFrame::Overlong => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ipc frame exceeds 1048576 byte limit",
+            ));
+        }
+        IpcFrame::Complete(bytes) => bytes,
+    };
+    let line = String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ipc response is not valid UTF-8",
+        )
+    })?;
     serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -1625,5 +1809,113 @@ mod tests {
                 .contains("microvm"),
             "{res}"
         );
+    }
+
+    async fn read_response_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_rejected_and_connection_stays_alive() {
+        let (mut client, server_side) = tokio::io::duplex(4 * 1024 * 1024);
+        let serve = tokio::spawn(async move { serve_conn(server_side, new_shared_state()).await });
+        let pad = "a".repeat(MAX_IPC_FRAME_BYTES + 1024);
+        let oversized =
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{pad}\"}}");
+        client
+            .write_all(
+                format!("{oversized}\n{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}}\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let rejected = read_response_line(&mut reader).await;
+        assert_eq!(rejected["error"]["code"], -32600);
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("exceeds 1048576 byte limit")),
+            "{rejected}"
+        );
+        let answered = read_response_line(&mut reader).await;
+        assert_eq!(answered["id"], 7);
+        assert_eq!(answered["result"], "pong");
+        drop(reader);
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_frame_isolated_without_dropping_connection() {
+        let (mut client, server_side) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move { serve_conn(server_side, new_shared_state()).await });
+        client.write_all(b"\xff\xfe\x00bad\n").await.unwrap();
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let rejected = read_response_line(&mut reader).await;
+        assert_eq!(rejected["error"]["code"], -32700);
+        let answered = read_response_line(&mut reader).await;
+        assert_eq!(answered["id"], 3);
+        assert_eq!(answered["result"], "pong");
+        drop(reader);
+        serve.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_refuses_symlinks_and_directories() {
+        let dir = crate::test_support::TempDir::new("ipc-bind-guard").unwrap();
+        let target = dir.path().join("target.sock");
+        // A symlink at the socket path fails closed.
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = IpcServer::bind(&link, new_shared_state())
+            .await
+            .err()
+            .expect("symlink socket path must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(is_symlink(&link), "refused bind unlinked the symlink");
+        // A directory at the socket path fails closed.
+        let occupied = dir.path().join("occupied.sock");
+        std::fs::create_dir(&occupied).unwrap();
+        let err = IpcServer::bind(&occupied, new_shared_state())
+            .await
+            .err()
+            .expect("directory socket path must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("directory"), "{err}");
+        // A symlinked parent fails closed.
+        let real_parent = dir.path().join("real");
+        std::fs::create_dir(&real_parent).unwrap();
+        let link_parent = dir.path().join("linkparent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let err = IpcServer::bind(&link_parent.join("runner.sock"), new_shared_state())
+            .await
+            .err()
+            .expect("symlinked parent must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn roundtrip_times_out_on_a_stalled_server() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut server_side);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let err = ipc_roundtrip_with_timeout(client_side, "ping", None, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

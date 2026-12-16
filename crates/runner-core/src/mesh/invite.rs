@@ -19,6 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Token envelope version prefix.
 pub const TOKEN_PREFIX: &str = "runner1";
 
+/// Maximum serialized invitation token bytes accepted anywhere
+/// (decode paths and relay bearers), enforced before any split,
+/// base64 allocation, or HMAC work.
+pub const MAX_INVITE_TOKEN_BYTES: usize = 4096;
+
+/// Maximum invitee name length accepted by [`InviteToken::validate`].
+const MAX_INVITE_NAME_LEN: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InviteRole {
@@ -63,6 +71,12 @@ impl InviteToken {
         }
         if self.ttl_secs == 0 {
             return Err("ttl must be > 0".to_string());
+        }
+        if self.name.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err("name must not contain control characters".to_string());
+        }
+        if self.name.len() > MAX_INVITE_NAME_LEN {
+            return Err("name must be at most 256 bytes".to_string());
         }
         Ok(())
     }
@@ -156,6 +170,7 @@ impl InviteAuthority {
     /// Decode without the secret (structure only; used by `join` before
     /// presenting the token to the coordinator for verification).
     pub fn decode_unverified(token: &str) -> Result<InvitePayload, String> {
+        check_token_shape(token)?;
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
             return Err("malformed invitation token".to_string());
@@ -183,6 +198,7 @@ impl InviteAuthority {
 
     fn decode(&self, token: &str) -> Result<InvitePayload, String> {
         use hmac::{Hmac, Mac};
+        check_token_shape(token)?;
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
             return Err("malformed invitation token".to_string());
@@ -200,6 +216,22 @@ impl InviteAuthority {
             .map_err(|_| "invitation signature mismatch".to_string())?;
         serde_json::from_slice(&json).map_err(|_| "malformed invitation payload".to_string())
     }
+}
+
+/// Reject oversized tokens and tokens carrying ASCII whitespace
+/// or control bytes before any split, base64 allocation, or HMAC
+/// work. Shared by both decoders and the relay bearer pre-check.
+pub(crate) fn check_token_shape(token: &str) -> Result<(), String> {
+    if token.len() > MAX_INVITE_TOKEN_BYTES {
+        return Err("invitation token exceeds size limit".to_string());
+    }
+    if token
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err("malformed invitation token".to_string());
+    }
+    Ok(())
 }
 
 fn nonce_hex() -> String {
@@ -330,6 +362,64 @@ mod tests {
         token.caps.max_cores = 0;
         assert!(token.validate().is_err());
         assert!(authority().mint(&token).is_err());
+    }
+
+    #[test]
+    fn oversized_tokens_rejected_before_decoding() {
+        // Valid prefix but over the cap: the size gate fires first.
+        let huge = format!("runner1.{}", "a".repeat(MAX_INVITE_TOKEN_BYTES));
+        for err in [
+            authority().decode(&huge).unwrap_err(),
+            InviteAuthority::decode_unverified(&huge).unwrap_err(),
+        ] {
+            assert!(err.contains("exceeds size limit"), "{err}");
+        }
+        // Exactly at the cap, garbage fails on structure instead.
+        let capped = "b".repeat(MAX_INVITE_TOKEN_BYTES);
+        for err in [
+            authority().decode(&capped).unwrap_err(),
+            InviteAuthority::decode_unverified(&capped).unwrap_err(),
+        ] {
+            assert!(err.contains("malformed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn whitespace_and_control_bytes_rejected_in_both_decoders() {
+        for token in [
+            "runner1.abc def.ghi",
+            "runner1.abc\tdef.ghi",
+            "runner1.abc\ndef.ghi",
+            "runner1.abc\x00def.ghi",
+            "runner1.abc\x7fdef.ghi",
+            " runner1.abc.def",
+        ] {
+            assert!(authority().decode(token).is_err(), "{token:?}");
+            assert!(
+                InviteAuthority::decode_unverified(token).is_err(),
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_reject_controls_and_overlong_values() {
+        let mut control = sample();
+        control.name = "bad\nname".to_string();
+        assert!(control.validate().is_err());
+        assert!(authority().mint(&control).is_err());
+        let mut long = sample();
+        long.name = "n".repeat(257);
+        assert!(long.validate().is_err());
+        assert!(authority().mint(&long).is_err());
+        // Boundary and ordinary names still mint.
+        let mut edge = sample();
+        edge.name = "n".repeat(256);
+        assert!(edge.validate().is_ok());
+        assert!(authority().mint(&edge).is_ok());
+        let mut spaced = sample();
+        spaced.name = "alice laptop".to_string();
+        assert!(spaced.validate().is_ok());
     }
 
     #[test]
