@@ -7,6 +7,7 @@
 use serde_json::{json, Value};
 
 use super::redact::{base64_encode, http_error, redact_secrets};
+use super::webhook::{build_cloud_http_client, read_bounded_cloud_text, validate_cloud_segment};
 
 pub const API_VERSION: &str = "2024-07-01";
 pub const API_BASE: &str = "https://management.azure.com";
@@ -120,9 +121,17 @@ impl AzureClient {
         if config.subscription_id.trim().is_empty() || config.resource_group.trim().is_empty() {
             return Err("azure subscription_id and resource_group are required".to_string());
         }
+        // ARM path parameters: reject traversal/injection before any
+        // URL is built. An empty `vmss_name` means "no scale set"
+        // and stays allowed.
+        validate_cloud_segment(&config.subscription_id, "subscription_id")?;
+        validate_cloud_segment(&config.resource_group, "resource_group")?;
+        if let Some(vmss) = config.vmss_name.as_deref().filter(|v| !v.is_empty()) {
+            validate_cloud_segment(vmss, "vmss_name")?;
+        }
         Ok(Self {
             token,
-            http: reqwest::Client::new(),
+            http: build_cloud_http_client(None)?,
             base_url: API_BASE.to_string(),
             config,
         })
@@ -255,6 +264,7 @@ impl AzureClient {
         vm_sku: &str,
         bootstrap: Option<&super::bootstrap::RenderedBootstrap>,
     ) -> Result<String, String> {
+        validate_cloud_segment(name, "name")?;
         let body = match bootstrap {
             Some(boot) => self.vm_body_with_sku_and_bootstrap(name, vm_sku, boot),
             None => self.vm_body_with_sku(name, vm_sku),
@@ -280,8 +290,7 @@ impl AzureClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) = read_bounded_cloud_text(response, "azure put", &secrets).await?;
         if !status.is_success() {
             return Err(http_error("azure put", status.as_u16(), &text, &secrets));
         }
@@ -289,6 +298,7 @@ impl AzureClient {
     }
 
     pub async fn get_vm(&self, name: &str) -> Result<AzureVm, String> {
+        validate_cloud_segment(name, "name")?;
         let response = self
             .http
             .get(self.vm_url(name))
@@ -296,8 +306,7 @@ impl AzureClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) = read_bounded_cloud_text(response, "azure get", &[&self.token]).await?;
         if !status.is_success() {
             return Err(http_error(
                 "azure get",
@@ -329,8 +338,8 @@ impl AzureClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) =
+            read_bounded_cloud_text(response, "azure list", &[&self.token]).await?;
         if !status.is_success() {
             return Err(http_error(
                 "azure list",
@@ -345,6 +354,7 @@ impl AzureClient {
     }
 
     pub async fn delete_vm(&self, name: &str) -> Result<(), String> {
+        validate_cloud_segment(name, "name")?;
         let response = self
             .http
             .delete(self.vm_url(name))
@@ -355,8 +365,8 @@ impl AzureClient {
         if response.status().is_success() {
             return Ok(());
         }
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) =
+            read_bounded_cloud_text(response, "azure delete", &[&self.token]).await?;
         Err(http_error(
             "azure delete",
             status.as_u16(),
@@ -387,4 +397,177 @@ pub fn parse_vm_list(body: &Value) -> Vec<AzureVm> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Raw loopback script recording each full request so tests can
+    /// prove where bearer tokens and bootstrap secrets did (not) go.
+    async fn spawn_raw(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hits.clone();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter().cycle();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let raw = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..split]).to_string();
+                    let need = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[split + 4..].to_vec();
+                    while body.len() < need {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(need);
+                    break format!("{headers}\r\n\r\n{}", String::from_utf8_lossy(&body));
+                };
+                recorded.lock().unwrap().push(raw);
+                let response = responses.next().unwrap();
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn azure_test_client(base: &str) -> AzureClient {
+        AzureClient::new(
+            "azure-token",
+            AzureConfig {
+                subscription_id: "sub".to_string(),
+                resource_group: "rg".to_string(),
+                ..AzureConfig::default()
+            },
+        )
+        .unwrap()
+        .with_base_url(base)
+    }
+
+    #[test]
+    fn config_segments_reject_traversal() {
+        for (subscription_id, resource_group, vmss_name) in [
+            ("../x", "rg", None),
+            ("sub", "rg?x=1", None),
+            ("sub", "rg", Some("../fleet")),
+            ("sub", "rg#x", Some("fleet")),
+        ] {
+            let err = AzureClient::new(
+                "t",
+                AzureConfig {
+                    subscription_id: subscription_id.to_string(),
+                    resource_group: resource_group.to_string(),
+                    vmss_name: vmss_name.map(str::to_string),
+                    ..AzureConfig::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("invalid cloud"), "{err}");
+        }
+        // Missing or empty `vmss_name` means "no scale set": allowed.
+        for vmss_name in [None, Some(""), Some("fleet")] {
+            assert!(AzureClient::new(
+                "t",
+                AzureConfig {
+                    subscription_id: "sub".to_string(),
+                    resource_group: "rg".to_string(),
+                    vmss_name: vmss_name.map(str::to_string),
+                    ..AzureConfig::default()
+                },
+            )
+            .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_name_fails_before_http() {
+        let (base, hits) = spawn_raw(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        ])
+        .await;
+        let client = azure_test_client(&base);
+        assert!(client.put_vm("../evil").await.is_err());
+        assert!(client.get_vm("a?x=1").await.is_err());
+        assert!(client.delete_vm("a#b").await.is_err());
+        // No request ever left the client.
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_302_never_follows_or_leaks_bearer() {
+        let (trap, trap_hits) = spawn_raw(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        ])
+        .await;
+        let (base, hits) = spawn_raw(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {trap}/trap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )])
+        .await;
+        let client = azure_test_client(&base);
+        let err = client
+            .put_vm_with_bootstrap(
+                "runner-ci-1",
+                &super::super::bootstrap::RenderedBootstrap {
+                    user_data: "azure-user-data".to_string(),
+                    join_token: "azure-join-abc123".to_string(),
+                    require_imdsv2: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("redirect refused"), "{err}");
+        assert!(!err.contains("azure-token"), "{err}");
+        assert!(!err.contains("azure-join-abc123"), "{err}");
+        assert!(!err.contains("azure-user-data"), "{err}");
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].to_lowercase().contains("authorization"));
+        assert!(hits[0].contains("customData"));
+        assert!(trap_hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_get_response_fails_closed() {
+        let (base, _) = spawn_raw(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n[]",
+            super::super::webhook::MAX_CLOUD_RESPONSE_BYTES + 1
+        )])
+        .await;
+        let client = azure_test_client(&base);
+        let err = client.get_vm("runner-ci-1").await.unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(!err.contains("azure-token"), "{err}");
+    }
 }
