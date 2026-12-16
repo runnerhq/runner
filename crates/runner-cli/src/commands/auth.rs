@@ -26,23 +26,28 @@ pub fn browser_command() -> (&'static str, &'static [&'static str]) {
 const URL_FORBIDDEN: [char; 3] = ['"', '\'', '\\'];
 
 /// Validate a forge-supplied URL before handing it to the OS
-/// opener: strict `http(s)` shape, non-empty host, and no quotes,
-/// backslashes, or whitespace (injection defense now rests on the
-/// shell-free transports; this gate keeps malformed URLs out with
-/// a clear error). Tab/newline control characters fail closed
-/// alongside spaces.
+/// opener: strict `http(s)` shape, a real authority (non-empty,
+/// no leading colon, no embedded userinfo), and no control
+/// bytes, whitespace, quotes, or backslashes (injection defense
+/// now rests on the shell-free transports; this gate keeps
+/// malformed and terminal-hostile URLs out with a clear error).
+/// Query separators (`?`, `&`, `=`) and `%` escapes stay legal —
+/// real device-verification URLs need them.
 pub fn validate_browser_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or_else(|| format!("verification URL is not http(s): '{url}'"))?;
-    let host = rest.split('/').next().unwrap_or_default();
-    if host.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.starts_with(':') {
         return Err(format!("verification URL has no host: '{url}'"));
+    }
+    if authority.contains('@') {
+        return Err(format!("verification URL must not embed userinfo: '{url}'"));
     }
     if url
         .chars()
-        .any(|c| c.is_whitespace() || URL_FORBIDDEN.contains(&c))
+        .any(|c| c.is_control() || c.is_whitespace() || URL_FORBIDDEN.contains(&c))
     {
         return Err("verification URL contains forbidden characters".to_string());
     }
@@ -351,6 +356,56 @@ mod tests {
         }
         // The opener itself enforces validation (never spawns junk).
         assert!(open_browser("https://h/x y").is_err());
+    }
+
+    #[test]
+    fn browser_urls_reject_terminal_hostile_and_userinfo_shapes() {
+        // Control bytes: ANSI escapes, BEL, DEL, NUL, CR, LF.
+        for evil in [
+            "https://h/\x1b[31mx",
+            "https://h/x\x07y",
+            "https://h/x\x7fy",
+            "https://h/x\0y",
+            "https://h/x\ry",
+            "\x1b]0;pwned\x07https://github.com/login",
+        ] {
+            assert!(validate_browser_url(evil).is_err(), "{evil:?}");
+        }
+        // Query/fragment-only URLs carry no host.
+        for evil in [
+            "https://?x",
+            "https://#x",
+            "https://?x=1&y=2",
+            "http://#frag",
+        ] {
+            let err = validate_browser_url(evil).unwrap_err();
+            assert!(err.contains("no host"), "{evil:?}: {err}");
+        }
+        // Leading-colon empty host.
+        for evil in ["https://:8080/x", "http://:9/activate"] {
+            let err = validate_browser_url(evil).unwrap_err();
+            assert!(err.contains("no host"), "{evil:?}: {err}");
+        }
+        // Embedded userinfo smuggles a false host.
+        for evil in [
+            "https://user@github.com",
+            "https://user:pass@github.com/login",
+            "https://attacker.com:x@github.com",
+            "http://me@127.0.0.1:9/activate",
+        ] {
+            let err = validate_browser_url(evil).unwrap_err();
+            assert!(err.contains("userinfo"), "{evil:?}: {err}");
+        }
+        // Valid shapes keep working: ports, queries, fragments,
+        // percent-escapes, loopback.
+        for ok in [
+            "https://github.com:443/login/device",
+            "http://127.0.0.1:9/activate",
+            "https://h/callback?code=a%20b&state=x%2Fy#frag",
+            "https://h:8443/x",
+        ] {
+            assert!(validate_browser_url(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

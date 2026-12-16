@@ -175,13 +175,40 @@ pub fn collect_prune_targets(
     }
 }
 
+/// Inspect one prune candidate without dereferencing links:
+/// symlinks and non-regular files fail closed; regular files
+/// report their byte length.
+fn inspect_regular_prune_target(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked cache entry: {}",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "cache entry is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(meta.len())
+}
+
 /// Human-readable dry-run inspection: what pruning would remove.
 pub fn render_prune_preview(targets: &PruneTargets) -> String {
     let bytes: u64 = targets
         .blobs
         .iter()
         .chain(targets.tmps.iter())
-        .map(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .map(|path| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| m.file_type().is_file())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
         .sum();
     let mut out = format!(
         "would remove {} blobs and {} staging files ({})\n",
@@ -206,7 +233,15 @@ pub fn prune_cache(
     let mut outcome = PruneOutcome::default();
     let mut first_error: Option<String> = None;
     let mut remove = |path: &std::path::PathBuf, outcome: &mut PruneOutcome, is_blob: bool| {
-        let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let bytes = match inspect_regular_prune_target(path) {
+            Ok(len) => len,
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+                return;
+            }
+        };
         match std::fs::remove_file(path) {
             Ok(()) => {
                 if is_blob {
@@ -483,5 +518,60 @@ mod tests {
         for no in ["", "n", "no", "yep", "ye", "yy"] {
             assert!(!confirm_remove_line(no), "{no:?}");
         }
+    }
+
+    #[test]
+    fn prune_refuses_non_regular_entries_without_deleting() {
+        let (_dir, cache, store) = test_store("img-nonregular");
+        std::fs::create_dir_all(cache.dir()).unwrap();
+        // Name-shaped like an orphan blob, but a directory.
+        let blob_dir = "b".repeat(64);
+        std::fs::create_dir(cache.dir().join(&blob_dir)).unwrap();
+        let err = prune_cache(&store, &cache, std::time::Duration::ZERO).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(cache.dir().join(&blob_dir).is_dir());
+        // Preview counts zero bytes for non-files.
+        let targets = collect_prune_targets(&store, &cache, std::time::Duration::ZERO);
+        assert_eq!(targets.blobs.len(), 1);
+        let preview = render_prune_preview(&targets);
+        assert!(preview.contains("(0 B)"), "{preview}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_refuses_symlinks_and_leaves_targets_intact() {
+        let (_dir, cache, store) = test_store("img-symlink");
+        std::fs::create_dir_all(cache.dir()).unwrap();
+        let target = cache.dir().join("victim.bin");
+        std::fs::write(&target, vec![7u8; 100]).unwrap();
+        // Symlink shaped like an orphan blob plus a symlink shaped
+        // like a stale staging tmp (zero grace collects both).
+        let blob_link = "c".repeat(64);
+        std::os::unix::fs::symlink(&target, cache.dir().join(&blob_link)).unwrap();
+        std::os::unix::fs::symlink(&target, cache.dir().join("evil.tmp")).unwrap();
+        // One regular orphan proves live entries still unlink.
+        let orphan = "d".repeat(64);
+        std::fs::write(cache.dir().join(&orphan), vec![1u8; 4]).unwrap();
+        let err = prune_cache(&store, &cache, std::time::Duration::ZERO).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!cache.dir().join(&orphan).exists());
+        for link in [&blob_link, &"evil.tmp".to_string()] {
+            let link = cache.dir().join(link);
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{}",
+                link.display()
+            );
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), vec![7u8; 100]);
+        // Preview records zero link-target bytes.
+        let targets = collect_prune_targets(&store, &cache, std::time::Duration::ZERO);
+        assert_eq!(targets.blobs.len(), 1);
+        assert_eq!(targets.tmps.len(), 1);
+        let preview = render_prune_preview(&targets);
+        assert!(preview.contains("(0 B)"), "{preview}");
     }
 }

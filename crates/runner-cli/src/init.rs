@@ -5,7 +5,7 @@
 //! configs merge (never clobber), an unparsable config is refused, secrets
 //! go to the 0600 env store, and report text never contains secret values.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use runner_core::auth::{ProviderSlot, TokenStore};
 use runner_core::config::RunnerConfig;
@@ -51,6 +51,42 @@ fn non_empty(value: &Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Reject ASCII control characters (`\n`, `\r`, `\0`, …) in a
+/// config-bound value: they would smuggle extra TOML directives
+/// or terminal escapes into written files and reports.
+pub fn validate_no_control_chars(value: &str, field: &str) -> Result<(), String> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// Inspect one onboarding target without dereferencing links:
+/// missing paths report `Ok(false)`, symlinks and wrong file
+/// types fail closed, everything else reports `Ok(true)`.
+pub fn check_regular_leaf_or_absent(
+    path: &Path,
+    expect_dir: bool,
+    what: &str,
+) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {what} {}: {e}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{what} is a symlink, refusing: {}", path.display()))
+        }
+        Ok(meta) if expect_dir && !meta.file_type().is_dir() => Err(format!(
+            "{what} is not a directory, refusing: {}",
+            path.display()
+        )),
+        Ok(meta) if !expect_dir && !meta.file_type().is_file() => Err(format!(
+            "{what} is not a regular file, refusing: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(true),
+    }
+}
+
 /// Write/merge config, store the token, seed the cache dir. Fails closed:
 /// validation and parsing happen before any write.
 pub fn run_init(opts: &InitOptions) -> Result<InitReport, String> {
@@ -59,10 +95,22 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport, String> {
         Some(slug) => Some(parse_repo_slug(&slug)?),
         None => None,
     };
+    if let Some((owner, name)) = repo.as_ref() {
+        validate_no_control_chars(owner, "repo owner")?;
+        validate_no_control_chars(name, "repo name")?;
+    }
     let org = non_empty(&opts.org);
+    if let Some(org) = org.as_ref() {
+        validate_no_control_chars(org, "org")?;
+    }
     let token = non_empty(&opts.token);
 
-    let existed = opts.config_path.exists();
+    // Symlink-aware target checks: `Path::exists` follows links
+    // (and lies about dangling ones), so the checked `existed`
+    // boolean drives the merge-vs-create branch below.
+    let existed = check_regular_leaf_or_absent(&opts.config_path, false, "config file")?;
+    check_regular_leaf_or_absent(&opts.env_path, false, "env file")?;
+    check_regular_leaf_or_absent(&opts.cache_dir, true, "cache dir")?;
     let mut changes = Vec::new();
     if existed {
         // Table merge keeps unknown sections (`[custom_extension]`, …).
@@ -180,5 +228,105 @@ mod tests {
             ..report
         };
         assert!(render_report(&idle).contains("already up to date"));
+    }
+
+    use runner_core::test_support::TempDir;
+
+    fn init_opts(dir: &std::path::Path) -> InitOptions {
+        InitOptions {
+            org: Some("acme".to_string()),
+            repo: Some("acme/web".to_string()),
+            token: None,
+            config_path: dir.join("config.toml"),
+            env_path: dir.join("env"),
+            cache_dir: dir.join("cache"),
+        }
+    }
+
+    #[test]
+    fn control_chars_fail_before_touching_disk() {
+        assert!(validate_no_control_chars("acme", "org").is_ok());
+        assert!(validate_no_control_chars("acme-web_2.0", "org").is_ok());
+        for hostile in ["ac\nme", "ac\rme", "ac\0me", "ac\x1bme", "ac\x7fme"] {
+            assert!(
+                validate_no_control_chars(hostile, "org").is_err(),
+                "{hostile:?} must be rejected"
+            );
+        }
+        let dir = TempDir::new("init-control").unwrap();
+        let mut opts = init_opts(dir.path());
+        opts.org = Some("ac\nme".to_string());
+        assert!(run_init(&opts).is_err());
+        opts.org = Some("acme".to_string());
+        opts.repo = Some("ac\tme/web".to_string());
+        assert!(run_init(&opts).is_err());
+        // Nothing was written anywhere.
+        assert!(!opts.config_path.exists());
+        assert!(!opts.env_path.exists());
+        assert!(!opts.cache_dir.exists());
+    }
+
+    #[test]
+    fn leaf_check_reports_absence_and_refuses_wrong_types() {
+        let dir = TempDir::new("init-leaf").unwrap();
+        assert!(!check_regular_leaf_or_absent(&dir.path().join("absent"), false, "leaf").unwrap());
+        assert!(!check_regular_leaf_or_absent(&dir.path().join("absent"), true, "leaf").unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(check_regular_leaf_or_absent(&file, false, "leaf").unwrap());
+        assert!(check_regular_leaf_or_absent(&file, true, "leaf").is_err());
+        assert!(check_regular_leaf_or_absent(dir.path(), true, "leaf").unwrap());
+        assert!(check_regular_leaf_or_absent(dir.path(), false, "leaf").is_err());
+    }
+
+    #[test]
+    fn wrong_type_targets_fail_closed() {
+        let dir = TempDir::new("init-wrongtype").unwrap();
+        // cache_dir occupied by a file: refused, nothing written.
+        let opts = init_opts(dir.path());
+        std::fs::write(&opts.cache_dir, "blocker").unwrap();
+        assert!(run_init(&opts).is_err());
+        assert!(!opts.config_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_targets_fail_closed_without_modifying() {
+        let dir = TempDir::new("init-symlink").unwrap();
+        let target = dir.path().join("victim.toml");
+        std::fs::write(&target, "untouched = true\n").unwrap();
+        // Live symlinked config: refused, target byte-identical.
+        let opts = init_opts(dir.path());
+        std::os::unix::fs::symlink(&target, &opts.config_path).unwrap();
+        let err = run_init(&opts).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "untouched = true\n"
+        );
+        assert!(!opts.env_path.exists());
+        assert!(!opts.cache_dir.exists());
+        // Dangling symlinked config: refused (never created through).
+        std::fs::remove_file(&opts.config_path).unwrap();
+        let dangling_target = dir.path().join("never-created.toml");
+        std::os::unix::fs::symlink(&dangling_target, &opts.config_path).unwrap();
+        let err = run_init(&opts).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!dangling_target.exists());
+        // Symlinked env and cache dir: refused just the same.
+        std::fs::remove_file(&opts.config_path).unwrap();
+        std::os::unix::fs::symlink(&target, &opts.env_path).unwrap();
+        let err = run_init(&opts).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!opts.config_path.exists());
+        std::fs::remove_file(&opts.env_path).unwrap();
+        std::os::unix::fs::symlink(&target, &opts.cache_dir).unwrap();
+        let err = run_init(&opts).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!opts.config_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "untouched = true\n"
+        );
     }
 }
