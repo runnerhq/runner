@@ -147,21 +147,21 @@ async fn bitbucket_poll_dispatches_executes_and_reports() {
             },
             Route {
                 method: "GET",
-                path: "/2.0/repositories/w//pipelines-config/runners/u/steps",
+                path: "/2.0/repositories/w/r/pipelines-config/runners/u/steps",
                 status: 200,
                 reason: "OK",
                 body: r#"{"values":[{"uuid":"s-1","script":["echo canned"],"variables":{}}]}"#,
             },
             Route {
                 method: "POST",
-                path: "/2.0/repositories/w//pipelines/steps/s-1/log",
+                path: "/2.0/repositories/w/r/pipelines/steps/s-1/log",
                 status: 200,
                 reason: "OK",
                 body: "{}",
             },
             Route {
                 method: "PUT",
-                path: "/2.0/repositories/w//pipelines/steps/s-1/status",
+                path: "/2.0/repositories/w/r/pipelines/steps/s-1/status",
                 status: 200,
                 reason: "OK",
                 body: "{}",
@@ -169,10 +169,14 @@ async fn bitbucket_poll_dispatches_executes_and_reports() {
         ],
         4,
     );
-    // Empty repo_slug: checkout is skipped, keeping this hermetic (the
-    // clone URL would otherwise point at the real bitbucket.org host).
-    let provider =
-        Arc::new(BitbucketProvider::new("id", "secret", "w", "", "u", vec![]).with_base_url(&base));
+    // Valid non-empty repo_slug with checkout skipped, keeping this
+    // hermetic (the clone URL would otherwise point at the real
+    // bitbucket.org host).
+    let provider = Arc::new(
+        BitbucketProvider::new("id", "secret", "w", "r", "u", vec![])
+            .with_base_url(&base)
+            .without_checkout(),
+    );
     let state = new_shared_state();
     let dispatched =
         poll_bitbucket_once(&provider, &state, false, false, Duration::from_secs(60)).await;
@@ -184,9 +188,9 @@ async fn bitbucket_poll_dispatches_executes_and_reports() {
         seen,
         vec![
             "POST /site/oauth2/token".to_string(),
-            "GET /2.0/repositories/w//pipelines-config/runners/u/steps".to_string(),
-            "POST /2.0/repositories/w//pipelines/steps/s-1/log".to_string(),
-            "PUT /2.0/repositories/w//pipelines/steps/s-1/status".to_string(),
+            "GET /2.0/repositories/w/r/pipelines-config/runners/u/steps".to_string(),
+            "POST /2.0/repositories/w/r/pipelines/steps/s-1/log".to_string(),
+            "PUT /2.0/repositories/w/r/pipelines/steps/s-1/status".to_string(),
         ]
     );
     let health = state.read().await.forge_health();

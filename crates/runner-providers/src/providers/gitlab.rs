@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{placement, JobPayload, ProviderAdapter, ProviderJob};
+use crate::github::client::{
+    http_client_builder, validate_path_segment, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS,
+};
 
 /// Runner system description sent with each job request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,9 +140,28 @@ pub struct GitlabClient {
 
 impl GitlabClient {
     pub fn new(gitlab_url: impl Into<String>) -> Self {
+        Self::new_with_timeouts(
+            gitlab_url,
+            std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        )
+    }
+
+    /// Constructor with explicit budgets (tests prove timeouts on
+    /// fast budgets; production uses the shared constants). A
+    /// failed build falls back to a bare client rather than
+    /// panicking (the pre-hardening behavior).
+    pub(crate) fn new_with_timeouts(
+        gitlab_url: impl Into<String>,
+        connect_timeout: std::time::Duration,
+        request_timeout: std::time::Duration,
+    ) -> Self {
+        let http = http_client_builder(connect_timeout, request_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: format!("{}/api/v4", gitlab_url.into().trim_end_matches('/')),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 
@@ -172,6 +194,8 @@ impl GitlabClient {
     }
 
     /// Append a log chunk. Empty chunks are a no-op (no valid range).
+    /// The `u64` job id always passes segment validation; the guard
+    /// pins the invariant at the URL boundary.
     pub async fn append_trace(
         &self,
         job_id: u64,
@@ -182,6 +206,7 @@ impl GitlabClient {
         if bytes.is_empty() {
             return Ok(());
         }
+        validate_path_segment("job_id", &job_id.to_string()).map_err(anyhow::Error::msg)?;
         let res = self
             .http
             .patch(format!("{}/jobs/{job_id}/trace", self.base_url))
@@ -202,6 +227,7 @@ impl GitlabClient {
         if state != "success" && state != "failed" {
             anyhow::bail!("gitlab job state must be success|failed, got {state:?}");
         }
+        validate_path_segment("job_id", &job_id.to_string()).map_err(anyhow::Error::msg)?;
         let res = self
             .http
             .put(format!("{}/jobs/{job_id}", self.base_url))
@@ -366,6 +392,7 @@ impl ProviderAdapter for GitlabProvider {
     }
 
     async fn claim_job(&self, job_id: &str) -> Result<JobPayload> {
+        validate_path_segment("job_id", job_id).map_err(anyhow::Error::msg)?;
         let pending = self.pending.lock().await;
         match pending.as_ref().filter(|job| job.id.to_string() == job_id) {
             Some(job) => Ok(JobPayload {
@@ -380,6 +407,7 @@ impl ProviderAdapter for GitlabProvider {
     }
 
     async fn complete_job(&self, job_id: &str, success: bool) -> Result<()> {
+        validate_path_segment("job_id", job_id).map_err(anyhow::Error::msg)?;
         let mut pending = self.pending.lock().await;
         let matches = pending
             .as_ref()
@@ -813,5 +841,63 @@ mod tests {
             .find(|h| h.contains("PUT ") && h.contains("/jobs/11"))
             .expect("update");
         assert!(update.contains(r#""state":"failed""#), "{update}");
+    }
+
+    #[test]
+    fn job_ids_format_as_plain_integers() {
+        // Dynamic URL segments are u64-typed: injection-proof by
+        // construction, pinned here at the URL boundary.
+        for id in [0u64, 1, 7, u64::MAX] {
+            assert!(validate_path_segment("job_id", &id.to_string()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_hostile_claim_ids() {
+        let provider = GitlabProvider::new("http://127.0.0.1:1", "tok", Vec::new());
+        let err = provider.claim_job("../..").await.unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+        let err = provider.complete_job("a/b", true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_timeouts_bound_stalled_sockets() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        // Stalled socket: accepts and holds without a byte.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _held = listener.accept();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        let client = GitlabClient::new_with_timeouts(
+            format!("http://127.0.0.1:{port}"),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        );
+        let started = std::time::Instant::now();
+        let err = client
+            .request_job("tok", &GitlabSystemInfo::local(), &[])
+            .await
+            .expect_err("stalled socket unexpectedly answered");
+        let elapsed = started.elapsed();
+        assert!(format!("{err:?}").contains("timed out"), "{err:?}");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1),
+            "returned before the budget burned ({}ms)",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(6),
+            "hung past its timeout ({}ms)",
+            elapsed.as_millis()
+        );
     }
 }

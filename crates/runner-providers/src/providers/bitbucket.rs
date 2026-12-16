@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{placement, JobPayload, ProviderAdapter, ProviderJob};
+use crate::github::client::{
+    http_client_builder, validate_path_segment, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS,
+};
 
 /// OAuth token endpoint.
 pub const OAUTH_TOKEN_URL: &str = "https://bitbucket.org/site/oauth2/token";
@@ -177,12 +180,33 @@ pub struct BitbucketClient {
 
 impl BitbucketClient {
     pub fn new(oauth_client_id: impl Into<String>, oauth_client_secret: impl Into<String>) -> Self {
+        Self::new_with_timeouts(
+            oauth_client_id,
+            oauth_client_secret,
+            std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        )
+    }
+
+    /// Constructor with explicit budgets (tests prove timeouts on
+    /// fast budgets; production uses the shared constants). A
+    /// failed build falls back to a bare client rather than
+    /// panicking (the pre-hardening behavior).
+    pub(crate) fn new_with_timeouts(
+        oauth_client_id: impl Into<String>,
+        oauth_client_secret: impl Into<String>,
+        connect_timeout: std::time::Duration,
+        request_timeout: std::time::Duration,
+    ) -> Self {
+        let http = http_client_builder(connect_timeout, request_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             oauth_client_id: oauth_client_id.into(),
             oauth_client_secret: oauth_client_secret.into(),
             token_url: OAUTH_TOKEN_URL.to_string(),
             api_base: API_BASE.to_string(),
-            http: reqwest::Client::new(),
+            http,
             cached: tokio::sync::Mutex::new(None),
         }
     }
@@ -199,25 +223,49 @@ impl BitbucketClient {
         self
     }
 
-    fn steps_endpoint(&self, workspace: &str, repo_slug: &str, runner_uuid: &str) -> String {
-        format!(
+    fn steps_endpoint(
+        &self,
+        workspace: &str,
+        repo_slug: &str,
+        runner_uuid: &str,
+    ) -> Result<String, String> {
+        validate_path_segment("workspace", workspace)?;
+        validate_path_segment("repo_slug", repo_slug)?;
+        validate_path_segment("runner_uuid", runner_uuid)?;
+        Ok(format!(
             "{}/repositories/{workspace}/{repo_slug}/pipelines-config/runners/{runner_uuid}/steps",
             self.api_base
-        )
+        ))
     }
 
-    fn log_endpoint(&self, workspace: &str, repo_slug: &str, step_uuid: &str) -> String {
-        format!(
+    fn log_endpoint(
+        &self,
+        workspace: &str,
+        repo_slug: &str,
+        step_uuid: &str,
+    ) -> Result<String, String> {
+        validate_path_segment("workspace", workspace)?;
+        validate_path_segment("repo_slug", repo_slug)?;
+        validate_path_segment("step_uuid", step_uuid)?;
+        Ok(format!(
             "{}/repositories/{workspace}/{repo_slug}/pipelines/steps/{step_uuid}/log",
             self.api_base
-        )
+        ))
     }
 
-    fn status_endpoint(&self, workspace: &str, repo_slug: &str, step_uuid: &str) -> String {
-        format!(
+    fn status_endpoint(
+        &self,
+        workspace: &str,
+        repo_slug: &str,
+        step_uuid: &str,
+    ) -> Result<String, String> {
+        validate_path_segment("workspace", workspace)?;
+        validate_path_segment("repo_slug", repo_slug)?;
+        validate_path_segment("step_uuid", step_uuid)?;
+        Ok(format!(
             "{}/repositories/{workspace}/{repo_slug}/pipelines/steps/{step_uuid}/status",
             self.api_base
-        )
+        ))
     }
 
     /// Validate credentials by performing the client-credentials grant.
@@ -267,10 +315,13 @@ impl BitbucketClient {
         repo_slug: &str,
         runner_uuid: &str,
     ) -> Result<Option<BitbucketStep>> {
+        let url = self
+            .steps_endpoint(workspace, repo_slug, runner_uuid)
+            .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
         let res = self
             .http
-            .get(self.steps_endpoint(workspace, repo_slug, runner_uuid))
+            .get(url)
             .bearer_auth(token)
             .send()
             .await
@@ -296,10 +347,13 @@ impl BitbucketClient {
         if log_chunk.is_empty() {
             return Ok(());
         }
+        let url = self
+            .log_endpoint(workspace, repo_slug, step_uuid)
+            .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
         let res = self
             .http
-            .post(self.log_endpoint(workspace, repo_slug, step_uuid))
+            .post(url)
             .bearer_auth(token)
             .body(log_chunk.to_vec())
             .send()
@@ -319,10 +373,13 @@ impl BitbucketClient {
         step_uuid: &str,
         success: bool,
     ) -> Result<()> {
+        let url = self
+            .status_endpoint(workspace, repo_slug, step_uuid)
+            .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
         let res = self
             .http
-            .put(self.status_endpoint(workspace, repo_slug, step_uuid))
+            .put(url)
             .bearer_auth(token)
             .json(&BitbucketStepStatus::completed(success))
             .send()
@@ -346,6 +403,26 @@ pub async fn execute_step(
     strict: bool,
     timeout: Duration,
 ) -> Result<bool> {
+    execute_step_inner(
+        client, workspace, repo_slug, step, no_sandbox, strict, timeout, true,
+    )
+    .await
+}
+
+/// Shared step body: `checkout == false` skips the clone prefix so
+/// offline hermetic stubs can run a valid non-empty `repo_slug`
+/// without touching the network.
+#[allow(clippy::too_many_arguments)]
+async fn execute_step_inner(
+    client: &BitbucketClient,
+    workspace: &str,
+    repo_slug: &str,
+    step: &BitbucketStep,
+    no_sandbox: bool,
+    strict: bool,
+    timeout: Duration,
+    checkout: bool,
+) -> Result<bool> {
     // Steps carry no repo/ref: clone the default branch from the
     // workspace coordinates with the OAuth bearer token.
     let mut script = String::new();
@@ -354,7 +431,7 @@ pub async fn execute_step(
         client.oauth_client_secret.clone(),
     ];
     let mut urls = Vec::new();
-    if !workspace.trim().is_empty() && !repo_slug.trim().is_empty() {
+    if checkout && !workspace.trim().is_empty() && !repo_slug.trim().is_empty() {
         let repo_url = format!("https://bitbucket.org/{workspace}/{repo_slug}.git");
         let token = client.bearer_token().await?;
         if let Some(authed) = super::authed_clone_url(&repo_url, "x-token-auth", &token) {
@@ -401,6 +478,7 @@ pub struct BitbucketProvider {
     labels: Vec<String>,
     timeout: Duration,
     pending: tokio::sync::Mutex<Option<BitbucketStep>>,
+    skip_checkout: bool,
 }
 
 impl BitbucketProvider {
@@ -420,6 +498,7 @@ impl BitbucketProvider {
             labels,
             timeout: Duration::from_secs(3600),
             pending: tokio::sync::Mutex::new(None),
+            skip_checkout: false,
         }
     }
 
@@ -432,7 +511,15 @@ impl BitbucketProvider {
             labels: Vec::new(),
             timeout: Duration::from_secs(3600),
             pending: tokio::sync::Mutex::new(None),
+            skip_checkout: false,
         }
+    }
+
+    /// Skip git checkout during step execution (for offline hermetic
+    /// stub tests while still passing a valid non-empty `repo_slug`).
+    pub fn without_checkout(mut self) -> Self {
+        self.skip_checkout = true;
+        self
     }
 
     /// Point OAuth + API at one loopback stub (tests): the token grant
@@ -492,6 +579,7 @@ impl ProviderAdapter for BitbucketProvider {
     }
 
     async fn claim_job(&self, job_id: &str) -> Result<JobPayload> {
+        validate_path_segment("job_id", job_id).map_err(anyhow::Error::msg)?;
         let pending = self.pending.lock().await;
         match pending.as_ref().filter(|step| step.step_uuid == job_id) {
             Some(step) => Ok(JobPayload {
@@ -506,6 +594,7 @@ impl ProviderAdapter for BitbucketProvider {
     }
 
     async fn complete_job(&self, job_id: &str, success: bool) -> Result<()> {
+        validate_path_segment("job_id", job_id).map_err(anyhow::Error::msg)?;
         let mut pending = self.pending.lock().await;
         let matches = pending
             .as_ref()
@@ -699,8 +788,15 @@ pub async fn poll_bitbucket_once(
             guard.job_finished_with_outcome("bitbucket", &job_id, false);
             return;
         };
-        let succeeded = match execute_step(
-            client, &workspace, &repo_slug, &claimed, no_sandbox, strict, timeout,
+        let succeeded = match execute_step_inner(
+            client,
+            &workspace,
+            &repo_slug,
+            &claimed,
+            no_sandbox,
+            strict,
+            timeout,
+            !provider.skip_checkout,
         )
         .await
         {
@@ -987,5 +1083,120 @@ mod tests {
         assert!(log.contains("refused"), "{log}");
         let status = seen.iter().find(|h| h.starts_with("PUT ")).expect("status");
         assert!(status.contains(r#""result":"FAILED""#), "{status}");
+    }
+
+    #[test]
+    fn endpoints_validate_segments_before_interpolation() {
+        let client = BitbucketClient::new("id", "secret");
+        assert!(client.steps_endpoint("acme", "web", "runner-1").is_ok());
+        assert!(client
+            .log_endpoint("acme", "web", "{a1b2c3d4-9abc-4def-8123-456789abcdef}")
+            .is_ok());
+        for (label, workspace, repo, step) in [
+            ("workspace", "..", "web", "step-1"),
+            ("repo_slug", "acme", "a/b", "step-1"),
+            ("step_uuid", "acme", "web", "a?b"),
+        ] {
+            let err = client.log_endpoint(workspace, repo, step).unwrap_err();
+            assert!(err.contains(label), "{err}");
+            assert!(err.contains("single safe path segment"), "{err}");
+        }
+        // Pure formatters stay infallible and byte-identical.
+        assert_eq!(
+            steps_url("acme", "web", "runner-1"),
+            "https://api.bitbucket.org/2.0/repositories/acme/web/pipelines-config/runners/runner-1/steps"
+        );
+        assert_eq!(
+            step_log_url("acme", "web", "step-1"),
+            "https://api.bitbucket.org/2.0/repositories/acme/web/pipelines/steps/step-1/log"
+        );
+        assert_eq!(
+            step_status_url("acme", "web", "step-1"),
+            "https://api.bitbucket.org/2.0/repositories/acme/web/pipelines/steps/step-1/status"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_segments_fail_before_any_http() {
+        // Unreachable bases: a validation miss would surface as a
+        // transport error instead of the segment message.
+        let client = BitbucketClient::new("id", "secret")
+            .with_token_url("http://127.0.0.1:1/token")
+            .with_api_base("http://127.0.0.1:1/api");
+        let err = client
+            .poll_steps("..", "web", "runner-1")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+        let err = client
+            .append_log("acme", "web", "a/b", b"x")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+        let err = client
+            .complete_step("acme", "web", "", true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_hostile_claim_ids() {
+        let provider = BitbucketProvider::disabled();
+        let err = provider.claim_job("../..").await.unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+        let err = provider.complete_job("a#b", true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("single safe path segment"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_timeouts_bound_stalled_sockets() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        // Stalled socket: accepts and holds without a byte.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _held = listener.accept();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        let client = BitbucketClient::new_with_timeouts(
+            "id",
+            "secret",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .with_token_url(format!("http://127.0.0.1:{port}/token"));
+        let started = std::time::Instant::now();
+        let err = client
+            .test_credentials()
+            .await
+            .expect_err("stalled socket unexpectedly answered");
+        let elapsed = started.elapsed();
+        assert!(format!("{err:?}").contains("timed out"), "{err:?}");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1),
+            "returned before the budget burned ({}ms)",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(6),
+            "hung past its timeout ({}ms)",
+            elapsed.as_millis()
+        );
     }
 }

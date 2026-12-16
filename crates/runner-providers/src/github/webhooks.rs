@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::client::GithubClient;
+use super::client::{parse_retry_after_secs, validate_path_segment, GithubClient};
 use super::jit::{generate_org_jit, generate_repo_jit, JitRequest};
 pub use crate::providers::placement::resolve_selection_policy;
 use crate::providers::placement::{filtered_route_peers, resettle_and_reprobe};
@@ -99,12 +99,95 @@ pub fn parse_queued_jobs(body: &serde_json::Value) -> Result<Vec<QueuedJob>, Str
         .collect())
 }
 
+/// Max runs-list pages per poll (bounded `Link` pagination).
+pub const MAX_POLL_PAGES: usize = 5;
+
 /// Fast queue poller over the workflow runs/jobs REST API.
 pub struct QueuePoller {
     client: GithubClient,
     owner: String,
     repo: String,
     interval: Duration,
+    /// Last runs-list ETag for conditional polls. Short locks
+    /// only: cloned/stored without ever crossing `.await`.
+    etag: std::sync::Mutex<Option<String>>,
+}
+
+/// First `rel="next"` URL from `Link` headers, if any. Pure and
+/// total: malformed headers yield `None`, never panic.
+fn parse_link_next(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for value in headers.get_all(reqwest::header::LINK).into_iter() {
+        let Ok(links) = value.to_str() else {
+            continue;
+        };
+        for segment in links.split(',') {
+            let Some((url, params)) = segment.split_once(';') else {
+                continue;
+            };
+            let Some(url) = url.trim().strip_prefix('<') else {
+                continue;
+            };
+            let Some(url) = url.strip_suffix('>') else {
+                continue;
+            };
+            let is_next = params.split(';').any(|param| {
+                param.split_once('=').is_some_and(|(name, val)| {
+                    let val = val.trim();
+                    name.trim() == "rel" && (val == "\"next\"" || val == "next")
+                })
+            });
+            if is_next && !url.trim().is_empty() {
+                return Some(url.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a `Link` target against the poll base and refuse
+/// anything off-origin: the authed client never follows a
+/// redirect to another scheme/host/port. Relative targets
+/// resolve against the base; failures close the poll loudly
+/// (the URL is never echoed: it may carry attacker text).
+fn verified_poll_url(base_url: &str, next: &str) -> Result<String, String> {
+    let base = reqwest::Url::parse(base_url).map_err(|_| "poll base is not a URL".to_string())?;
+    let target = reqwest::Url::parse(next.trim())
+        .or_else(|_| base.join(next.trim()))
+        .map_err(|_| "refusing off-origin poll redirect".to_string())?;
+    let same = target.scheme() == base.scheme()
+        && target.host_str() == base.host_str()
+        && target.port_or_known_default() == base.port_or_known_default();
+    if !same {
+        return Err("refusing off-origin poll redirect".to_string());
+    }
+    Ok(target.to_string())
+}
+
+/// `Retry-After` / quota suffix for 403/429 errors (empty when
+/// the server sent no hints). Values are digits-only or parsed
+/// integers: safe to log, no tokens.
+fn rate_limit_hint(headers: &reqwest::header::HeaderMap) -> String {
+    let mut hint = String::new();
+    if let Some(secs) = parse_retry_after_secs(headers) {
+        hint.push_str(&format!(" (retry after {secs}s"));
+    }
+    if let Some(remaining) = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+    {
+        if hint.is_empty() {
+            hint.push_str(" (rate remaining ");
+        } else {
+            hint.push_str("; rate remaining ");
+        }
+        hint.push_str(remaining);
+    }
+    if !hint.is_empty() {
+        hint.push(')');
+    }
+    hint
 }
 
 impl QueuePoller {
@@ -114,6 +197,7 @@ impl QueuePoller {
             owner: owner.into(),
             repo: repo.into(),
             interval: Duration::from_secs(15),
+            etag: std::sync::Mutex::new(None),
         }
     }
 
@@ -126,29 +210,87 @@ impl QueuePoller {
         self.interval
     }
 
-    /// One poll: queued runs → queued mesh jobs.
+    /// One poll: queued runs → queued mesh jobs. Sends
+    /// `If-None-Match` when an ETag is cached (304 returns empty
+    /// without parsing), follows same-origin `rel="next"` links up
+    /// to `MAX_POLL_PAGES`, and annotates 403/429 failures with
+    /// rate-limit hints.
     pub async fn poll_once(&self) -> Result<Vec<QueuedJob>, String> {
+        validate_path_segment("owner", &self.owner)?;
+        validate_path_segment("repo", &self.repo)?;
         let runs_url = format!(
             "{}/repos/{}/{}/actions/runs?status=queued&per_page=20",
             self.client.base_url(),
             self.owner,
             self.repo
         );
+        // Clone under a short lock; the guard never crosses `.await`.
+        let cached_etag = self.etag.lock().ok().and_then(|guard| guard.clone());
+        let mut request = self.client.http().get(&runs_url);
+        if let Some(etag) = cached_etag.as_deref() {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         let res = self
             .client
-            .authed(self.client.http().get(&runs_url))
+            .authed(request)
             .send()
             .await
             .map_err(|e| format!("runs poll failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("runs poll: HTTP {}", res.status()));
+        if res.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(Vec::new());
         }
+        if !res.status().is_success() {
+            return Err(format!(
+                "runs poll: HTTP {}{}",
+                res.status(),
+                rate_limit_hint(res.headers())
+            ));
+        }
+        if let Some(etag) = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Ok(mut guard) = self.etag.lock() {
+                *guard = Some(etag.to_string());
+            }
+        }
+        let mut next = parse_link_next(res.headers());
         let body: serde_json::Value = res.json().await.map_err(|e| format!("runs body: {e}"))?;
-        let runs: RunsEnvelope =
-            serde_json::from_value(body).map_err(|e| format!("runs body: {e}"))?;
+        let mut runs: Vec<RunRef> = serde_json::from_value::<RunsEnvelope>(body)
+            .map_err(|e| format!("runs body: {e}"))?
+            .workflow_runs;
+        // Bounded same-origin pagination over the runs list (the
+        // conditional ETag applies to the first URL only).
+        let mut pages = 1usize;
+        while let (Some(url), true) = (next.take(), pages < MAX_POLL_PAGES) {
+            let page_url = verified_poll_url(self.client.base_url(), &url)?;
+            let res = self
+                .client
+                .authed(self.client.http().get(&page_url))
+                .send()
+                .await
+                .map_err(|e| format!("runs poll failed: {e}"))?;
+            if !res.status().is_success() {
+                return Err(format!(
+                    "runs poll: HTTP {}{}",
+                    res.status(),
+                    rate_limit_hint(res.headers())
+                ));
+            }
+            next = parse_link_next(res.headers());
+            let body: serde_json::Value =
+                res.json().await.map_err(|e| format!("runs body: {e}"))?;
+            runs.extend(
+                serde_json::from_value::<RunsEnvelope>(body)
+                    .map_err(|e| format!("runs body: {e}"))?
+                    .workflow_runs,
+            );
+            pages += 1;
+        }
 
         let mut jobs = Vec::new();
-        for run in runs.workflow_runs {
+        for run in runs {
             let jobs_url = format!(
                 "{}/repos/{}/{}/actions/runs/{}/jobs",
                 self.client.base_url(),
@@ -5701,5 +5843,217 @@ mod tests {
             "{notices:?}"
         );
         server.join();
+    }
+
+    #[tokio::test]
+    async fn poll_returns_empty_on_304_without_parsing() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
+        const ETAG: &[(&str, &str)] = &[
+            ("Content-Type", "application/json"),
+            ("ETag", "\"run-etag-1\""),
+        ];
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_stub = std::sync::Arc::clone(&seen);
+        let (base, server) = crate::test_stub::serve_many(2, move |head| {
+            seen_stub.lock().unwrap().push(head.to_string());
+            if head.contains("if-none-match") {
+                // Garbage body: a parse attempt would fail the poll.
+                (304, "Not Modified", JSON, "not-json!!!")
+            } else {
+                (200, "OK", ETAG, r#"{"workflow_runs":[]}"#)
+            }
+        });
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        assert!(poller.poll_once().await.unwrap().is_empty());
+        assert!(poller.poll_once().await.unwrap().is_empty());
+        server.join();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(!seen[0].contains("if-none-match"), "{}", seen[0]);
+        assert!(seen[1].contains("if-none-match"), "{}", seen[1]);
+        assert!(seen[1].contains("run-etag-1"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn poll_follows_same_origin_next_links() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
+        const NEXT: &[(&str, &str)] = &[
+            ("Content-Type", "application/json"),
+            (
+                "Link",
+                "</repos/acme/repo/actions/runs?page=2>; rel=\"next\"",
+            ),
+        ];
+        let (base, server) = crate::test_stub::serve_many(4, move |head| {
+            // NOTE: match `runs?page=2` (not bare `page=2`):
+            // page 1's own `per_page=20` contains that substring.
+            if head.contains("runs?page=2") {
+                (200, "OK", JSON, r#"{"workflow_runs":[{"id":2}]}"#)
+            } else if head.contains("actions/runs?") {
+                (200, "OK", NEXT, r#"{"workflow_runs":[{"id":1}]}"#)
+            } else if head.contains("/runs/1/jobs") {
+                (
+                    200,
+                    "OK",
+                    JSON,
+                    r#"{"jobs":[{"id":11,"run_id":1,"name":"j1","labels":["self-hosted","runner"],"status":"queued"}]}"#,
+                )
+            } else {
+                (
+                    200,
+                    "OK",
+                    JSON,
+                    r#"{"jobs":[{"id":22,"run_id":2,"name":"j2","labels":["self-hosted","runner"],"status":"queued"}]}"#,
+                )
+            }
+        });
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let jobs = poller.poll_once().await.unwrap();
+        server.join();
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        assert_eq!(jobs[0].id, 11);
+        assert_eq!(jobs[1].id, 22);
+    }
+
+    #[tokio::test]
+    async fn poll_refuses_off_origin_next_link() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const EVIL: &[(&str, &str)] = &[
+            ("Content-Type", "application/json"),
+            ("Link", "<http://127.0.0.1:9/evil>; rel=\"next\""),
+        ];
+        let (base, server) =
+            crate::test_stub::serve_once(200, "OK", EVIL, r#"{"workflow_runs":[{"id":1}]}"#);
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let err = poller.poll_once().await.unwrap_err();
+        server.join().unwrap();
+        // Refused before any request: a followed redirect would
+        // surface as a transport error instead.
+        assert!(err.contains("off-origin"), "{err}");
+        assert!(!err.contains("127.0.0.1:9"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn poll_stops_pagination_at_max_pages() {
+        assert_eq!(MAX_POLL_PAGES, 5);
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const NEXT: &[(&str, &str)] = &[
+            ("Content-Type", "application/json"),
+            (
+                "Link",
+                "</repos/acme/repo/actions/runs?page=2>; rel=\"next\"",
+            ),
+        ];
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_stub = std::sync::Arc::clone(&seen);
+        // Every page links further: the poller must stop at 5
+        // (a 6th fetch would error against the spent stub).
+        let (base, server) = crate::test_stub::serve_many(5, move |head| {
+            seen_stub.lock().unwrap().push(head.to_string());
+            (200, "OK", NEXT, r#"{"workflow_runs":[]}"#)
+        });
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        assert!(poller.poll_once().await.unwrap().is_empty());
+        server.join();
+        assert_eq!(seen.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_hostile_owner_and_repo_before_http() {
+        // Unreachable base: a validation miss would surface as a
+        // transport error instead of the segment message.
+        let github = GithubClient::new("tok")
+            .unwrap()
+            .with_base_url("http://127.0.0.1:1");
+        let err = QueuePoller::new(github.clone(), "../..", "repo")
+            .poll_once()
+            .await
+            .unwrap_err();
+        assert!(err.contains("single safe path segment"), "{err}");
+        let err = QueuePoller::new(github, "acme", "a/b")
+            .poll_once()
+            .await
+            .unwrap_err();
+        assert!(err.contains("single safe path segment"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn poll_surfaces_rate_limit_hints_on_429() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        const LIMITED: &[(&str, &str)] = &[("Retry-After", "120"), ("X-RateLimit-Remaining", "0")];
+        let (base, server) = crate::test_stub::serve_once(429, "Too Many Requests", LIMITED, "{}");
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let err = poller.poll_once().await.unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("429"), "{err}");
+        assert!(err.contains("retry after 120s"), "{err}");
+        assert!(err.contains("rate remaining 0"), "{err}");
+        // No hints: the legacy message is byte-identical.
+        let (base, server) = crate::test_stub::serve_once(403, "Forbidden", &[], "{}");
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let err = poller.poll_once().await.unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err, "runs poll: HTTP 403 Forbidden");
+    }
+
+    #[test]
+    fn link_next_parses_first_next_only() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(LINK, HeaderValue::from_str(value).unwrap());
+            parse_link_next(&headers)
+        };
+        assert_eq!(parse_link_next(&HeaderMap::new()), None);
+        assert_eq!(
+            with(r#"</a?page=2>; rel="next", </a?page=5>; rel="last""#).as_deref(),
+            Some("/a?page=2")
+        );
+        assert_eq!(with("</a?page=2>; rel=next").as_deref(), Some("/a?page=2"));
+        assert_eq!(with(r#"</a?page=5>; rel="last""#), None);
+        assert_eq!(with("not-a-link"), None);
+        assert_eq!(with("</unclosed; rel=\"next\""), None);
+        assert_eq!(with("<>; rel=\"next\""), None);
+    }
+
+    #[test]
+    fn poll_origin_verification() {
+        // Same origin (explicit-vs-default ports match; WHATWG
+        // normalization elides the default port).
+        assert_eq!(
+            verified_poll_url(
+                "https://api.example",
+                "https://api.example:443/repos/a?page=2"
+            )
+            .as_deref(),
+            Ok("https://api.example/repos/a?page=2")
+        );
+        // Relative targets resolve against the base.
+        assert_eq!(
+            verified_poll_url("http://127.0.0.1:9", "/repos/a?page=2").as_deref(),
+            Ok("http://127.0.0.1:9/repos/a?page=2")
+        );
+        // Off-origin and garbage refuse loudly without echoing.
+        for bad in [
+            "http://127.0.0.1:9.evil.example/x",
+            "http://127.0.0.1:10/x",
+            "https://127.0.0.1:9/x",
+            "gopher://127.0.0.1:9/x",
+            "http://[::1/x",
+        ] {
+            let err = verified_poll_url("http://127.0.0.1:9", bad).unwrap_err();
+            assert_eq!(err, "refusing off-origin poll redirect");
+        }
+        assert!(verified_poll_url("not a url", "/x").is_err());
     }
 }

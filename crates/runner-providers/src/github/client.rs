@@ -6,9 +6,12 @@ pub const API_BASE: &str = "https://api.github.com";
 pub const USER_AGENT: &str = concat!("runner/", env!("CARGO_PKG_VERSION"));
 /// Connect timeout for API calls: unreachable hosts fail fast
 /// instead of hanging the poll loop.
-const CONNECT_TIMEOUT_SECS: u64 = 10;
+pub(crate) const CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Whole-request timeout for API calls.
-const REQUEST_TIMEOUT_SECS: u64 = 30;
+pub(crate) const REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Upper bound for parsed `Retry-After` delays (honest for real
+/// 60–300s values, bounded against garbage).
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
 
 /// Token scope verdict for JIT issuance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +54,7 @@ pub struct GithubClient {
 /// Shared HTTP client builder: versioned UA plus connect and
 /// request timeouts. Returned unbuilt so tests can chain
 /// `.no_proxy()`; production builds it directly.
-fn http_client_builder(
+pub(crate) fn http_client_builder(
     connect_timeout: std::time::Duration,
     request_timeout: std::time::Duration,
 ) -> reqwest::ClientBuilder {
@@ -59,6 +62,39 @@ fn http_client_builder(
         .user_agent(USER_AGENT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
+}
+
+/// Reject hostile REST path segments before URL construction:
+/// empty values, separators (`/`, `\`), query/fragment markers
+/// (`?`, `#`), whitespace/control characters, parent traversal
+/// (`..` anywhere), and `%` (encoded-traversal smuggling). Pure
+/// and total over all inputs.
+pub(crate) fn validate_path_segment(label: &str, value: &str) -> Result<(), String> {
+    let hostile = value.is_empty()
+        || value.contains("..")
+        || value.chars().any(|ch| {
+            matches!(ch, '/' | '\\' | '?' | '#' | '%') || ch.is_whitespace() || ch.is_control()
+        });
+    if hostile {
+        return Err(format!("{label} must be a single safe path segment"));
+    }
+    Ok(())
+}
+
+/// Parse a `Retry-After` delay in seconds, clamped to
+/// `MAX_RETRY_AFTER_SECS`. HTTP-date form, garbage, and missing
+/// headers yield `None` (the caller falls back to its default).
+/// Pure and total over all inputs.
+pub(crate) fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    value
+        .parse::<u64>()
+        .ok()
+        .map(|secs| secs.min(MAX_RETRY_AFTER_SECS))
 }
 
 impl GithubClient {
@@ -301,5 +337,52 @@ mod tests {
             classic_scopes_verdict("read:org"),
             ScopeVerdict::Insufficient { .. }
         ));
+    }
+
+    #[test]
+    fn path_segments_reject_traversal_and_smuggling() {
+        for valid in [
+            "acme",
+            "repo",
+            "web",
+            "step-1",
+            "runner-1",
+            "OWNER",
+            "o.malley",
+            "{a1b2c3d4-9abc-4def-8123-456789abcdef}",
+            "under_score",
+            "1999",
+        ] {
+            assert!(validate_path_segment("seg", valid).is_ok(), "{valid:?}");
+        }
+        for hostile in [
+            "", "a/b", "a\\b", "a?b", "a#b", "a b", "a\tb", "a\nb", "a\0b", "..", "../x", "x/..",
+            "..%2f..", "a%2fb", "%",
+        ] {
+            let err = validate_path_segment("seg", hostile).unwrap_err();
+            assert!(err.contains("seg"), "{err}");
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_digits_and_clamps() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+            parse_retry_after_secs(&headers)
+        };
+        assert_eq!(with("0"), Some(0));
+        assert_eq!(with("120"), Some(120));
+        assert_eq!(with("  30  "), Some(30));
+        assert_eq!(with("3600"), Some(3600));
+        // Absurd delays clamp; overflow, dates and garbage yield None.
+        assert_eq!(with("99999"), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(with("99999999999999999999"), None);
+        assert_eq!(with("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(with("soon"), None);
+        assert_eq!(with("-1"), None);
+        assert_eq!(with(""), None);
+        assert_eq!(parse_retry_after_secs(&HeaderMap::new()), None);
     }
 }
