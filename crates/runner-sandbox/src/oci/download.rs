@@ -3,7 +3,7 @@
 //! commit into the [`LayerCache`]. Digest mismatches fail closed and
 //! scrub the staging file.
 
-use super::cache::LayerCache;
+use super::cache::{read_bounded_regular, refuse_symlink_or_non_regular, LayerCache};
 use super::registry::{OciReference, RegistryClient};
 
 /// Idle watchdog: no chunk bytes for 15s aborts the blob transfer.
@@ -78,7 +78,18 @@ async fn download_blob_inner(
             "blob manifest size {expected_size} exceeds cap {MAX_BLOB_BYTES}"
         ));
     }
+    // A planted staging link fails before the dial, never steers
+    // the download into an attacker-chosen path.
+    refuse_symlink_or_non_regular(tmp, "staging blob")?;
     let mut response = client.get_blob(&url).await?;
+    // Defense-in-depth: pinned clients surface redirects instead
+    // of following them, so a 3xx here fails closed.
+    if response.status().is_redirection() {
+        return Err(format!(
+            "blob download refused redirect: HTTP {}",
+            response.status()
+        ));
+    }
     // Upfront length check: OCI sizes are exact, so any declared
     // disagreement (or a declaration past the cap) aborts now.
     if let Some(declared) = response.content_length() {
@@ -88,10 +99,11 @@ async fn download_blob_inner(
             ));
         }
     }
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
         .open(tmp)
         .await
         .map_err(|e| format!("cannot stage blob {}: {e}", tmp.display()))?;
@@ -282,15 +294,19 @@ fn load_resume_state(cache: &LayerCache, digest: &str, expected_size: u64) -> Re
     let (Ok(part), Ok(sidecar_path)) = (cache.part_path(digest), cache.resume_path(digest)) else {
         return fresh();
     };
-    let sized = std::fs::metadata(&sidecar_path)
-        .map(|meta| meta.is_file() && meta.len() <= MAX_SIDECAR_BYTES)
-        .unwrap_or(false);
-    if !sized {
-        // No claimable sidecar: any orphan prefix is unclaimed too.
-        let _ = std::fs::remove_file(&part);
-        return fresh();
-    }
-    let bytes = std::fs::read(&sidecar_path).unwrap_or_default();
+    // Bounded, link-safe sidecar read: missing, oversize, linked,
+    // and non-regular sidecars all read as unclaimable (the loud
+    // refusal for planted links happens upfront in the download
+    // leg; here everything unclaimable restarts fresh).
+    let bytes =
+        match read_bounded_regular(&sidecar_path, MAX_SIDECAR_BYTES as usize, "resume sidecar") {
+            Ok(Some(bytes)) => bytes,
+            _ => {
+                // No claimable sidecar: any orphan prefix is unclaimed too.
+                let _ = std::fs::remove_file(&part);
+                return fresh();
+            }
+        };
     let sidecar: ResumeSidecar = match serde_json::from_slice(&bytes) {
         Ok(sidecar) => sidecar,
         Err(_) => {
@@ -306,8 +322,13 @@ fn load_resume_state(cache: &LayerCache, digest: &str, expected_size: u64) -> Re
         scrub_resume(cache, digest);
         return fresh();
     }
-    let exact = std::fs::metadata(&part)
-        .map(|meta| meta.is_file() && meta.len() == sidecar.staged)
+    // Judged without following links: a linked prefix never resumes.
+    let exact = std::fs::symlink_metadata(&part)
+        .map(|meta| {
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && meta.len() == sidecar.staged
+        })
         .unwrap_or(false);
     if !exact {
         scrub_resume(cache, digest);
@@ -326,9 +347,27 @@ async fn hash_prefix(
 ) -> Result<(), String> {
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(part)
+    refuse_symlink_or_non_regular(part, "resume part")?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .open(part)
         .await
         .map_err(|e| format!("cannot read resume prefix {}: {e}", part.display()))?;
+    if !file
+        .metadata()
+        .await
+        .map_err(|e| format!("cannot read resume prefix {}: {e}", part.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!(
+            "resume part is not a regular file: {}",
+            part.display()
+        ));
+    }
     let mut remaining = staged;
     let mut buf = vec![0u8; STAGE_BUF_BYTES];
     while remaining > 0 {
@@ -423,6 +462,12 @@ async fn download_blob_resumable_inner(
         reference.repository,
         digest
     );
+    // Planted links fail closed loudly here, instead of being
+    // silently scrubbed or followed further down.
+    refuse_symlink_or_non_regular(part, "resume part")?;
+    if let Ok(resume_path) = cache.resume_path(digest) {
+        refuse_symlink_or_non_regular(&resume_path, "resume sidecar")?;
+    }
     let sidecar = load_resume_state(cache, digest, expected_size);
     let mut staged = sidecar.staged;
     let mut validators = (sidecar.etag, sidecar.last_modified);
@@ -437,7 +482,13 @@ async fn download_blob_resumable_inner(
                 return Err(e);
             }
         } else {
-            tokio::fs::write(part, [])
+            refuse_symlink_or_non_regular(part, "resume part")?;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW);
+            options
+                .open(part)
                 .await
                 .map_err(|e| format!("cannot stage blob {}: {e}", part.display()))?;
         }
@@ -511,6 +562,14 @@ async fn download_blob_resumable_inner(
         // before any byte is appended.
         validators = capture_validators(&response);
         let status = response.status();
+        // Defense-in-depth: a 3xx is server confusion like a 416,
+        // so it scrubs and fails closed instead of streaming.
+        if status.is_redirection() {
+            scrub_resume(cache, digest);
+            return Err(format!(
+                "blob range request refused redirect: HTTP {status}"
+            ));
+        }
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let content_range = response
                 .headers()
@@ -630,11 +689,16 @@ async fn stream_suffix(
 ) -> Result<u64, String> {
     use tokio::io::AsyncSeekExt;
 
-    let mut file = tokio::fs::OpenOptions::new()
+    refuse_symlink_or_non_regular(part, "resume part")?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options
         .create(true)
         .write(true)
         .append(staged > 0)
-        .truncate(staged == 0)
+        .truncate(staged == 0);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
         .open(part)
         .await
         .map_err(|e| format!("cannot stage blob {}: {e}", part.display()))?;
@@ -686,7 +750,10 @@ async fn stream_suffix_body(
     use tokio::io::AsyncWriteExt;
 
     // Persist the sidecar beside a flushed prefix; a sidecar that
-    // cannot be written voids the prefix it would describe.
+    // cannot be written voids the prefix it would describe. The
+    // write goes through an exclusive temp sibling plus atomic
+    // rename, so a planted link at the sidecar path can neither be
+    // followed nor leave a torn file behind.
     fn persist_sidecar(
         cache: &LayerCache,
         digest: &str,
@@ -704,8 +771,45 @@ async fn stream_suffix_body(
         let bytes = serde_json::to_vec(&sidecar)
             .map_err(|e| format!("cannot encode resume sidecar: {e}"))?;
         let path = cache.resume_path(digest)?;
-        std::fs::write(&path, &bytes)
-            .map_err(|e| format!("cannot write resume sidecar {}: {e}", path.display()))
+        refuse_symlink_or_non_regular(&path, "resume sidecar")?;
+        static SIDECAR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = cache.dir().join(format!(
+            "sidecar-{}-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            SIDECAR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let staged_write = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            let mut staged_file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut staged_file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)?;
+            use std::io::Write as _;
+            staged_file.write_all(&bytes)?;
+            staged_file.sync_all()?;
+            drop(staged_file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if staged_write.is_err() {
+            // Handles are dropped above, so this unlink succeeds
+            // even on Windows file locking.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        staged_write.map_err(|e| format!("cannot write resume sidecar {}: {e}", path.display()))
     }
 
     let mut writer = tokio::io::BufWriter::with_capacity(STAGE_BUF_BYTES, file);
@@ -1995,5 +2099,141 @@ mod tests {
         );
         assert_eq!(if_range_value(Some("W/\"a\""), None), None);
         assert_eq!(if_range_value(None, None), None);
+    }
+
+    #[cfg(unix)]
+    fn refusal_script(digest: &str) -> BlobScript {
+        BlobScript {
+            digest: digest.to_string(),
+            body: vec![],
+            stall_after: None,
+            require_auth: false,
+            chunked: false,
+            range: false,
+            etag: None,
+            last_modified: None,
+            require_validator: None,
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn download_refuses_symlinked_tmp_without_dialing() {
+        let dir = runner_core::test_support::TempDir::new("blob-tmplink").unwrap();
+        let body = vec![9u8; 64];
+        let digest = sha256_hex(&body);
+        let blobs = spawn_mock_blobs(refusal_script(&digest)).await;
+        let cache = test_cache(dir.path());
+        cache.ensure_dir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
+        let tmp = cache.tmp_path(&digest).unwrap();
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let err = download_blob(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            body.len() as u64,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        // Refused before the dial: zero hits, target untouched.
+        assert_eq!(blobs.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn resumable_refuses_symlinked_part_and_sidecar() {
+        let dir = runner_core::test_support::TempDir::new("blob-partlink").unwrap();
+        let body = vec![9u8; 64];
+        let digest = sha256_hex(&body);
+        let blobs = spawn_mock_blobs(refusal_script(&digest)).await;
+        let cache = test_cache(dir.path());
+        cache.ensure_dir().unwrap();
+        // A linked prefix refuses before any resume probe ...
+        let part_target = dir.path().join("part-target");
+        std::fs::write(&part_target, b"original").unwrap();
+        let part = cache.part_path(&digest).unwrap();
+        std::os::unix::fs::symlink(&part_target, &part).unwrap();
+        let err = download_blob_resumable(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            body.len() as u64,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(blobs.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&part_target).unwrap(), b"original");
+        std::fs::remove_file(&part).unwrap();
+        // ... as does a linked sidecar, even with no prefix at all.
+        let sidecar_target = dir.path().join("sidecar-target.json");
+        std::fs::write(&sidecar_target, b"{}").unwrap();
+        let sidecar = cache.resume_path(&digest).unwrap();
+        std::os::unix::fs::symlink(&sidecar_target, &sidecar).unwrap();
+        let err = download_blob_resumable(
+            &RegistryClient::new(),
+            &blob_ref(&blobs.base),
+            &digest,
+            body.len() as u64,
+            &cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(blobs.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&sidecar_target).unwrap(), b"{}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn stall_sidecar_persists_atomically_without_temp_leftovers() {
+        let dir = runner_core::test_support::TempDir::new("blob-scarlink").unwrap();
+        let body: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        let digest = sha256_hex(&body);
+        let staller = spawn_mock_blobs(BlobScript {
+            digest: digest.clone(),
+            body: body.clone(),
+            stall_after: Some(128),
+            require_auth: false,
+            chunked: false,
+            range: false,
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+            require_validator: None,
+        })
+        .await;
+        let cache = test_cache(dir.path());
+        cache.ensure_dir().unwrap();
+        let part = cache.part_path(&digest).unwrap();
+        let err = download_blob_resumable_inner(
+            &RegistryClient::new(),
+            &blob_ref(&staller.base),
+            &digest,
+            body.len() as u64,
+            &cache,
+            &part,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("resume state kept"), "{err}");
+        // The exclusive-temp write landed whole, with no temp
+        // sibling left behind.
+        let sidecar: ResumeSidecar =
+            serde_json::from_slice(&std::fs::read(cache.resume_path(&digest).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(sidecar.staged, 128);
+        let leftovers: Vec<_> = std::fs::read_dir(cache.dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with("sidecar-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

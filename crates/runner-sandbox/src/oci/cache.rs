@@ -26,12 +26,92 @@ runner automatically re-downloads any layer it still needs the next
 time you run a container. Nothing stored here is irreplaceable.
 ";
 
+/// Cap on manifest-record reads: records are small JSON, never
+/// megabytes.
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Guard for cache paths: symlinks and non-regular files fail
+/// closed. `Ok(false)` is the missing-path case the callers treat
+/// as their normal empty state. Only the leaf is inspected, so
+/// symlinked ancestors (macOS `/var` temp dirs) keep working.
+pub(crate) fn refuse_symlink_or_non_regular(path: &Path, context: &str) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!("cannot stat {context} {}: {e}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{context} is a symlink, refusing: {}",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{context} is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+/// Bounded regular read: the symlink guard, then an `O_NOFOLLOW`
+/// open on Unix (a link swapped in after the guard fails the open
+/// itself), an `is_file` re-verification (open and check are two
+/// syscalls), then at most `cap + 1` bytes, failing closed past
+/// `cap`. Missing files read `Ok(None)`.
+pub(crate) fn read_bounded_regular(
+    path: &Path,
+    cap: usize,
+    context: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if !refuse_symlink_or_non_regular(path, context)? {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("cannot read {context} {}: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read {context} {}: {e}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("cannot stat {context} {}: {e}", path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!(
+            "{context} is not a regular file: {}",
+            path.display()
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {context} {}: {e}", path.display()))?;
+    if bytes.len() > cap {
+        return Err(format!("{context} exceeds {cap} bytes: {}", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
 /// Plant the safety signpost when absent (never clobbers existing
 /// content; fails closed so disk problems surface at bootstrap
 /// instead of mid-download).
 pub(crate) fn ensure_signpost(cache_root: &Path) -> Result<(), String> {
     let signpost = cache_root.join(CACHE_SIGNPOST_NAME);
-    if signpost.exists() {
+    if refuse_symlink_or_non_regular(&signpost, "cache signpost")? {
+        // An existing regular file (operator note included) stays
+        // intact; only a missing signpost is planted.
         return Ok(());
     }
     std::fs::write(&signpost, CACHE_SIGNPOST_BODY)
@@ -96,8 +176,20 @@ impl PinLease {
     }
 
     /// Heartbeat: bump the lease mtime so long operations (slow
-    /// pulls, big publishes) keep their pin past the grace.
+    /// pulls, big publishes) keep their pin past the grace. A
+    /// swapped-in link refuses instead of heartbeating a target.
     pub fn touch(&self) -> Result<(), String> {
+        refuse_symlink_or_non_regular(&self.path, "pin lease")?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)
+                .map_err(|e| format!("cannot touch lease {}: {e}", self.path.display()))?
+        };
+        #[cfg(not(unix))]
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&self.path)
@@ -135,6 +227,14 @@ fn parse_lease_name(name: &str) -> Option<(String, u32)> {
 /// eviction; only a clean ESRCH proves death (EPERM means alive
 /// but unpermitted).
 fn pin_is_live(path: &std::path::Path, pid: u32) -> bool {
+    // Planted links never pin: only regular files count, judged
+    // without following the path.
+    let regular = std::fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        .unwrap_or(false);
+    if !regular {
+        return false;
+    }
     let fresh = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .map(|mtime| {
@@ -349,15 +449,26 @@ impl LayerCache {
         let Ok(path) = self.path_for(digest) else {
             return false;
         };
-        std::fs::metadata(&path)
-            .map(|meta| meta.is_file() && meta.len() == expected_size)
+        // Judged without following links: a planted symlink never
+        // satisfies a cache hit, whatever its target holds.
+        std::fs::symlink_metadata(&path)
+            .map(|meta| {
+                !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_size
+            })
             .unwrap_or(false)
     }
 
     /// Atomically install a verified staging file (same-directory
     /// rename; the caller verified bytes and digest first).
     pub fn commit_tmp(&self, tmp: &Path, digest: &str) -> Result<PathBuf, String> {
+        // The staging source must exist as a regular file, and the
+        // destination must be missing or regular: links on either
+        // side fail closed before the rename.
+        if !refuse_symlink_or_non_regular(tmp, "staging blob")? {
+            return Err(format!("staging blob missing: {}", tmp.display()));
+        }
         let path = self.path_for(digest)?;
+        refuse_symlink_or_non_regular(&path, "layer blob")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create layer cache {}: {e}", parent.display()))?;
@@ -385,8 +496,8 @@ impl LayerCache {
             if !is_staging {
                 continue;
             }
-            let old = entry
-                .metadata()
+            // The link itself ages, never its target.
+            let old = std::fs::symlink_metadata(&path)
                 .and_then(|meta| meta.modified())
                 .map(|modified| modified.elapsed().unwrap_or_default() > grace)
                 .unwrap_or(false);
@@ -520,10 +631,17 @@ impl ImageStore {
         self.dir.join(format!("{}.json", escape_ref(reference)))
     }
 
-    /// Read one record (`None` when missing or corrupt — caches are
-    /// disposable, so corruption self-heals on the next pull).
+    /// Read one record (`None` when missing, corrupt, oversize,
+    /// or linked — caches are disposable, so all four self-heal on
+    /// the next pull).
     pub fn read_manifest(&self, reference: &str) -> Option<StoredManifest> {
-        let bytes = std::fs::read(self.manifest_path(reference)).ok()?;
+        let bytes = read_bounded_regular(
+            &self.manifest_path(reference),
+            MAX_MANIFEST_BYTES,
+            "image manifest",
+        )
+        .ok()
+        .flatten()?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -546,7 +664,8 @@ impl ImageStore {
         Ok(())
     }
 
-    /// All readable records (corrupt files skipped).
+    /// All readable records (corrupt, oversize, and linked files
+    /// skipped).
     pub fn list_manifests(&self) -> Vec<(String, StoredManifest)> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -555,7 +674,10 @@ impl ImageStore {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
-                if let Ok(bytes) = std::fs::read(&path) {
+                let bytes = read_bounded_regular(&path, MAX_MANIFEST_BYTES, "image manifest")
+                    .ok()
+                    .flatten();
+                if let Some(bytes) = bytes {
                     if let Ok(manifest) = serde_json::from_slice::<StoredManifest>(&bytes) {
                         out.push((manifest.reference.clone(), manifest));
                     }
@@ -578,6 +700,9 @@ impl ImageStore {
         let manifest = self
             .read_manifest(reference)
             .ok_or_else(|| format!("unknown image '{reference}' (see `runner image list`)"))?;
+        // Re-verify before unlinking: a link swapped in after the
+        // read must fail closed, never unlink a target.
+        refuse_symlink_or_non_regular(&self.manifest_path(reference), "image manifest")?;
         std::fs::remove_file(self.manifest_path(reference))
             .map_err(|e| format!("cannot remove image '{reference}': {e}"))?;
         // Reference-count the removed layers against every REMAINING
@@ -610,8 +735,19 @@ impl ImageStore {
                 }
             };
             // Missing blobs (partial cache) are already gone: no
-            // bytes, no error, no double count.
-            let bytes = match std::fs::metadata(&path) {
+            // bytes, no error, no double count. Links and
+            // non-regular files record an error instead of
+            // following or unlinking unexpected targets.
+            let bytes = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "layer blob is not a regular file, refusing to unlink: {}",
+                            path.display()
+                        ));
+                    }
+                    continue;
+                }
                 Ok(meta) => meta.len(),
                 Err(_) => continue,
             };
@@ -1053,5 +1189,183 @@ mod tests {
             )
             .unwrap();
         assert!(dir.path().join("layers").join(CACHE_SIGNPOST_NAME).exists());
+    }
+
+    #[test]
+    fn ensure_signpost_preserves_operator_note() {
+        let dir = runner_core::test_support::TempDir::new("layer-sign").unwrap();
+        let root = dir.path().join("layers");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(CACHE_SIGNPOST_NAME), "operator note").unwrap();
+        ensure_signpost(&root).unwrap();
+        assert_eq!(
+            std::fs::read(root.join(CACHE_SIGNPOST_NAME)).unwrap(),
+            b"operator note"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_refuses_symlinks_without_touching_targets() {
+        let dir = runner_core::test_support::TempDir::new("layer-link").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        cache.ensure_dir().unwrap();
+        let digest = digest();
+        // A symlinked blob never satisfies a cache hit, whatever
+        // the target holds.
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"wxyz").unwrap();
+        let blob = cache.path_for(&digest).unwrap();
+        std::os::unix::fs::symlink(&target, &blob).unwrap();
+        assert!(!cache.contains(&digest, 4));
+        // A symlinked signpost fails closed instead of counting as
+        // planted.
+        let signpost = cache.dir().join(CACHE_SIGNPOST_NAME);
+        let note = dir.path().join("note");
+        std::fs::write(&note, "operator note").unwrap();
+        std::fs::remove_file(&signpost).unwrap();
+        std::os::unix::fs::symlink(&note, &signpost).unwrap();
+        let err = ensure_signpost(cache.dir()).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        // A symlinked staging source refuses the commit ...
+        let tmp = cache.tmp_path(&digest).unwrap();
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let err = cache
+            .commit_tmp(&tmp, &digest)
+            .expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"blob").unwrap();
+        // ... as does a symlinked destination: the rename never
+        // runs, so the target keeps its bytes in every case.
+        let err = cache
+            .commit_tmp(&tmp, &digest)
+            .expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"wxyz");
+        assert_eq!(std::fs::read(&note).unwrap(), b"operator note");
+    }
+
+    #[test]
+    fn cache_refuses_non_regular_files() {
+        let dir = runner_core::test_support::TempDir::new("layer-dir").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        cache.ensure_dir().unwrap();
+        // A directory at the blob path is never a hit.
+        let digest = digest();
+        std::fs::create_dir(cache.path_for(&digest).unwrap()).unwrap();
+        assert!(!cache.contains(&digest, 4));
+        // A directory at the signpost path fails closed.
+        let signpost = cache.dir().join(CACHE_SIGNPOST_NAME);
+        std::fs::remove_file(&signpost).unwrap();
+        std::fs::create_dir(&signpost).unwrap();
+        let err = ensure_signpost(cache.dir()).expect_err("dir must refuse");
+        assert!(err.contains("regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_lease_refuses_symlinks() {
+        let dir = runner_core::test_support::TempDir::new("layer-pinlink").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let lease = cache.acquire_pin(&digest()).unwrap();
+        assert!(cache.live_pins().contains(&digest()));
+        // Swap the lease file for a link: heartbeats refuse, and the
+        // link never counts as a live pin.
+        let path = lease.path().to_path_buf();
+        let target = dir.path().join("target");
+        std::fs::write(&target, digest()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let probe = PinLease { path: path.clone() };
+        let err = probe.touch().expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!pin_is_live(&path, std::process::id()));
+        assert!(cache.live_pins().is_empty());
+        std::mem::forget(probe);
+        std::mem::forget(lease);
+        assert_eq!(std::fs::read(&target).unwrap(), digest().as_bytes());
+    }
+
+    #[test]
+    fn manifest_reads_skip_oversize_and_non_regular() {
+        let dir = runner_core::test_support::TempDir::new("layer-big").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let store = ImageStore::new(cache.dir());
+        write_record(&store, "img:1", vec![]);
+        // An oversize record reads as missing and lists as skipped.
+        let path = store.manifest_path("img:1");
+        std::fs::write(&path, vec![b'x'; MAX_MANIFEST_BYTES + 1]).unwrap();
+        assert!(store.read_manifest("img:1").is_none());
+        assert!(store.list_manifests().is_empty());
+        // A directory at the record path behaves the same.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.read_manifest("img:1").is_none());
+        assert!(store.list_manifests().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_reads_skip_symlinks_without_reading_targets() {
+        let dir = runner_core::test_support::TempDir::new("layer-mlink").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let store = ImageStore::new(cache.dir());
+        write_record(&store, "img:1", vec![]);
+        write_record(&store, "img:2", vec![]);
+        // The linked record vanishes from reads and lists while its
+        // sibling still resolves; the target is never read.
+        let path = store.manifest_path("img:1");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, b"{\"reference\":\"img:1\"}").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(store.read_manifest("img:1").is_none());
+        let listed = store.list_manifests();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "img:2");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"{\"reference\":\"img:1\"}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_image_refuses_links_without_unlinking_targets() {
+        let dir = runner_core::test_support::TempDir::new("layer-rmlink").unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let store = ImageStore::new(cache.dir());
+        let blob = write_blob(&cache, &"d".repeat(64), &[7u8; 8]);
+        write_record(&store, "img:1", vec![(blob.clone(), 8)]);
+        // A linked record reads as unknown: nothing is unlinked.
+        let manifest = store.manifest_path("img:1");
+        let record = std::fs::read(&manifest).unwrap();
+        let manifest_target = dir.path().join("manifest-target.json");
+        std::fs::write(&manifest_target, b"{}").unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&manifest_target, &manifest).unwrap();
+        let err = store
+            .remove_image(&cache, "img:1")
+            .expect_err("link must refuse");
+        assert!(err.contains("unknown image"), "{err}");
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::write(&manifest, &record).unwrap();
+        // A linked blob records an error instead of unlinking the
+        // target; the record itself is still removed.
+        let blob_path = cache.path_for(&blob).unwrap();
+        let blob_bytes = std::fs::read(&blob_path).unwrap();
+        let blob_target = dir.path().join("blob-target");
+        std::fs::write(&blob_target, b"victim").unwrap();
+        std::fs::remove_file(&blob_path).unwrap();
+        std::os::unix::fs::symlink(&blob_target, &blob_path).unwrap();
+        let err = store
+            .remove_image(&cache, "img:1")
+            .expect_err("link must refuse");
+        assert!(err.contains("refusing to unlink"), "{err}");
+        assert!(store.read_manifest("img:1").is_none());
+        assert_eq!(blob_bytes, vec![7u8; 8]);
+        assert_eq!(std::fs::read(&blob_target).unwrap(), b"victim");
+        assert_eq!(std::fs::read(&manifest_target).unwrap(), b"{}");
     }
 }
