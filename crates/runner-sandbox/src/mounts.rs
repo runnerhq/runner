@@ -743,6 +743,11 @@ pub struct SandboxSpec {
     /// Keep the host directory contents. The Linux child skips
     /// only the empty tmpfs overmount.
     pub prewarmed: bool,
+    /// Prepared root mount. When set, the Linux child `pivot_root`s
+    /// into it. `None` (the default from [`Self::new`]) keeps the
+    /// host root so `probe_userns`'s `true` and host-toolchain spawns
+    /// are never detached from `/`.
+    pub rootfs: Option<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -752,12 +757,19 @@ impl SandboxSpec {
             workspace,
             network_egress_filtering: false,
             prewarmed: false,
+            rootfs: None,
         })
     }
 
     /// Mark this workspace as already populated (pool claim or CoW).
     pub fn with_prewarmed(mut self) -> Self {
         self.prewarmed = true;
+        self
+    }
+
+    /// Pivot the child into an already-prepared rootfs mount.
+    pub fn with_rootfs(mut self, rootfs: PathBuf) -> Self {
+        self.rootfs = Some(rootfs);
         self
     }
 }
@@ -777,10 +789,6 @@ pub fn mounts_empty_tmpfs(spec: &SandboxSpec) -> bool {
 /// spawn. Elsewhere a no-op (callers gate on [`probe_userns`], always
 /// false there), kept so `pre_exec` closures compile on every Unix.
 pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
-    // Linux and fallback builds never consult the flag (their steps
-    // already fail the spawn on error); the binding keeps every
-    // platform warning-free.
-    let _ = strict;
     #[cfg(target_os = "linux")]
     {
         use nix::mount::{mount, MsFlags};
@@ -809,6 +817,38 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
             )?;
         }
         std::env::set_current_dir(&spec.workspace)?;
+
+        // (b) Private propagation so later mounts cannot leak back
+        // to the host. Nested containers often refuse this.
+        if let Err(err) = mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        ) {
+            soften_errno(err as i32, strict, false)?;
+        }
+
+        // (c) Pivot only when the caller prepared a rootfs. Bare
+        // workspace spawns, including `probe_userns`'s `true`, keep
+        // the host root.
+        if let Some(rootfs) = &spec.rootfs {
+            pivot_and_proc(rootfs, strict)?;
+        }
+
+        // (d) CLOEXEC on inherited fds so the Rust child-error pipe
+        // stays open until execve. Flag 4 is CLOSE_RANGE_CLOEXEC.
+        close_range_cloexec(strict)?;
+
+        // (e) No-new-privs, then Landlock, then seccomp, immediately
+        // before returning to execve.
+        if let Err(err) = set_no_new_privs() {
+            soften_io(err, strict, true)?;
+        } else {
+            crate::landlock::install(&spec.workspace, spec.network_egress_filtering, strict)?;
+            crate::seccomp::install(strict)?;
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -867,8 +907,126 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = spec;
+        let _ = (spec, strict);
         Ok(())
+    }
+}
+
+/// `ENOSYS` / `EPERM`, plus `EINVAL` when `inval` is set, are skipped
+/// unless the caller asked for a strict sandbox.
+#[cfg(target_os = "linux")]
+fn soften_errno(raw: i32, strict: bool, inval: bool) -> io::Result<()> {
+    let soft = raw == libc::ENOSYS
+        || raw == libc::EPERM
+        || raw == libc::EOPNOTSUPP
+        || (inval && raw == libc::EINVAL);
+    if !strict && soft {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(raw))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn soften_io(err: io::Error, strict: bool, inval: bool) -> io::Result<()> {
+    match err.raw_os_error() {
+        Some(raw) => soften_errno(raw, strict, inval),
+        None if strict => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_no_new_privs() -> io::Result<()> {
+    // SAFETY: the flag is process-local and takes no pointers.
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn close_range_cloexec(strict: bool) -> io::Result<()> {
+    // close_range(2) is 436 on x86_64 and aarch64. Flag 4 is
+    // CLOSE_RANGE_CLOEXEC: fds stay open until execve.
+    // SAFETY: the arguments are plain integers.
+    let rc = unsafe { libc::syscall(436, 3u32, u32::MAX, 4u32) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        soften_io(io::Error::last_os_error(), strict, true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pivot_and_proc(rootfs: &Path, strict: bool) -> io::Result<()> {
+    let put_old = rootfs.join("put_old");
+    std::fs::create_dir_all(&put_old).ok();
+    let root = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(rootfs.as_os_str()))
+        .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rootfs path contains an interior nul",
+        )
+    })?;
+    let old = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(put_old.as_os_str()))
+        .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pivot put_old path contains an interior nul",
+        )
+    })?;
+    #[cfg(target_arch = "x86_64")]
+    let sys_pivot: libc::c_long = 155;
+    #[cfg(target_arch = "aarch64")]
+    let sys_pivot: libc::c_long = 41;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (root, old);
+        return soften_errno(libc::ENOSYS, strict, true);
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        // A plain directory is not a mount point. Bind it to itself
+        // first so pivot_root can move it. Nested hosts may refuse.
+        if let Err(err) = nix::mount::mount(
+            Some(rootfs),
+            rootfs,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND | nix::mount::MsFlags::MS_REC,
+            None::<&str>,
+        ) {
+            soften_errno(err as i32, strict, true)?;
+        }
+        // SAFETY: both pointers are nul-terminated paths in this frame.
+        let rc = unsafe { libc::syscall(sys_pivot, root.as_ptr(), old.as_ptr()) };
+        if rc < 0 {
+            return soften_io(io::Error::last_os_error(), strict, true);
+        }
+        std::env::set_current_dir("/")?;
+        let old_in_new = std::ffi::CString::new("/put_old").expect("static path");
+        // MNT_DETACH = 2. A failed detach after a successful pivot is
+        // reported only in strict mode; the process is already inside
+        // the new root.
+        let um = unsafe { libc::umount2(old_in_new.as_ptr(), 2) };
+        if um < 0 && strict {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = std::fs::create_dir_all("/proc");
+        match nix::mount::mount(
+            Some("proc"),
+            "/proc",
+            Some("proc"),
+            nix::mount::MsFlags::MS_NOSUID
+                | nix::mount::MsFlags::MS_NODEV
+                | nix::mount::MsFlags::MS_NOEXEC,
+            None::<&str>,
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => soften_errno(err as i32, strict, true),
+        }
     }
 }
 
@@ -1554,6 +1712,30 @@ mod tests {
         let kept = spec.with_prewarmed();
         assert!(kept.prewarmed);
         assert!(!mounts_empty_tmpfs(&kept));
+        assert!(kept.rootfs.is_none());
+        let rooted = kept.with_rootfs(dir.path().join("root"));
+        assert!(rooted.rootfs.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_exec_true_skips_when_userns_unavailable() {
+        if !probe_userns() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("runner-z1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = SandboxSpec::new(dir.clone()).unwrap();
+        assert!(spec.rootfs.is_none());
+        let mut cmd = std::process::Command::new("true");
+        // SAFETY: pre_exec runs in the child only.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || sandbox_pre_exec(&spec, false));
+        }
+        let status = cmd.status().expect("spawn true");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "{status:?}");
     }
 
     #[test]
