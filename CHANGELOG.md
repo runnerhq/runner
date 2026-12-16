@@ -8,6 +8,47 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.30.0] - 2026-12-16
+
+Candidate X (Parts 1–3, `X1`–`X5`), Candidate L + Y, and 19
+security and infrastructure hardening releases.
+
+- **Candidate X (Parts 1–3, `X1`–`X5`)**: Host memory
+  topology/NUMA/PSI/cgroup caps (`X1`), sleep-proof `mux/v1` PTY
+  broker (`X2`), OCI hardlink-preserving CoW + pinned registry +
+  resumable pulls + `PinLease` (`X3`), fencing HA coordinator +
+  object store (`X4`), and `userfaultfd` lazy snapshots +
+  `NetworkProfile` zero-trust egress parity across nftables, eBPF,
+  Seatbelt, and WFP (`X5`), plus `runner machine port`, `runner
+  memory-probe`, `doctor --storage-json`, `/api/v1/hardware`, and
+  live HA dashboard telemetry.
+- **Candidate L + Y (`33b11cb`, `aa36dad`)**: Commercial 5-PC cap
+  + `has_feature()` gates + Win/WSL2 unified `host_id` dedup +
+  locked escrow, operator TUI sanitization + `StatusProbeCache`,
+  locked/bounded/rotatable `O_NOFOLLOW` `audit.rs` + chunk-boundary
+  `StreamingRedactor` + vectorized `RingBuffer`, signature-first
+  RFC 8725 `LicenseVerifier` + lexer-accurate boundary checks, and
+  measurement-clean `runner bench` with `IQR`/`MAD`/Mann–Whitney U
+  regression checks.
+- **19 Security & Infrastructure Hardening Releases (`S, B1, F, G,
+  C, A, H, M, N, O, P, Q, R, T, U, V, W, X, Y2`,
+  `33b11cb..558d562`)**: Hermetic bootstrap + IMDSv2 (`B1`),
+  streamed snapshot integrity (`S`), preemption billing closure +
+  DRF placement (`F`), forge replay/ETag/same-origin pagination/path
+  validation (`G`), streaming CAS + federation pinning (`C`), OIDC
+  nonce/PKCE + constant-time bearer + `0o600` atomic tenants (`A`),
+  bounded MCP stdio + container env/mount guards (`H`), hardened
+  mirror env + pool locking (`M`), bounded IPC/vsock/guest framing
+  + symlink-safe binds + registry timeouts (`N`, `O`), HA
+  no-redirect/bounded-body/`0o600` state guards (`P`), `O_NOFOLLOW`
+  device-flow/credential/worker hardening (`Q`), OCI/JIT link and
+  redirect guards (`R`), atomic MCP install/PID/policy loading
+  (`T`), guarded config/`git_credential`/hook atomic IO (`U`),
+  no-redirect/secret-scrubbed cloud HTTP across webhook, GCP,
+  Azure, Hetzner, DigitalOcean, and Render (`V`, `W`), `O_NOFOLLOW`
+  atomic machine/bench persistence + systemd unit guards (`X`), and
+  symlink-safe image prune/`init`/browser URL guards (`Y2`).
+
 ## [2.29.0] - 2026-12-14
 
 Candidate W, Phases 1–4 plus audit closure: hardware-aware

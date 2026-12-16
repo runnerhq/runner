@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through W shipped through v2.29.0):
+Milestone progression (Candidates L through X shipped through v2.30.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -26,6 +26,7 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.23.0 (Candidate Q) -> v2.24.0 (Candidate R) -> v2.25.0 (Candidate S)
   -> v2.26.0 (Candidate T) -> v2.27.0 (Candidate U) -> v2.28.0 (Candidate V)
   -> v2.29.0 (Candidate W)
+  -> v2.30.0 (Candidate X)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -297,20 +298,23 @@ Historical notes through v2.16.1 stay in the section above.
   failure, and published `runner bench` baselines
   (`docs/BENCHMARKS.md`).
 
-## Flagship Horizon — shipped through v2.29.0
+## Flagship Horizon — shipped through v2.30.0
 
 Candidates L (`v2.17.0`) through Q (`v2.23.0`) shipped in the
 v2.23.0 tag. Candidate R (`v2.24.0`, Waves 1–3), Candidate S
 (`v2.25.0`, Phases 1–4), Candidate T (`v2.26.0`, Phases 1–4),
 Candidate U (v2.27.0, Phases 1–5), Candidate V (v2.28.0,
 Phases 1–4), and Candidate W (v2.29.0, Phases 1–4) shipped
-on top of that tag. macOS
+on top of that tag. Candidate X (Phases 1–5), Candidate L + Y,
+and the 19 security and infrastructure hardening stages
+(`33b11cb..558d562`) shipped in v2.30.0. macOS
 `Virtualization.framework` guests stay parked under CI nested-virt.
 
-## Unreleased: Candidate X — Lazy MicroVM Snapshots, Zero-Trust Egress & Fleet Telemetry (Phases 1–5, toward v2.30.0)
+## Shipped in v2.30.0: Candidate X — Lazy MicroVM Snapshots, Zero-Trust Egress & Fleet Telemetry (Phases 1–5)
 
-Unreleased (Parts 1–3 on `main`); `v2.29.0` stays the latest
-shipped release until the dedicated Stage 1–2 release prep.
+Shipped (Parts 1–3, `X1`–`X5`) in v2.30.0, together with
+Candidate L + Y and the 19 security and infrastructure hardening
+stages (`S` through `Y2`, `33b11cb..558d562`).
 
 - **Part 1 — Phases 1–2 (`X1` memory telemetry, `X4` HA
   coordination)**: host memory telemetry (SMBIOS/DDR
@@ -342,6 +346,83 @@ shipped release until the dedicated Stage 1–2 release prep.
   `runner doctor --storage-json`, `/api/v1/hardware` memory/
   storage/`vm_caps` legs, `ha_status` fence/deadline/backend
   telemetry with a live dashboard HA panel.
+- **Candidate L + Y (`33b11cb`, `aa36dad`)**: commercial 5-PC cap,
+  live `has_feature()` gates, Win/WSL2 unified `host_id` dedup,
+  locked escrow, operator TUI sanitization, `StatusProbeCache`,
+  locked/bounded/rotatable `O_NOFOLLOW` audit log, chunk-boundary
+  `StreamingRedactor`, vectorized `RingBuffer`, signature-first
+  RFC 8725 `LicenseVerifier`, and measurement-clean `runner bench`
+  with `IQR`/`MAD`/Mann–Whitney U regression checks.
+- **19 hardening stages (`33b11cb..558d562`)**: hermetic bootstrap
+  and IMDSv2 (`B1`), streamed snapshot integrity (`S`), preemption
+  billing closure and DRF placement (`F`), forge replay/ETag/
+  same-origin pagination/path validation (`G`), streaming CAS and
+  federation pinning (`C`), OIDC nonce/PKCE, constant-time bearer,
+  and `0o600` atomic tenants (`A`), bounded MCP stdio and container
+  env/mount guards (`H`), hardened mirror env and pool locking
+  (`M`), bounded IPC/vsock/guest framing, symlink-safe binds, and
+  registry timeouts (`N`, `O`), HA no-redirect/bounded-body/`0o600`
+  state guards (`P`), `O_NOFOLLOW` device-flow/credential/worker
+  hardening (`Q`), OCI/JIT link and redirect guards (`R`), atomic
+  MCP install/PID/policy loading (`T`), guarded
+  config/`git_credential`/hook atomic IO (`U`), no-redirect
+  secret-scrubbed cloud HTTP (`V`, `W`), `O_NOFOLLOW` atomic
+  machine/bench persistence and systemd unit guards (`X`), and
+  symlink-safe image prune/`init`/browser URL guards (`Y2`).
+
+## Planned Horizon (Post-v2.30.0): Candidates Z–AE
+
+Unshipped in-process pure-Rust designs. They stay inside the
+zero-dependency single static binary and add no runtime daemon.
+
+- **Candidate Z — Unprivileged Linux LSM, Seccomp-BPF, Storage CoW
+  L2 & `DaemonLock`**: pure-Rust Landlock LSM (ABI v1–v6 without
+  userns), seccomp-bpf allowlist/blocklist (`io_uring`, `kexec`,
+  `keyctl`, `open_by_handle_at`, `ptrace`, `personality`, x32
+  alias), `pivot_root` + fresh `/proc` + `close_range()`, idmapped
+  OverlayFS + EROFS / `SEEK_HOLE` sparse reclaim on top of the
+  shipped range cloner, `d_type`/Dev-Drive/WSL9p `doctor` checks,
+  and OS-locked `DaemonLock` mutual exclusion.
+- **Candidate AA — FastCDC Deduplicated CAS, S3-FIFO Eviction &
+  Fork-Trust Cache Isolation**: pure-Rust FastCDC (`cache/cdc.rs`,
+  16K/64K/256K Gear hashing) + content-addressed chunk store,
+  S3-FIFO scan-resistant eviction, append-ahead `wal.rs` + dir-fd
+  `fsync`, and branch/fork-isolated read-only cache trust scopes
+  (`Scope { owner_repo, ref_class, fork_isolated }`).
+- **Candidate AB — Computer-Use Virtual Display, Air-Gapped Web PTY
+  & CSP Hardening**: embedded pure-JS ANSI WebSocket PTY terminal
+  in `dashboard.html`, headless Wayland/Xdummy/Xvnc dirty-tile
+  Zstd/PNG streaming + in-process RFB gateway, AT-SPI2/UIA/
+  AXUIElement computer-use arbitration lock, pure-DOM 1,024+ node
+  scaling, and Axum `security_headers_layer`
+  (`Content-Security-Policy` SHA-256 hashes, `frame-ancestors
+  'none'`).
+- **Candidate AC — Encrypted Multi-Path WAN Roaming, STUN SSRF Gate
+  & Sub-50ms Power Handover**: `StunCandidateFilter` SSRF guard +
+  concurrent `race_candidates` dialer + DPLPMTUD MTU discovery +
+  zero-drop tunnel roaming; orphan-proof `PR_SET_PDEATHSIG` /
+  direct DBus `Inhibit()`, sub-50ms wake/sleep handover, and
+  Windows S3/S0ix refinements.
+- **Candidate AD — Asymmetric SLSA/DSSE Provenance, Protocol-Level
+  MCP Concurrency & Crate-Isolated Licensing**: asymmetric
+  `EnvelopeVerifier` (`Ed25519`/`ECDSA P-256`/`short-lived X.509`)
+  + Merkle inclusion/consistency proofs in `provenance.rs`,
+  optional `runner-license` crate extraction (L2 network-closure
+  zero), volatile-zeroized `SecretString` in `auth/store.rs`,
+  phased `McpSessionPhase` + `CancellationTable` + `Semaphore`
+  concurrency, and multi-org forge priority lanes (`Completion >
+  Claim > Trace > Poll`) + `Retry-After` pacing.
+- **Candidate AE — Unified Histograms, Persistent Statistical Flake
+  Bisection, Hardware QoS & `ETXTBSY` Fix**: canonical histogram
+  plus `ExponentialHistogram` on the shipped `LatencyHistogram`
+  base, disk-persisted `FlakeTracker` under `StoreLock` with PSI
+  filtering + Wilson/SPRT confidence testing, bounded async OTLP
+  collector queue, CI `runner bench` regression comparator gating,
+  Linux `resctrl` CAT/MBA + ARM MPAM + `CommitLimit`/
+  `NOTE_MEMORYSTATUS_*` pressure parity beyond today's sensing,
+  `CloudHypervisor`/`WindowsHcs` probes, and fixing the
+  pre-existing `tests/test_egress_guard.rs:72` parallel `ETXTBSY`
+  flake.
 
 ## Shipped in v2.25.0: Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
 
