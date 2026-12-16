@@ -843,6 +843,11 @@ pub struct ResolvedImage {
 /// watchdog instead.
 const REGISTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Bound for establishing registry connections (TCP + TLS). Set on
+/// every client: a stalled handshake must fail instead of hanging
+/// pulls behind an unreachable registry.
+const REGISTRY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Byte caps for small registry documents (bearer tokens and
 /// manifests are KBs in practice; the caps are generous ceilings
 /// so hostile registries cannot OOM us before parsing begins).
@@ -907,27 +912,49 @@ impl Default for RegistryClient {
     }
 }
 
+/// Plain registry client builder: user agent plus connect
+/// timeout. Deliberately no total timeout: blob streams pace
+/// themselves with an idle watchdog and must survive slow
+///-but-alive transfers.
+fn base_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent("runner")
+        .connect_timeout(REGISTRY_CONNECT_TIMEOUT)
+}
+
+/// Token client builder: redirect-free with a total budget on top
+/// of the base connect timeout.
+fn token_client_builder() -> reqwest::ClientBuilder {
+    base_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REGISTRY_TIMEOUT)
+}
+
+/// Minimal token fallback builder: when the full builder fails on
+/// environmental config (proxy), only the cosmetic user agent is
+/// dropped — redirect, connect, and total properties survive.
+fn token_fallback_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REGISTRY_CONNECT_TIMEOUT)
+        .timeout(REGISTRY_TIMEOUT)
+}
+
 impl RegistryClient {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .user_agent("runner")
+            http: base_client_builder()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
-            token_http: reqwest::Client::builder()
-                .user_agent("runner")
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_else(|_| {
-                    // Builder failure is environmental (proxy
-                    // config); the fallback keeps the no-redirect
-                    // property — a default client here would
-                    // silently re-enable realm bounces.
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new())
-                }),
+            token_http: token_client_builder().build().unwrap_or_else(|_| {
+                // Builder failure is environmental (proxy
+                // config); the fallback keeps the no-redirect
+                // property — a default client here would
+                // silently re-enable realm bounces.
+                token_fallback_builder()
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            }),
             cached: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             basic: None,
             manual_redirects: false,
@@ -973,16 +1000,23 @@ impl RegistryClient {
                 ));
             }
         }
-        let build = |base: reqwest::ClientBuilder| {
-            base.user_agent("runner")
+        let build = |base: reqwest::ClientBuilder, total_timeout: bool| {
+            let base = base
+                .user_agent("runner")
                 .redirect(reqwest::redirect::Policy::none())
                 .resolve_to_addrs(bare, &addrs)
-                .build()
+                .connect_timeout(REGISTRY_CONNECT_TIMEOUT);
+            let base = if total_timeout {
+                base.timeout(REGISTRY_TIMEOUT)
+            } else {
+                base
+            };
+            base.build()
                 .map_err(|e| format!("registry client build failed: {e}"))
         };
         Ok(Self {
-            http: build(reqwest::Client::builder())?,
-            token_http: build(reqwest::Client::builder())?,
+            http: build(reqwest::Client::builder(), false)?,
+            token_http: build(reqwest::Client::builder(), true)?,
             cached: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             basic: None,
             manual_redirects: true,
@@ -2087,6 +2121,90 @@ mod tests {
         let missing = OciReference::parse(&format!("{}/library/nope:20", registry.base)).unwrap();
         let err = RegistryClient::new().resolve(&missing).await.unwrap_err();
         assert!(err.contains("not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn clients_build_with_timeouts_and_stay_offline_capable() {
+        // Both constructors (and their security properties) build
+        // cleanly; the pinned client resolves end to end through
+        // the loopback mock with pinning plus timeouts combined.
+        let _plain = RegistryClient::new();
+        let registry = spawn_mock_registry().await;
+        let pinned = RegistryClient::new_pinned(&registry.base).unwrap();
+        let reference = OciReference::parse(&format!("{}/library/node:20", registry.base)).unwrap();
+        let resolved = pinned.resolve(&reference).await.unwrap();
+        let (_, arch) = host_platform().unwrap();
+        let want = if arch == "amd64" {
+            registry.amd64.clone()
+        } else {
+            registry.arm64.clone()
+        };
+        assert_eq!(resolved.manifest_digest, want);
+    }
+
+    #[tokio::test]
+    async fn token_fetch_times_out_on_a_stalled_tls_handshake() {
+        // Raw TCP peer that accepts and then stays silent: the
+        // token fetch's TLS handshake can never complete.
+        let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = stall.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    drop(socket);
+                });
+            }
+        });
+        // Minimal challenge mock: every manifest read answers 401
+        // with a realm pointing at the stalled listener.
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            loop {
+                let Ok((mut socket, _)) = mock.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while head.len() < 8192 {
+                    match socket.read(&mut byte).await {
+                        Ok(1) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let challenge = format!(
+                    "WWW-Authenticate: Bearer realm=\"https://127.0.0.1:{stall_port}/token\",service=\"mock\",scope=\"repository:library/node:pull\"\r\n"
+                );
+                respond(&mut socket, "401 Unauthorized", &challenge, "").await;
+            }
+        });
+        let reference =
+            OciReference::parse(&format!("127.0.0.1:{mock_port}/library/node:20")).unwrap();
+        let start = std::time::Instant::now();
+        let err = RegistryClient::new().resolve(&reference).await.unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.contains("token request failed"), "{err}");
+        // The 10s connect timeout fires strictly before the 30s
+        // outer token budget; the lower bound rules out a
+        // fast-fail masquerading as the timeout.
+        assert!(
+            elapsed >= std::time::Duration::from_secs(5),
+            "failed too fast to be the connect timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(25),
+            "connect timeout did not bound the stall: {elapsed:?}"
+        );
     }
 
     #[test]

@@ -38,6 +38,125 @@ pub fn guest_listen_path(uds_path: &Path) -> PathBuf {
     PathBuf::from(listen)
 }
 
+/// One guest protocol line read from a vsock byte stream.
+#[cfg(unix)]
+enum VsockLine {
+    /// Complete line bytes with the terminator stripped (exactly
+    /// like `Lines`: one trailing `\n`, then one trailing `\r`).
+    /// EOF-terminated partial lines arrive unstripped, as before.
+    Complete(Vec<u8>),
+    /// A line that would exceed the byte cap: failed immediately
+    /// at the cap (the session aborts, so no drain is needed).
+    Overlong,
+    /// Clean EOF with zero buffered bytes.
+    Eof,
+}
+
+/// Read one guest line without ever buffering more than
+/// [`MAX_LINE_BYTES`] for it: overlong lines (and newline-free
+/// streams) fail closed immediately at the cap instead of after
+/// unbounded allocation. Pipelined bytes past the newline stay
+/// buffered for the next read, so keep-alive sessions behave
+/// identically.
+#[cfg(unix)]
+async fn read_bounded_vsock_line<R>(
+    reader: &mut tokio::io::BufReader<R>,
+) -> std::io::Result<VsockLine>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let (take, newline) = {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                if line.is_empty() {
+                    return Ok(VsockLine::Eof);
+                }
+                return Ok(VsockLine::Complete(line));
+            }
+            let (take, newline) = match chunk.iter().position(|&byte| byte == b'\n') {
+                Some(index) => (index + 1, true),
+                None => (chunk.len(), false),
+            };
+            if line.len() + take > MAX_LINE_BYTES {
+                return Ok(VsockLine::Overlong);
+            }
+            line.extend_from_slice(&chunk[..take]);
+            (take, newline)
+        };
+        reader.consume(take);
+        if newline {
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(VsockLine::Complete(line));
+        }
+    }
+}
+
+/// Bind a vsock listener path after symlink/directory guards:
+/// symlinked parents or paths and directories fail closed
+/// (symlinks are never unlinked); only genuine stale regular
+/// files and sockets are removed first. The fresh socket gets
+/// owner-only `0o600` permissions.
+#[cfg(unix)]
+fn bind_vsock_listener(listen_path: &Path) -> Result<tokio::net::UnixListener, String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Some(parent) = listen_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "vsock listen parent is a symlink, refusing: {}",
+                        parent.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("vsock listen parent {}: {err}", parent.display()));
+                }
+            }
+        }
+    }
+    match std::fs::symlink_metadata(listen_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "vsock listen path is a symlink, refusing: {}",
+                listen_path.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!(
+                "vsock listen path is a directory, refusing: {}",
+                listen_path.display()
+            ));
+        }
+        Ok(meta) if meta.is_file() || meta.file_type().is_socket() => {
+            let _ = std::fs::remove_file(listen_path);
+        }
+        Ok(_) => {
+            return Err(format!(
+                "vsock listen path is not a regular file or socket, refusing: {}",
+                listen_path.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("stat {}: {err}", listen_path.display()));
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(listen_path)
+        .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+    std::fs::set_permissions(listen_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", listen_path.display()))?;
+    Ok(listener)
+}
+
 /// Dispatch one command to the guest agent and return its exit code.
 /// `timeout` bounds both the guest connect wait and the whole session.
 #[cfg(unix)]
@@ -95,9 +214,7 @@ where
             "streaming stdin needs VsockSession::open_pty_stream, not dispatch".to_string(),
         );
     }
-    let _ = std::fs::remove_file(uds_path);
-    let listener = tokio::net::UnixListener::bind(uds_path)
-        .map_err(|e| format!("bind {}: {e}", uds_path.display()))?;
+    let listener = bind_vsock_listener(uds_path)?;
     let (stream, _) = tokio::time::timeout(timeout, listener.accept())
         .await
         .map_err(|_| {
@@ -142,17 +259,22 @@ where
         .await
         .map_err(|e| format!("send exec request: {e}"))?;
 
-    let mut lines = reader.lines();
     let session = async {
         loop {
-            let line = lines
-                .next_line()
+            let bytes = match read_bounded_vsock_line(reader)
                 .await
                 .map_err(|e| format!("read guest output: {e}"))?
-                .ok_or_else(|| "guest disconnected before sending a result".to_string())?;
-            if line.len() > MAX_LINE_BYTES {
-                return Err("guest sent an oversized protocol line".to_string());
-            }
+            {
+                VsockLine::Eof => {
+                    return Err("guest disconnected before sending a result".to_string());
+                }
+                VsockLine::Overlong => {
+                    return Err("guest sent an oversized protocol line".to_string());
+                }
+                VsockLine::Complete(bytes) => bytes,
+            };
+            let line = String::from_utf8(bytes)
+                .map_err(|_| "read guest output: guest line is not valid UTF-8".to_string())?;
             if let Ok(result) = decode_line::<ExecResult>(&line) {
                 stdout
                     .flush()
@@ -224,9 +346,7 @@ async fn send_post_resume_inner(
     timeout: Duration,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    let _ = std::fs::remove_file(listen_path);
-    let listener = tokio::net::UnixListener::bind(listen_path)
-        .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+    let listener = bind_vsock_listener(listen_path)?;
     let (stream, _) = tokio::time::timeout(timeout, listener.accept())
         .await
         .map_err(|_| {
@@ -246,16 +366,22 @@ async fn send_post_resume_inner(
         .flush()
         .await
         .map_err(|e| format!("send post_resume: {e}"))?;
-    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let mut lines = tokio::io::BufReader::new(reader);
     let ack = async {
-        let line = lines
-            .next_line()
+        let bytes = match read_bounded_vsock_line(&mut lines)
             .await
             .map_err(|e| format!("read reseed ack: {e}"))?
-            .ok_or_else(|| "guest disconnected before the reseed ack".to_string())?;
-        if line.len() > MAX_LINE_BYTES {
-            return Err("guest sent an oversized protocol line".to_string());
-        }
+        {
+            VsockLine::Eof => {
+                return Err("guest disconnected before the reseed ack".to_string());
+            }
+            VsockLine::Overlong => {
+                return Err("guest sent an oversized protocol line".to_string());
+            }
+            VsockLine::Complete(bytes) => bytes,
+        };
+        let line = String::from_utf8(bytes)
+            .map_err(|_| "read reseed ack: guest line is not valid UTF-8".to_string())?;
         let result: ExecResult =
             decode_line(&line).map_err(|e| format!("guest reseed ack error: {e}"))?;
         if result.exit_code != 0 {
@@ -293,9 +419,7 @@ impl VsockSession {
     /// own timeout.
     pub async fn connect(uds_path: &Path, timeout: Duration) -> Result<Self, String> {
         let listen_path = guest_listen_path(uds_path);
-        let _ = std::fs::remove_file(&listen_path);
-        let listener = tokio::net::UnixListener::bind(&listen_path)
-            .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+        let listener = bind_vsock_listener(&listen_path)?;
         let (stream, _) = tokio::time::timeout(timeout, listener.accept())
             .await
             .map_err(|_| {
@@ -595,8 +719,7 @@ impl PtyStream<'_> {
         if self.exit_code.is_some() {
             return Ok(None);
         }
-        let mut line = String::new();
-        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+        let bytes = match tokio::time::timeout(timeout, read_bounded_vsock_line(self.reader))
             .await
             .map_err(|_| {
                 format!(
@@ -604,13 +727,18 @@ impl PtyStream<'_> {
                     timeout.as_secs()
                 )
             })?
-            .map_err(|e| format!("read pty output: {e}"))?;
-        if n == 0 {
-            return Err("guest disconnected before sending a result".to_string());
-        }
-        if line.len() > MAX_LINE_BYTES {
-            return Err("guest sent an oversized protocol line".to_string());
-        }
+            .map_err(|e| format!("read pty output: {e}"))?
+        {
+            VsockLine::Eof => {
+                return Err("guest disconnected before sending a result".to_string());
+            }
+            VsockLine::Overlong => {
+                return Err("guest sent an oversized protocol line".to_string());
+            }
+            VsockLine::Complete(bytes) => bytes,
+        };
+        let line = String::from_utf8(bytes)
+            .map_err(|_| "read pty output: guest line is not valid UTF-8".to_string())?;
         if let Ok(result) = decode_line::<ExecResult>(&line) {
             self.exit_code = Some(result.exit_code);
             send_pty_end(self.writer).await?;
@@ -914,9 +1042,7 @@ impl MuxSession {
         ),
         String,
     > {
-        let _ = std::fs::remove_file(listen_path);
-        let listener = tokio::net::UnixListener::bind(listen_path)
-            .map_err(|e| format!("bind {}: {e}", listen_path.display()))?;
+        let listener = bind_vsock_listener(listen_path)?;
         let (stream, _) = tokio::time::timeout(timeout, listener.accept())
             .await
             .map_err(|_| {
@@ -2652,5 +2778,119 @@ mod tests {
         session.close().await.unwrap();
         guest.join().unwrap().unwrap();
         guest2.join().unwrap().unwrap();
+    }
+
+    // A newline-free guest flood must fail at MAX_LINE_BYTES, not
+    // after buffering it all: an unbounded reader would hang here
+    // (and surface the session timeout instead of the oversize).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_session_fails_closed_on_newline_free_flood() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (host, guest) = tokio::net::UnixStream::pair().unwrap();
+        let (guest_reader, mut guest_writer) = guest.into_split();
+        tokio::spawn(async move {
+            let mut guest_reader = tokio::io::BufReader::new(guest_reader);
+            let mut request = String::new();
+            guest_reader.read_line(&mut request).await.unwrap();
+            let flood = vec![b'a'; 64 * 1024];
+            loop {
+                if guest_writer.write_all(&flood).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (reader, writer) = host.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut writer = writer;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let err = run_session(
+            &mut reader,
+            &mut writer,
+            &sample_request(),
+            Duration::from_secs(10),
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "guest sent an oversized protocol line");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_stream_fails_closed_on_newline_free_flood() {
+        use tokio::io::AsyncWriteExt;
+        let (host, guest) = tokio::net::UnixStream::pair().unwrap();
+        let (guest_reader, mut guest_writer) = guest.into_split();
+        drop(guest_reader);
+        tokio::spawn(async move {
+            let flood = vec![b'a'; 64 * 1024];
+            loop {
+                if guest_writer.write_all(&flood).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (reader, writer) = host.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut writer = writer;
+        let mut stream = PtyStream {
+            reader: &mut reader,
+            writer: &mut writer,
+            exit_code: None,
+        };
+        let err = stream
+            .next_chunk(Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "guest sent an oversized protocol line");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_vsock_listener_refuses_links_and_dirs() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir = runner_core::test_support::TempDir::new("vsock-bind-guard").unwrap();
+        // A symlink at the path fails closed and stays linked.
+        let target = dir.path().join("target.sock");
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = bind_vsock_listener(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "refused bind unlinked the symlink"
+        );
+        // A symlinked parent fails closed.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link_parent = dir.path().join("linkparent");
+        std::os::unix::fs::symlink(&real, &link_parent).unwrap();
+        let err = bind_vsock_listener(&link_parent.join("runner.sock")).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        // A directory at the path fails closed.
+        let occupied = dir.path().join("occupied.sock");
+        std::fs::create_dir(&occupied).unwrap();
+        let err = bind_vsock_listener(&occupied).unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+        // A stale regular file is replaced by a 0o600 socket.
+        let stale = dir.path().join("stale.sock");
+        std::fs::write(&stale, b"stale").unwrap();
+        let listener = bind_vsock_listener(&stale).unwrap();
+        let mode = std::fs::metadata(&stale).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode is {mode:o}");
+        assert!(
+            std::fs::symlink_metadata(&stale)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "expected a bound socket at the stale path"
+        );
+        drop(listener);
     }
 }

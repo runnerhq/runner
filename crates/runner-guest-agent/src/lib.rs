@@ -581,20 +581,49 @@ where
     }
 }
 
+/// Maximum host protocol line accepted by the guest agent,
+/// enforced before buffering past it (a hostile or runaway host
+/// must not OOM the guest through one request line).
+pub const MAX_HOST_LINE_BYTES: usize = 1024 * 1024;
+
 /// Read one raw line through a caller-held buffered reader.
 /// The reader MUST outlive a keep-alive session: pipelined requests
 /// arrive in one fill, and a fresh buffer per read would swallow the
 /// next request line and deadlock both sides. `Ok(None)` is a clean
-/// host EOF (no partial line).
+/// host EOF (no partial line). Lines past [`MAX_HOST_LINE_BYTES`]
+/// and invalid UTF-8 fail closed; bytes past the newline stay
+/// buffered for the next read.
 fn read_raw_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read request: {e}"))?;
-    if line.is_empty() {
-        return Ok(None);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let (take, newline) = {
+            let chunk = reader
+                .fill_buf()
+                .map_err(|e| format!("read request: {e}"))?;
+            if chunk.is_empty() {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let (take, newline) = match chunk.iter().position(|&byte| byte == b'\n') {
+                Some(index) => (index + 1, true),
+                None => (chunk.len(), false),
+            };
+            if line.len() + take > MAX_HOST_LINE_BYTES {
+                return Err("host sent an oversized protocol line".to_string());
+            }
+            line.extend_from_slice(&chunk[..take]);
+            (take, newline)
+        };
+        reader.consume(take);
+        if newline {
+            break;
+        }
     }
-    Ok(Some(line))
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_| "read request: host line is not valid UTF-8".to_string())
 }
 
 /// A session's first line: a legacy exec request, a mux hello
@@ -3008,5 +3037,48 @@ mod tests {
         drop(host2_write);
         server2.join().unwrap().unwrap();
         mux::test_reset_mux_state();
+    }
+
+    #[test]
+    fn raw_line_rejects_newline_free_flood_at_the_cap() {
+        use std::io::{BufReader, Cursor};
+        // No newline anywhere: the reader must fail at the cap
+        // instead of buffering the whole flood.
+        let flood = vec![b'a'; MAX_HOST_LINE_BYTES + 1024];
+        let mut reader = BufReader::new(Cursor::new(flood));
+        let err = read_raw_line(&mut reader).unwrap_err();
+        assert_eq!(err, "host sent an oversized protocol line");
+        // A line of exactly the cap still reads.
+        let mut exact = vec![b'a'; MAX_HOST_LINE_BYTES - 1];
+        exact.push(b'\n');
+        let mut reader = BufReader::new(Cursor::new(exact));
+        let line = read_raw_line(&mut reader).unwrap().unwrap();
+        assert_eq!(line.len(), MAX_HOST_LINE_BYTES);
+    }
+
+    #[test]
+    fn raw_line_rejects_invalid_utf8_fail_closed() {
+        use std::io::{BufReader, Cursor};
+        let mut reader = BufReader::new(Cursor::new(b"\xff\xfe\n".to_vec()));
+        let err = read_raw_line(&mut reader).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn raw_line_preserves_pipelined_bytes_past_the_newline() {
+        use std::io::{BufReader, Cursor};
+        let mut reader = BufReader::new(Cursor::new(b"line1\nREST".to_vec()));
+        assert_eq!(
+            read_raw_line(&mut reader).unwrap(),
+            Some("line1\n".to_string())
+        );
+        // Unread pipelined bytes stay buffered for drain_pty_pending
+        // and the next read, exactly as with read_line.
+        assert_eq!(reader.buffer(), b"REST");
+        assert_eq!(
+            read_raw_line(&mut reader).unwrap(),
+            Some("REST".to_string())
+        );
+        assert_eq!(read_raw_line(&mut reader).unwrap(), None);
     }
 }
