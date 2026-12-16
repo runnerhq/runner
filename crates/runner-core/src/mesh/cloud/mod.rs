@@ -370,6 +370,7 @@ impl CloudPool {
         Ok(Some(bootstrap::RenderedBootstrap {
             user_data,
             join_token: token.to_string(),
+            require_imdsv2: self.bootstrap.require_imdsv2,
         }))
     }
 

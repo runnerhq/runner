@@ -216,6 +216,25 @@ impl AwsClient {
                 base64_encode(boot.user_data.as_bytes()),
             ));
         }
+        if bootstrap.is_some_and(|boot| boot.require_imdsv2) {
+            // Instance metadata isolation: token-based metadata
+            // only, single-hop responses (a container behind a
+            // bridge cannot reach the metadata service), endpoint
+            // on. Opt-out via the bootstrap config; legacy
+            // bootstrap-less launches stay byte-identical.
+            params.push((
+                "MetadataOptions.HttpEndpoint".to_string(),
+                "enabled".to_string(),
+            ));
+            params.push((
+                "MetadataOptions.HttpTokens".to_string(),
+                "required".to_string(),
+            ));
+            params.push((
+                "MetadataOptions.HttpPutResponseHopLimit".to_string(),
+                "1".to_string(),
+            ));
+        }
         if !self.config.iam_instance_profile.is_empty() {
             params.push((
                 "IamInstanceProfile.Name".to_string(),

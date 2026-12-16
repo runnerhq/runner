@@ -669,6 +669,10 @@ fn bootstrap_config() -> CloudBootstrapConfig {
         release_version: Some("2.25.0".to_string()),
         idle_shutdown_mins: 5,
         extra_labels: Vec::new(),
+        sha256_x86_64: None,
+        sha256_aarch64: None,
+        artifact_base_url: None,
+        require_imdsv2: true,
     }
 }
 
@@ -679,6 +683,7 @@ fn test_bootstrap() -> RenderedBootstrap {
     RenderedBootstrap {
         user_data,
         join_token: "join-secret-1".to_string(),
+        require_imdsv2: true,
     }
 }
 
@@ -770,6 +775,50 @@ async fn aws_user_data_is_signed_base64() {
         .headers
         .to_ascii_lowercase()
         .contains("authorization: aws4-hmac-sha256"));
+}
+
+#[tokio::test]
+async fn metadata_isolation_defaults_on_and_opts_out() {
+    // Default (required): tokens enforced, single hop.
+    let (base, hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-1</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    aws_test_client(vec![])
+        .with_base_url(base)
+        .run_instances_with_bootstrap("runner-ci-1", &test_bootstrap())
+        .await
+        .unwrap();
+    let path = hits.lock().unwrap()[0].path.clone();
+    assert!(
+        path.contains("MetadataOptions.HttpEndpoint=enabled"),
+        "{path}"
+    );
+    assert!(
+        path.contains("MetadataOptions.HttpTokens=required"),
+        "{path}"
+    );
+    assert!(
+        path.contains("MetadataOptions.HttpPutResponseHopLimit=1"),
+        "{path}"
+    );
+    // Opt-out: user-data still flows, metadata options omitted.
+    let (base, hits) = spawn(vec![(
+        200,
+        "<RunInstancesResponse><instanceId>i-2</instanceId></RunInstancesResponse>",
+    )])
+    .await;
+    let mut boot = test_bootstrap();
+    boot.require_imdsv2 = false;
+    aws_test_client(vec![])
+        .with_base_url(base)
+        .run_instances_with_bootstrap("runner-ci-1", &boot)
+        .await
+        .unwrap();
+    let path = hits.lock().unwrap()[0].path.clone();
+    assert!(path.contains("UserData="), "{path}");
+    assert!(!path.contains("MetadataOptions"), "{path}");
 }
 
 #[tokio::test]
@@ -933,6 +982,11 @@ async fn disabled_bootstrap_leaves_requests_byte_identical() {
         .unwrap();
     assert!(
         !hits.lock().unwrap()[0].path.contains("UserData"),
+        "{}",
+        hits.lock().unwrap()[0].path
+    );
+    assert!(
+        !hits.lock().unwrap()[0].path.contains("MetadataOptions"),
         "{}",
         hits.lock().unwrap()[0].path
     );

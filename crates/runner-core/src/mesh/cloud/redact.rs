@@ -38,8 +38,9 @@ pub fn normalize_secrets(secrets: &[&str]) -> Vec<String> {
 
 /// Every textual disguise of one secret: the raw form, RFC 3986
 /// percent-encoded (upper- and lower-case hex, covering `%2B`/`%2F`/
-/// `%3D` style smuggling), base64 Standard (`Basic` auth blobs), and
-/// JSON-escaped. Longest-first.
+/// `%3D` style smuggling), base64 Standard (`Basic` auth blobs),
+/// JSON-escaped, and JSON-escaped with solidus `\/` (valid JSON;
+/// some endpoints echo secrets in that form). Longest-first.
 fn secret_variants(secret: &str) -> Vec<String> {
     let mut variants = vec![
         secret.to_string(),
@@ -47,6 +48,7 @@ fn secret_variants(secret: &str) -> Vec<String> {
         percent_encode(secret, false),
         base64_encode(secret.as_bytes()),
         json_escape(secret),
+        json_escape_solidus(secret),
     ];
     variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
     variants.dedup();
@@ -82,6 +84,11 @@ fn percent_encode(text: &str, upper: bool) -> String {
         }
     }
     out
+}
+
+/// [`json_escape`] plus `/` rendered as `\/`.
+fn json_escape_solidus(text: &str) -> String {
+    json_escape(text).replace('/', "\\/")
 }
 
 /// JSON string escaping without the surrounding quotes.
@@ -416,6 +423,32 @@ mod tests {
             redact_secrets_with_placeholder("tok hunter42!", &["hunter42"], "***"),
             "tok ***!"
         );
+    }
+
+    #[test]
+    fn lowercase_percent_and_solidus_echoes_are_stripped() {
+        // Lowercase query-encoding of every escapable byte.
+        assert_eq!(
+            redact_secrets("next=a%2b%2f%3d&x=1", &["a+/="]),
+            "next=[redacted]&x=1"
+        );
+        // Uppercase twin still stripped.
+        assert_eq!(
+            redact_secrets("next=a%2B%2F%3D&x=1", &["a+/="]),
+            "next=[redacted]&x=1"
+        );
+        // JSON solidus-escaped echo (`\/` is valid JSON).
+        let out = redact_secrets(r#"{"k":"a\/b1"}"#, &["a/b1"]);
+        assert!(!out.contains("a\\/b1"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        // Streaming twin agrees, even split mid-escape.
+        let mut redactor = StreamingRedactor::new(&["a/b1"]);
+        let mut out = redactor.push(br#"{"k":"a\/"#);
+        out.extend_from_slice(&redactor.push(br#"b1"}"#));
+        out.extend_from_slice(&redactor.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("a\\/b1"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
     }
 
     #[test]
