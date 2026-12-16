@@ -138,7 +138,13 @@ fn filesystem_type_inner(path: &Path) -> std::io::Result<String> {
     if unsafe { libc::statfs(path_c.as_ptr(), &mut stat) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(match stat.f_type as u64 {
+    Ok(linux_magic_name(stat.f_type as u64))
+}
+
+/// `statfs` `f_type` magics. Unlisted values stay hex.
+#[cfg(target_os = "linux")]
+fn linux_magic_name(magic: u64) -> String {
+    match magic {
         0x9123_683e => "btrfs".to_string(),
         0x5846_5342 => "xfs".to_string(),
         0xef53 => "ext".to_string(),
@@ -147,8 +153,10 @@ fn filesystem_type_inner(path: &Path) -> std::io::Result<String> {
         0x6969 => "nfs".to_string(),
         0x4d44 => "vfat".to_string(),
         0x6573_5546 => "fuse".to_string(),
+        0x0102_1997 => "9p".to_string(),
+        0xe0f5_e1e2 => "erofs".to_string(),
         other => format!("unknown(0x{other:x})"),
-    })
+    }
 }
 
 /// macOS filesystem label from `statfs` `f_fstypename` (`apfs`,
@@ -1123,6 +1131,269 @@ pub(crate) fn mirror_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Reclaim allocated zero blocks. Off Linux this is a no-op.
+pub fn reclaim_sparse_file(path: &Path) -> std::io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        punch_sparse_holes(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(0)
+    }
+}
+
+/// Walk data extents with `SEEK_DATA` / `SEEK_HOLE` and punch
+/// all-zero spans via `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
+/// `EOPNOTSUPP`, `ENOSYS`, and `EINVAL` return `Ok(0)` when nothing
+/// was punched yet.
+#[cfg(target_os = "linux")]
+pub fn punch_sparse_holes(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::io::AsRawFd;
+
+    const SEEK_DATA: i32 = 3;
+    const SEEK_HOLE: i32 = 4;
+    const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+    const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let fd = file.as_raw_fd();
+    let mut offset = 0u64;
+    let mut reclaimed = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if offset >= len {
+            break;
+        }
+        let data = unsafe { libc::lseek(fd, offset as i64, SEEK_DATA) };
+        if data < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return if reclaimed == 0 && sparse_unsupported(&err) {
+                Ok(0)
+            } else {
+                Err(err)
+            };
+        }
+        let data = data as u64;
+        if data >= len {
+            break;
+        }
+        let hole = unsafe { libc::lseek(fd, data as i64, SEEK_HOLE) };
+        let end = if hole < 0 {
+            let err = std::io::Error::last_os_error();
+            if reclaimed == 0 && sparse_unsupported(&err) {
+                return Ok(0);
+            }
+            len
+        } else {
+            (hole as u64).min(len)
+        };
+        let mut pos = data;
+        while pos < end {
+            let want = ((end - pos) as usize).min(buf.len());
+            // SAFETY: `buf` is writable and `pos` is inside the file.
+            let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), want, pos as i64) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n == 0 {
+                break;
+            }
+            let n = n as usize;
+            if buf[..n].iter().all(|b| *b == 0) {
+                let rc = unsafe {
+                    libc::fallocate(
+                        fd,
+                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        pos as i64,
+                        n as i64,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if reclaimed == 0 && sparse_unsupported(&err) {
+                        return Ok(0);
+                    }
+                    if !sparse_unsupported(&err) {
+                        return Err(err);
+                    }
+                } else {
+                    reclaimed += n as u64;
+                }
+            }
+            pos += n as u64;
+        }
+        offset = end;
+    }
+    Ok(reclaimed)
+}
+
+#[cfg(target_os = "linux")]
+fn sparse_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
+    )
+}
+
+/// `mount_setattr` idmap flag (`MOUNT_ATTR_IDMAP`).
+#[cfg(target_os = "linux")]
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+/// `mount_setattr` syscall number on x86_64 and aarch64.
+#[cfg(target_os = "linux")]
+const SYS_MOUNT_SETATTR: libc::c_long = 442;
+
+/// Mount `lower` read-only under an overlay upper/work pair at `merged`.
+#[cfg(target_os = "linux")]
+pub fn mount_overlay(
+    lower: &Path,
+    upper: &Path,
+    work: &Path,
+    merged: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    std::fs::create_dir_all(upper)?;
+    std::fs::create_dir_all(work)?;
+    std::fs::create_dir_all(merged)?;
+    for path in [lower, upper, work, merged] {
+        if path.as_os_str().as_bytes().contains(&b',') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "overlay path must not contain a comma",
+            ));
+        }
+    }
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    nix::mount::mount(
+        Some("overlay"),
+        merged,
+        Some("overlay"),
+        nix::mount::MsFlags::empty(),
+        Some(opts.as_str()),
+    )
+    .map_err(|err| std::io::Error::from_raw_os_error(err as i32))
+}
+
+/// Read-only EROFS mount of an existing image. The image is not built here.
+#[cfg(target_os = "linux")]
+pub fn mount_erofs_readonly(image: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    nix::mount::mount(
+        Some(image),
+        target,
+        Some("erofs"),
+        nix::mount::MsFlags::MS_RDONLY,
+        None::<&str>,
+    )
+    .map_err(|err| std::io::Error::from_raw_os_error(err as i32))
+}
+
+/// Apply an idmapped mount. `userns` is a user-namespace file descriptor.
+#[cfg(target_os = "linux")]
+pub fn mount_setattr_idmap(target: &Path, userns: i32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: userns as u64,
+    };
+    let path = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "idmap path contains an interior nul",
+        )
+    })?;
+    // SAFETY: `path` and `attr` are live for the syscall. AT_FDCWD is -100.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_MOUNT_SETATTR,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0u32,
+            &attr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn overlay_soft(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EOPNOTSUPP)
+    )
+}
+
+/// Mount an overlay of `src` at `dst`, or clone the tree when the
+/// kernel refuses the mount.
+pub fn provision_overlay_or_clone(src: &Path, dst: &Path) -> std::io::Result<CowTreeStats> {
+    #[cfg(target_os = "linux")]
+    {
+        let upper = dst.with_file_name(format!(
+            "{}.overlay-upper",
+            dst.file_name().and_then(|s| s.to_str()).unwrap_or("layer")
+        ));
+        let work = dst.with_file_name(format!(
+            "{}.overlay-work",
+            dst.file_name().and_then(|s| s.to_str()).unwrap_or("layer")
+        ));
+        match mount_overlay(src, &upper, &work, dst) {
+            Ok(()) => {
+                return Ok(CowTreeStats {
+                    files: 0,
+                    bytes: 0,
+                    dirs: 1,
+                    symlinks: 0,
+                    native_clones: 0,
+                    fallback_copies: 0,
+                });
+            }
+            Err(err) if overlay_soft(&err) => {
+                let _ = std::fs::remove_dir_all(&upper);
+                let _ = std::fs::remove_dir_all(&work);
+                if dst
+                    .read_dir()
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(dst);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    cow_clone_tree(src, dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,5 +1588,54 @@ mod tests {
                 // Unsupported filesystem: the caller falls back.
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filesystem_magic_names_ninep_and_erofs() {
+        assert_eq!(linux_magic_name(0x0102_1997), "9p");
+        assert_eq!(linux_magic_name(0xe0f5_e1e2), "erofs");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sparse_zero_reclaim_shrinks_allocated_blocks() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::test_support::TempDir::new("cow-sparse").unwrap();
+        let path = dir.path().join("sparse.bin");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            std::io::Write::write_all(&mut file, &vec![0u8; 256 * 1024]).unwrap();
+            std::io::Write::write_all(&mut file, &[0xABu8; 4096]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap().blocks();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let reclaimed = reclaim_sparse_file(&path).unwrap();
+        if reclaimed == 0 {
+            return;
+        }
+        let after = std::fs::metadata(&path).unwrap();
+        assert!(
+            after.blocks() < before,
+            "before {before} after {}",
+            after.blocks()
+        );
+        assert_eq!(after.len(), len);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes[..256 * 1024].iter().all(|b| *b == 0));
+        assert!(bytes[256 * 1024..].iter().all(|b| *b == 0xAB));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_refusal_falls_back_to_clone() {
+        let dir = crate::test_support::TempDir::new("cow-overlay").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hi").unwrap();
+        let dst = dir.path().join("dst");
+        provision_overlay_or_clone(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"hi");
     }
 }

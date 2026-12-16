@@ -1079,6 +1079,12 @@ pub struct StorageHealthReport {
     pub wsl_cross_mount_warning: Option<String>,
     pub nvme_backed: Option<bool>,
     pub rotational: Option<bool>,
+    /// Cache dir sits on a 9p/WSL9p mount, or `filesystem` is `9p`.
+    pub ninep: bool,
+    /// Volume filesystem is ReFS.
+    pub refs_volume: bool,
+    /// ReFS volume, the filesystem Dev Drive uses.
+    pub dev_drive: bool,
     pub healthy: bool,
     pub reasons: Vec<String>,
 }
@@ -1091,6 +1097,9 @@ pub struct StorageHealthFacts {
     pub d_type_supported: Option<bool>,
     pub volume_used_pct: Option<u32>,
     pub wsl_cross_mount_warning: Option<String>,
+    pub ninep: bool,
+    pub refs_volume: bool,
+    pub dev_drive: bool,
 }
 
 /// Classify storage health: WSL cross-mounts, missing dirent
@@ -1131,7 +1140,66 @@ pub fn classify_storage_health(facts: &StorageHealthFacts) -> (bool, Vec<String>
                 .to_string(),
         );
     }
+    if facts.ninep {
+        healthy = false;
+        reasons.push(
+            "cache dir is on a 9p/WSL9p mount: file latency is severe there; move it under the Linux filesystem"
+                .to_string(),
+        );
+    }
     (healthy, reasons)
+}
+
+/// `true` when `cache_dir` is covered by a `9p` entry in `/proc/mounts` text.
+pub fn ninep_mount_covers(mounts: &str, cache_dir: &std::path::Path) -> bool {
+    let cache = cache_dir.to_string_lossy();
+    let mut best = 0usize;
+    let mut hit = false;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let _device = fields.next();
+        let Some(point) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        if fstype != "9p" {
+            continue;
+        }
+        let point = unescape_mount(point);
+        let covered = cache == point || cache.starts_with(&format!("{point}/"));
+        if covered && point.len() >= best {
+            best = point.len();
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn unescape_mount(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &raw[i + 1..i + 4];
+            if let Ok(v) = u8::from_str_radix(oct, 8) {
+                out.push(v as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// ReFS and Dev Drive (Dev Drive volumes are ReFS).
+pub fn refs_and_dev_drive(filesystem: &str) -> (bool, bool) {
+    let refs = filesystem.eq_ignore_ascii_case("ReFS");
+    (refs, refs)
 }
 
 /// Collect the storage health report for the configured cache
@@ -1173,12 +1241,18 @@ pub fn collect_storage_report(config: &runner_core::config::RunnerConfig) -> Sto
             .as_deref(),
     );
     let (nvme_backed, rotational) = probe_block_traits(&dir);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let ninep = filesystem == "9p" || ninep_mount_covers(&mounts, &dir);
+    let (refs_volume, dev_drive) = refs_and_dev_drive(&filesystem);
     let facts = StorageHealthFacts {
         filesystem: filesystem.clone(),
         cow_native,
         d_type_supported: probe_dirent_type_supported(&dir),
         volume_used_pct,
         wsl_cross_mount_warning: wsl_cross_mount_warning.clone(),
+        ninep,
+        refs_volume,
+        dev_drive,
     };
     let (healthy, reasons) = classify_storage_health(&facts);
     StorageHealthReport {
@@ -1192,6 +1266,9 @@ pub fn collect_storage_report(config: &runner_core::config::RunnerConfig) -> Sto
         wsl_cross_mount_warning,
         nvme_backed,
         rotational,
+        ninep,
+        refs_volume,
+        dev_drive,
         healthy,
         reasons,
     }
@@ -1210,6 +1287,9 @@ pub fn render_storage_json(report: &StorageHealthReport) -> String {
         "wsl_cross_mount_warning": report.wsl_cross_mount_warning,
         "nvme_backed": report.nvme_backed,
         "rotational": report.rotational,
+        "ninep": report.ninep,
+        "refs_volume": report.refs_volume,
+        "dev_drive": report.dev_drive,
         "healthy": report.healthy,
         "reasons": report.reasons,
     });
@@ -2865,6 +2945,9 @@ mod tests {
             d_type_supported: Some(true),
             volume_used_pct: Some(40),
             wsl_cross_mount_warning: None,
+            ninep: false,
+            refs_volume: false,
+            dev_drive: false,
         }
     }
 
@@ -3005,12 +3088,56 @@ mod tests {
             "wsl_cross_mount_warning",
             "nvme_backed",
             "rotational",
+            "ninep",
+            "refs_volume",
+            "dev_drive",
             "healthy",
             "reasons",
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
         assert_eq!(value["healthy"], serde_json::Value::Bool(report.healthy));
+        assert_eq!(value["ninep"], serde_json::Value::Bool(report.ninep));
+        assert_eq!(
+            value["refs_volume"],
+            serde_json::Value::Bool(report.refs_volume)
+        );
+        assert_eq!(
+            value["dev_drive"],
+            serde_json::Value::Bool(report.dev_drive)
+        );
+    }
+
+    #[test]
+    fn ninep_mount_table_and_refs_name_classify() {
+        let mounts = "\
+sys /sys sysfs rw 0 0
+9p /mnt/wsl 9p rw,aname=drvfs 0 0
+ext4 / ext4 rw 0 0
+";
+        assert!(ninep_mount_covers(
+            mounts,
+            std::path::Path::new("/mnt/wsl/cache")
+        ));
+        assert!(!ninep_mount_covers(
+            mounts,
+            std::path::Path::new("/var/cache")
+        ));
+        let spaced = "drvfs /mnt/c/Program\\040Files 9p rw 0 0\n";
+        assert!(ninep_mount_covers(
+            spaced,
+            std::path::Path::new("/mnt/c/Program Files/cache")
+        ));
+        let (healthy, reasons) = classify_storage_health(&StorageHealthFacts {
+            ninep: true,
+            ..storage_facts()
+        });
+        assert!(!healthy);
+        assert!(reasons.iter().any(|r| r.contains("9p")), "{reasons:?}");
+        assert_eq!(refs_and_dev_drive("ReFS"), (true, true));
+        assert_eq!(refs_and_dev_drive("refs"), (true, true));
+        assert_eq!(refs_and_dev_drive("NTFS"), (false, false));
+        assert_eq!(refs_and_dev_drive("ext"), (false, false));
     }
 
     #[test]
