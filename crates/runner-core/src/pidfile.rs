@@ -344,6 +344,116 @@ pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
     true
 }
 
+/// Sibling lock path: `runner.lock` next to the pid file.
+pub fn lock_path_for(pid_path: &Path) -> PathBuf {
+    pid_path.with_file_name("runner.lock")
+}
+
+/// Exclusive lock held for the daemon's lifetime.
+///
+/// Drop closes the file. The kernel releases the lock on close,
+/// process exit, and `SIGKILL`. The lock file itself is never
+/// unlinked, so a recycled inode cannot be mistaken for a live lock.
+#[derive(Debug)]
+pub struct DaemonLock {
+    _file: std::fs::File,
+}
+
+impl DaemonLock {
+    /// Take a non-blocking exclusive lock. `Ok(None)` means another
+    /// live daemon holds it. A symlink or non-regular leaf is
+    /// `InvalidInput`.
+    pub fn try_acquire(lock_path: &Path) -> io::Result<Option<Self>> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        refuse_symlink_or_non_regular(lock_path, "lock file")?;
+        #[cfg(unix)]
+        {
+            unix_lock(lock_path)
+        }
+        #[cfg(windows)]
+        {
+            windows_lock(lock_path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = lock_path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon lock is unavailable on this platform",
+            ))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_lock(lock_path: &Path) -> io::Result<Option<DaemonLock>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)?;
+    // SAFETY: `file` is a live descriptor. LOCK_NB never blocks.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(Some(DaemonLock { _file: file }));
+    }
+    let err = io::Error::last_os_error();
+    let busy = err.raw_os_error();
+    // On Linux `EWOULDBLOCK` and `EAGAIN` are the same value.
+    if busy == Some(libc::EAGAIN) || busy == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(windows)]
+fn windows_lock(lock_path: &Path) -> io::Result<Option<DaemonLock>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is live and `overlapped` is a zeroed out-struct.
+    // One byte at offset 0 is the whole lock.
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(Some(DaemonLock { _file: file }));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
 /// Remove a PID file, ignoring missing files. Symlinks and
 /// non-regular files are left untouched: only a regular file is
 /// ever unlinked.
@@ -462,5 +572,45 @@ mod tests {
         // Missing files still report NotFound.
         let err = read_pid(&dir.join("absent.pid")).expect_err("missing must err");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn lock_path_sits_beside_the_pid_file() {
+        assert_eq!(
+            lock_path_for(Path::new("/run/runner.pid")),
+            PathBuf::from("/run/runner.lock")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("runner.pid")),
+            PathBuf::from("runner.lock")
+        );
+    }
+
+    #[test]
+    fn daemon_lock_is_exclusive_until_drop() {
+        let dir = crate::test_support::TempDir::new("daemon-lock").unwrap();
+        let lock_path = lock_path_for(&dir.path().join("runner.pid"));
+        let held = DaemonLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("first acquire");
+        assert!(DaemonLock::try_acquire(&lock_path).unwrap().is_none());
+        drop(held);
+        assert!(DaemonLock::try_acquire(&lock_path).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_refuses_a_planted_symlink() {
+        let dir = crate::test_support::TempDir::new("daemon-lock-link").unwrap();
+        let target = dir.path().join("real");
+        std::fs::write(&target, b"x").unwrap();
+        let link = lock_path_for(&dir.path().join("runner.pid"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = DaemonLock::try_acquire(&link).expect_err("symlink must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

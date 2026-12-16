@@ -17,8 +17,8 @@ use runner_core::mesh::invite::{
 };
 use runner_core::mesh::peer::generate_keypair;
 use runner_core::pidfile::{
-    process_alive, read_pid, remove as remove_pidfile, resolve_pid_path, signal_daemon,
-    wait_for_exit, write_current_pid,
+    lock_path_for, process_alive, read_pid, remove as remove_pidfile, resolve_pid_path,
+    signal_daemon, wait_for_exit, write_current_pid, DaemonLock,
 };
 use runner_core::status::status_report;
 
@@ -1277,6 +1277,25 @@ fn spawn_power_audit_task(
     });
 }
 
+/// Remove the pid file and socket only after this process holds
+/// `runner.lock`. A live daemon's lock leaves both files in place.
+fn cleanup_pid_and_sock_after_lock(
+    pid_path: &std::path::Path,
+    sock_path: &std::path::Path,
+) -> Result<bool> {
+    match DaemonLock::try_acquire(&lock_path_for(pid_path))? {
+        None => {
+            eprintln!("runner: daemon lock is held; leaving pid file and socket in place");
+            Ok(false)
+        }
+        Some(_lock) => {
+            remove_pidfile(pid_path);
+            let _ = std::fs::remove_file(sock_path);
+            Ok(true)
+        }
+    }
+}
+
 fn cmd_stop(force: bool) -> Result<()> {
     let pid_path = resolve_pid_path();
     let sock_path = resolve_sock_path();
@@ -1287,14 +1306,13 @@ fn cmd_stop(force: bool) -> Result<()> {
                 "no pid file at {}; removing stale socket (if any)",
                 pid_path.display()
             );
-            let _ = std::fs::remove_file(&sock_path);
+            cleanup_pid_and_sock_after_lock(&pid_path, &sock_path)?;
             return Ok(());
         }
     };
     if !process_alive(pid) {
         eprintln!("stale pid file (pid {pid} not running); cleaning up");
-        remove_pidfile(&pid_path);
-        let _ = std::fs::remove_file(&sock_path);
+        cleanup_pid_and_sock_after_lock(&pid_path, &sock_path)?;
         return Ok(());
     }
     signal_daemon(pid, force).map_err(|e| anyhow::anyhow!(e))?;
@@ -1303,12 +1321,14 @@ fn cmd_stop(force: bool) -> Result<()> {
     #[cfg(not(windows))]
     let signame = if force { "SIGKILL" } else { "SIGTERM" };
     eprintln!("sent {signame} to daemon pid {pid}");
-    if !force && !wait_for_exit(pid, std::time::Duration::from_secs(10)) {
+    if force {
+        let _ = wait_for_exit(pid, std::time::Duration::from_secs(2));
+    } else if !wait_for_exit(pid, std::time::Duration::from_secs(10)) {
         anyhow::bail!("daemon pid {pid} did not exit in 10s; retry with --force");
     }
-    remove_pidfile(&pid_path);
-    let _ = std::fs::remove_file(&sock_path);
-    eprintln!("daemon stopped; socket and pid file cleaned");
+    if cleanup_pid_and_sock_after_lock(&pid_path, &sock_path)? {
+        eprintln!("daemon stopped; socket and pid file cleaned");
+    }
     if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
         log.append(
             runner_enterprise::audit::LogLevel::Info,
@@ -3395,6 +3415,29 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 }
                 BootPidAction::Proceed => {}
             }
+            let pid_path = resolve_pid_path();
+            let _daemon_lock = match DaemonLock::try_acquire(&lock_path_for(&pid_path)) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    match read_pid(&pid_path) {
+                        Ok(pid) => eprintln!(
+                            "runner start failed: daemon already running with PID {pid}; \
+                             refuse double-start"
+                        ),
+                        Err(_) => {
+                            eprintln!("runner start failed: daemon lock is held")
+                        }
+                    }
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("runner start failed: daemon lock: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = write_current_pid(&pid_path) {
+                eprintln!("runner: pid file unavailable ({e})");
+            }
             let strict = runner_core::config::is_strict(strict, &config);
             if strict {
                 if let Err(err) = runner_enterprise::ha::validate_ha_strict(&config.ha) {
@@ -3533,10 +3576,6 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                         "runner: cache store unavailable ({e}); workers use upstream caching"
                     ),
                 }
-            }
-            let pid_path = resolve_pid_path();
-            if let Err(e) = write_current_pid(&pid_path) {
-                eprintln!("runner: pid file unavailable ({e})");
             }
             if let Err(err) = config.governor.validate() {
                 eprintln!("runner: {err}");
@@ -4555,6 +4594,25 @@ mod tests {
         let torn = dir.path().join("torn.pid");
         std::fs::write(&torn, "not-a-pid").unwrap();
         assert!(matches!(check_double_start(&torn), BootPidAction::Proceed));
+    }
+
+    #[test]
+    fn stop_cleanup_keeps_files_while_the_daemon_lock_is_held() {
+        let dir = runner_core::test_support::TempDir::new("stop-lock").unwrap();
+        let pid_path = dir.path().join("runner.pid");
+        let sock_path = dir.path().join("runner.sock");
+        std::fs::write(&pid_path, b"1").unwrap();
+        std::fs::write(&sock_path, b"sock").unwrap();
+        let held = DaemonLock::try_acquire(&lock_path_for(&pid_path))
+            .unwrap()
+            .expect("hold the lock");
+        assert!(!cleanup_pid_and_sock_after_lock(&pid_path, &sock_path).unwrap());
+        assert_eq!(std::fs::read(&pid_path).unwrap(), b"1");
+        assert_eq!(std::fs::read(&sock_path).unwrap(), b"sock");
+        drop(held);
+        assert!(cleanup_pid_and_sock_after_lock(&pid_path, &sock_path).unwrap());
+        assert!(!pid_path.exists());
+        assert!(!sock_path.exists());
     }
 
     #[test]
