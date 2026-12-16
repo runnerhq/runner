@@ -101,8 +101,9 @@ impl CliAgentTools {
     }
 
     /// Container-tier exec: resolve image/volumes against config, run
-    /// captured. Agent env merges over the host (same contract as the
-    /// process tier's inherited-plus-override environment).
+    /// captured. Agent env merges over the allowlisted host baseline
+    /// (unlike the process tier, the full host environment is never
+    /// inherited); mounts and env keys are validated pre-spawn.
     async fn exec_container(
         &self,
         request: runner_core::mcp::tools::ExecRequest,
@@ -114,7 +115,10 @@ impl CliAgentTools {
         let mut volumes = Vec::with_capacity(request.volumes.len());
         for spec in &request.volumes {
             match parse_volume_spec(spec) {
-                Ok(volume) => volumes.push(volume),
+                Ok(volume) => {
+                    validate_agent_volume(&volume)?;
+                    volumes.push(volume);
+                }
                 Err(e) => return Err(ToolError::invalid_params(e)),
             }
         }
@@ -124,7 +128,8 @@ impl CliAgentTools {
                 Ok(image) => image,
                 Err(e) => return Err(ToolError::invalid_params(e)),
             };
-        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        validate_agent_env(&request.env)?;
+        let mut env = safe_container_host_env();
         for (key, value) in &request.env {
             env.insert(key.clone(), value.clone());
         }
@@ -155,6 +160,123 @@ impl CliAgentTools {
             }
         }
     }
+}
+
+/// Host environment keys safe to inherit into container launches:
+/// locale, timezone, temp dirs, terminal, user, and the tool cache.
+/// Everything else (tokens, secrets, cloud credentials) stays out.
+const SAFE_CONTAINER_HOST_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "RUNNER_TOOL_CACHE",
+];
+
+/// Keep only the allowlisted baseline keys from host environment
+/// pairs. Pure over its input so tests can prove secrets never pass
+/// without touching the process environment.
+fn filter_container_host_env(
+    vars: impl Iterator<Item = (String, String)>,
+) -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    for (key, value) in vars {
+        if SAFE_CONTAINER_HOST_ENV_KEYS.contains(&key.as_str()) {
+            env.insert(key, value);
+        }
+    }
+    env
+}
+
+/// Baseline host environment for container launches: only harmless
+/// runtime vars cross the boundary, never tokens or secrets.
+fn safe_container_host_env() -> std::collections::HashMap<String, String> {
+    filter_container_host_env(std::env::vars())
+}
+
+/// Reject dangerous explicit env keys fail-closed: dynamic-linker
+/// and shell-startup hooks must never reach a spawned container.
+fn validate_agent_env(env: &[(String, String)]) -> Result<(), ToolError> {
+    for (key, _) in env {
+        if matches!(
+            key.as_str(),
+            "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES" | "BASH_ENV"
+        ) {
+            return Err(ToolError::invalid_params(format!(
+                "rejected container env key: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Lexically normalize a bind-mount source (`.` popped, `..` clamped
+/// at the root) without touching disk.
+fn normalize_mount_source(source: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in source.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Clamp at the anchor: only a trailing normal
+                // component is removable, never the root/prefix.
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// Reject bind mounts targeting sensitive host roots, the container
+/// socket, or credential directories (after lexical normalization).
+/// Ordinary workspace and temp paths pass through.
+fn validate_agent_volume(volume: &runner_sandbox::oci::OciVolume) -> Result<(), ToolError> {
+    use std::path::Component;
+    let denied = |detail: &str| {
+        ToolError::invalid_params(format!(
+            "rejected container mount source {}: {detail}",
+            volume.source.display()
+        ))
+    };
+    let normalized = normalize_mount_source(&volume.source);
+    if normalized == std::path::Path::new("/") {
+        return Err(denied("must not mount the host root"));
+    }
+    for root in ["/proc", "/sys", "/dev", "/etc", "/var/run/docker.sock"] {
+        if normalized.starts_with(root) {
+            return Err(denied("sensitive host path"));
+        }
+    }
+    let parts: Vec<String> = normalized
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for (index, part) in parts.iter().enumerate() {
+        if matches!(part.as_str(), ".ssh" | ".aws" | ".runner") {
+            return Err(denied("credential directory"));
+        }
+        if part == ".config" && parts.get(index + 1).is_some_and(|next| next == "runner") {
+            return Err(denied("credential directory"));
+        }
+    }
+    Ok(())
 }
 
 /// Merge resolved placement env under explicit agent env:
@@ -701,6 +823,109 @@ mod tests {
         assert_eq!(err.code, -32603);
         assert!(
             err.message.contains("not a runnable binary"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn container_host_env_allowlist_drops_secrets() {
+        // Explicit slice, no process-env races: secrets must not pass
+        // the filter while the baseline and request env do.
+        let host = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+            ("GITHUB_TOKEN".to_string(), "gh-secret".to_string()),
+            ("RUNNER_SESSION".to_string(), "sess-secret".to_string()),
+            (
+                "AWS_SECRET_ACCESS_KEY".to_string(),
+                "aws-secret".to_string(),
+            ),
+            ("OIDC_TOKEN".to_string(), "oidc-secret".to_string()),
+        ];
+        let mut env = filter_container_host_env(host.into_iter());
+        for (key, value) in [
+            ("CUSTOM".to_string(), "yes".to_string()),
+            ("PATH".to_string(), "/custom/bin".to_string()),
+        ] {
+            env.insert(key, value);
+        }
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/custom/bin"));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/home/u"));
+        assert_eq!(env.get("CUSTOM").map(String::as_str), Some("yes"));
+        for secret in [
+            "GITHUB_TOKEN",
+            "RUNNER_SESSION",
+            "AWS_SECRET_ACCESS_KEY",
+            "OIDC_TOKEN",
+        ] {
+            assert!(
+                !env.contains_key(secret),
+                "{secret} leaked into container env"
+            );
+        }
+    }
+
+    #[test]
+    fn container_env_rejects_linker_and_shell_hooks() {
+        for key in ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV"] {
+            let err = validate_agent_env(&[(key.to_string(), "/tmp/x".to_string())]).unwrap_err();
+            assert_eq!(err.code, -32602, "{key}");
+        }
+        assert!(validate_agent_env(&[("PATH".to_string(), "/bin".to_string())]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn exec_container_rejects_injection_env_without_spawn() {
+        let mut hermetic = RunnerConfig::default();
+        hermetic.sandbox.container.auto_pull = false;
+        let agent = CliAgentTools::new(hermetic);
+        let mut request = container_request();
+        request.env = vec![("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string())];
+        let err = agent.exec(request).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("LD_PRELOAD"), "{}", err.message);
+    }
+
+    #[test]
+    fn container_volumes_reject_sensitive_host_paths() {
+        use runner_sandbox::oci::parse_volume_spec;
+        for source in [
+            "/",
+            "/etc",
+            "/etc/hostname",
+            "/proc/self",
+            "/var/run/docker.sock",
+            "/tmp/x/../../etc",
+            "/../etc",
+            "/home/u/.ssh",
+            "/home/u/.aws/credentials",
+            "/home/u/.runner",
+            "/home/u/.config/runner",
+        ] {
+            let volume = parse_volume_spec(&format!("{source}:/data")).unwrap();
+            let err = validate_agent_volume(&volume).unwrap_err();
+            assert_eq!(err.code, -32602, "{source}");
+        }
+        // Ordinary temp/workspace paths (and plain relative sources)
+        // stay mountable.
+        for source in ["/tmp/work", "/tmp/work/data", "data/work"] {
+            let volume = parse_volume_spec(&format!("{source}:/data")).unwrap();
+            assert!(validate_agent_volume(&volume).is_ok(), "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_container_rejects_hostile_mount_without_spawn() {
+        let mut hermetic = RunnerConfig::default();
+        hermetic.sandbox.container.auto_pull = false;
+        let agent = CliAgentTools::new(hermetic);
+        let mut request = container_request();
+        request.volumes = vec!["/tmp/x/../../etc:/data".to_string()];
+        let err = agent.exec(request).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(
+            err.message.contains("rejected container mount source"),
             "{}",
             err.message
         );
