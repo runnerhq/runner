@@ -217,22 +217,8 @@ impl TenantStore {
     fn persist(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.file)
             .map_err(|e| format!("encode {}: {e}", self.path.display()))?;
-        let staging = self.path.with_extension("json.staging");
-        std::fs::write(&staging, &bytes)
-            .map_err(|e| format!("write {}: {e}", staging.display()))?;
-        #[cfg(windows)]
-        if std::fs::symlink_metadata(&self.path).is_ok() {
-            std::fs::remove_file(&self.path)
-                .map_err(|e| format!("replace {}: {e}", self.path.display()))?;
-        }
-        std::fs::rename(&staging, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&staging);
-            format!(
-                "rename {} -> {}: {e}",
-                staging.display(),
-                self.path.display()
-            )
-        })?;
+        runner_core::auth::store::atomic_private_write(&self.path, &bytes)
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
         Ok(())
     }
 
@@ -619,5 +605,37 @@ mod tests {
         assert!(store.create_tenant("ok", "O2", 1, vec![]).is_err());
         assert!(store.create_api_key("ghost").is_err());
         assert!(store.create_enrollment_token("ghost", 60).is_err());
+    }
+
+    #[test]
+    fn persist_writes_private_json_and_leaves_no_staging_files() {
+        let (dir, mut store) = store("tenant-persist-private");
+        store.create_tenant("acme", "Acme", 2, vec![]).unwrap();
+        let path = dir.path().join("tenants.json");
+        // Valid JSON round-trip.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            value.get("tenants").and_then(|t| t.get("acme")).is_some(),
+            "{value}"
+        );
+        // Clean directory: no staging or temp files left behind
+        // (the store's own lock file is expected).
+        let staging: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.contains("staging") || name.contains(".tmp-")
+            })
+            .collect();
+        assert!(staging.is_empty(), "{staging:?}");
+        // Owner-only file mode on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "mode is {mode:o}");
+        }
     }
 }

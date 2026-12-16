@@ -392,6 +392,7 @@ mod tests {
             email: Some("dev@example.com".to_string()),
             groups: vec!["runner-admin".to_string()],
             exp: 10,
+            nonce: None,
         };
         let mut provenance = sample(SandboxTier::Tier2Sandbox);
         provenance.actor = Some(actor_from_claims(&claims));

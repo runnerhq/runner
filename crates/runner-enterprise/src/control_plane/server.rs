@@ -320,10 +320,18 @@ async fn auth_login(State(state): State<AppState>) -> impl IntoResponse {
     match &state.oidc {
         Some(oidc) => {
             let oidc = oidc.clone();
-            let state_token = super::auth::random_hex(16);
-            let nonce = super::auth::random_hex(16);
-            state.sessions.remember_state(state_token.clone()).await;
-            let url = oidc.authorization_url(&state_token, &nonce);
+            let state_token = super::auth::random_hex(32);
+            let nonce = super::auth::random_hex(32);
+            let code_verifier = super::auth::random_hex(32);
+            state
+                .sessions
+                .remember_oauth_challenge(state_token.clone(), nonce.clone(), code_verifier.clone())
+                .await;
+            let url = oidc.authorization_url_with_pkce(
+                &state_token,
+                &nonce,
+                &super::auth::pkce_challenge(&code_verifier),
+            );
             (
                 StatusCode::FOUND,
                 [(axum::http::header::LOCATION, url)],
@@ -355,13 +363,15 @@ async fn auth_callback(
         )
             .into_response();
     };
-    if !state.sessions.take_state(&oauth_state).await {
+    let Some((expected_nonce, code_verifier)) =
+        state.sessions.take_oauth_challenge(&oauth_state).await
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "unknown or replayed state" })),
         )
             .into_response();
-    }
+    };
     let Some(oidc) = &state.oidc else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -369,7 +379,10 @@ async fn auth_callback(
         )
             .into_response();
     };
-    let (id_token, _access) = match oidc.exchange_code(&code).await {
+    let (id_token, _access) = match oidc
+        .exchange_code_with_verifier(&code, code_verifier.as_deref())
+        .await
+    {
         Ok(tokens) => tokens,
         Err(e) => {
             return (
@@ -379,7 +392,10 @@ async fn auth_callback(
                 .into_response();
         }
     };
-    let claims = match oidc.verify_id_token(&id_token).await {
+    let claims = match oidc
+        .verify_id_token_with_nonce(&id_token, Some(&expected_nonce))
+        .await
+    {
         Ok(claims) => claims,
         Err(e) => {
             return (
@@ -425,7 +441,8 @@ async fn authorize(
     // Empty local tokens never match, so an absent bearer can
     // never equal an absent secret.
     if let Some(local) = &state.local_token {
-        if !local.is_empty() && token == local {
+        if !local.is_empty() && super::tenants::constant_time_eq(token.as_bytes(), local.as_bytes())
+        {
             return Ok(Grant {
                 role: Role::Admin,
                 actor: None,
@@ -4232,5 +4249,305 @@ mod tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE
             );
         });
+    }
+
+    // --- OIDC PKCE loopback tests (throwaway 2048-bit RSA key; test-only) ---
+
+    const TEST_OIDC_KID: &str = "test-kid-1";
+    const TEST_OIDC_JWK_N: &str = "htzZbm0skrsGuTSe8Wo0gyldBpSftd3vqa0kbMBg_J9L4bLd5zMu_ulJM_E81dNNFak8x2-1ONQdDkpTvL_lgQvG39lfyZTReLF-x56mFDxN6rHUKBZno0G2KU7bX2mvMdoH3QytJb0KDolowZEWFtqgoLJ3eay_mPueRjImFfEn20B83HXzSJorKDr0ie-5LpUtrGq0Ek1eFFxacMeSCTuD6o93vfGTjcZFvFzWD1u6HkhBCoApZZqtNcOna60twPOGLAciUxUYQbJwAyUzFEXCn1mCzLCMkUg5ZcgwGO7XvVLUyG0bW08z5PipFZ9YgFpjfKrMKkoaqw-eu3SQaw";
+    const TEST_OIDC_JWK_E: &str = "AQAB";
+    const TEST_OIDC_PRIVATE_PEM: &str = r"-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCG3NlubSySuwa5
+NJ7xajSDKV0GlJ+13e+prSRswGD8n0vhst3nMy7+6Ukz8TzV000VqTzHb7U41B0O
+SlO8v+WBC8bf2V/JlNF4sX7HnqYUPE3qsdQoFmejQbYpTttfaa8x2gfdDK0lvQoO
+iWjBkRYW2qCgsnd5rL+Y+55GMiYV8SfbQHzcdfNImisoOvSJ77kulS2sarQSTV4U
+XFpwx5IJO4Pqj3e98ZONxkW8XNYPW7oeSEEKgCllmq01w6drrS3A84YsByJTFRhB
+snADJTMURcKfWYLMsIyRSDllyDAY7te9UtTIbRtbTzPk+KkVn1iAWmN8qswqShqr
+D567dJBrAgMBAAECggEAK3INJ6pLAC/5AAQIKhx9Mz3JhputgcCv+vjYsaId/HPy
+1ZAyNU+DVcJgfze5UecCv7Yn6tW9S0Pl4lsmc7lcHYDmPenAlmd3PcrsXTFqLj2p
+GjDUeF+TXoAGR3Nsb2XT9xrWiqsRQoWOLlWs5iKvu4gN1Ab6Pzvb81QnzlRMeaeh
+Zu8uzo8WUURdCulG58wEQe0U379Ik20aQmQv9TPDh0J5EDYVkzrwlRdzWhVgZgn/
+a0PVCQSPqwUFueU0knMgeTyG/HpVHvhIWVmtqY7WgWxPsstFI0f7/KZO14cF75O2
+o5EgrOE+OvRzD59h+pl453bc+Wp5sCrDf2XVKyn17QKBgQC7lbvge2ygVaoyfOeG
+Pk4wRRUSk7h1JcRu3e7XyoyGmQWYV/b1lROYqlGJuuMWQjzPtyNDcCRMttmpKvqR
+ZjJTn/fh2DUp+vAPzP10TkznjrJlL5FJ0y1B2XsN5+QIVrdPS62DZzCovb3aUhU+
+fxBzHAh4U7FbFXgu3kzLwV3TPwKBgQC4DJf/I3I2FHM7fuZy66DOfr5FDYbZyFBW
+GQMM1UTW3J5p/Cig/bM4vxdWmYI0/UW/hJBjhpx7lJvqL3pnZ+/KnzjDkZoWpG77
+kidIxfpvAo/Hyc1mpp8P5spSC/3nf44Zun4ehO23I/VyI6MslBRAoZAQB8Z7pBPY
+dSsYwmHz1QKBgDiixb3KJgrmsmNZ+OE8MIk8YldgiGG+TGeY1EMM4Y7F5r2PWX3e
+S7NdQQ8PgP64cvnX9mqnEh6jWmZMFqkNrQY4lzP1/l81Z4OtxZx3A5sqJ0yLpxce
+Dl0CV7fkGqI15FSpqbKx1iwsVYT0IXvkC0hl31zNEBBLFCU6cv9V24krAoGAZryo
+8APyUhvSQyjQLOA48GuxfExTtSfrKFRn7nbyKVoXl6PpbgyQSaHpvi6Mj1W95G10
+SAoxOY64Bd6g3i4XnayJfCm/sNnzFbz87tOMuwDcD7MnVCC4c6Dp2SjWf64lPVlr
+409ifrO05BTelhjGwVkuWLRuaEArz81/1B9VnE0CgYAxaR4Z17vN+R+Y1TzyWfow
+KZk5nvdDb8bqKOq9vKoD8JASFbtpt1/rn8A+NS7dA3R7tnhfK16C/qhVPhDEA1xF
+fXL9DeXj9ZE8sN5/6a1wehDrEoTabC8wEg7kYi+91O/DH4BTGY3mHPjfG6Yp2w8M
+9EgDHTTG9BJxkxESp8C6sg==
+-----END PRIVATE KEY-----";
+
+    /// Controllable stub IdP: discovery + JWKS + token endpoints over
+    /// loopback. The token endpoint mints a real RS256 JWT whose nonce
+    /// claim the test sets per attempt (`None` omits the claim).
+    struct StubIdp {
+        issuer: String,
+        mint_nonce: std::sync::Mutex<Option<String>>,
+        seen_verifier: std::sync::Mutex<Option<String>>,
+    }
+
+    fn mint_id_token(issuer: &str, nonce: Option<&str>) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(TEST_OIDC_KID.to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = serde_json::json!({
+            "sub": "user-1",
+            "email": "user@example.com",
+            "groups": ["ops"],
+            "exp": now + 3600,
+            "aud": "test-client",
+            "iss": issuer,
+        });
+        if let Some(nonce) = nonce {
+            claims["nonce"] = serde_json::Value::String(nonce.to_string());
+        }
+        let key =
+            jsonwebtoken::EncodingKey::from_rsa_pem(TEST_OIDC_PRIVATE_PEM.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    async fn stub_discovery(
+        axum::extract::State(stub): axum::extract::State<std::sync::Arc<StubIdp>>,
+    ) -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({ "jwks_uri": format!("{}/jwks", stub.issuer) }))
+    }
+
+    async fn stub_jwks() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "keys": [{
+                "kid": TEST_OIDC_KID,
+                "kty": "RSA",
+                "n": TEST_OIDC_JWK_N,
+                "e": TEST_OIDC_JWK_E,
+            }]
+        }))
+    }
+
+    async fn stub_token(
+        axum::extract::State(stub): axum::extract::State<std::sync::Arc<StubIdp>>,
+        body: String,
+    ) -> axum::Json<serde_json::Value> {
+        let verifier = body.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "code_verifier").then(|| value.to_string())
+        });
+        *stub.seen_verifier.lock().unwrap() = verifier;
+        let nonce = stub.mint_nonce.lock().unwrap().clone();
+        axum::Json(serde_json::json!({
+            "id_token": mint_id_token(&stub.issuer, nonce.as_deref()),
+            "access_token": "stub-access",
+        }))
+    }
+
+    async fn spawn_stub_idp() -> (String, std::sync::Arc<StubIdp>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let stub = std::sync::Arc::new(StubIdp {
+            issuer: issuer.clone(),
+            mint_nonce: std::sync::Mutex::new(None),
+            seen_verifier: std::sync::Mutex::new(None),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(stub_discovery),
+            )
+            .route("/jwks", axum::routing::get(stub_jwks))
+            .route("/oauth/token", axum::routing::post(stub_token))
+            .with_state(stub.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (issuer, stub)
+    }
+
+    async fn spawn_oidc_plane(issuer: &str) -> (String, AppState) {
+        use super::super::auth::{OidcConfig, OidcManager};
+        let oidc = OidcManager::new(OidcConfig {
+            issuer_url: issuer.to_string(),
+            client_id: "test-client".to_string(),
+            client_secret: String::new(),
+            redirect_uri: "http://127.0.0.1:9/auth/callback".to_string(),
+        });
+        let state = AppState::new(
+            FleetRegistry::new(),
+            SessionStore::new(std::time::Duration::from_secs(3600)),
+            Some(oidc),
+            None,
+            None,
+            None,
+        )
+        .with_entitlements(super::ControlPlaneEntitlements {
+            ha: false,
+            sso: true,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serving = state.clone();
+        tokio::spawn(async move {
+            let _ = super::serve_on(listener, serving).await;
+        });
+        (base, state)
+    }
+
+    fn query_param(url: &str, key: &str) -> String {
+        url.split('?')
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .find_map(|pair| pair.split_once('=').filter(|(name, _)| *name == key))
+            .map(|(_, value)| value.to_string())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oidc_pkce_login_callback_round_trip_rejects_replay() {
+        let (issuer, stub) = spawn_stub_idp().await;
+        let (base, _state) = spawn_oidc_plane(&issuer).await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let login = http.get(format!("{base}/auth/login")).send().await.unwrap();
+        assert_eq!(login.status(), reqwest::StatusCode::FOUND);
+        let location = login.headers()["location"].to_str().unwrap().to_string();
+        assert!(
+            location.contains("code_challenge_method=S256"),
+            "{location}"
+        );
+        assert!(location.contains("code_challenge="), "{location}");
+        let oauth_state = query_param(&location, "state");
+        let nonce = query_param(&location, "nonce");
+        *stub.mint_nonce.lock().unwrap() = Some(nonce);
+        let callback = http
+            .get(format!(
+                "{base}/auth/callback?code=auth-code-1&state={oauth_state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = callback.json().await.unwrap();
+        assert!(body["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()));
+        assert_eq!(body["email"], "user@example.com");
+        assert_eq!(body["role"], "operator");
+        assert!(stub
+            .seen_verifier
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|verifier| !verifier.is_empty()));
+        // The consumed state is single-use: replaying the callback fails.
+        let replay = http
+            .get(format!(
+                "{base}/auth/callback?code=auth-code-1&state={oauth_state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_wrong_or_missing_nonce() {
+        let (issuer, stub) = spawn_stub_idp().await;
+        let (base, state) = spawn_oidc_plane(&issuer).await;
+        let http = reqwest::Client::new();
+        // Wrong nonce: the stub signs a token echoing another attempt.
+        state
+            .sessions
+            .remember_oauth_challenge(
+                "st-wrong".to_string(),
+                "right-nonce".to_string(),
+                "verifier-x".to_string(),
+            )
+            .await;
+        *stub.mint_nonce.lock().unwrap() = Some("wrong-nonce".to_string());
+        let denied = http
+            .get(format!("{base}/auth/callback?code=c1&state=st-wrong"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = denied.json().await.unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("nonce")),
+            "{body}"
+        );
+        assert_eq!(
+            stub.seen_verifier.lock().unwrap().as_deref(),
+            Some("verifier-x")
+        );
+        // Missing nonce claim: fail closed as well.
+        state
+            .sessions
+            .remember_oauth_challenge("st-missing".to_string(), "n".to_string(), "v".to_string())
+            .await;
+        *stub.mint_nonce.lock().unwrap() = None;
+        let missing = http
+            .get(format!("{base}/auth/callback?code=c2&state=st-missing"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Unknown states never reach the IdP.
+        let unknown = http
+            .get(format!("{base}/auth/callback?code=c3&state=bogus"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn authorize_matches_local_token_exactly() {
+        use super::super::auth::Role;
+        let state = AppState::new(
+            FleetRegistry::new(),
+            SessionStore::new(std::time::Duration::from_secs(60)),
+            None,
+            Some("local-secret-1".to_string()),
+            None,
+            None,
+        );
+        let grant = super::authorize(&bearer("local-secret-1"), &state, Role::Viewer)
+            .await
+            .unwrap();
+        assert_eq!(grant.role, Role::Admin);
+        assert!(
+            super::authorize(&bearer("local-secret-2"), &state, Role::Viewer)
+                .await
+                .is_err()
+        );
+        assert!(super::authorize(&bearer(""), &state, Role::Viewer)
+            .await
+            .is_err());
+        // An empty configured secret never matches, not even an empty bearer.
+        let empty = AppState::new(
+            FleetRegistry::new(),
+            SessionStore::new(std::time::Duration::from_secs(60)),
+            None,
+            Some(String::new()),
+            None,
+            None,
+        );
+        assert!(super::authorize(&bearer(""), &empty, Role::Viewer)
+            .await
+            .is_err());
     }
 }
