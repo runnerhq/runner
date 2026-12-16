@@ -312,11 +312,32 @@ pub fn verify_download_token(secret: &[u8; 32], id: u64, token: &str) -> bool {
 }
 
 fn authorized(headers: &HeaderMap, expected: &str) -> bool {
-    headers
+    let Some(token) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|token| token == expected)
+    else {
+        return false;
+    };
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+/// Length-independent constant-time equality: both sides are
+/// MACed under a fixed domain key and the tags compared with
+/// the audited `verify_slice` (no hand-rolled byte loop for
+/// the compiler to shortcut, and lengths never leak).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use hmac::{Hmac, Mac};
+    const COMPARE_KEY: &[u8] = b"runner-cache-bearer-compare-v1";
+    let (Ok(mut first), Ok(mut second)) = (
+        Hmac::<sha2::Sha256>::new_from_slice(COMPARE_KEY),
+        Hmac::<sha2::Sha256>::new_from_slice(COMPARE_KEY),
+    ) else {
+        return false;
+    };
+    first.update(a);
+    second.update(b);
+    first.verify_slice(&second.finalize().into_bytes()).is_ok()
 }
 
 fn unauthorized() -> axum::response::Response {
@@ -419,9 +440,11 @@ fn lookup_hit(
 ///
 /// Timing: probes run concurrently, each bounded by
 /// `PEER_LOOKUP_TIMEOUT_MS`, so an all-miss resolves within one
-/// probe budget — never the sum. A failed winner stream resolves to
-/// `None` (losers were already cancelled, so there is no second
-/// attempt); the store aborts the partial upload first.
+/// probe budget — never the sum. Losers are cancelled only once a
+/// stream succeeds (winner-take-all: a healthy winner means no
+/// loser ever streams a byte); a failed winner stream falls back
+/// to later finishers instead of resolving `None` outright, and
+/// the store aborts each partial upload first.
 async fn federate_lookup(
     state: &CacheServerState,
     scope: &str,
@@ -440,10 +463,13 @@ async fn federate_lookup(
         // Miss, error, timeout, or a panicked probe: a later
         // finisher may still hold the blob.
         if let Ok(Some(hit)) = outcome {
-            // First responder wins: cancel every slower probe
-            // before streaming a byte from anyone else.
-            scatter.abort_all();
-            return stream_probe_hit(state, scope, version, hit).await;
+            // Stream without cancelling the rest: a success ends
+            // the race (losers never stream), a failure hands the
+            // race to the next finisher.
+            if let Some(key) = stream_probe_hit(state, scope, version, hit).await {
+                scatter.abort_all();
+                return Some(key);
+            }
         }
     }
     None
@@ -467,6 +493,24 @@ struct ProbeHit {
     /// Advertised hex SHA-256 (`None` for legacy peers, which skip
     /// digest verification but keep strict length checks).
     digest: Option<String>,
+    /// The probed peer's base URL: the advertised location must
+    /// share its exact origin before any request is issued.
+    peer_base_url: String,
+}
+
+/// SSRF pin: the advertised download must live on the probed
+/// peer's exact origin (scheme, host, port). Relative URLs and
+/// parse failures refuse closed (no request is ever issued).
+fn same_origin_pin(peer_base_url: &str, location: &str) -> bool {
+    let (Ok(base), Ok(target)) = (
+        reqwest::Url::parse(peer_base_url),
+        reqwest::Url::parse(location),
+    ) else {
+        return false;
+    };
+    target.scheme() == base.scheme()
+        && target.host_str() == base.host_str()
+        && target.port_or_known_default() == base.port_or_known_default()
 }
 
 /// Metadata probe against one peer: hit coordinates on 200-with-JSON,
@@ -493,14 +537,15 @@ async fn probe_peer(
             .get("digest")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        peer_base_url: peer.base_url.clone(),
     })
 }
 
 /// Stream the winner's archive into the local store with the usual
-/// integrity guards (exact content-length, running disk bound,
-/// in-flight digest, commit verification). Any failure aborts the
-/// partial upload and resolves to `None`: the losers were already
-/// cancelled, so there is no second attempt.
+/// integrity guards (origin pin, exact content-length, running
+/// disk bound, in-flight digest, commit verification). Any failure
+/// aborts the partial upload and resolves to `None` so the caller
+/// can fall back to the next finisher.
 async fn stream_probe_hit(
     state: &CacheServerState,
     scope: &str,
@@ -509,6 +554,15 @@ async fn stream_probe_hit(
 ) -> Option<String> {
     if hit.digest.is_none() && !state.federation.allow_unhashed_legacy_imports {
         eprintln!("runner: rejecting unhashed cache import (allow_unhashed_legacy_imports=false)");
+        return None;
+    }
+    // SSRF pin before the first byte: the log names only our peer
+    // base, never the attacker-controlled location.
+    if !same_origin_pin(&hit.peer_base_url, &hit.location) {
+        eprintln!(
+            "runner: refusing off-origin federated location from {}",
+            hit.peer_base_url
+        );
         return None;
     }
     let key = hit.key;
@@ -625,6 +679,59 @@ impl ChunkSource for ResponseChunks {
                 Err(e) => Some(Err(e.to_string())),
             }
         })
+    }
+}
+
+/// Live adapter: pull request-body frames off an upload without
+/// ever buffering it (polled with std-only primitives: no
+/// `StreamExt` features required). Trailers are skipped.
+struct BodyChunks {
+    body: axum::body::Body,
+}
+
+impl ChunkSource for BodyChunks {
+    fn next_chunk(&mut self) -> ChunkFuture<'_> {
+        Box::pin(async move {
+            use axum::body::HttpBody;
+            loop {
+                let frame =
+                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut self.body).poll_frame(cx))
+                        .await;
+                match frame {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(bytes) => return Some(Ok(bytes)),
+                        Err(_) => continue,
+                    },
+                    Some(Err(e)) => return Some(Err(e.to_string())),
+                    None => return None,
+                }
+            }
+        })
+    }
+}
+
+/// Staged-temp drop guard: removes the temp file unless defused
+/// by a successful commit handoff (double removal with the
+/// store helper is harmless).
+struct StageGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl StageGuard {
+    fn armed(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -1322,38 +1429,77 @@ async fn cas_put_for(
         return bad_request("sha256 must be 64 lowercase hex characters");
     }
     let max_bytes = state.store.max_bytes();
-    if let Some(declared) = headers
+    let declared = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        if declared > max_bytes {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
-            )
-                .into_response();
-        }
-    }
-    let limit = usize::try_from(max_bytes.saturating_add(1)).unwrap_or(usize::MAX);
-    let bytes = match axum::body::to_bytes(body, limit).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
-            )
-                .into_response();
-        }
-    };
-    if bytes.len() as u64 > max_bytes {
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|declared| declared > max_bytes) {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
         )
             .into_response();
     }
-    match state.store.put_cas(scope, sha256, &bytes) {
+    // Streaming ingest: chunks land directly in a unique staged
+    // file (bounded 64 KiB buffer + incremental hash — the body
+    // is never materialized in RAM).
+    let staged = state.store.stage_cas_temp_path(sha256);
+    let mut guard = StageGuard::armed(staged.clone());
+    let expected = declared.unwrap_or(max_bytes);
+    let pumped = pump_to_staging(
+        BodyChunks { body },
+        &staged,
+        expected,
+        max_bytes,
+        None,
+        PEER_STREAM_CHUNK_TIMEOUT,
+        peer_stream_total_timeout(expected),
+    )
+    .await;
+    let (staged_len, pumped_digest) = match pumped {
+        Ok(complete) => complete,
+        Err(PumpError::TooLarge | PumpError::Overrun | PumpError::Chunk(_)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": "cas object exceeds the store budget" })),
+            )
+                .into_response();
+        }
+        Err(PumpError::IdleTimeout | PumpError::TotalTimeout) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": "cas upload timed out" })),
+            )
+                .into_response();
+        }
+        Err(PumpError::Write(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("cas staging unavailable: {err}") })),
+            )
+                .into_response();
+        }
+        Err(PumpError::DigestMismatch { .. }) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": "cas digest mismatch" })),
+            )
+                .into_response();
+        }
+    };
+    if declared.is_some_and(|declared| staged_len != declared) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "cas upload truncated" })),
+        )
+            .into_response();
+    }
+    let outcome =
+        state
+            .store
+            .put_cas_from_staged(scope, sha256, &staged, staged_len, Some(&pumped_digest));
+    guard.defuse();
+    match outcome {
         Ok(true) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "sha256": sha256 })),
@@ -2843,5 +2989,265 @@ mod tests {
         let peers = resolver.cache_peers().await;
         assert_eq!(peers.len(), MAX_FEDERATION_PEERS);
         assert!(peers.iter().all(|p| p.node_id.starts_with("node-")));
+    }
+
+    /// Scripted multi-chunk upload body (each part surfaces as one
+    /// frame, so pumps genuinely stream).
+    struct ChunkScript {
+        parts: std::collections::VecDeque<Result<bytes::Bytes, std::io::Error>>,
+    }
+
+    impl futures_util::Stream for ChunkScript {
+        type Item = Result<bytes::Bytes, std::io::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.parts.pop_front())
+        }
+    }
+
+    fn chunk_body(parts: Vec<&[u8]>) -> axum::body::Body {
+        axum::body::Body::from_stream(ChunkScript {
+            parts: parts
+                .into_iter()
+                .map(|part| Ok(bytes::Bytes::copy_from_slice(part)))
+                .collect(),
+        })
+    }
+
+    fn cas_headers(token: &str, declared: Option<u64>) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(len) = declared {
+            headers.insert("content-length", len.to_string().parse().unwrap());
+        }
+        headers
+    }
+
+    fn no_staged_tmps(dir: &std::path::Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn cas_put_streams_multi_chunk_bodies() {
+        let dir = crate::test_support::TempDir::new("cas-stream").unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        let payload: Vec<u8> = (0..3000u32).map(|n| (n % 251) as u8).collect();
+        let digest = hex_digest(&payload);
+        // Chunked path (no declared length): three uneven frames.
+        let body = chunk_body(vec![&payload[0..1], &payload[1..999], &payload[999..]]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, None),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+        let (path, size) = state.store.get_cas(GLOBAL_SCOPE, &digest).unwrap();
+        assert_eq!(size, payload.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        // Declared-length path: same bytes with Content-Length set.
+        let other = b"declared-bytes";
+        let other_digest = hex_digest(other);
+        let body = chunk_body(vec![&other[0..3], &other[3..]]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, Some(other.len() as u64)),
+            body,
+            GLOBAL_SCOPE,
+            &other_digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+        // Idempotent re-put over the stream path.
+        let body = chunk_body(vec![&payload[..]]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, None),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        no_staged_tmps(dir.path());
+    }
+
+    #[tokio::test]
+    async fn cas_put_aborts_oversized_streams_without_residue() {
+        let dir = crate::test_support::TempDir::new("cas-stream-413").unwrap();
+        let store = CacheStore::open(dir.path(), 16).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        // Chunked body past the budget: 413 mid-stream.
+        let payload = vec![7u8; 32];
+        let digest = hex_digest(&payload);
+        let body = chunk_body(vec![&payload[0..16], &payload[16..]]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, None),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(state.store.get_cas(GLOBAL_SCOPE, &digest).is_none());
+        no_staged_tmps(dir.path());
+        // Declared length past the budget: 413 before staging.
+        let body = chunk_body(vec![&payload[0..1]]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, Some(1 << 20)),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        no_staged_tmps(dir.path());
+    }
+
+    #[tokio::test]
+    async fn cas_put_rejects_truncated_and_mismatched_streams() {
+        let dir = crate::test_support::TempDir::new("cas-stream-422").unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        // Declared 8, delivered 3: truncated.
+        let digest = hex_digest(b"01234567");
+        let body = chunk_body(vec![b"012"]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, Some(8)),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        // Full bytes, wrong digest: 422.
+        let body = chunk_body(vec![b"nope-nope"]);
+        let res = cas_put_for(
+            &state,
+            cas_headers(&token, None),
+            body,
+            GLOBAL_SCOPE,
+            &digest,
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(state.store.get_cas(GLOBAL_SCOPE, &digest).is_none());
+        no_staged_tmps(dir.path());
+    }
+
+    #[test]
+    fn authorized_accepts_exact_bearer_only() {
+        let headers = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("authorization", value.parse().unwrap());
+            }
+            headers
+        };
+        assert!(authorized(&headers(Some("Bearer s3cret")), "s3cret"));
+        assert!(!authorized(&headers(Some("Bearer wrong")), "s3cret"));
+        assert!(!authorized(&headers(Some("Bearer s3cre")), "s3cret"));
+        assert!(!authorized(&headers(Some("Bearer s3cret ")), "s3cret"));
+        assert!(!authorized(&headers(Some("Basic c3M=")), "s3cret"));
+        assert!(!authorized(&headers(None), "s3cret"));
+        assert!(!authorized(&headers(Some("Bearer ")), "s3cret"));
+        // Empty-equals-empty matches the legacy `==` semantics.
+        assert!(authorized(&headers(Some("Bearer ")), ""));
+        // Near-miss at every position fails (no prefix accept).
+        for n in 0..6 {
+            let mut tampered = b"s3cret".to_vec();
+            tampered[n] ^= 0x01;
+            let value = format!("Bearer {}", String::from_utf8_lossy(&tampered));
+            assert!(!authorized(&headers(Some(&value)), "s3cret"), "{value}");
+        }
+    }
+
+    #[test]
+    fn origin_pin_matches_exact_origins_only() {
+        assert!(same_origin_pin(
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/download"
+        ));
+        assert!(same_origin_pin(
+            "https://peer.lan",
+            "https://peer.lan:443/x"
+        ));
+        for bad in [
+            "http://127.0.0.1:8788/download",
+            "http://127.0.0.1/download",
+            "https://127.0.0.1:8787/download",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:8787.evil.example/download",
+            "/download",
+            "download",
+            "",
+            "http://[::1/download",
+        ] {
+            assert!(!same_origin_pin("http://127.0.0.1:8787", bad), "{bad}");
+        }
+        assert!(!same_origin_pin("not a url", "http://127.0.0.1:8787/x"));
+    }
+
+    #[tokio::test]
+    async fn federate_refuses_off_origin_archive_location() {
+        let evil =
+            spawn_script_peer("evil-blob", hit_config(Duration::from_millis(50), b"EVIL")).await;
+        let liar_body = serde_json::json!({
+            "cacheKey": "ssrf-blob",
+            "archiveLocation": format!("{}/download", evil.base),
+            "digest": hex_digest(b"whatever"),
+        });
+        let mut liar_config = hit_config(Duration::from_millis(10), b"LIAR");
+        liar_config.lookup_body = liar_body;
+        let liar = spawn_script_peer("ssrf-blob", liar_config).await;
+        let (state, _dir) = requesting_state(vec![peer_for(&liar, "liar")], 1 << 20);
+        let won = federate_lookup(&state, GLOBAL_SCOPE, "v1", &["ssrf-blob".to_string()]).await;
+        assert_eq!(won, None);
+        await_count(&liar.lookups, 1).await;
+        // Refused before any download request, on either server.
+        assert_eq!(liar.downloads.load(Ordering::SeqCst), 0);
+        assert_eq!(evil.downloads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn federate_falls_back_when_first_hit_is_corrupt() {
+        let mut corrupt_config = hit_config(Duration::from_millis(10), b"CORRUPT-BYTES");
+        corrupt_config.digest_override = Some(hex_digest(b"something-else-entirely"));
+        let corrupt = spawn_script_peer("fb-blob", corrupt_config).await;
+        let healthy =
+            spawn_script_peer("fb-blob", hit_config(Duration::from_millis(50), b"HEALTHY")).await;
+        let (state, _dir) = requesting_state(
+            vec![peer_for(&corrupt, "corrupt"), peer_for(&healthy, "healthy")],
+            1 << 20,
+        );
+        let won = federate_lookup(&state, GLOBAL_SCOPE, "v1", &["fb-blob".to_string()]).await;
+        assert_eq!(won.as_deref(), Some("fb-blob"));
+        // First responder streamed and failed digest; the fallback
+        // served the import.
+        await_count(&corrupt.downloads, 1).await;
+        await_count(&healthy.downloads, 1).await;
+        let entry = state
+            .store
+            .lookup(GLOBAL_SCOPE, "v1", &["fb-blob".to_string()])
+            .unwrap();
+        let path = state.store.archive_path(entry.id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"HEALTHY");
     }
 }

@@ -12,6 +12,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide staging counter: paired with the pid, every
+/// staged temp path is unique even for concurrent same-digest
+/// uploads (and across daemons sharing a directory).
+static CAS_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -295,8 +301,22 @@ impl CacheStore {
         let text =
             serde_json::to_string(&index).map_err(|e| format!("cannot encode index: {e}"))?;
         let tmp = self.dir.join("index.json.tmp");
-        std::fs::write(&tmp, text)
-            .map_err(|e| format!("cannot write index {}: {e}", tmp.display()))?;
+        {
+            // Explicit handle, synced and closed before the rename
+            // (Windows refuses to rename open files): a crash can
+            // only ever leave the previous complete index behind.
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|e| format!("cannot write index {}: {e}", tmp.display()))?;
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write index {}: {e}", tmp.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("cannot sync index {}: {e}", tmp.display()))?;
+        }
         std::fs::rename(&tmp, self.dir.join("index.json"))
             .map_err(|e| format!("cannot commit index: {e}"))?;
         Ok(())
@@ -675,6 +695,17 @@ impl CacheStore {
         let _ = self.persist();
     }
 
+    /// Fetch a unique staged path for one CAS upload: the pid plus
+    /// a process-wide counter keep concurrent PUTs for the same
+    /// digest from ever colliding on one temp file. The `.tmp`
+    /// suffix keeps crash orphans swept by [`Self::open`].
+    pub fn stage_cas_temp_path(&self, sha256: &str) -> PathBuf {
+        let n = CAS_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        self.dir
+            .join(format!("cas-{sha256}.{}.{n}.tmp", std::process::id()))
+            .to_path_buf()
+    }
+
     /// Store bytes whose SHA-256 must equal `expected`. `Ok(true)` is a
     /// new object. `Ok(false)` means that digest was already present.
     pub fn put_cas(&self, scope: &str, expected: &str, bytes: &[u8]) -> Result<bool, String> {
@@ -686,17 +717,47 @@ impl CacheStore {
                 self.max_bytes
             ));
         }
-        let tmp = self.dir.join(format!("cas-{expected}.tmp"));
+        let tmp = self.stage_cas_temp_path(expected);
         std::fs::write(&tmp, bytes).map_err(|err| format!("cas stage: {err}"))?;
-        let actual = match hash_file_hex(&tmp) {
+        self.put_cas_from_staged(scope, expected, &tmp, size, None)
+    }
+
+    /// Commit a staged file as the CAS object `expected`: budget
+    /// check, on-disk SHA-256 verification, atomic rename, LRU
+    /// eviction. `Ok(false)` means that digest was already present
+    /// (no clobber). `actual_sha256`, when given, must agree with
+    /// the re-hashed bytes (streaming callers pass their pumped
+    /// digest). The staged file is removed on every path except a
+    /// successful commit (which renames it away).
+    pub fn put_cas_from_staged(
+        &self,
+        scope: &str,
+        expected: &str,
+        staged: &Path,
+        size: u64,
+        actual_sha256: Option<&str>,
+    ) -> Result<bool, String> {
+        let _sample = self.sample_cas();
+        if size > self.max_bytes {
+            let _ = std::fs::remove_file(staged);
+            return Err(format!(
+                "cas object too large: {size} bytes exceeds {} byte ceiling",
+                self.max_bytes
+            ));
+        }
+        let actual = match hash_file_hex(staged) {
             Ok(digest) => digest,
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(staged);
                 return Err(format!("cas hash: {err}"));
             }
         };
+        if actual_sha256.is_some_and(|claimed| claimed != actual) {
+            let _ = std::fs::remove_file(staged);
+            return Err("cas digest mismatch".to_string());
+        }
         if actual != expected {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(staged);
             return Err("cas digest mismatch".to_string());
         }
         let already = self.inner.lock().ok().is_some_and(|inner| {
@@ -705,14 +766,25 @@ impl CacheStore {
             })
         });
         if already {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(staged);
             return Ok(false);
         }
         let file = entry_filename(scope, CAS_VERSION, expected);
-        std::fs::rename(&tmp, self.dir.join(&file)).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("cas commit: {err}")
-        })?;
+        if let Err(err) = std::fs::rename(staged, self.dir.join(&file)) {
+            let _ = std::fs::remove_file(staged);
+            // A lost commit race (concurrent same-digest PUT) reads
+            // as already-present instead of a 500 — including on
+            // platforms where rename refuses to overwrite.
+            let raced = self.inner.lock().ok().is_some_and(|inner| {
+                inner.entries.values().any(|entry| {
+                    entry.scope == scope && entry.version == CAS_VERSION && entry.key == expected
+                })
+            });
+            if raced {
+                return Ok(false);
+            }
+            return Err(format!("cas commit: {err}"));
+        }
         let mut inner = self
             .inner
             .lock()
@@ -1496,5 +1568,140 @@ mod tests {
         let store = CacheStore::open(dir.path(), 1 << 30).unwrap();
         let entry = store.lookup(GLOBAL_SCOPE, "v", &["k".to_string()]).unwrap();
         assert_eq!(entry.sha256, None);
+    }
+
+    #[test]
+    fn staged_cas_commit_round_trips_and_dedups() {
+        let (_dir, store) = store(1 << 20);
+        let bytes = b"staged-bytes";
+        let digest = hex_of(bytes);
+        let staged = store.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, bytes).unwrap();
+        assert!(store
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &digest,
+                &staged,
+                bytes.len() as u64,
+                Some(&digest)
+            )
+            .unwrap());
+        // Committed away: the temp path is gone, the object reads back.
+        assert!(!staged.exists());
+        let (path, size) = store.get_cas(GLOBAL_SCOPE, &digest).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Second commit of the same digest: already-present, no clobber.
+        let staged = store.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, bytes).unwrap();
+        assert!(!store
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &digest,
+                &staged,
+                bytes.len() as u64,
+                Some(&digest)
+            )
+            .unwrap());
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn staged_cas_commit_cleans_up_on_every_error() {
+        let (dir, tight) = store(8);
+        let bytes = b"0123456789";
+        let digest = hex_of(bytes);
+        let no_tmps = || {
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("cache"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        };
+        // Oversize.
+        let staged = tight.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, bytes).unwrap();
+        let err = tight
+            .put_cas_from_staged(GLOBAL_SCOPE, &digest, &staged, bytes.len() as u64, None)
+            .unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        no_tmps();
+        // Digest mismatch against the expected name.
+        let (dir2, store2) = store(1 << 20);
+        let staged = store2.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, bytes).unwrap();
+        let err = store2
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &"0".repeat(64),
+                &staged,
+                bytes.len() as u64,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("digest mismatch"), "{err}");
+        // Claimed digest disagreeing with the re-hashed bytes.
+        let staged = store2.stage_cas_temp_path(&digest);
+        std::fs::write(&staged, bytes).unwrap();
+        let err = store2
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &digest,
+                &staged,
+                bytes.len() as u64,
+                Some(&"1".repeat(64)),
+            )
+            .unwrap_err();
+        assert!(err.contains("digest mismatch"), "{err}");
+        // Missing staged file.
+        let err = store2
+            .put_cas_from_staged(
+                GLOBAL_SCOPE,
+                &digest,
+                &store2.stage_cas_temp_path("absent"),
+                0,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("cas hash"), "{err}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir2.path().join("cache"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn staged_temp_paths_never_collide() {
+        let (_dir, store) = store(1 << 20);
+        let digest = "a".repeat(64);
+        let first = store.stage_cas_temp_path(&digest);
+        let second = store.stage_cas_temp_path(&digest);
+        assert_ne!(first, second);
+        for path in [&first, &second] {
+            assert!(path.extension().is_some_and(|ext| ext == "tmp"));
+            assert!(path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("cas-")));
+        }
+    }
+
+    #[test]
+    fn persist_leaves_a_valid_index_and_no_residue() {
+        let (dir, store) = store(1 << 20);
+        assert!(store.put_cas(GLOBAL_SCOPE, &hex_of(b"a"), b"a").unwrap());
+        let cache_dir = dir.path().join("cache");
+        assert!(!cache_dir.join("index.json.tmp").exists());
+        let text = std::fs::read_to_string(cache_dir.join("index.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["version"], serde_json::json!(INDEX_SCHEMA_VERSION));
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+        // Reload proves the persisted bytes are complete and current.
+        drop(store);
+        let reopened = CacheStore::open(&cache_dir, 1 << 20).unwrap();
+        assert!(reopened.get_cas(GLOBAL_SCOPE, &hex_of(b"a")).is_some());
     }
 }
