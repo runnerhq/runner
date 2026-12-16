@@ -14,9 +14,8 @@
 //!   semantics and the `Runner-Object` signature below qualifies.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use super::{
     gate_holder, sync_dir, unix_ms, CoordinatorSnapshot, HaBackend, HaEnvelope, HaLease, HaReject,
@@ -194,6 +193,9 @@ impl FileObjectStore {
     /// or it self-deadlocks re-acquiring `StoreLock`.
     fn get_unlocked(&self, key: &str) -> Result<Option<ObjectVersion>, String> {
         let object = self.object_path(key)?;
+        let etag_path = self.etag_path(key)?;
+        reject_object_symlink(&object, key)?;
+        reject_object_symlink(&etag_path, key)?;
         if !object.is_file() {
             return Ok(None);
         }
@@ -207,6 +209,21 @@ impl FileObjectStore {
         };
         Ok(Some(ObjectVersion { bytes, etag }))
     }
+}
+
+/// Refuse symlinks on object and `.etag` paths: a swapped
+/// sidecar fails closed instead of steering a CAS read or write
+/// off-directory. Missing paths stay the caller's normal `None`.
+fn reject_object_symlink(path: &Path, key: &str) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("ha object stat {}: {err}", key.trim())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("ha object symlink refused: {}", path.display()));
+    }
+    Ok(())
 }
 
 impl ObjectStore for FileObjectStore {
@@ -238,6 +255,10 @@ impl ObjectStore for FileObjectStore {
         let lock_path = self.cas_lock_path(key).map_err(ObjectCasError::Transport)?;
         let _held = runner_core::auth::store::StoreLock::acquire(&lock_path)
             .map_err(|err| ObjectCasError::Transport(format!("ha object lock: {err}")))?;
+        // Guard the write paths explicitly (the basis read below
+        // re-guards): a swapped link must fail the CAS, not steer it.
+        reject_object_symlink(&object, key).map_err(ObjectCasError::Transport)?;
+        reject_object_symlink(&etag_path, key).map_err(ObjectCasError::Transport)?;
         let current = self.get_unlocked(key).map_err(ObjectCasError::Transport)?;
         let basis_ok = match (current.as_ref(), etag) {
             (None, None) => true,
@@ -471,10 +492,7 @@ impl HttpObjectStore {
         let region = region.trim().to_string();
         let (tx, rx) = std::sync::mpsc::channel::<ObjectHttpJob>();
         std::thread::spawn(move || {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .ok();
+            let client = super::build_ha_http_client();
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -483,16 +501,16 @@ impl HttpObjectStore {
             };
             while let Ok(job) = rx.recv() {
                 let out = match client.as_ref() {
-                    Some(client) => runtime.block_on(object_http_round_trip(
+                    Ok(client) => runtime.block_on(object_http_round_trip(
                         client,
                         &base,
                         &region,
                         credentials.as_ref(),
                         job.op,
                     )),
-                    None => Err(ObjectHttpFail::Transport(
-                        "ha object http client build failed".to_string(),
-                    )),
+                    Err(err) => Err(ObjectHttpFail::Transport(format!(
+                        "ha object http client build failed: {err}"
+                    ))),
                 };
                 let _ = job.respond.send(out);
             }
@@ -677,14 +695,11 @@ async fn object_http_round_trip(
     }
     match op {
         ObjectHttpOp::Get { .. } => {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|err| transport("GET body", err))?;
-            Ok(ObjectHttpOut::Version(ObjectVersion {
-                bytes: bytes.to_vec(),
-                etag,
-            }))
+            let bytes =
+                super::read_bounded_ha_body(response, super::MAX_HA_HTTP_BYTES, "object GET")
+                    .await
+                    .map_err(ObjectHttpFail::Transport)?;
+            Ok(ObjectHttpOut::Version(ObjectVersion { bytes, etag }))
         }
         ObjectHttpOp::Put { .. } => Ok(ObjectHttpOut::Stored(etag)),
     }
@@ -692,6 +707,8 @@ async fn object_http_round_trip(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::response::IntoResponse as _;
 
     use super::super::HaRole;
@@ -1162,6 +1179,189 @@ mod tests {
         let err = anonymous.get("envelope.json").expect_err("refused");
         assert!(err.contains("401"), "{err}");
         serve.abort();
+    }
+
+    #[derive(Clone)]
+    struct ObjectRedirectTrap {
+        status: axum::http::StatusCode,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        authed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn object_redirect_away(
+        axum::extract::State(trap): axum::extract::State<ObjectRedirectTrap>,
+    ) -> impl axum::response::IntoResponse {
+        (
+            trap.status,
+            [(axum::http::header::LOCATION, "/evil-trap")],
+            "redirect",
+        )
+    }
+
+    async fn object_evil_trap(
+        axum::extract::State(trap): axum::extract::State<ObjectRedirectTrap>,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> impl axum::response::IntoResponse {
+        use std::sync::atomic::Ordering;
+        trap.hits.fetch_add(1, Ordering::SeqCst);
+        if request.headers().contains_key("authorization")
+            || request.headers().contains_key("x-object-timestamp")
+        {
+            trap.authed.fetch_add(1, Ordering::SeqCst);
+        }
+        // A valid-looking version: a client that followed the
+        // redirect would succeed, so any success here is a leak.
+        (
+            [(axum::http::header::ETAG, "\"v1\"")],
+            axum::body::Body::from("evil-bytes"),
+        )
+    }
+
+    /// Loopback object mock answering `status` (302/307) redirects
+    /// to `/evil-trap`; returns the root URL, the server task, and
+    /// the trap landing/authed counters.
+    async fn spawn_redirect_object_server(
+        status: axum::http::StatusCode,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let trap = ObjectRedirectTrap {
+            status,
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            authed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        // Axum 0.7 path syntax (`/:key`; braces are 0.8+).
+        let app = axum::Router::new()
+            .route("/:key", axum::routing::get(object_redirect_away))
+            .route(
+                "/evil-trap",
+                axum::routing::get(object_evil_trap).post(object_evil_trap),
+            )
+            .with_state(trap.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // Readiness on the redirect itself with a no-follow
+        // client: a default probe would follow the redirect into
+        // the trap and pollute the counters asserted zero below.
+        let probe = super::super::build_ha_http_client().unwrap();
+        for _ in 0..50 {
+            if probe
+                .get(format!("{base}/envelope.json"))
+                .send()
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (base, serve, trap.hits, trap.authed)
+    }
+
+    // Multi-thread: same blocking-transport reasoning as above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_store_refuses_redirect_without_leaking_hmac() {
+        use std::sync::atomic::Ordering;
+        for status in [
+            axum::http::StatusCode::FOUND,
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            let (base, serve, hits, authed) = spawn_redirect_object_server(status).await;
+            let store = HttpObjectStore::new(
+                &base,
+                "test-region",
+                Some(("test-access".to_string(), "test-secret".to_string())),
+            );
+            let err = store.get("envelope.json").expect_err("redirect must fail");
+            assert!(err.contains(status.as_str()), "{status}: {err}");
+            assert!(!err.contains("test-access"), "{err}");
+            assert!(!err.contains("test-secret"), "{err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect followed");
+            assert_eq!(authed.load(Ordering::SeqCst), 0, "hmac leaked");
+            serve.abort();
+        }
+    }
+
+    // Multi-thread: same blocking-transport reasoning as above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_store_refuses_oversized_get_body() {
+        let big = vec![b'g'; super::super::MAX_HA_HTTP_BYTES + 1];
+        let app = axum::Router::new().route(
+            "/:key",
+            axum::routing::get(move || async move {
+                (
+                    [(axum::http::header::ETAG, "\"v1\"")],
+                    axum::body::Body::from(big.clone()),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let store = HttpObjectStore::new(&base, "test-region", None);
+        let err = store.get("big.json").expect_err("oversized body must fail");
+        assert!(err.contains("too large"), "{err}");
+        serve.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_store_refuses_symlinked_object_and_etag() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-objlink-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let store = FileObjectStore::open(&dir).unwrap();
+        // Missing stays the normal `None`.
+        assert!(store.get("absent.json").unwrap().is_none());
+        store.put_if_match("linked.json", b"one", None).unwrap();
+        let object = dir.join("linked.json");
+        let etag_path = dir.join("linked.json.etag");
+        let object_backup = std::fs::read(&object).unwrap();
+        let etag_backup = std::fs::read(&etag_path).unwrap();
+        std::fs::write(dir.join("target.json"), b"off-directory").unwrap();
+        // A symlinked object refuses reads and writes.
+        std::fs::remove_file(&object).unwrap();
+        std::os::unix::fs::symlink(dir.join("target.json"), &object).unwrap();
+        let err = store.get("linked.json").expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = store
+            .put_if_match("linked.json", b"two", Some("v1"))
+            .expect_err("link must refuse");
+        assert!(
+            matches!(err, ObjectCasError::Transport(ref msg) if msg.contains("symlink")),
+            "{err:?}"
+        );
+        // Restored object, symlinked sidecar: refuses too.
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(&object, &object_backup).unwrap();
+        std::fs::remove_file(&etag_path).unwrap();
+        std::os::unix::fs::symlink(dir.join("target.json"), &etag_path).unwrap();
+        let err = store.get("linked.json").expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = store
+            .put_if_match("linked.json", b"two", Some("v1"))
+            .expect_err("link must refuse");
+        assert!(
+            matches!(err, ObjectCasError::Transport(ref msg) if msg.contains("symlink")),
+            "{err:?}"
+        );
+        // Restored pair works again: the guard refused the links,
+        // not the key.
+        std::fs::remove_file(&etag_path).unwrap();
+        std::fs::write(&etag_path, &etag_backup).unwrap();
+        let version = store.get("linked.json").unwrap().unwrap();
+        assert_eq!(version.bytes, b"one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Multi-thread: same blocking-transport reasoning as above.

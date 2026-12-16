@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
 use serde::{Deserialize, Serialize};
 
 use crate::control_plane::fleet::FleetCheckpoint;
@@ -451,10 +454,7 @@ impl HttpHaBackend {
             // bound to the I/O reactor of the runtime that opened
             // them, so sharing one client across worker runtimes
             // would hang reuse on a foreign reactor.
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .ok();
+            let client = build_ha_http_client();
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -463,15 +463,13 @@ impl HttpHaBackend {
             };
             while let Ok(job) = rx.recv() {
                 let out = match client.as_ref() {
-                    Some(client) => runtime.block_on(ha_http_round_trip(
+                    Ok(client) => runtime.block_on(ha_http_round_trip(
                         client,
                         &base,
                         token.as_deref(),
                         job.op,
                     )),
-                    None => Err(HaHttpFail::Transport(
-                        "ha http client build failed".to_string(),
-                    )),
+                    Err(err) => Err(HaHttpFail::Transport(err.clone())),
                 };
                 let _ = job.respond.send(out);
             }
@@ -599,14 +597,19 @@ async fn ha_http_round_trip(
                 .map_err(|err| transport(format!("ha lease GET: {err}")))?;
             if !response.status().is_success() {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
+                let body = read_bounded_ha_body(response, MAX_HA_ERROR_BYTES, "lease GET")
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
                 let body: String = body.chars().take(300).collect();
                 return Err(transport(format!("ha lease GET: HTTP {status} {body}")));
             }
-            let pair: HaLeasePair = response
-                .json()
-                .await
-                .map_err(|err| transport(format!("ha lease decode: {err}")))?;
+            let pair: HaLeasePair = serde_json::from_slice(
+                &read_bounded_ha_body(response, MAX_HA_HTTP_BYTES, "lease GET")
+                    .await
+                    .map_err(transport)?,
+            )
+            .map_err(|err| transport(format!("ha lease decode: {err}")))?;
             Ok(HaHttpPair {
                 lease: pair.lease,
                 snapshot: pair.snapshot,
@@ -634,16 +637,23 @@ async fn ha_http_round_trip(
                 .map_err(|err| transport(format!("ha lease POST: {err}")))?;
             let status = response.status();
             if status.is_success() {
-                let pair: HaLeasePair = response
-                    .json()
-                    .await
-                    .map_err(|err| transport(format!("ha lease decode: {err}")))?;
+                let pair: HaLeasePair = serde_json::from_slice(
+                    &read_bounded_ha_body(response, MAX_HA_HTTP_BYTES, "lease POST")
+                        .await
+                        .map_err(transport)?,
+                )
+                .map_err(|err| transport(format!("ha lease decode: {err}")))?;
                 return Ok(HaHttpPair {
                     lease: pair.lease,
                     snapshot: pair.snapshot,
                 });
             }
-            let raw: serde_json::Value = response.json().await.unwrap_or_default();
+            let raw: serde_json::Value =
+                read_bounded_ha_body(response, MAX_HA_ERROR_BYTES, "lease POST")
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
             if status == reqwest::StatusCode::CONFLICT {
                 if let Some(reject) = classify_lease_conflict(&raw, expected_term) {
                     return Err(HaHttpFail::Conflict(reject));
@@ -688,8 +698,29 @@ fn classify_lease_conflict(body: &serde_json::Value, expected_term: u64) -> Opti
     }
 }
 
+/// `symlink_metadata` probe for HA state paths. Symlinks and
+/// non-regular files fail closed; `Ok(false)` is the missing-path
+/// case the callers treat as their normal empty state.
+fn ha_state_exists(path: &Path, what: &str) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("ha stat {what} {}: {err}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("ha {what} symlink refused: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "ha {what} non-regular file refused: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
 fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
-    if !path.is_file() {
+    if !ha_state_exists(path, "checkpoint")? {
         return Ok(None);
     }
     let text =
@@ -737,6 +768,7 @@ fn store_envelope(
 
 fn compact_wal(dir: &Path, term: u64) -> Result<(), String> {
     let path = dir.join("wal.jsonl");
+    ha_state_exists(&path, "wal")?;
     let text = fs::read_to_string(&path).unwrap_or_default();
     let mut kept = String::new();
     for line in text.lines() {
@@ -769,11 +801,21 @@ fn sync_dir(_dir: &Path) -> Result<(), String> {
 fn append_wal(dir: &Path, file_name: &str, term: u64) -> Result<(), String> {
     let record = serde_json::json!({ "file": file_name, "term": term });
     let line = serde_json::to_string(&record).map_err(|err| format!("ha wal encode: {err}"))?;
-    let mut wal = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("wal.jsonl"))
+    let path = dir.join("wal.jsonl");
+    ha_state_exists(&path, "wal")?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut wal = options
+        .open(&path)
         .map_err(|err| format!("ha wal open: {err}"))?;
+    // Creation mode only applies to new files: enforce owner-only
+    // on the pre-existing WAL too (the symlink guard above already
+    // refused links, so this cannot chmod through one).
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("ha wal permissions: {err}"))?;
     writeln!(wal, "{line}").map_err(|err| format!("ha wal write: {err}"))?;
     wal.sync_all().map_err(|err| format!("ha wal sync: {err}"))
 }
@@ -1489,21 +1531,89 @@ pub fn coordinator_from_config(
     Ok(coordinator)
 }
 
-/// Control-plane lease roots: parseable URLs with an `http` or
-/// `https` scheme (the bearer authenticates; plain HTTP stays
-/// available for loopback test rigs).
-fn valid_http_url(url: &str) -> bool {
-    reqwest::Url::parse(url.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+/// Cap on HA HTTP success bodies (lease pairs, object GETs): a
+/// compromised or confused endpoint cannot OOM the coordinator.
+pub(super) const MAX_HA_HTTP_BYTES: usize = 4 * 1024 * 1024;
+/// Cap on HA HTTP error bodies: enough for any diagnostic JSON,
+/// never enough for an allocation bomb.
+pub(super) const MAX_HA_ERROR_BYTES: usize = 64 * 1024;
+
+/// Shared HA HTTP client. Redirects are disabled: a `302` from a
+/// lease or object endpoint must surface as an error, never carry
+/// the bearer or HMAC signature to the redirect target. Connect
+/// and total timeouts stay at 2s so a stalled socket cannot wedge
+/// a lease tick.
+pub(super) fn build_ha_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|err| format!("ha http client build failed: {err}"))
 }
 
-fn ha_http() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+/// Bounded body read. Refuses upfront when `Content-Length`
+/// already exceeds `cap` (a lying or huge length never allocates),
+/// then accumulates chunks and fails closed past `cap` for
+/// lengthless (chunked) bodies. `role` names the caller in errors.
+pub(super) async fn read_bounded_ha_body(
+    mut response: reqwest::Response,
+    cap: usize,
+    role: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(declared) = response.content_length() {
+        let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+        if declared > cap {
+            return Err(format!(
+                "ha {role} body too large: {declared} bytes (cap {cap})"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|err| format!("ha {role} body: {err}"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len() + chunk.len() > cap {
+            return Err(format!("ha {role} body too large (cap {cap} bytes)"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Control-plane lease roots: parseable URLs with an `http` or
+/// `https` scheme (the bearer authenticates; plain HTTP stays
+/// available for loopback test rigs). Userinfo, query strings,
+/// and fragments are refused: credentials must ride headers, and
+/// a smuggled `?`/`#` suffix must not steer the derived endpoint.
+fn valid_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed.host_str().is_none_or(|host| host.is_empty()) {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    parsed.query().is_none() && parsed.fragment().is_none()
+}
+
+fn ha_http() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(build_ha_http_client)
+        .as_ref()
+        .map_err(|err| err.clone())
 }
 
 /// Push a checkpoint to a standby. Air-gapped mode returns before any
@@ -1532,8 +1642,13 @@ pub async fn push_standby_authed(
     if url.is_empty() {
         return Err("ha standby url is empty".to_string());
     }
+    // Hygiene before dialing: no bearer leaves for a URL with
+    // userinfo, a query string, a fragment, or a non-http(s) scheme.
+    if !valid_http_url(url) {
+        return Err(format!("ha standby url rejected: {url:?}"));
+    }
     let endpoint = format!("{}/api/v1/ha/replicate", url.trim_end_matches('/'));
-    let mut request = ha_http().post(endpoint).json(body);
+    let mut request = ha_http()?.post(endpoint).json(body);
     if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
         request = request.bearer_auth(token);
     }
@@ -1543,7 +1658,10 @@ pub async fn push_standby_authed(
         .map_err(|err| format!("ha replicate: {err}"))?;
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = read_bounded_ha_body(response, MAX_HA_ERROR_BYTES, "replicate")
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
         return Err(format!("ha replicate: HTTP {status} {text}"));
     }
     Ok(())
@@ -2994,5 +3112,421 @@ mod tests {
         assert!(validate_ha_strict(&ha).is_err());
         ha.object_key = Some("ha/envelope.json".to_string());
         assert!(validate_ha_strict(&ha).is_ok());
+    }
+
+    #[test]
+    fn valid_http_url_rejects_userinfo_query_fragment() {
+        for url in [
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1/ha",
+            "http://localhost:9/x",
+            "https://ha.internal:8443",
+            "https://[::1]/ha",
+        ] {
+            assert!(valid_http_url(url), "{url}");
+        }
+        for url in [
+            "",
+            "not a url",
+            "ftp://ha.internal/lease",
+            "gopher://ha.internal",
+            "http://",
+            "http://user@127.0.0.1:1/",
+            "http://user:pass@127.0.0.1:1/",
+            "https://ha.internal/?q=1",
+            "https://ha.internal/#frag",
+            "http://127.0.0.1:1/ha?a=b#c",
+        ] {
+            assert!(!valid_http_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn push_standby_authed_rejects_unclean_urls_without_dialing() {
+        let body = CoordinatorSnapshot::default();
+        for url in [
+            "ftp://standby.internal/ha",
+            "http://user:pass@127.0.0.1:1/",
+            "http://127.0.0.1:1/ha?x=1",
+            "http://127.0.0.1:1/ha#frag",
+        ] {
+            let err = push_standby_authed(url, false, &body, Some("secret"))
+                .await
+                .expect_err("unclean url must refuse");
+            assert!(err.contains("rejected"), "{url}: {err}");
+            // Refused before dialing: no transport noise, no leak.
+            assert!(!err.contains("secret"), "{url}: {err}");
+        }
+    }
+
+    #[derive(Clone)]
+    struct RedirectTrap {
+        status: axum::http::StatusCode,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        authed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn redirect_away(
+        axum::extract::State(trap): axum::extract::State<RedirectTrap>,
+    ) -> impl axum::response::IntoResponse {
+        (
+            trap.status,
+            [(axum::http::header::LOCATION, "/evil-trap")],
+            "redirect",
+        )
+    }
+
+    async fn evil_trap(
+        axum::extract::State(trap): axum::extract::State<RedirectTrap>,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> impl axum::response::IntoResponse {
+        use std::sync::atomic::Ordering;
+        trap.hits.fetch_add(1, Ordering::SeqCst);
+        if request.headers().contains_key("authorization") {
+            trap.authed.fetch_add(1, Ordering::SeqCst);
+        }
+        // A valid-looking pair: a client that followed the
+        // redirect would succeed, so any success here is a leak.
+        axum::Json(serde_json::json!({
+            "lease": {
+                "term": 9,
+                "holder_id": "evil",
+                "role": "active",
+                "leased_until_ms": 9_999_999_999u64,
+            },
+            "snapshot": CoordinatorSnapshot::default(),
+        }))
+    }
+
+    /// Loopback lease/replicate mock answering `status` (302/307)
+    /// redirects to `/evil-trap`; returns the root URL, the server
+    /// task, and the trap landing/authed counters.
+    async fn spawn_redirect_ha_server(
+        status: axum::http::StatusCode,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let trap = RedirectTrap {
+            status,
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            authed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/ha/lease",
+                axum::routing::get(redirect_away).post(redirect_away),
+            )
+            .route("/api/v1/ha/replicate", axum::routing::post(redirect_away))
+            .route("/evil-trap", axum::routing::get(evil_trap).post(evil_trap))
+            .with_state(trap.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // Readiness on the redirect itself with a no-follow
+        // client: a default probe would follow the redirect into
+        // the trap and pollute the counters asserted zero below.
+        let probe = build_ha_http_client().unwrap();
+        for _ in 0..50 {
+            if probe
+                .get(format!("{base}/api/v1/ha/lease"))
+                .send()
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (base, serve, trap.hits, trap.authed)
+    }
+
+    // Multi-thread: sync backend calls block one worker on the
+    // transport thread while the mock answers on another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_backend_refuses_redirects_without_following() {
+        use std::sync::atomic::Ordering;
+        for status in [
+            axum::http::StatusCode::FOUND,
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            let (base, serve, hits, authed) = spawn_redirect_ha_server(status).await;
+            let backend = HttpHaBackend::new(&base, Some("lease-bearer".to_string()));
+            let err = backend.load_lease().expect_err("redirect must fail");
+            assert!(err.contains(status.as_str()), "{status}: {err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect followed");
+            assert_eq!(authed.load(Ordering::SeqCst), 0, "bearer leaked");
+            serve.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn push_standby_authed_refuses_redirects_without_leaking_bearer() {
+        use std::sync::atomic::Ordering;
+        for status in [
+            axum::http::StatusCode::FOUND,
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            let (base, serve, hits, authed) = spawn_redirect_ha_server(status).await;
+            let err = push_standby_authed(
+                &base,
+                false,
+                &CoordinatorSnapshot::default(),
+                Some("replication-bearer"),
+            )
+            .await
+            .expect_err("redirect must fail");
+            assert!(err.contains(status.as_str()), "{status}: {err}");
+            assert!(!err.contains("replication-bearer"), "{err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect followed");
+            assert_eq!(authed.load(Ordering::SeqCst), 0, "bearer leaked");
+            serve.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn push_standby_authed_still_replicates_to_clean_urls() {
+        let app = axum::Router::new().route(
+            "/api/v1/ha/replicate",
+            axum::routing::post(|| async { axum::http::StatusCode::OK }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        push_standby_authed(
+            &base,
+            false,
+            &CoordinatorSnapshot::default(),
+            Some("replication-bearer"),
+        )
+        .await
+        .unwrap();
+        serve.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ha_body_enforces_declared_and_streamed_caps() {
+        use tokio::io::AsyncWriteExt as _;
+        let client = build_ha_http_client().unwrap();
+        // A lying `Content-Length` (huge declared, tiny sent)
+        // refuses upfront, before the body is ever read. Served
+        // over a raw socket: hyper rightly panics when a handler
+        // declares a length its own body contradicts.
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_base = format!("http://{}", raw.local_addr().unwrap());
+        let raw_serve = tokio::spawn(async move {
+            let (mut socket, _) = raw.accept().await.unwrap();
+            // Drain the request head before answering: replying to
+            // an unread socket trips the client's state machine.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            use tokio::io::AsyncReadExt as _;
+            while !head.ends_with(b"\r\n\r\n") {
+                if socket.read_exact(&mut byte).await.is_err() || head.len() > 8192 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 999999999\r\nconnection: close\r\n\r\ntiny",
+                )
+                .await
+                .unwrap();
+            // Hold the socket past the client's upfront refusal
+            // so no early-EOF error can mask the declared-length
+            // refusal (aborted below; never actually waited out).
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let lying = client
+            .get(format!("{raw_base}/lying"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lying.content_length(), Some(999_999_999));
+        let err = read_bounded_ha_body(lying, 64, "test")
+            .await
+            .expect_err("lying length must refuse");
+        assert!(err.contains("too large"), "{err}");
+        assert!(err.contains("999999999"), "{err}");
+        raw_serve.abort();
+        // ... while a lengthless chunked stream accumulates to
+        // the cap, then refuses.
+        async fn streamed() -> impl axum::response::IntoResponse {
+            let chunks = futures_util::stream::iter(
+                (0..65).map(|_| Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))),
+            );
+            axum::body::Body::from_stream(chunks)
+        }
+        let app = axum::Router::new().route("/streamed", axum::routing::get(streamed));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let streamed = client.get(format!("{base}/streamed")).send().await.unwrap();
+        assert_eq!(streamed.content_length(), None);
+        let err = read_bounded_ha_body(streamed, 64, "test")
+            .await
+            .expect_err("stream past cap must refuse");
+        assert!(err.contains("too large"), "{err}");
+        serve.abort();
+        // Under-cap bodies pass through byte-identical.
+        let small = axum::http::Response::builder()
+            .body(reqwest::Body::from("exact-bytes"))
+            .unwrap();
+        let bytes = read_bounded_ha_body(reqwest::Response::from(small), 64, "test")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"exact-bytes");
+    }
+
+    /// Loopback lease mock answering one fixed status + body.
+    async fn spawn_lease_body_server(
+        status: axum::http::StatusCode,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/api/v1/ha/lease",
+            axum::routing::get(move || async move {
+                (
+                    status,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body.clone(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let probe = reqwest::Client::new();
+        for _ in 0..50 {
+            if probe
+                .get(format!("{base}/api/v1/ha/lease"))
+                .send()
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (base, serve)
+    }
+
+    // Multi-thread: same blocking-transport reasoning as above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_backend_refuses_oversized_lease_body() {
+        let (base, serve) = spawn_lease_body_server(
+            axum::http::StatusCode::OK,
+            vec![b'x'; MAX_HA_HTTP_BYTES + 1],
+        )
+        .await;
+        let backend = HttpHaBackend::new(&base, None);
+        let err = backend.load_lease().expect_err("oversized body must fail");
+        assert!(err.contains("too large"), "{err}");
+        serve.abort();
+    }
+
+    // Multi-thread: same blocking-transport reasoning as above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_backend_bounds_error_bodies() {
+        // 1 MiB of sentinel behind a 500: the error must stay
+        // short and sentinel-free instead of slurping the body.
+        let mut body = vec![b'S', b'E', b'N', b'T', b'I', b'N', b'E', b'L'];
+        body.resize(1024 * 1024, b'p');
+        let (base, serve) =
+            spawn_lease_body_server(axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).await;
+        let backend = HttpHaBackend::new(&base, None);
+        let err = backend.load_lease().expect_err("500 must fail");
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(!err.contains("SENTINEL"), "{err}");
+        assert!(err.len() < 2000, "{err}");
+        serve.abort();
+    }
+
+    #[test]
+    fn checkpoint_refuses_non_regular_files_and_missing_is_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-state-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing stays the normal empty case.
+        let missing: Option<serde_json::Value> = load_json(&dir.join("absent.json")).unwrap();
+        assert!(missing.is_none());
+        // A directory at the checkpoint path fails closed.
+        let nested = dir.join("nested.json");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = load_json::<serde_json::Value>(&nested).expect_err("dir must refuse");
+        assert!(err.contains("non-regular"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_and_wal_refuse_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-link-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        std::fs::write(&real, "{}").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = load_json::<serde_json::Value>(&link).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        // A symlinked wal.jsonl refuses both append and compact.
+        let wal = dir.join("wal.jsonl");
+        std::os::unix::fs::symlink(&real, &wal).unwrap();
+        let err = append_wal(&dir, "envelope.json", 1).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = compact_wal(&dir, 1).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_jsonl_is_created_and_enforced_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "runner-ha-wal-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        append_wal(&dir, "envelope.json", 1).unwrap();
+        let mode = std::fs::metadata(dir.join("wal.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "fresh wal mode {mode:o}");
+        // A pre-existing group-readable WAL is tightened on append.
+        std::fs::set_permissions(
+            dir.join("wal.jsonl"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        append_wal(&dir, "envelope.json", 2).unwrap();
+        let mode = std::fs::metadata(dir.join("wal.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "enforced wal mode {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
