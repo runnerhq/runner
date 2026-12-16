@@ -455,11 +455,69 @@ pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
     pairs
 }
 
+/// Cap on config/env/profile file reads: configs are small TOML,
+/// never megabytes.
+pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Guarded config read: the leaf is judged without following links
+/// (symlinked ancestors keep working), opened `O_NOFOLLOW` on Unix,
+/// re-verified as a regular file, and read bounded. Missing files,
+/// symlinks, non-regular files, and oversize files all fail closed.
+/// `context` names the file in errors (`read {context}: ...`), so
+/// load sites keep their historical shapes by passing either a label
+/// (`"profile"`) or the path display.
+fn read_regular_config_text(path: &Path, context: &str) -> Result<String, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            return Err(format!("read {context}: {e}"));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("read {context}: refusing symlink"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("read {context}: refusing non-regular file"));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("read {context}: {e}"))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).map_err(|e| format!("read {context}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("read {context}: {e}"))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!("read {context}: refusing non-regular file"));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {context}: {e}"))?;
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "read {context}: file exceeds {MAX_CONFIG_FILE_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("read {context}: {e}"))
+}
+
 /// Load variables from the given env file, never overwriting variables that
 /// are already set. Missing/unreadable files load nothing. Returns the number
 /// of variables newly set.
 pub fn load_env_file_from(path: &std::path::Path) -> usize {
-    let text = match fs::read_to_string(path) {
+    // Every refusal (missing, linked, non-regular, oversize) loads
+    // nothing: env must never follow a link into the process.
+    let text = match read_regular_config_text(path, "env file") {
         Ok(text) => text,
         Err(_) => return 0,
     };
@@ -635,8 +693,10 @@ pub fn effective_mode() -> ProfileMode {
 }
 
 /// Parse a profile file. Unknown `mode` values fail the parse (validated).
+/// Symlinked, non-regular, and oversize files fail closed instead of
+/// feeding the overlay (callers ignore profile errors with a warning).
 pub fn load_profile_from(path: &std::path::Path) -> Result<RunnerProfile, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read profile: {e}"))?;
+    let text = read_regular_config_text(path, "profile")?;
     toml::from_str(&text).map_err(|e| format!("parse profile: {e}"))
 }
 
@@ -1909,11 +1969,28 @@ impl RunnerConfig {
     }
 
     /// [`Self::load_checked`] against an explicit path. `None` and a
-    /// missing path are defaults. A path that exists must parse.
+    /// missing path are defaults. A path that exists must parse; a
+    /// symlink (live or dangling) or non-regular file fails closed
+    /// instead of silently falling back to defaults.
     pub fn load_checked_at(path: Option<&Path>) -> Result<Self, String> {
         let mut config = match path {
-            Some(path) if path.exists() => Self::load_from(path)?,
-            _ => Self::default(),
+            Some(path) => match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+                Err(e) => {
+                    return Err(format!("read {}: {e}", path.display()));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!("read {}: refusing symlink", path.display()));
+                }
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(format!(
+                        "read {}: refusing non-regular file",
+                        path.display()
+                    ));
+                }
+                Ok(_) => Self::load_from(path)?,
+            },
+            None => Self::default(),
         };
         apply_runtime_overlays(&mut config);
         Ok(config)
@@ -1927,7 +2004,7 @@ impl RunnerConfig {
         org: Option<&str>,
         repo: Option<(&str, &str)>,
     ) -> Result<Vec<String>, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = read_regular_config_text(path, &path.display().to_string())?;
         let mut table: toml::Table =
             toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
         toml::from_str::<Self>(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
@@ -1973,7 +2050,7 @@ impl RunnerConfig {
 
     /// Load from an explicit path (used by `init`; hermetic, no `$HOME`).
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = read_regular_config_text(path, &path.display().to_string())?;
         toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
     }
 
@@ -3030,5 +3107,103 @@ mod tests {
         ] {
             std::env::remove_var(key);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_checked_at_refuses_live_and_dangling_symlinks() {
+        let dir = crate::test_support::TempDir::new("config-link").unwrap();
+        let target = dir.path().join("target.toml");
+        fs::write(&target, "org = \"acme\"\n").unwrap();
+        // A live link fails closed instead of loading the target ...
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = RunnerConfig::load_checked_at(Some(&link)).expect_err("link must refuse");
+        assert!(err.contains("refusing symlink"), "{err}");
+        let err = RunnerConfig::load_from(&link).expect_err("link must refuse");
+        assert!(err.contains("refusing symlink"), "{err}");
+        // ... as does a dangling link (yesterday: silent defaults).
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("absent.toml"), &link).unwrap();
+        let err = RunnerConfig::load_checked_at(Some(&link)).expect_err("dangling must refuse");
+        assert!(err.contains("refusing symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"org = \"acme\"\n");
+    }
+
+    #[test]
+    fn config_loads_refuse_non_regular_and_oversize() {
+        let dir = crate::test_support::TempDir::new("config-dir").unwrap();
+        // A directory at the config path fails closed on both legs.
+        let sub = dir.path().join("config.toml");
+        std::fs::create_dir(&sub).unwrap();
+        let err = RunnerConfig::load_checked_at(Some(&sub)).expect_err("dir must refuse");
+        assert!(err.contains("non-regular"), "{err}");
+        let err = RunnerConfig::load_from(&sub).expect_err("dir must refuse");
+        assert!(err.contains("non-regular"), "{err}");
+        let err = RunnerConfig::merge_init_document(&sub, None, None).expect_err("dir must refuse");
+        assert!(err.contains("non-regular"), "{err}");
+        // An oversize config fails closed before parsing.
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::write(&sub, vec![b'#'; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+        let err = RunnerConfig::load_from(&sub).expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+        let err = RunnerConfig::load_checked_at(Some(&sub)).expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_ignores_symlinks_without_loading() {
+        let dir = crate::test_support::TempDir::new("runner-env-link").unwrap();
+        let key = "RUNNER_TEST_ENV_LINKED";
+        let prior = std::env::var_os(key);
+        std::env::remove_var(key);
+        let target = dir.path().join("target");
+        fs::write(&target, format!("{key}=from-link\n")).unwrap();
+        let link = dir.path().join("env");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(load_env_file_from(&link), 0);
+        assert!(std::env::var_os(key).is_none());
+        match prior {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn env_file_ignores_non_regular_and_oversize() {
+        let dir = crate::test_support::TempDir::new("runner-env-big").unwrap();
+        let sub = dir.path().join("env");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(load_env_file_from(&sub), 0);
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::write(&sub, vec![b'x'; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+        assert_eq!(load_env_file_from(&sub), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_refuses_symlinks() {
+        let dir = crate::test_support::TempDir::new("profile-link").unwrap();
+        let target = dir.path().join("target.toml");
+        fs::write(&target, "mode = \"enterprise\"\n").unwrap();
+        let link = dir.path().join("runner.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = load_profile_from(&link).expect_err("link must refuse");
+        assert!(err.contains("refusing symlink"), "{err}");
+        assert!(err.contains("read profile"), "{err}");
+    }
+
+    #[test]
+    fn profile_refuses_non_regular_and_oversize() {
+        let dir = crate::test_support::TempDir::new("profile-big").unwrap();
+        let sub = dir.path().join("runner.toml");
+        std::fs::create_dir(&sub).unwrap();
+        let err = load_profile_from(&sub).expect_err("dir must refuse");
+        assert!(err.contains("non-regular"), "{err}");
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::write(&sub, vec![b'x'; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+        let err = load_profile_from(&sub).expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
     }
 }

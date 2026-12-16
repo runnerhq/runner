@@ -17,25 +17,94 @@ pub struct CredentialRequest {
     pub path: Option<String>,
 }
 
+/// Cap on one credential stdin block: git sends a handful of
+/// short `key=value` lines, never megabytes.
+pub const MAX_CREDENTIAL_BLOCK_BYTES: usize = 64 * 1024;
+
 /// Drain one credential block from a line reader: lines until the
 /// first blank line (finding-literal `trim().is_empty()`) or EOF.
 /// Git holds the pipe open waiting for our answer, so reading to EOF
 /// unconditionally would deadlock; stopping at the blank line is the
-/// protocol. I/O errors end the block early.
+/// protocol. I/O errors end the block early with whatever arrived.
+///
+/// Framing is byte-exact (the cursor stops immediately after the
+/// blank-line `\n`), lines accumulate raw so multibyte characters
+/// split across buffer fills still decode, and any over-cap line,
+/// over-cap cumulative block, or undecodable line fails closed with
+/// an empty block instead of a half-truncated host/protocol answer.
+/// Fold one finished line into the block: `Ok(true)` ends the
+/// block at a blank line, `Ok(false)` continues, `Err` fails closed
+/// (undecodable, over-cap line, or over-cap cumulative block).
+fn push_block_line(block: &mut String, raw: Vec<u8>) -> Result<bool, ()> {
+    let line = String::from_utf8(raw).map_err(|_| ())?;
+    if line.trim().is_empty() {
+        return Ok(true);
+    }
+    if line.len() > MAX_CREDENTIAL_BLOCK_BYTES
+        || block.len() + line.len() > MAX_CREDENTIAL_BLOCK_BYTES
+    {
+        return Err(());
+    }
+    block.push_str(&line);
+    Ok(false)
+}
+
 pub fn read_credential_block<R: BufRead>(reader: &mut R) -> String {
     let mut block = String::new();
-    let mut line = String::new();
+    let mut pending: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if line.trim().is_empty() {
+        // Split one line off the front without over-consuming: the
+        // cursor must stop exactly after the blank-line `\n`.
+        let line_complete = {
+            let available = match reader.fill_buf() {
+                Ok([]) => {
+                    // Clean EOF: a dangling unterminated line is
+                    // still a line.
+                    if pending.is_empty() {
+                        break;
+                    }
+                    match push_block_line(&mut block, std::mem::take(&mut pending)) {
+                        Ok(_) => break,
+                        Err(_) => return String::new(),
+                    }
+                }
+                Ok(buf) => buf,
+                Err(_) => break,
+            };
+            let take = match available.iter().position(|b| *b == b'\n') {
+                Some(nl) => nl + 1,
+                None => available.len(),
+            };
+            if pending.len() + take > MAX_CREDENTIAL_BLOCK_BYTES {
+                // Over-cap line: only an all-whitespace run still
+                // terminates the block; anything else fails closed
+                // without copying the overrun. (Byte-level ASCII
+                // check: a >64KiB exotic-whitespace line fails closed
+                // rather than terminating.)
+                let all_blank = pending
+                    .iter()
+                    .chain(available[..take].iter())
+                    .all(|b| b.is_ascii_whitespace());
+                reader.consume(take);
+                if all_blank {
                     break;
                 }
-                block.push_str(&line);
+                return String::new();
             }
-            Err(_) => break,
+            let complete = available[..take].ends_with(b"\n");
+            pending.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            complete
+        };
+        if line_complete {
+            match push_block_line(&mut block, std::mem::take(&mut pending)) {
+                Ok(done) => {
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => return String::new(),
+            }
         }
     }
     block
@@ -202,6 +271,35 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"host=a.com\n".as_slice());
         assert_eq!(read_credential_block(&mut cursor), "host=a.com\n");
         let mut cursor = std::io::Cursor::new(b"".as_slice());
+        assert_eq!(read_credential_block(&mut cursor), "");
+        // Multibyte characters split across buffer fills still
+        // decode (a 3-byte buffer straddles the `ä` across fills).
+        let inner = std::io::Cursor::new("host=exämple.com\n\n".as_bytes().to_vec());
+        let mut tiny = std::io::BufReader::with_capacity(3, inner);
+        assert_eq!(read_credential_block(&mut tiny), "host=exämple.com\n");
+    }
+
+    #[test]
+    fn block_reader_fails_closed_past_cap_or_bad_utf8() {
+        // A single over-cap line without a terminator refuses cleanly.
+        let huge = "x".repeat(MAX_CREDENTIAL_BLOCK_BYTES + 1);
+        let mut cursor = std::io::Cursor::new(huge.as_bytes().to_vec());
+        assert_eq!(read_credential_block(&mut cursor), "");
+        // A multi-line block past the cap refuses as a whole: no
+        // half-truncated host/protocol answer.
+        let mut over = String::new();
+        while over.len() <= MAX_CREDENTIAL_BLOCK_BYTES {
+            over.push_str("host=a.com\n");
+        }
+        let mut cursor = std::io::Cursor::new(over.as_bytes().to_vec());
+        assert_eq!(read_credential_block(&mut cursor), "");
+        // Exactly at the cap still reads (the terminator is free).
+        let mut exact = "x".repeat(MAX_CREDENTIAL_BLOCK_BYTES - 1);
+        exact.push('\n');
+        let mut cursor = std::io::Cursor::new(format!("{exact}\n").into_bytes());
+        assert_eq!(read_credential_block(&mut cursor), exact);
+        // Undecodable bytes refuse instead of truncating mid-block.
+        let mut cursor = std::io::Cursor::new(b"host=a.com\n\xff\xfe\n\n".as_slice());
         assert_eq!(read_credential_block(&mut cursor), "");
     }
 

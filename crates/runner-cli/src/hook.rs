@@ -18,6 +18,185 @@ pub const HOOK_MARKER: &str = "# managed by runner hook";
 /// Backup suffix for a pre-existing pre-commit hook.
 pub const BACKUP_SUFFIX: &str = ".bak";
 
+/// Cap on hook script reads: hooks are small shell, never megabytes.
+pub const MAX_HOOK_BYTES: usize = 1024 * 1024;
+
+/// Guard for hook paths: symlinks and non-regular files fail closed.
+/// `Ok(false)` is the missing-path case the callers treat as their
+/// normal empty state. Only the leaf is inspected, so symlinked
+/// ancestors keep working.
+fn refuse_symlink_or_non_regular(path: &Path, context: &str) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!("cannot stat {context} {}: {e}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{context} is a symlink, refusing: {}",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{context} is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+/// Bounded regular read for hook scripts: the symlink guard, then
+/// an `O_NOFOLLOW` open on Unix plus an `is_file` re-verification,
+/// then at most `MAX_HOOK_BYTES + 1` bytes. Missing files read
+/// `Ok(None)`.
+fn read_bounded_hook(path: &Path, context: &str) -> Result<Option<String>, String> {
+    if !refuse_symlink_or_non_regular(path, context)? {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("cannot read hook {}: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read hook {}: {e}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("cannot read hook {}: {e}", path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!(
+            "{context} is not a regular file: {}",
+            path.display()
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(MAX_HOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read hook {}: {e}", path.display()))?;
+    if bytes.len() > MAX_HOOK_BYTES {
+        return Err(format!(
+            "hook exceeds {MAX_HOOK_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("cannot read hook {}: {e}", path.display()))
+}
+
+/// Atomic hook write through an exclusive sibling temp: the
+/// destination guard runs first, permissions land on the temp
+/// (never `set_permissions` on the live hook path), handles drop
+/// before the rename, and the temp is unlinked on error. `mode`
+/// sets Unix temp permissions (`None` keeps the default); backups
+/// and restores pass the source file's mode through so a foreign
+/// hook's executability survives the round trip.
+fn atomic_write_hook(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+    // Non-Unix keeps default permissions; the mode is Unix-only.
+    #[cfg(not(unix))]
+    let _ = mode;
+    refuse_symlink_or_non_regular(path, "hook")?;
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let staged = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        use std::io::Write as _;
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = file.metadata()?.permissions();
+            perms.set_mode(mode);
+            file.set_permissions(perms)?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged.map_err(|e| format!("cannot write hook {}: {e}", path.display()))
+}
+
+/// Validate an install command before touching disk: empty and
+/// whitespace-only commands refuse, as does anything carrying `\n`,
+/// `\r`, or `\0` (a newline would inject raw shell past the `exec`
+/// line into `pre-commit`).
+fn validate_hook_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("hook command must not be empty".to_string());
+    }
+    if command.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+        return Err("hook command must not contain line breaks or NUL".to_string());
+    }
+    Ok(())
+}
+
+/// Source mode passthrough for backup/restore (`None` off-Unix or
+/// when the source cannot be statted — the temp default applies).
+fn source_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Resolve the hooks dir and refuse a symlinked `.git/hooks`: link
+/// plants must fail here, never steer hook installs off-repo.
+/// (Worktree `.git`-file support lives in [`find_hooks_dir`].)
+fn resolve_hooks_dir(repo: &Path) -> Result<PathBuf, String> {
+    let hooks = find_hooks_dir(repo)?;
+    match std::fs::symlink_metadata(&hooks) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "hooks directory is a symlink, refusing: {}",
+            hooks.display()
+        )),
+        Ok(_) | Err(_) => Ok(hooks),
+    }
+}
+
 /// Auto-detect the pre-commit check command for `dir` by probing for
 /// well-known project markers. Explicit `--cmd` always wins over this.
 pub fn detect_command(dir: &Path) -> Option<String> {
@@ -66,37 +245,30 @@ pub fn find_hooks_dir(start: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Install the managed `pre-commit` hook. A pre-existing hook is moved
-/// aside to `pre-commit.bak` (refusing to overwrite an existing
-/// backup); reinstalling over a managed hook just rewrites it.
+/// Install the managed `pre-commit` hook. A pre-existing hook is
+/// copied aside to `pre-commit.bak` (refusing to overwrite an
+/// existing backup); reinstalling over a managed hook just rewrites
+/// it. Every write is atomic, every path link-checked, and the
+/// command is injection-screened before anything touches disk.
 pub fn install(repo: &Path, command: &str) -> Result<PathBuf, String> {
-    let hooks = find_hooks_dir(repo)?;
+    validate_hook_command(command)?;
+    let hooks = resolve_hooks_dir(repo)?;
     fs::create_dir_all(&hooks).map_err(|e| format!("cannot create {}: {e}", hooks.display()))?;
     let hook_path = hooks.join("pre-commit");
-    if hook_path.exists() {
-        let current =
-            fs::read_to_string(&hook_path).map_err(|e| format!("cannot read hook: {e}"))?;
+    if let Some(current) = read_bounded_hook(&hook_path, "hook")? {
         if !current.contains(HOOK_MARKER) {
             let backup = hooks.join("pre-commit.bak");
-            if backup.exists() {
+            if refuse_symlink_or_non_regular(&backup, "hook backup")? {
                 return Err(format!(
                     "existing pre-commit hook plus {} backup; move it aside first",
                     backup.display()
                 ));
             }
-            fs::rename(&hook_path, &backup)
+            atomic_write_hook(&backup, current.as_bytes(), source_mode(&hook_path))
                 .map_err(|e| format!("cannot back up existing hook: {e}"))?;
         }
     }
-    fs::write(&hook_path, render_hook(command)).map_err(|e| format!("cannot write hook: {e}"))?;
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&hook_path)
-            .map_err(|e| format!("cannot stat hook: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&hook_path, perms).map_err(|e| format!("cannot chmod hook: {e}"))?;
-    }
+    atomic_write_hook(&hook_path, render_hook(command).as_bytes(), Some(0o755))?;
     #[cfg(windows)]
     eprintln!("[runner] unsupported on Windows: hook chmod (POSIX permissions)");
     Ok(hook_path)
@@ -104,24 +276,30 @@ pub fn install(repo: &Path, command: &str) -> Result<PathBuf, String> {
 
 /// Uninstall the managed hook. Only a script containing the manager
 /// marker is removed; a `.bak` backup is restored when present.
-/// Foreign hooks are left untouched (error, not deletion).
+/// Foreign hooks are left untouched (error, not deletion). Links are
+/// never unlinked, followed, or overwritten: only regular files move.
 pub fn uninstall(repo: &Path) -> Result<Option<PathBuf>, String> {
-    let hooks = find_hooks_dir(repo)?;
+    let hooks = resolve_hooks_dir(repo)?;
     let hook_path = hooks.join("pre-commit");
-    if !hook_path.exists() {
+    let Some(current) = read_bounded_hook(&hook_path, "hook")? else {
         return Err("no pre-commit hook installed".to_string());
-    }
-    let current = fs::read_to_string(&hook_path).map_err(|e| format!("cannot read hook: {e}"))?;
+    };
     if !current.contains(HOOK_MARKER) {
         return Err("pre-commit hook is not runner-managed; refusing to remove".to_string());
     }
+    // Re-verified regular above: the only unlink in this function.
     fs::remove_file(&hook_path).map_err(|e| format!("cannot remove hook: {e}"))?;
     let backup = hooks.join("pre-commit.bak");
-    if backup.exists() {
-        fs::rename(&backup, &hook_path).map_err(|e| format!("cannot restore backup: {e}"))?;
-        return Ok(Some(hook_path));
+    match read_bounded_hook(&backup, "hook backup")? {
+        Some(saved) => {
+            let mode = source_mode(&backup);
+            atomic_write_hook(&hook_path, saved.as_bytes(), mode)
+                .map_err(|e| format!("cannot restore backup: {e}"))?;
+            fs::remove_file(&backup).map_err(|e| format!("cannot restore backup: {e}"))?;
+            Ok(Some(hook_path))
+        }
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -226,6 +404,157 @@ mod tests {
                 .unwrap_err()
                 .contains("not inside a git"));
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_rejects_hostile_commands_before_touching_disk() {
+        let dir = scratch("cmd");
+        for hostile in ["", "   ", "cargo test\nmalicious", "x\ry", "x\0y"] {
+            let err = install(&dir, hostile).expect_err("must refuse");
+            assert!(
+                err.contains("must not be empty") || err.contains("line breaks"),
+                "{hostile:?}: {err}"
+            );
+        }
+        // Nothing planted: no hook, no backup, no temps.
+        let hooks = dir.join(".git").join("hooks");
+        assert!(!hooks.join("pre-commit").exists());
+        assert!(!hooks.join("pre-commit.bak").exists());
+        let leftovers: Vec<_> = fs::read_dir(&hooks)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Ordinary commands (flags, quotes, chains) still install.
+        install(&dir, "cargo test --workspace && npm run lint").unwrap();
+        assert!(hooks.join("pre-commit").is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_uninstall_refuse_symlinked_hooks() {
+        let dir = scratch("link");
+        let hooks = dir.join(".git").join("hooks");
+        // A linked pre-commit refuses both legs; the target keeps
+        // its bytes and its mode (never read, written, or chmod'd).
+        let victim = dir.join("victim");
+        fs::write(&victim, "#!/bin/sh\necho victim\n").unwrap();
+        let before = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
+        std::os::unix::fs::symlink(&victim, hooks.join("pre-commit")).unwrap();
+        let err = install(&dir, "cargo test").expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = uninstall(&dir).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!hooks.join("pre-commit.bak").exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"#!/bin/sh\necho victim\n");
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+            before
+        );
+        fs::remove_file(hooks.join("pre-commit")).unwrap();
+        // A linked backup refuses the install; original and victim intact.
+        fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho foreign\n").unwrap();
+        let bak_victim = dir.join("bak-victim");
+        fs::write(&bak_victim, b"original").unwrap();
+        std::os::unix::fs::symlink(&bak_victim, hooks.join("pre-commit.bak")).unwrap();
+        let err = install(&dir, "cargo test").expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(hooks.join("pre-commit")).unwrap(),
+            "#!/bin/sh\necho foreign\n"
+        );
+        assert_eq!(fs::read(&bak_victim).unwrap(), b"original");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_uninstall_refuse_symlinked_hooks_dir() {
+        let dir = scratch("hookslink");
+        let hooks = dir.join(".git").join("hooks");
+        // Swap the hooks dir for a link to a real dir elsewhere.
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::remove_dir_all(&hooks).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &hooks).unwrap();
+        let err = install(&dir, "cargo test").expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = uninstall(&dir).expect_err("link must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        // The link target gained no hook, backup, or temp files.
+        let leftovers: Vec<_> = fs::read_dir(&elsewhere)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_non_regular_and_oversize_hooks_without_leftovers() {
+        let dir = scratch("bighook");
+        let hooks = dir.join(".git").join("hooks");
+        // A directory at the hook path fails closed on both legs.
+        let sub = hooks.join("pre-commit");
+        fs::create_dir(&sub).unwrap();
+        let err = install(&dir, "cargo test").expect_err("dir must refuse");
+        assert!(err.contains("regular file"), "{err}");
+        let err = uninstall(&dir).expect_err("dir must refuse");
+        assert!(err.contains("regular file"), "{err}");
+        fs::remove_dir(&sub).unwrap();
+        // An oversize hook fails closed before parsing or unlinking.
+        let mut big = vec![b'#'; MAX_HOOK_BYTES + 1];
+        big.extend_from_slice(HOOK_MARKER.as_bytes());
+        fs::write(&sub, &big).unwrap();
+        let err = install(&dir, "cargo test").expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+        let err = uninstall(&dir).expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(sub.is_file());
+        // No temp siblings survive any refusal.
+        let leftovers: Vec<_> = fs::read_dir(&hooks)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| name.to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_preserves_foreign_hook_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let hooks = dir.join(".git").join("hooks");
+        fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho foreign\n").unwrap();
+        let mut perms = fs::metadata(hooks.join("pre-commit"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(hooks.join("pre-commit"), perms).unwrap();
+        install(&dir, "pytest").unwrap();
+        // The backup keeps the foreign hook's executability ...
+        let mode = fs::metadata(hooks.join("pre-commit.bak"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        // ... and the restore brings it back intact.
+        uninstall(&dir).unwrap();
+        let mode = fs::metadata(hooks.join("pre-commit"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            fs::read_to_string(hooks.join("pre-commit")).unwrap(),
+            "#!/bin/sh\necho foreign\n"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
