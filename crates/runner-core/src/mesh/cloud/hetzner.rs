@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use super::redact::{http_error, redact_secrets};
+use super::webhook::{build_cloud_http_client, read_bounded_cloud_text, validate_cloud_segment};
 
 pub const API_BASE: &str = "https://api.hetzner.cloud/v1";
 
@@ -62,7 +63,7 @@ impl HetznerClient {
         }
         Ok(Self {
             token,
-            http: reqwest::Client::new(),
+            http: build_cloud_http_client(None)?,
             base_url: API_BASE.to_string(),
             config,
         })
@@ -121,11 +122,7 @@ impl HetznerClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| redact_secrets(&err.to_string(), &secrets))?;
+        let (status, text) = read_bounded_cloud_text(response, "hetzner create", &secrets).await?;
         if !status.is_success() {
             return Err(http_error(
                 "hetzner create",
@@ -146,11 +143,8 @@ impl HetznerClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+        let (status, text) =
+            read_bounded_cloud_text(response, "hetzner list", &[&self.token]).await?;
         if !status.is_success() {
             return Err(http_error(
                 "hetzner list",
@@ -165,6 +159,7 @@ impl HetznerClient {
     }
 
     pub async fn delete_server(&self, id: &str) -> Result<(), String> {
+        validate_cloud_segment(id, "id")?;
         let url = format!("{}/servers/{id}", self.base_url);
         let response = self
             .http
@@ -173,14 +168,13 @@ impl HetznerClient {
             .send()
             .await
             .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
-        let status = response.status();
-        if status.is_success() {
+        if response.status().is_success() {
             return Ok(());
         }
-        let text = response
-            .text()
-            .await
-            .map_err(|err| redact_secrets(&err.to_string(), &[&self.token]))?;
+        // Non-2xx (including 3xx) goes through the bounded reader
+        // so redirects refuse cleanly and error reads stay capped.
+        let (status, text) =
+            read_bounded_cloud_text(response, "hetzner delete", &[&self.token]).await?;
         Err(http_error(
             "hetzner delete",
             status.as_u16(),
@@ -232,4 +226,135 @@ fn id_string(value: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
         .or_else(|| value.as_u64().map(|id| id.to_string()))
         .or_else(|| value.as_i64().map(|id| id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Raw loopback script recording each full request so tests can
+    /// prove where bearer tokens and bootstrap secrets did (not) go.
+    async fn spawn_raw(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hits.clone();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter().cycle();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let raw = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..split]).to_string();
+                    let need = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[split + 4..].to_vec();
+                    while body.len() < need {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(need);
+                    break format!("{headers}\r\n\r\n{}", String::from_utf8_lossy(&body));
+                };
+                recorded.lock().unwrap().push(raw);
+                let response = responses.next().unwrap();
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn hetzner_test_client(base: &str) -> HetznerClient {
+        HetznerClient::new("hetzner-token", HetznerConfig::default())
+            .unwrap()
+            .with_base_url(base)
+    }
+
+    #[tokio::test]
+    async fn delete_server_rejects_hostile_id_before_dialing() {
+        let (base, hits) = spawn_raw(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        ])
+        .await;
+        let client = hetzner_test_client(&base);
+        for hostile in ["../evil", "42?x=1", "a#b", "..", ""] {
+            let err = client.delete_server(hostile).await.unwrap_err();
+            assert!(err.contains("invalid cloud"), "{err}");
+        }
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_302_never_follows_or_leaks_bearer() {
+        let (trap, trap_hits) = spawn_raw(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        ])
+        .await;
+        let (base, hits) = spawn_raw(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {trap}/trap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )])
+        .await;
+        let client = hetzner_test_client(&base);
+        let err = client
+            .create_server_with_bootstrap(
+                "runner-ci-1",
+                &super::super::bootstrap::RenderedBootstrap {
+                    user_data: "hetzner-user-data".to_string(),
+                    join_token: "hetzner-join-abc123".to_string(),
+                    require_imdsv2: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("redirect refused"), "{err}");
+        assert!(!err.contains("hetzner-token"), "{err}");
+        assert!(!err.contains("hetzner-join-abc123"), "{err}");
+        assert!(!err.contains("hetzner-user-data"), "{err}");
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].to_lowercase().contains("authorization"));
+        assert!(hits[0].contains("user_data"));
+        assert!(trap_hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_list_response_fails_closed() {
+        let (base, _) = spawn_raw(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n[]",
+            super::super::webhook::MAX_CLOUD_RESPONSE_BYTES + 1
+        )])
+        .await;
+        let client = hetzner_test_client(&base);
+        let err = client.list_servers().await.unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(!err.contains("hetzner-token"), "{err}");
+    }
 }

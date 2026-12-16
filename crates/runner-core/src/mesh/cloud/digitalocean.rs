@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::redact::redact_secrets;
+use super::webhook::{build_cloud_http_client, read_bounded_cloud_text, validate_cloud_segment};
+
 /// API base for droplet operations.
 pub const API_BASE: &str = "https://api.digitalocean.com";
 /// Droplet create endpoint.
@@ -124,7 +127,7 @@ impl DoClient {
         }
         Ok(Self {
             token,
-            http: reqwest::Client::new(),
+            http: build_cloud_http_client(None)?,
             base_url: API_BASE.to_string(),
         })
     }
@@ -161,14 +164,14 @@ impl DoClient {
         spec: &CreateDroplet,
         join_token: Option<&str>,
     ) -> Result<u64, String> {
-        let mut secrets: Vec<&str> = Vec::new();
+        let mut secrets: Vec<&str> = vec![self.token.as_str()];
         if let Some(user_data) = spec.user_data.as_deref() {
             secrets.push(user_data);
         }
         if let Some(token) = join_token {
             secrets.push(token);
         }
-        let scrub = |text: String| super::redact::redact_secrets(&text, &secrets);
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.post(format!("{base}{DROPLETS_PATH}")))
@@ -176,44 +179,50 @@ impl DoClient {
             .send()
             .await
             .map_err(|e| scrub(format!("droplet create failed: {e}")))?;
-        if res.status() != reqwest::StatusCode::ACCEPTED {
-            return Err(scrub(format!("droplet create: HTTP {}", res.status())));
+        let (status, text) = read_bounded_cloud_text(res, "droplet create", &secrets).await?;
+        if status != reqwest::StatusCode::ACCEPTED {
+            return Err(scrub(format!("droplet create: HTTP {status}")));
         }
-        let body: serde_json::Value = res
-            .json()
-            .await
-            .map_err(|e| scrub(format!("droplet create body: {e}")))?;
+        let body: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| scrub(format!("droplet create body: {e}")))?;
         parse_created_id(&body)
     }
 
     /// List droplets (first page, 200 max) for orphan reconciliation.
     pub async fn list_droplets(&self) -> Result<Vec<DropletSummary>, String> {
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.get(format!("{base}{DROPLETS_PATH}?per_page=200")))
             .send()
             .await
-            .map_err(|e| format!("droplets list failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("droplets list: HTTP {}", res.status()));
+            .map_err(|e| scrub(format!("droplets list failed: {e}")))?;
+        let (status, text) = read_bounded_cloud_text(res, "droplets list", &secrets).await?;
+        if !status.is_success() {
+            return Err(scrub(format!("droplets list: HTTP {status}")));
         }
-        let body: serde_json::Value = res
-            .json()
-            .await
-            .map_err(|e| format!("droplets list body: {e}"))?;
+        let body: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| scrub(format!("droplets list body: {e}")))?;
         Ok(parse_droplets_list(&body))
     }
 
     /// Destroy a droplet (`204`, irreversible).
     pub async fn destroy_droplet(&self, id: u64) -> Result<(), String> {
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.delete(format!("{base}{}", droplet_path(id))))
             .send()
             .await
-            .map_err(|e| format!("droplet destroy failed: {e}"))?;
+            .map_err(|e| scrub(format!("droplet destroy failed: {e}")))?;
         if res.status() != reqwest::StatusCode::NO_CONTENT {
-            return Err(format!("droplet destroy: HTTP {}", res.status()));
+            // Non-204 (including 3xx) goes through the bounded
+            // reader so redirects refuse cleanly and error reads
+            // stay capped.
+            let (status, _) = read_bounded_cloud_text(res, "droplet destroy", &secrets).await?;
+            return Err(scrub(format!("droplet destroy: HTTP {status}")));
         }
         Ok(())
     }
@@ -256,19 +265,20 @@ impl DoClient {
         struct IdRef {
             id: serde_json::Value,
         }
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.get(format!("{base}/v2/droplets/{id}/snapshots")))
             .send()
             .await
-            .map_err(|e| format!("snapshots: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("snapshots: HTTP {}", res.status()));
+            .map_err(|e| scrub(format!("snapshots: {e}")))?;
+        let (status, text) = read_bounded_cloud_text(res, "snapshots", &secrets).await?;
+        if !status.is_success() {
+            return Err(scrub(format!("snapshots: HTTP {status}")));
         }
-        let body: Snaps = res
-            .json()
-            .await
-            .map_err(|e| format!("snapshots body: {e}"))?;
+        let body: Snaps =
+            serde_json::from_str(&text).map_err(|e| scrub(format!("snapshots body: {e}")))?;
         Ok(body
             .snapshots
             .iter()
@@ -288,16 +298,20 @@ impl DoClient {
             #[serde(default)]
             droplet_ids: Vec<u64>,
         }
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let base = self.base_url.as_str();
         let res = self
             .auth(self.http.get(format!("{base}/v2/volumes?per_page=200")))
             .send()
             .await
-            .map_err(|e| format!("volumes: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("volumes: HTTP {}", res.status()));
+            .map_err(|e| scrub(format!("volumes: {e}")))?;
+        let (status, text) = read_bounded_cloud_text(res, "volumes", &secrets).await?;
+        if !status.is_success() {
+            return Err(scrub(format!("volumes: HTTP {status}")));
         }
-        let body: Vols = res.json().await.map_err(|e| format!("volumes body: {e}"))?;
+        let body: Vols =
+            serde_json::from_str(&text).map_err(|e| scrub(format!("volumes body: {e}")))?;
         Ok(body
             .volumes
             .iter()
@@ -307,6 +321,11 @@ impl DoClient {
     }
 
     async fn delete_snapshot(&self, snapshot_id: &str) -> Result<(), String> {
+        // Ids flow in from list responses: validate before they
+        // reach a teardown URL.
+        validate_cloud_segment(snapshot_id, "snapshot_id")?;
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let res = self
             .auth(self.http.delete({
                 let base = self.base_url.as_str();
@@ -314,14 +333,20 @@ impl DoClient {
             }))
             .send()
             .await
-            .map_err(|e| format!("snapshot delete: {e}"))?;
+            .map_err(|e| scrub(format!("snapshot delete: {e}")))?;
         if res.status() != reqwest::StatusCode::NO_CONTENT {
-            return Err(format!("snapshot delete: HTTP {}", res.status()));
+            let (status, _) = read_bounded_cloud_text(res, "snapshot delete", &secrets).await?;
+            return Err(scrub(format!("snapshot delete: HTTP {status}")));
         }
         Ok(())
     }
 
     async fn delete_volume(&self, volume_id: &str) -> Result<(), String> {
+        // Ids flow in from list responses: validate before they
+        // reach a teardown URL.
+        validate_cloud_segment(volume_id, "volume_id")?;
+        let secrets = [self.token.as_str()];
+        let scrub = |text: String| redact_secrets(&text, &secrets);
         let res = self
             .auth(self.http.delete({
                 let base = self.base_url.as_str();
@@ -329,9 +354,10 @@ impl DoClient {
             }))
             .send()
             .await
-            .map_err(|e| format!("volume delete: {e}"))?;
+            .map_err(|e| scrub(format!("volume delete: {e}")))?;
         if res.status() != reqwest::StatusCode::NO_CONTENT {
-            return Err(format!("volume delete: HTTP {}", res.status()));
+            let (status, _) = read_bounded_cloud_text(res, "volume delete", &secrets).await?;
+            return Err(scrub(format!("volume delete: HTTP {status}")));
         }
         Ok(())
     }
@@ -384,5 +410,128 @@ mod tests {
         });
         assert_eq!(parse_created_id(&body).unwrap(), 12345);
         assert!(parse_created_id(&serde_json::json!({})).is_err());
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    /// Raw loopback script recording each full request so tests can
+    /// prove where bearer tokens and bootstrap secrets did (not) go.
+    async fn spawn_raw(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hits.clone();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter().cycle();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let raw = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..split]).to_string();
+                    let need = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[split + 4..].to_vec();
+                    while body.len() < need {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(need);
+                    break format!("{headers}\r\n\r\n{}", String::from_utf8_lossy(&body));
+                };
+                recorded.lock().unwrap().push(raw);
+                let response = responses.next().unwrap();
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn do_test_client(base: &str) -> DoClient {
+        DoClient::new("do-token").unwrap().with_base_url(base)
+    }
+
+    #[tokio::test]
+    async fn hostile_teardown_ids_fail_before_delete() {
+        let (base, hits) = spawn_raw(vec![
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ])
+        .await;
+        let client = do_test_client(&base);
+        for hostile in ["../evil", "1?x=1", "a#b", "..", ""] {
+            let err = client.delete_snapshot(hostile).await.unwrap_err();
+            assert!(err.contains("invalid cloud"), "{err}");
+            let err = client.delete_volume(hostile).await.unwrap_err();
+            assert!(err.contains("invalid cloud"), "{err}");
+        }
+        // No DELETE ever left the client.
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_302_never_follows_or_leaks_bearer() {
+        let (trap, trap_hits) = spawn_raw(vec![
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"droplet\":{\"id\":1}}".to_string(),
+        ])
+        .await;
+        let (base, hits) = spawn_raw(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {trap}/trap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )])
+        .await;
+        let client = do_test_client(&base);
+        let mut spec = CreateDroplet::ci_worker("runner-ci-1");
+        spec.user_data = Some("do-user-data".to_string());
+        let err = client
+            .create_droplet_with_bootstrap(&spec, "do-join-abc123")
+            .await
+            .unwrap_err();
+        assert!(err.contains("redirect refused"), "{err}");
+        assert!(!err.contains("do-token"), "{err}");
+        assert!(!err.contains("do-join-abc123"), "{err}");
+        assert!(!err.contains("do-user-data"), "{err}");
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].to_lowercase().contains("authorization"));
+        assert!(hits[0].contains("user_data"));
+        assert!(trap_hits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_list_response_fails_closed() {
+        let (base, _) = spawn_raw(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n[]",
+            super::super::webhook::MAX_CLOUD_RESPONSE_BYTES + 1
+        )])
+        .await;
+        let client = do_test_client(&base);
+        let err = client.list_droplets().await.unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(!err.contains("do-token"), "{err}");
     }
 }
