@@ -173,6 +173,10 @@ pub struct BenchOptions {
 
 /// Hard ceiling on retained samples (memory bound for long soaks).
 pub const MAX_SAMPLES: usize = 100_000;
+/// Largest accepted bench report file. Reports are kilobytes
+/// (even 100k-sample suites stay far below a megabyte); anything
+/// bigger is a corrupt or hostile baseline, never a real report.
+pub const MAX_BENCH_REPORT_BYTES: usize = 16 * 1024 * 1024;
 /// Batch ceiling for adaptive sub-µs batching.
 const MAX_BATCH: u64 = 10_000;
 
@@ -663,19 +667,29 @@ pub fn format_sample_comparison(cmp: &SampleComparison) -> String {
     )
 }
 
-/// Persist a report (including raw samples) as pretty JSON. Pure
-/// serialization; only the final write touches the filesystem.
+/// Persist a report (including raw samples) as pretty JSON.
+/// Pure serialization, then one atomic symlink-safe write: a
+/// symlinked or non-regular target fails closed instead of
+/// following the link.
 pub fn save_report(report: &BenchReport, path: &std::path::Path) -> Result<(), String> {
     let text = serde_json::to_string_pretty(report)
         .map_err(|err| format!("bench save {}: {err}", path.display()))?;
-    std::fs::write(path, text).map_err(|err| format!("bench save {}: {err}", path.display()))
+    crate::fs::machine::atomic_write_regular_bytes(path, text.as_bytes(), "bench report")
+        .map_err(|err| format!("bench save {}: {err}", path.display()))
 }
 
-/// Load a report previously written by [`save_report`].
+/// Load a report previously written by [`save_report`]. Reads are
+/// symlink-safe and capped at [`MAX_BENCH_REPORT_BYTES`].
 pub fn load_report(path: &std::path::Path) -> Result<BenchReport, String> {
-    let text = std::fs::read_to_string(path)
+    let bytes = crate::fs::machine::read_bounded_regular_bytes(
+        path,
+        MAX_BENCH_REPORT_BYTES,
+        "bench report",
+    )
+    .map_err(|err| format!("bench load {}: {err}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
         .map_err(|err| format!("bench load {}: {err}", path.display()))?;
-    serde_json::from_str(&text).map_err(|err| format!("bench load {}: {err}", path.display()))
+    serde_json::from_str(text).map_err(|err| format!("bench load {}: {err}", path.display()))
 }
 
 /// Median shift in percent. A zero baseline counts as 1 µs so a
@@ -1204,6 +1218,78 @@ mod tests {
             .unwrap_err()
             .contains("bench load"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_report() -> BenchReport {
+        BenchReport {
+            host: HostProfile {
+                os: "test".to_string(),
+                arch: "test".to_string(),
+                is_wsl2: false,
+                logical_cores: 1,
+                build_profile: "debug".to_string(),
+                bench_fs_kind: "tmpfs".to_string(),
+                cow_native: false,
+            },
+            results: vec![summarize("cow", &[Duration::from_micros(42)], 0)],
+        }
+    }
+
+    /// No atomic-write temp (`.tmp.<pid>-…`) may survive in `dir`.
+    fn assert_no_staging_temps(dir: &std::path::Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn save_and_load_refuse_non_regular_targets() {
+        let dir = crate::test_support::TempDir::new("bench-nonregular").unwrap();
+        let report = sample_report();
+        // A directory is neither a save nor a load target.
+        let err = save_report(&report, dir.path()).unwrap_err();
+        assert!(err.contains("bench save"), "{err}");
+        let err = load_report(dir.path()).unwrap_err();
+        assert!(err.contains("bench load"), "{err}");
+        assert_no_staging_temps(dir.path());
+    }
+
+    #[test]
+    fn oversize_baseline_fails_closed() {
+        let dir = crate::test_support::TempDir::new("bench-oversize").unwrap();
+        let path = dir.path().join("baseline.json");
+        std::fs::write(&path, vec![b'{'; MAX_BENCH_REPORT_BYTES + 1]).unwrap();
+        let err = load_report(&path).unwrap_err();
+        assert!(err.contains("bench load"), "{err}");
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_report_fails_closed_without_touching_target() {
+        let dir = crate::test_support::TempDir::new("bench-symlink").unwrap();
+        let report = sample_report();
+        let target = dir.path().join("real.json");
+        save_report(&report, &target).unwrap();
+        // Symlinked save target: refused before anything is written.
+        let save_link = dir.path().join("save-link.json");
+        std::os::unix::fs::symlink(&target, &save_link).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        let err = save_report(&report, &save_link).unwrap_err();
+        assert!(err.contains("bench save"), "{err}");
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        // Symlinked load target: refused before anything is read.
+        let load_link = dir.path().join("load-link.json");
+        std::os::unix::fs::symlink(&target, &load_link).unwrap();
+        let err = load_report(&load_link).unwrap_err();
+        assert!(err.contains("bench load"), "{err}");
+        assert!(err.contains("symlink"), "{err}");
+        assert_no_staging_temps(dir.path());
     }
 
     #[test]

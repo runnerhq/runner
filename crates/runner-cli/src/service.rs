@@ -4,8 +4,9 @@
 //! and mirrors the `install.sh` user template. System-wide installs remain
 //! owned by `install.sh` run as root.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result};
 
@@ -44,6 +45,114 @@ pub fn unit_file_contents(exec_start: &str) -> String {
     )
 }
 
+/// Reject an `ExecStart` value that could inject extra systemd
+/// directives: empty/whitespace-only values and embedded `\n`,
+/// `\r`, or NUL bytes fail closed before the unit is rendered.
+pub fn validate_exec_start_path(exec: &str) -> Result<()> {
+    if exec.trim().is_empty() {
+        anyhow::bail!("ExecStart must not be empty");
+    }
+    if exec.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+        anyhow::bail!("ExecStart must not contain newline or NUL bytes");
+    }
+    Ok(())
+}
+
+static UNIT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write the rendered unit to `unit_path` atomically: the parent
+/// dir is symlink-checked (when it already exists) and created,
+/// an existing leaf must be a regular non-symlink file, and the
+/// bytes land via an exclusive synced sibling temp plus rename.
+/// Hermetic in `unit_path`, so tests never touch `~/.config`.
+fn write_unit_file_at(unit_path: &Path, exec: &str) -> Result<()> {
+    use std::io::Write;
+    validate_exec_start_path(exec)?;
+    if let Some(parent) = unit_path.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlinked service unit dir: {}", parent.display());
+            }
+        }
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(unit_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing symlinked service unit: {}", unit_path.display());
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!("refusing non-regular service unit: {}", unit_path.display());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("inspect service unit"),
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = UNIT_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = unit_path.with_extension(format!("tmp.{}-{nanos}.{seq}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(unit_file_contents(exec).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            // Windows cannot rename over an existing target: verify
+            // it is still a regular non-symlink file, then remove it.
+            match std::fs::symlink_metadata(unit_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "service unit target changed under write: {}",
+                            unit_path.display()
+                        ),
+                    ));
+                }
+                Ok(_) => std::fs::remove_file(unit_path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        std::fs::rename(&tmp, unit_path)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("write service unit");
+    }
+    Ok(())
+}
+
+/// Remove the unit file, refusing symlinks and non-regular files.
+/// `Ok(false)` means the unit was already absent.
+fn remove_unit_file_at(unit_path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(unit_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).context("inspect service unit"),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing symlinked service unit: {}", unit_path.display())
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!("refusing non-regular service unit: {}", unit_path.display())
+        }
+        Ok(_) => {
+            std::fs::remove_file(unit_path)?;
+            Ok(true)
+        }
+    }
+}
+
 /// Resolve the current binary path for `ExecStart`.
 pub fn current_binary_path() -> Result<String> {
     let exe = std::env::current_exe().context("resolve current binary path")?;
@@ -74,10 +183,7 @@ fn systemctl_checked(args: &[&str]) -> Result<()> {
 pub fn install() -> Result<()> {
     let unit_path = user_unit_path().context("no HOME for service unit path")?;
     let exec = current_binary_path()?;
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&unit_path, unit_file_contents(&format!("{exec} start")))?;
+    write_unit_file_at(&unit_path, &format!("{exec} start"))?;
     println!("wrote {}", unit_path.display());
     systemctl_checked(&["daemon-reload"])?;
     systemctl_checked(&["enable", "runner"])?;
@@ -117,11 +223,9 @@ pub fn uninstall() -> Result<()> {
     let unit_path = user_unit_path().context("no HOME for service unit path")?;
     let _ = systemctl(&["stop", "runner"]);
     let _ = systemctl(&["disable", "runner"]);
-    match std::fs::remove_file(&unit_path) {
-        Ok(()) => println!("removed {}", unit_path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("unit file already absent");
-        }
+    match remove_unit_file_at(&unit_path) {
+        Ok(true) => println!("removed {}", unit_path.display()),
+        Ok(false) => println!("unit file already absent"),
         Err(e) => return Err(e).context("remove service unit"),
     }
     systemctl_checked(&["daemon-reload"])?;
@@ -172,5 +276,101 @@ mod tests {
         let exe = current_binary_path().unwrap();
         assert!(!exe.is_empty());
         assert!(std::path::Path::new(&exe).exists());
+    }
+
+    use runner_core::test_support::TempDir;
+
+    /// No atomic-write temp (`.tmp.<pid>-…`) may survive in `dir`.
+    fn assert_no_staging_temps(dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn hostile_exec_start_is_rejected_before_touching_disk() {
+        assert!(validate_exec_start_path("/usr/bin/runner start").is_ok());
+        for hostile in [
+            "",
+            "   ",
+            "/bin/runner\n[Unit]",
+            "/bin/runner\rstart",
+            "a\0b",
+        ] {
+            assert!(
+                validate_exec_start_path(hostile).is_err(),
+                "{hostile:?} must be rejected"
+            );
+        }
+        // Rejected before any directory or file is created.
+        let dir = TempDir::new("service-exec").unwrap();
+        let unit_path = dir.path().join("user").join("runner.service");
+        for hostile in ["", "/bin/runner\nEvil=yes"] {
+            assert!(write_unit_file_at(&unit_path, hostile).is_err());
+        }
+        assert!(!unit_path.exists());
+        assert!(!dir.path().join("user").exists());
+    }
+
+    #[test]
+    fn install_overwrite_uninstall_leaves_zero_temps() {
+        let dir = TempDir::new("service-cycle").unwrap();
+        let unit_path = dir.path().join("user").join("runner.service");
+        write_unit_file_at(&unit_path, "/usr/bin/runner start").unwrap();
+        let text = std::fs::read_to_string(&unit_path).unwrap();
+        assert!(text.contains("ExecStart=/usr/bin/runner start"), "{text}");
+        // Overwrite lands atomically with no temp left behind.
+        write_unit_file_at(&unit_path, "/opt/runner start").unwrap();
+        let text = std::fs::read_to_string(&unit_path).unwrap();
+        assert!(text.contains("ExecStart=/opt/runner start"), "{text}");
+        assert_no_staging_temps(dir.path().join("user").as_path());
+        assert!(remove_unit_file_at(&unit_path).unwrap());
+        assert!(!unit_path.exists());
+        // Second removal reports absence instead of failing.
+        assert!(!remove_unit_file_at(&unit_path).unwrap());
+        assert_no_staging_temps(dir.path().join("user").as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_unit_is_refused_by_install_and_uninstall() {
+        let dir = TempDir::new("service-symlink-leaf").unwrap();
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let target = dir.path().join("victim.txt");
+        std::fs::write(&target, "precious").unwrap();
+        let unit_path = user.join("runner.service");
+        std::os::unix::fs::symlink(&target, &unit_path).unwrap();
+        // Install refuses without following the link.
+        let err = write_unit_file_at(&unit_path, "/usr/bin/runner start").unwrap_err();
+        assert!(format!("{err:?}").contains("symlink"), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+        // Uninstall refuses without removing link or target.
+        let err = remove_unit_file_at(&unit_path).unwrap_err();
+        assert!(format!("{err:?}").contains("symlink"), "{err:?}");
+        assert!(std::fs::symlink_metadata(&unit_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+        assert_no_staging_temps(&user);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_unit_parent_dir_is_refused() {
+        let dir = TempDir::new("service-symlink-dir").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let user = dir.path().join("user");
+        std::os::unix::fs::symlink(&real, &user).unwrap();
+        let err =
+            write_unit_file_at(&user.join("runner.service"), "/usr/bin/runner start").unwrap_err();
+        assert!(format!("{err:?}").contains("symlink"), "{err:?}");
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
     }
 }

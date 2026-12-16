@@ -38,6 +38,10 @@ pub const FORK_EXCLUDED_ENTRIES: [&str; 2] = [".git", ".runner"];
 pub const MACHINE_WORKSPACE_SUBDIR: &str = "workspace";
 /// Container bundle rootfs subdirectory inside a machine slot.
 pub const MACHINE_BUNDLE_SUBDIR: &str = "rootfs";
+/// Largest accepted machine metadata file (`meta.json`,
+/// `allocator.json`). Records are kilobytes; anything bigger is a
+/// corrupt or hostile store, never a real machine.
+pub const MAX_MACHINE_META_BYTES: usize = 1024 * 1024;
 
 /// Sandbox backend backing a machine slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,22 +359,137 @@ fn pid_is_live(pid: u32) -> bool {
     !(ok != 0 && exit_code != STILL_ACTIVE as u32)
 }
 
-/// Atomic JSON write (staging file + rename). `meta.json` holds no
-/// secrets, so default file permissions apply.
+/// Bounded regular-file read refusing symlinks and non-files.
+/// `NotFound` and other I/O errors propagate untouched so callers
+/// keep their missing-file fallbacks; symlink/non-file targets
+/// fail with [`std::io::ErrorKind::InvalidInput`] and bodies over
+/// `max_bytes` fail with [`std::io::ErrorKind::InvalidData`].
+/// Shared with `bench.rs` (same symlink/allocation threat model).
+pub(crate) fn read_bounded_regular_bytes(
+    path: &Path,
+    max_bytes: usize,
+    what: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file_type = std::fs::symlink_metadata(path)?.file_type();
+    if file_type.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} must not be a symlink: {}", path.display()),
+        ));
+    }
+    if !file_type.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} must be a regular file: {}", path.display()),
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} must be a regular file: {}", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{what} exceeds {max_bytes} bytes: {}", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomic symlink-safe byte write: a unique exclusive sibling temp
+/// (`create_new`, never a predictable staging name) is synced,
+/// closed, and renamed over `path`. An existing `path` must
+/// already be a regular non-symlink file; anything else fails
+/// closed before the temp is created, and the temp is unlinked on
+/// every error path. Shared with `bench.rs`.
+pub(crate) fn atomic_write_regular_bytes(
+    path: &Path,
+    bytes: &[u8],
+    what: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} must not be a symlink: {}", path.display()),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} must be a regular file: {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}-{nanos}.{seq}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            // Windows cannot rename over an existing target: verify
+            // it is still a regular non-symlink file, then remove it.
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{what} target changed under write: {}", path.display()),
+                    ));
+                }
+                Ok(_) => std::fs::remove_file(path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Atomic JSON write (unique sibling temp + rename). `meta.json`
+/// holds no secrets, so default file permissions apply.
 fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|e| format!("encode {}: {e}", path.display()))?;
-    let staging = path.with_extension("json.staging");
-    std::fs::write(&staging, &bytes).map_err(|e| format!("write {}: {e}", staging.display()))?;
-    #[cfg(windows)]
-    if std::fs::symlink_metadata(path).is_ok() {
-        std::fs::remove_file(path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-    }
-    std::fs::rename(&staging, path).map_err(|e| {
-        let _ = std::fs::remove_file(&staging);
-        format!("rename {} -> {}: {e}", staging.display(), path.display())
-    })?;
-    Ok(())
+    atomic_write_regular_bytes(path, &bytes, "machine metadata")
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,7 +555,11 @@ impl MachineStore {
     /// consume one); collisions are impossible.
     fn allocate_vsock_cid_locked(&self) -> Result<u32, String> {
         let path = self.root.join(ALLOCATOR_FILE);
-        let mut state = match std::fs::read(&path) {
+        let mut state = match read_bounded_regular_bytes(
+            &path,
+            MAX_MACHINE_META_BYTES,
+            "vsock cid allocator",
+        ) {
             Ok(bytes) => serde_json::from_slice::<AllocatorState>(&bytes)
                 .map_err(|e| format!("decode {}: {e}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => AllocatorState {
@@ -535,7 +658,8 @@ impl MachineStore {
         let slot = self.slot_path(name)?;
         refuse_symlink(&slot, "machine slot")?;
         let path = slot.join(META_FILE);
-        let bytes = std::fs::read(&path).map_err(|e| format!("read machine {name:?}: {e}"))?;
+        let bytes = read_bounded_regular_bytes(&path, MAX_MACHINE_META_BYTES, "machine record")
+            .map_err(|e| format!("read machine {name:?}: {e}"))?;
         let record: MachineRecord =
             serde_json::from_slice(&bytes).map_err(|e| format!("decode machine {name:?}: {e}"))?;
         if record.name != name {
@@ -638,8 +762,23 @@ impl MachineStore {
         let _lock = self.lock_store()?;
         let slot = self.slot_path(name)?;
         refuse_symlink(&slot, "machine slot")?;
-        if !slot.join(META_FILE).is_file() {
-            return Err(format!("machine {name:?} does not exist"));
+        // `symlink_metadata`, never `is_file()`: a symlinked
+        // `meta.json` fails closed instead of counting as a live
+        // slot headed for `remove_dir_all`.
+        match std::fs::symlink_metadata(slot.join(META_FILE)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "machine {name:?} meta is a symlink; refusing to remove"
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(format!("machine {name:?} does not exist"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("machine {name:?} does not exist"));
+            }
+            Err(e) => return Err(format!("remove machine {name:?}: {e}")),
         }
         std::fs::remove_dir_all(&slot).map_err(|e| format!("remove machine {name:?}: {e}"))?;
         Ok(())
@@ -1281,5 +1420,149 @@ mod tests {
     fn pid_probe_sees_self_and_rejects_zero() {
         assert!(pid_is_live(std::process::id()));
         assert!(!pid_is_live(0));
+    }
+
+    /// No atomic-write temp (`.tmp.<pid>-…`) may survive in `dir`.
+    fn assert_no_staging_temps(dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn regular_byte_primitives_round_trip_and_refuse_non_files() {
+        let dir = TempDir::new("machine-primitives").unwrap();
+        let path = dir.path().join("meta.json");
+        atomic_write_regular_bytes(&path, br#"{"a":1}"#, "test").unwrap();
+        // Overwrite lands atomically with no temp left behind.
+        atomic_write_regular_bytes(&path, br#"{"a":2}"#, "test").unwrap();
+        assert_eq!(
+            read_bounded_regular_bytes(&path, 1024, "test").unwrap(),
+            br#"{"a":2}"#
+        );
+        assert_no_staging_temps(dir.path());
+        // Missing files propagate `NotFound` (caller fallbacks intact).
+        let missing = read_bounded_regular_bytes(&dir.path().join("absent"), 1024, "test");
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // Directories are neither readable nor writable targets.
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let err = read_bounded_regular_bytes(&subdir, 1024, "test").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err = atomic_write_regular_bytes(&subdir, b"x", "test").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_no_staging_temps(dir.path());
+        // Over-long bodies fail closed.
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b'x'; 17]).unwrap();
+        let err = read_bounded_regular_bytes(&big, 16, "test").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn oversize_meta_json_fails_closed() {
+        let (_dir, store) = store("machine-oversize");
+        store
+            .create_machine(&NewMachineSpec::named(
+                "big",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let meta = store.root().join("big").join(META_FILE);
+        std::fs::write(&meta, vec![b'{'; MAX_MACHINE_META_BYTES + 1]).unwrap();
+        let err = store.load_machine("big").unwrap_err();
+        assert!(err.contains("read machine"), "{err}");
+        assert!(err.contains("exceeds"), "{err}");
+        let err = store
+            .update_state("big", MachineState::Running)
+            .unwrap_err();
+        assert!(err.contains("read machine"), "{err}");
+        assert_no_staging_temps(&store.root().join("big"));
+    }
+
+    #[test]
+    fn directory_meta_json_fails_closed_without_deleting() {
+        let (_dir, store) = store("machine-dirmeta");
+        store
+            .create_machine(&NewMachineSpec::named(
+                "odd",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let slot = store.root().join("odd");
+        std::fs::remove_file(slot.join(META_FILE)).unwrap();
+        std::fs::create_dir(slot.join(META_FILE)).unwrap();
+        assert!(store.load_machine("odd").is_err());
+        let err = store.remove_machine("odd").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        // The slot was not recursively deleted.
+        assert!(slot.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_meta_json_fails_closed_in_load_update_remove() {
+        let (_dir, store) = store("machine-symlink-meta");
+        store
+            .create_machine(&NewMachineSpec::named(
+                "linked",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let slot = store.root().join("linked");
+        let meta = slot.join(META_FILE);
+        let target = slot.join("real.json");
+        std::fs::rename(&meta, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &meta).unwrap();
+        for result in [
+            store.load_machine("linked").map(|_| ()),
+            store
+                .update_state("linked", MachineState::Running)
+                .map(|_| ()),
+            store.remove_machine("linked"),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("symlink") || err.contains("read machine"),
+                "{err}"
+            );
+        }
+        // Refused removal deleted nothing: slot and target survive.
+        assert!(slot.is_dir());
+        assert!(target.is_file());
+        assert_no_staging_temps(&slot);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_allocator_fails_closed() {
+        let (_dir, store) = store("machine-symlink-alloc");
+        store
+            .create_machine(&NewMachineSpec::named(
+                "first",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap();
+        let allocator = store.root().join(ALLOCATOR_FILE);
+        let target = store.root().join("real-allocator.json");
+        std::fs::rename(&allocator, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &allocator).unwrap();
+        let err = store
+            .create_machine(&NewMachineSpec::named(
+                "second",
+                MachineBackend::Process,
+                WorkloadProfile::AgentWorkspace,
+            ))
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_no_staging_temps(store.root());
     }
 }
