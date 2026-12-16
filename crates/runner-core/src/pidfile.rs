@@ -396,6 +396,7 @@ fn unix_lock(lock_path: &Path) -> io::Result<Option<DaemonLock>> {
 
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
@@ -427,6 +428,7 @@ fn windows_lock(lock_path: &Path) -> io::Result<Option<DaemonLock>> {
 
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)?;
