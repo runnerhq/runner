@@ -266,7 +266,9 @@ fn warm_blocking(job: WarmJob) -> Result<MirrorBaseline, String> {
     refuse_symlink(&job.work)?;
     discard_incomplete(&job.bare, &job.bare.join("HEAD"))?;
     discard_incomplete(&job.work, &job.work.join(".git").join("HEAD"))?;
-    let env = git_child_env(token, origin_is_github(&job.origin));
+    sweep_git_locks(&job.bare)?;
+    sweep_git_locks(&job.work.join(".git"))?;
+    let env = hardened_git_env(token, &job.origin);
     if job.bare.join("HEAD").is_file() {
         run_git(
             &[
@@ -313,6 +315,17 @@ fn warm_blocking(job: WarmJob) -> Result<MirrorBaseline, String> {
                 "reset".into(),
                 "--hard".into(),
                 "origin/HEAD".into(),
+            ],
+            &env,
+            time_left(deadline),
+            token,
+        )?;
+        run_git(
+            &[
+                "-C".into(),
+                path_arg(&job.work),
+                "clean".into(),
+                "-ffdx".into(),
             ],
             &env,
             time_left(deadline),
@@ -419,6 +432,34 @@ fn origin_is_github(origin: &str) -> bool {
     origin.starts_with("https://github.com/")
 }
 
+/// Remote transports need `protocol.file.allow=never`; local
+/// `file://` URLs and plain filesystem paths keep working.
+/// Mirrors git's own classification: `scheme://` (other than
+/// `file://`) is remote, as is scp-like `host:path` (a colon
+/// before any slash, excluding Windows drive letters).
+fn origin_is_remote(origin: &str) -> bool {
+    if origin.starts_with("file://") {
+        return false;
+    }
+    if let Some(scheme_end) = origin.find("://") {
+        let scheme = &origin[..scheme_end];
+        return !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    }
+    match origin.find(':') {
+        Some(index) if index > 0 => {
+            let before = &origin[..index];
+            if before.len() == 1 && before.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                return false;
+            }
+            !before.contains('/')
+        }
+        _ => false,
+    }
+}
+
 /// `core.hooksPath` always. The GitHub extraheader only when the
 /// origin is `https://github.com/` and a token was supplied.
 pub(crate) fn git_child_env(token: Option<&str>, github_origin: bool) -> Vec<(String, String)> {
@@ -441,6 +482,44 @@ pub(crate) fn git_child_env(token: Option<&str>, github_origin: bool) -> Vec<(St
         env.push((format!("GIT_CONFIG_KEY_{index}"), key));
         env.push((format!("GIT_CONFIG_VALUE_{index}"), value));
     }
+    env
+}
+
+/// Hardened child environment for mirror/worktree git invocations:
+/// the frozen [`git_child_env`] baseline (hooks sink, terminal
+/// prompt off, GitHub token by extraheader only) plus transport
+/// and fsck hardening appended with continued indices and a
+/// rewritten count. `protocol.file.allow=never` applies to remote
+/// URLs only so local `file://` and filesystem mirrors keep
+/// working.
+fn hardened_git_env(token: Option<&str>, origin: &str) -> Vec<(String, String)> {
+    let mut env = git_child_env(token, origin_is_github(origin));
+    let mut count = env
+        .first()
+        .filter(|(key, _)| key == "GIT_CONFIG_COUNT")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .expect("git_child_env emits GIT_CONFIG_COUNT first");
+    for (key, value) in [
+        ("core.fsmonitor", "false"),
+        ("protocol.ext.allow", "never"),
+        ("transfer.fsckObjects", "true"),
+        ("fetch.fsckObjects", "true"),
+        ("fetch.fsck.symlinkPointsToGitDir", "error"),
+        ("fetch.fsck.gitmodulesSymlink", "error"),
+    ] {
+        env.push((format!("GIT_CONFIG_KEY_{count}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{count}"), value.to_string()));
+        count += 1;
+    }
+    if origin_is_remote(origin) {
+        env.push((
+            format!("GIT_CONFIG_KEY_{count}"),
+            "protocol.file.allow".to_string(),
+        ));
+        env.push((format!("GIT_CONFIG_VALUE_{count}"), "never".to_string()));
+        count += 1;
+    }
+    env[0].1 = count.to_string();
     env
 }
 
@@ -560,6 +639,44 @@ fn refuse_symlink(path: &Path) -> Result<(), String> {
             "git mirror path is a symlink, refusing: {}",
             path.display()
         ));
+    }
+    Ok(())
+}
+
+/// Remove stale top-level `*.lock` regular files from a git dir so
+/// a crashed checkout cannot wedge later runs. Symlinks are never
+/// followed or removed, and anything that is not a `*.lock`
+/// regular file is left alone.
+pub fn sweep_git_locks(git_dir: &Path) -> Result<(), String> {
+    refuse_symlink(git_dir)?;
+    if !git_dir.is_dir() {
+        return Ok(());
+    }
+    let entries = match std::fs::read_dir(git_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!("git mirror locks {}: {err}", git_dir.display()));
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("git mirror stat {}: {err}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("git mirror unlock {}: {err}", path.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -832,6 +949,158 @@ mod tests {
         let shot = cache.try_baseline_snapshot("acme/widget").unwrap().unwrap();
         assert_eq!(shot.work, work);
         assert_eq!(shot.head_sha.as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn hardened_git_env_pins_remote_transports_and_spares_local_mirrors() {
+        fn keys(env: &[(String, String)]) -> Vec<String> {
+            env.iter()
+                .filter(|(key, _)| key.starts_with("GIT_CONFIG_KEY_"))
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+        let remote = hardened_git_env(None, "https://github.com/acme/widget.git");
+        let joined = remote
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("GIT_CONFIG_COUNT=8"), "{joined}");
+        assert!(joined.contains("GIT_TERMINAL_PROMPT=0"), "{joined}");
+        // Hardening indices continue the frozen baseline: no gaps,
+        // no duplicates.
+        let mut indices: Vec<usize> = remote
+            .iter()
+            .filter_map(|(key, _)| key.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok())
+            .collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..8).collect::<Vec<_>>(), "{joined}");
+        for key in [
+            "core.hooksPath",
+            "core.fsmonitor",
+            "protocol.ext.allow",
+            "transfer.fsckObjects",
+            "fetch.fsckObjects",
+            "fetch.fsck.symlinkPointsToGitDir",
+            "fetch.fsck.gitmodulesSymlink",
+            "protocol.file.allow",
+        ] {
+            assert!(keys(&remote).contains(&key.to_string()), "{joined}");
+        }
+        // Scp-like syntax is remote too.
+        let scp = hardened_git_env(None, "git@github.com:acme/widget.git");
+        assert!(keys(&scp).contains(&"protocol.file.allow".to_string()));
+        // Local mirrors keep file transport: plain paths and file:// URLs.
+        for origin in ["/srv/git/widget.git", "file:///srv/git/widget.git"] {
+            let local = hardened_git_env(None, origin);
+            assert!(
+                !keys(&local).contains(&"protocol.file.allow".to_string()),
+                "{origin}"
+            );
+            assert!(
+                keys(&local).contains(&"core.fsmonitor".to_string()),
+                "{origin}"
+            );
+        }
+        // Token gating matches git_child_env: the GitHub extraheader
+        // appears only for GitHub origins with a non-blank token.
+        let authed = hardened_git_env(Some("tok"), "https://github.com/acme/widget.git");
+        assert!(keys(&authed).contains(&"http.https://github.com/.extraheader".to_string()));
+        let mut authed_indices: Vec<usize> = authed
+            .iter()
+            .filter_map(|(key, _)| key.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok())
+            .collect();
+        authed_indices.sort_unstable();
+        assert_eq!(authed_indices, (0..9).collect::<Vec<_>>());
+        let foreign = hardened_git_env(Some("tok"), "https://example.com/acme/widget.git");
+        assert!(!keys(&foreign).contains(&"http.https://github.com/.extraheader".to_string()));
+        assert!(keys(&foreign).contains(&"protocol.file.allow".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_sweeps_stale_locks_and_keeps_honest_files() {
+        let dir = crate::test_support::TempDir::new("mirror-locks").unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init"]);
+        git_ok(&source, &["config", "user.email", "mirror@example.com"]);
+        git_ok(&source, &["config", "user.name", "mirror"]);
+        git_ok(&source, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(source.join("hello.txt"), b"one").unwrap();
+        git_ok(&source, &["add", "hello.txt"]);
+        git_ok(&source, &["commit", "-m", "one"]);
+        let cache = GitMirrorCache::new(dir.path().join("cache"), 20);
+        let origin = source.to_string_lossy().into_owned();
+        let first = cache
+            .warm_mirror("acme/widget", Some(&origin), None)
+            .await
+            .unwrap();
+        // Stale crash debris plus a symlinked decoy that must survive
+        // (never followed, never removed) and an honest keeper file.
+        let git_dir = first.work.join(".git");
+        std::fs::write(git_dir.join("HEAD.lock"), b"stale").unwrap();
+        std::fs::write(git_dir.join("index.lock"), b"stale").unwrap();
+        std::fs::write(git_dir.join("KEEPME"), b"honest").unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+        std::os::unix::fs::symlink(&target, git_dir.join("evil.lock")).unwrap();
+        let second = cache
+            .warm_mirror("acme/widget", Some(&origin), None)
+            .await
+            .unwrap();
+        assert!(!git_dir.join("HEAD.lock").exists());
+        assert!(!git_dir.join("index.lock").exists());
+        assert_eq!(std::fs::read(git_dir.join("KEEPME")).unwrap(), b"honest");
+        assert!(is_symlink(&git_dir.join("evil.lock")));
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        assert_eq!(
+            std::fs::read(second.work.join("hello.txt")).unwrap(),
+            b"one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_scrubs_ignored_and_untracked_leftovers() {
+        let dir = crate::test_support::TempDir::new("mirror-clean").unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init"]);
+        git_ok(&source, &["config", "user.email", "mirror@example.com"]);
+        git_ok(&source, &["config", "user.name", "mirror"]);
+        git_ok(&source, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(source.join(".gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(source.join("hello.txt"), b"one").unwrap();
+        git_ok(&source, &["add", "."]);
+        git_ok(&source, &["commit", "-m", "one"]);
+        let cache = GitMirrorCache::new(dir.path().join("cache"), 20);
+        let origin = source.to_string_lossy().into_owned();
+        let first = cache
+            .warm_mirror("acme/widget", Some(&origin), None)
+            .await
+            .unwrap();
+        // Build leftovers: untracked, ignored, and a nested repo.
+        std::fs::write(first.work.join("build.out"), b"junk").unwrap();
+        std::fs::write(first.work.join("scratch.tmp"), b"junk").unwrap();
+        let nested = first.work.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_ok(&nested, &["init"]);
+        let second = cache
+            .warm_mirror("acme/widget", Some(&origin), None)
+            .await
+            .unwrap();
+        assert!(!second.work.join("build.out").exists());
+        assert!(!second.work.join("scratch.tmp").exists());
+        assert!(!second.work.join("nested").exists());
+        assert_eq!(
+            std::fs::read(second.work.join("hello.txt")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(second.work.join(".gitignore")).unwrap(),
+            b"*.tmp\n"
+        );
     }
 
     #[cfg(unix)]

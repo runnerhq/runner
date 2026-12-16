@@ -61,6 +61,8 @@ impl WorkspacePool {
     /// Claim a workspace for `job_tag`. A pool error is returned so
     /// the caller can fall open to a cold directory. An empty pool
     /// with a baseline clones it. No baseline returns [`ClaimedWorkspace::Cold`].
+    /// Holds the cross-process pool lock across inspection, pruning,
+    /// and claim handoff.
     pub fn claim_workspace(
         &self,
         slug: &str,
@@ -71,6 +73,8 @@ impl WorkspacePool {
         let mutex = repo_mutex(slug)?;
         let _guard = mutex.lock().unwrap_or_else(|err| err.into_inner());
         let repo_dir = self.repo_dir(slug)?;
+        let _pool_lock = runner_core::auth::store::acquire_path_lock(&repo_dir.join(".pool"))
+            .map_err(|err| format!("workspace pool lock {}: {err}", repo_dir.display()))?;
         self.reap_stale_tmp(&repo_dir);
         if let Some(rev) = expected_rev {
             self.prune_other_revisions(&repo_dir, rev);
@@ -93,6 +97,8 @@ impl WorkspacePool {
 
     /// Fill ready slots up to `pool_size` from `baseline.work`.
     /// Slots whose revision is not `head_sha` are removed first.
+    /// Holds the cross-process pool lock across inspection,
+    /// pruning, and slot promotion.
     pub fn warm_pool(&self, baseline: &PoolBaseline) -> Result<(), String> {
         let Some(sha) = baseline
             .head_sha
@@ -105,6 +111,8 @@ impl WorkspacePool {
         let mutex = repo_mutex(&baseline.slug)?;
         let _guard = mutex.lock().unwrap_or_else(|err| err.into_inner());
         let repo_dir = self.repo_dir(&baseline.slug)?;
+        let _pool_lock = runner_core::auth::store::acquire_path_lock(&repo_dir.join(".pool"))
+            .map_err(|err| format!("workspace pool lock {}: {err}", repo_dir.display()))?;
         self.reap_stale_tmp(&repo_dir);
         self.prune_other_revisions(&repo_dir, sha);
         let mut ready = count_matching(&repo_dir, sha);
@@ -300,7 +308,136 @@ pub fn resolve_pool_root(configured: Option<&Path>, mirror_root: &Path) -> PathB
     }
 }
 
+/// Scrub a slot before a worker receives it: persisted HTTP
+/// extraheaders and credential sections leave `.git/config`, and
+/// stale `.git/*.lock` files are swept. Slots without git pass
+/// through untouched.
+fn sanitize_workspace_git(workspace: &Path) -> Result<(), String> {
+    let git_dir = workspace.join(".git");
+    let meta = match std::fs::symlink_metadata(&git_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!("workspace pool git {}: {err}", git_dir.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "workspace pool path is a symlink, refusing: {}",
+            git_dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    sanitize_git_config(&git_dir.join("config"))?;
+    runner_core::fs::mirror::sweep_git_locks(&git_dir)?;
+    Ok(())
+}
+
+/// Strip persisted credentials from a git config file: every
+/// `[credential]` section and every `extraheader` key under
+/// `[http]` sections (matching is case-insensitive, values may
+/// span continuations). Everything else — including the `origin`
+/// remote — is preserved byte for byte, and the file is left
+/// untouched when already clean.
+fn sanitize_git_config(config: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(config) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!("workspace pool config {}: {err}", config.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "workspace pool path is a symlink, refusing: {}",
+            config.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(config)
+        .map_err(|err| format!("workspace pool config {}: {err}", config.display()))?;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_credential = false;
+    let mut in_http = false;
+    let mut dropping_continuation = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(head) = section_head(trimmed) {
+            in_credential = head.eq_ignore_ascii_case("credential");
+            in_http = head.eq_ignore_ascii_case("http");
+            dropping_continuation = false;
+            if in_credential {
+                continue;
+            }
+            kept.push(line);
+            continue;
+        }
+        if in_credential {
+            continue;
+        }
+        if dropping_continuation {
+            dropping_continuation = ends_continued(trimmed);
+            continue;
+        }
+        if in_http && is_extraheader_key(trimmed) {
+            dropping_continuation = ends_continued(trimmed);
+            continue;
+        }
+        kept.push(line);
+    }
+    let mut scrubbed = kept.join("\n");
+    if !scrubbed.is_empty() && content.ends_with('\n') {
+        scrubbed.push('\n');
+    }
+    if scrubbed != content {
+        std::fs::write(config, scrubbed)
+            .map_err(|err| format!("workspace pool config {}: {err}", config.display()))?;
+    }
+    Ok(())
+}
+
+/// Head token of an INI section header (`[credential "url"]` →
+/// `credential`), or `None` for non-header lines.
+fn section_head(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find([']', ' ', '\t', '"']).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(&rest[..end])
+}
+
+/// True for a well-formed `extraheader = ...` entry line.
+fn is_extraheader_key(trimmed: &str) -> bool {
+    if trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return false;
+    }
+    trimmed
+        .split_once('=')
+        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("extraheader"))
+}
+
+/// True when the line ends in an unescaped continuation backslash.
+fn ends_continued(trimmed: &str) -> bool {
+    trimmed
+        .trim_end()
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
 fn adopt_prewarmed(dest: PathBuf) -> Result<Workspace, String> {
+    if let Err(err) = sanitize_workspace_git(&dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(err);
+    }
     match Workspace::from_prewarmed_dir(dest.clone()) {
         Ok(workspace) => Ok(workspace),
         Err(err) => {
@@ -574,5 +711,127 @@ mod tests {
             .unwrap();
         assert!(!claimed.is_populated());
         assert!(claimed.workspace().path().is_dir());
+    }
+
+    #[test]
+    fn sanitize_git_config_strips_credentials_and_keeps_origin() {
+        let dir = runner_core::test_support::TempDir::new("pool-scrub-config").unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "# leading comment\n\
+             [core]\n\
+             \trepositoryformatversion = 0\n\
+             [remote \"origin\"]\n\
+             \turl = https://example.com/acme/widget.git\n\
+             [http]\n\
+             \textraheader = X-Extra: one\n\
+             [http \"https://example.com/\"]\n\
+             \tExtraHeader = X-Multi: one \\\n\
+             \t\ttwo\n\
+             \tsslVerify = true\n\
+             [credential]\n\
+             \thelper = store\n\
+             [credential \"https://example.com/\"]\n\
+             \tusername = u\n\
+             [credentials]\n\
+             \tkeep = yes\n",
+        )
+        .unwrap();
+        sanitize_git_config(&config).unwrap();
+        let scrubbed = std::fs::read_to_string(&config).unwrap();
+        for kept in [
+            "# leading comment",
+            "[core]",
+            "repositoryformatversion = 0",
+            "[remote \"origin\"]",
+            "url = https://example.com/acme/widget.git",
+            "[http]",
+            "sslVerify = true",
+            "[credentials]",
+            "keep = yes",
+        ] {
+            assert!(scrubbed.contains(kept), "{scrubbed}");
+        }
+        for gone in [
+            "extraheader",
+            "ExtraHeader",
+            "X-Extra",
+            "X-Multi",
+            "two",
+            "[credential]",
+            "[credential \"https://example.com/\"]",
+            "helper = store",
+            "username = u",
+        ] {
+            assert!(!scrubbed.contains(gone), "{scrubbed}");
+        }
+        // Idempotent: a second pass changes nothing.
+        sanitize_git_config(&config).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), scrubbed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_workspace_git_sweeps_locks_symlink_safely() {
+        let dir = runner_core::test_support::TempDir::new("pool-scrub-slot").unwrap();
+        let work = dir.path().join("work");
+        let git_dir = work.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("HEAD.lock"), b"stale").unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+        std::os::unix::fs::symlink(&target, git_dir.join("evil.lock")).unwrap();
+        sanitize_workspace_git(&work).unwrap();
+        assert!(!git_dir.join("HEAD.lock").exists());
+        assert!(is_symlink(&git_dir.join("evil.lock")));
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        assert_eq!(
+            std::fs::read(git_dir.join("HEAD")).unwrap(),
+            b"ref: refs/heads/main\n"
+        );
+        // Slots without git pass through untouched.
+        sanitize_workspace_git(&dir.path().join("plain")).unwrap();
+        // A symlinked .git fails closed.
+        let linkfarm = dir.path().join("linked");
+        std::fs::create_dir(&linkfarm).unwrap();
+        std::os::unix::fs::symlink(&git_dir, linkfarm.join(".git")).unwrap();
+        assert!(sanitize_workspace_git(&linkfarm).is_err());
+    }
+
+    #[test]
+    fn pool_lock_coordinates_warm_and_claim_across_threads() {
+        let dir = runner_core::test_support::TempDir::new("pool-lock").unwrap();
+        let sha = "ef".repeat(20);
+        let base = baseline(dir.path(), b"shared", &sha);
+        let pool = WorkspacePool::new(dir.path().join("pool"), 2);
+        pool.warm_pool(&base).unwrap();
+        let work = base.work.clone();
+        // Warm and claim the same slug from two threads: both
+        // complete, no deadlock, distinct handoffs.
+        let warm_pool = pool.clone();
+        let (warmed, claimed) = std::thread::scope(|scope| {
+            let warm = scope.spawn(|| warm_pool.warm_pool(&base));
+            let claim = scope
+                .spawn(|| pool.claim_workspace("acme/widget", Some(&sha), Some(&work), "raced"));
+            (warm.join().unwrap(), claim.join().unwrap())
+        });
+        warmed.unwrap();
+        let claimed = claimed.unwrap();
+        assert!(claimed.is_populated());
+        assert!(
+            pool.root()
+                .join("acme")
+                .join("widget")
+                .join(".pool.lock")
+                .is_file(),
+            "cross-process pool lock was never engaged"
+        );
+        drop(claimed);
+        let again = pool
+            .claim_workspace("acme/widget", Some(&sha), Some(&base.work), "raced-2")
+            .unwrap();
+        assert!(again.is_populated());
     }
 }
