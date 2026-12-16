@@ -52,6 +52,31 @@ pub fn render_remove_text(name: &str) -> String {
     format!("removed snapshot '{name}'.\n")
 }
 
+/// Machine-readable capture outcome.
+pub fn render_create_json(meta: &SnapshotMeta) -> String {
+    serde_json::to_string_pretty(meta).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Machine-readable restore outcome.
+pub fn render_restore_json(name: &str, stats: &RestoreStats) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "name": name,
+        "files_restored": stats.files_restored,
+        "entries_removed": stats.entries_removed,
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Human-readable integrity verification outcome.
+pub fn render_verify_text(name: &str, digest: &str) -> String {
+    format!("snapshot '{name}' verified (manifest {digest}).\n")
+}
+
+/// Redact secret values from a message (paths, errors) before display.
+pub fn scrub_message(text: &str, secrets: &[&str]) -> String {
+    runner_core::fs::snapshot::scrub_secrets(text, secrets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +87,7 @@ mod tests {
             created_secs: created,
             source: std::path::PathBuf::from("/repo"),
             manifest_sha256: None,
+            manifest_version: None,
         }
     }
 
@@ -89,5 +115,31 @@ mod tests {
             "restored 'v1' (3 files reverted, 1 untracked entries removed).\n"
         );
         assert_eq!(render_remove_text("v1"), "removed snapshot 'v1'.\n");
+    }
+
+    #[test]
+    fn renders_cover_json_outcomes_verify_and_scrubbing() {
+        let json: serde_json::Value =
+            serde_json::from_str(&render_create_json(&meta("v1", 100))).unwrap();
+        assert_eq!(json["name"], "v1");
+        assert_eq!(json["created_secs"], 100);
+        let stats = RestoreStats {
+            files_restored: 3,
+            entries_removed: 1,
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_restore_json("v1", &stats)).unwrap();
+        assert_eq!(json["name"], "v1");
+        assert_eq!(json["files_restored"], 3);
+        assert_eq!(json["entries_removed"], 1);
+        assert_eq!(
+            render_verify_text("v1", "abc123"),
+            "snapshot 'v1' verified (manifest abc123).\n"
+        );
+        assert_eq!(
+            scrub_message("token abc123 here", &["abc123"]),
+            "token [redacted] here"
+        );
+        assert_eq!(scrub_message("untouched", &[]), "untouched");
     }
 }

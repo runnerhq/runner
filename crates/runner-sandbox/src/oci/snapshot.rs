@@ -7,16 +7,159 @@
 //! (they rebuild locally, so they go first).
 
 use super::cache::LayerCache;
+use runner_core::auth::store::{lock_path_for, StoreLock};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Crash-debris grace for incomplete snapshots and staging dirs
-/// (mirrors the layer-prune tmp grace: a live publisher's partial
-/// tree is never reaped).
+/// Crash-debris grace for marker-less snapshots and foreign staging
+/// names no publisher pid parses from. Well-formed staging reaps by
+/// holder liveness (clock-free), so >1h unpacks and clock jumps
+/// never delete live publishers; this grace only bounds debris no
+/// liveness signal covers.
 pub const STALE_SNAPSHOT_GRACE: Duration = Duration::from_secs(3600);
 
 /// Sentinel marking a fully published snapshot (written last).
 const COMPLETE_MARKER: &str = ".complete";
+
+/// Holder pid from staging names (`{hex}.tmp.{pid}-{nanos}`);
+/// foreign shapes yield `None`.
+fn staging_pid(name: &str) -> Option<u32> {
+    let (_, rest) = name.split_once(".tmp.")?;
+    let pid: u32 = rest.split('-').next()?.parse().ok()?;
+    if pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+/// Cross-process liveness probe for staging holders. Only a clean
+/// ESRCH proves death (EPERM means alive but unpermitted);
+/// unprobable pids are dead, never holders.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) performs no action — it only probes
+    // existence. pid > 0 is checked above (0 would address the
+    // process group, never a holder).
+    let probed = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if probed == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Whether a staging entry proves a live publisher (stand down /
+/// never reap). Unix decides by holder pid (clock-free, so >1h
+/// unpacks and clock jumps never delete live staging); foreign
+/// names — and every name off Unix — fall back to the age grace,
+/// youth failing safe toward live.
+fn staging_is_live_at(path: &Path, name: &str, grace: Duration, now: SystemTime) -> bool {
+    match staging_pid(name) {
+        Some(pid) => holder_is_live_at(path, pid, grace, now),
+        None => !staging_is_older_than_at(path, grace, now),
+    }
+}
+
+/// Pid-bearing staging is live by holder liveness on Unix
+/// (clock-free); elsewhere only youth implies live.
+#[cfg(unix)]
+fn holder_is_live_at(_path: &Path, pid: u32, _grace: Duration, _now: SystemTime) -> bool {
+    pid_is_live(pid)
+}
+
+/// Pid-bearing staging is live by holder liveness on Unix
+/// (clock-free); elsewhere only youth implies live.
+#[cfg(not(unix))]
+fn holder_is_live_at(path: &Path, pid: u32, grace: Duration, now: SystemTime) -> bool {
+    let _ = pid;
+    !staging_is_older_than_at(path, grace, now)
+}
+
+fn staging_is_older_than_at(path: &Path, grace: Duration, now: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(|mtime| now.duration_since(mtime).unwrap_or_default() >= grace)
+        .unwrap_or(false)
+}
+
+/// Digest hex addressed by a staging or bare entry name (`{hex}` or
+/// `{hex}.tmp.…`); anything else addresses nothing.
+fn digest_hex_of(name: &str) -> Option<&str> {
+    let hex = name.split(".tmp.").next().unwrap_or(name);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex)
+}
+
+/// Strict lease shape (`<64 hex>.<pid>.<rand>`), mirroring layer
+/// acquisition; anything else is not a lease.
+fn parse_lease_name(name: &str) -> Option<(String, u32)> {
+    let mut parts = name.split('.');
+    let (hex, pid, rand, extra) = (parts.next()?, parts.next()?, parts.next()?, parts.next());
+    if extra.is_some() || rand.is_empty() {
+        return None;
+    }
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    Some((hex.to_string(), pid))
+}
+
+/// Lease-holder liveness: pid-probed on Unix (age-independent, so
+/// long publishes stay protected past every grace and clock skew);
+/// elsewhere a fresh mtime implies live, mirroring cache eviction.
+#[cfg(unix)]
+fn lease_holder_is_live(_path: &Path, pid: u32) -> bool {
+    pid_is_live(pid)
+}
+
+/// Lease-holder liveness: pid-probed on Unix (age-independent, so
+/// long publishes stay protected past every grace and clock skew);
+/// elsewhere a fresh mtime implies live, mirroring cache eviction.
+#[cfg(not(unix))]
+fn lease_holder_is_live(path: &Path, pid: u32) -> bool {
+    let _ = pid;
+    !staging_is_older_than_at(path, super::cache::PIN_LEASE_GRACE, SystemTime::now())
+}
+
+/// Remove leftover `.tmp.old.*` swap dirs from crashed publishes
+/// (symlinks never touched).
+fn clear_old_swap_dirs(snapshot: &Path) {
+    let Ok(entries) = std::fs::read_dir(snapshot) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".tmp.old.") {
+            continue;
+        }
+        if entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Best-effort directory fsync (platforms that refuse directory
+/// handles simply skip it).
+fn sync_dir(path: &Path) {
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.sync_all();
+    }
+}
 
 /// Unpacked-image baseline store rooted at one directory.
 #[derive(Debug, Clone)]
@@ -166,6 +309,28 @@ impl SnapshotCache {
         Ok(dir)
     }
 
+    /// Whether a live colocated publisher pins `hex`: a lease whose
+    /// holder is alive protects its digest's staging from GC reap at
+    /// any age or wall-clock skew, while crashed holders pin nothing.
+    /// Detached stores (no lease dir) pin nothing.
+    fn digest_has_live_holder(&self, hex: &str) -> bool {
+        let Some(pin_dir) = self.pin_dir.as_deref() else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(pin_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((lease_hex, pid)) = parse_lease_name(&name) {
+                if lease_hex == hex && lease_holder_is_live(&entry.path(), pid) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Baseline rootfs path for a manifest digest.
     pub fn rootfs_path(&self, manifest_digest: &str) -> Result<PathBuf, String> {
         Ok(self.snapshot_dir(manifest_digest)?.join("rootfs"))
@@ -186,11 +351,14 @@ impl SnapshotCache {
 
     /// Exclusively claim a staging directory for a missing snapshot:
     /// `Some` staging handle wins the publish race, `None` means
-    /// another publisher owns it (complete, or fresh work in
-    /// flight) and the caller should provision directly instead of
-    /// waiting. The handle pins the digest against GC until it
-    /// drops (colocated stores only); a pin failure fails the
-    /// claim loudly rather than publishing unprotected.
+    /// another publisher owns it (complete, or live work in flight)
+    /// and the caller should provision directly instead of waiting.
+    /// The claim scan holds the cross-process store lock, and holder
+    /// pids — never wall-clock mtimes — decide liveness, so >1h
+    /// unpacks and clock jumps never delete live staging. The handle
+    /// pins the digest against GC until it drops (colocated stores
+    /// only); a pin failure fails the claim loudly rather than
+    /// publishing unprotected.
     pub fn begin_publish(&self, manifest_digest: &str) -> Result<Option<SnapshotStaging>, String> {
         // Validates the digest (garbage fails closed here).
         self.snapshot_dir(manifest_digest)?;
@@ -200,26 +368,36 @@ impl SnapshotCache {
         std::fs::create_dir_all(&self.root)
             .map_err(|e| format!("cannot create snapshot cache {}: {e}", self.root.display()))?;
         super::cache::ensure_signpost(&self.root)?;
-        // A fresh staging dir means a live publisher: stand down.
-        // Stale ones are crash debris: reap and take over.
+        // Serialize claims against concurrent publishers and GC: the
+        // scan-and-claim below is atomic, and the lock releases
+        // before the (long) unpack — holder pids prove liveness from
+        // there on.
+        let _store_guard = StoreLock::acquire(&lock_path_for(&self.root))
+            .map_err(|e| format!("snapshot cache busy: {e}"))?;
+        // A live publisher's staging means stand down; dead holders'
+        // debris reaps here and the claim proceeds.
         let hex = LayerCache::hex_of(manifest_digest)?;
         for entry in std::fs::read_dir(&self.root)
             .map_err(|e| format!("cannot list snapshot cache {}: {e}", self.root.display()))?
         {
             let entry = entry.map_err(|e| format!("cannot list snapshot cache: {e}"))?;
+            if entry
+                .file_type()
+                .map(|kind| kind.is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with(hex) || !name.contains(".tmp.") {
                 continue;
             }
-            let fresh = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .map(|mtime| {
-                    SystemTime::now().duration_since(mtime).unwrap_or_default()
-                        < STALE_SNAPSHOT_GRACE
-                })
-                .unwrap_or(true);
-            if fresh {
+            if staging_is_live_at(
+                &entry.path(),
+                &name,
+                STALE_SNAPSHOT_GRACE,
+                SystemTime::now(),
+            ) {
                 return Ok(None);
             }
             let _ = std::fs::remove_dir_all(entry.path());
@@ -250,13 +428,17 @@ impl SnapshotCache {
 
     /// Atomically install a staged rootfs and mark it complete (the
     /// marker lands only after the rename, so readers never see a
-    /// torn baseline). Returns the baseline rootfs path. Idempotent:
-    /// a concurrently completed snapshot wins, our staging drops,
-    /// and the existing baseline is returned untouched. The marker
-    /// records the manifest digest plus, when the verified config
-    /// chain is known, the [`diff_ids_chain_digest`] second line
-    /// attributing the baseline to its layer chain (absent-chain
-    /// markers keep the historical bare-digest byte format).
+    /// torn baseline). The previous baseline — when a crashed publish
+    /// left one — swaps aside first and is removed only after the
+    /// staged tree installs, so readers never observe a missing
+    /// baseline either; the marker is fsynced with its directories.
+    /// Returns the baseline rootfs path. Idempotent: a concurrently
+    /// completed snapshot wins, our staging drops, and the existing
+    /// baseline is returned untouched. The marker records the
+    /// manifest digest plus, when the verified config chain is known,
+    /// the [`diff_ids_chain_digest`] second line attributing the
+    /// baseline to its layer chain (absent-chain markers keep the
+    /// historical bare-digest byte format).
     pub fn commit_publish(
         &self,
         manifest_digest: &str,
@@ -264,24 +446,76 @@ impl SnapshotCache {
         diff_ids: Option<&[String]>,
     ) -> Result<PathBuf, String> {
         let snapshot = self.snapshot_dir(manifest_digest)?;
+        let _store_guard = StoreLock::acquire(&lock_path_for(&self.root))
+            .map_err(|e| format!("snapshot publish busy: {e}"))?;
         if self.is_complete(manifest_digest) {
             let _ = std::fs::remove_dir_all(staging);
             return Ok(snapshot.join("rootfs"));
         }
-        let rootfs = snapshot.join("rootfs");
-        let _ = std::fs::remove_dir_all(&rootfs);
+        match std::fs::symlink_metadata(staging) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+            _ => {
+                return Err(format!(
+                    "snapshot staging is not a directory, refusing: {}",
+                    staging.display()
+                ));
+            }
+        }
+        if std::fs::symlink_metadata(snapshot.join("rootfs"))
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "snapshot rootfs is a symlink, refusing: {}",
+                snapshot.join("rootfs").display()
+            ));
+        }
         std::fs::create_dir_all(&snapshot)
             .map_err(|e| format!("cannot create snapshot {}: {e}", snapshot.display()))?;
-        std::fs::rename(staging, &rootfs)
-            .map_err(|e| format!("cannot publish snapshot {}: {e}", snapshot.display()))?;
+        // Clear previous crash leftovers so they never ship inside
+        // the new baseline or linger beside it.
+        clear_old_swap_dirs(&snapshot);
+        let rootfs = snapshot.join("rootfs");
+        let previous_present = rootfs.symlink_metadata().is_ok();
+        let retired = snapshot.join(format!(
+            ".tmp.old.{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        if previous_present {
+            std::fs::rename(&rootfs, &retired)
+                .map_err(|e| format!("cannot stage snapshot {}: {e}", snapshot.display()))?;
+        }
+        if let Err(e) = std::fs::rename(staging, &rootfs) {
+            if previous_present {
+                let _ = std::fs::rename(&retired, &rootfs);
+            }
+            return Err(format!(
+                "cannot publish snapshot {}: {e}",
+                snapshot.display()
+            ));
+        }
         let mut marker = manifest_digest.to_string();
         if let Some(diff_ids) = diff_ids {
             marker.push('\n');
             marker.push_str(&diff_ids_chain_digest(diff_ids));
             marker.push('\n');
         }
-        std::fs::write(snapshot.join(COMPLETE_MARKER), marker)
+        let marker_path = snapshot.join(COMPLETE_MARKER);
+        std::fs::write(&marker_path, marker)
             .map_err(|e| format!("cannot mark snapshot {} complete: {e}", snapshot.display()))?;
+        if let Ok(marker_file) = std::fs::File::open(&marker_path) {
+            let _ = marker_file.sync_data();
+        }
+        sync_dir(&snapshot);
+        sync_dir(&self.root);
+        if previous_present {
+            let _ = std::fs::remove_dir_all(&retired);
+            sync_dir(&snapshot);
+        }
         Ok(rootfs)
     }
 
@@ -342,12 +576,18 @@ impl SnapshotCache {
     }
 
     /// Reap crash debris: staging dirs and marker-less snapshots
-    /// older than `grace`. Returns the count reaped; unreadable ages
-    /// are preserved, never guessed. Symlink entries are never
-    /// touched, whatever they are named.
+    /// older than `grace`. Digests pinned by a live colocated
+    /// publisher are immune at any age or clock skew. Returns the
+    /// count reaped; unreadable ages are preserved, never guessed.
+    /// Symlink entries are never touched, whatever they are named.
+    /// On store-lock contention reaps nothing (the safe direction —
+    /// debris keeps until the next pass).
     pub fn reap_stale(&self, grace: Duration, now: SystemTime) -> usize {
         let mut reaped = 0;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return reaped;
+        };
+        let Ok(_store_guard) = StoreLock::acquire(&lock_path_for(&self.root)) else {
             return reaped;
         };
         for entry in entries.flatten() {
@@ -366,13 +606,13 @@ impl SnapshotCache {
             if !staging && !bare {
                 continue;
             }
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .map(|mtime| now.duration_since(mtime).unwrap_or_default() >= grace)
-                .unwrap_or(false);
-            if old && std::fs::remove_dir_all(entry.path()).is_ok() {
+            let pinned = digest_hex_of(&name).is_some_and(|hex| self.digest_has_live_holder(hex));
+            if pinned {
+                continue;
+            }
+            if staging_is_older_than_at(&entry.path(), grace, now)
+                && std::fs::remove_dir_all(entry.path()).is_ok()
+            {
                 reaped += 1;
             }
         }
@@ -836,5 +1076,132 @@ mod tests {
             .unwrap()
             .join(".complete");
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), digest(18));
+    }
+
+    /// Live publishers beat the clock: a concurrent claim stands down
+    /// while the holder pid is alive — even with an ancient mtime —
+    /// while pid-dead debris is reaped and taken over.
+    #[cfg(unix)]
+    #[test]
+    fn live_staging_beats_clock_in_begin_claim() {
+        let dir = TempDir::new("snap-liveness").unwrap();
+        let snapshots = cache(dir.path());
+        let digest = digest(19);
+        let staging = snapshots.begin_publish(&digest).unwrap().unwrap();
+        assert!(snapshots.begin_publish(&digest).unwrap().is_none());
+        // Backdate the live staging past every grace (directory
+        // mtimes are not settable on Windows — skip there).
+        let ancient = SystemTime::now() - Duration::from_secs(400 * 86_400);
+        if std::fs::File::open(staging.path())
+            .and_then(|file| file.set_modified(ancient))
+            .is_err()
+        {
+            eprintln!("cannot backdate test staging dir; skipping clock-skew assert");
+            return;
+        }
+        // The holder pid is alive: the claim still stands down and
+        // the staging survives instead of being deleted.
+        assert!(snapshots.begin_publish(&digest).unwrap().is_none());
+        assert!(staging.exists());
+        drop(staging);
+        // Dead-holder debris (unprobable pid) is reaped and the
+        // same digest claims cleanly afterwards.
+        let hex = "cd".repeat(32);
+        let debris = snapshots.dir().join(format!("{hex}.tmp.{}-1", u32::MAX));
+        std::fs::create_dir_all(&debris).unwrap();
+        let claiming = snapshots
+            .begin_publish(&format!("sha256:{hex}"))
+            .unwrap()
+            .unwrap();
+        assert!(!debris.exists());
+        assert!(claiming.exists());
+    }
+
+    /// Pinned digests survive GC reap at any age or clock skew: a
+    /// live colocated publisher's staging is immune even under zero
+    /// grace, and reaps once the publisher drops.
+    #[test]
+    fn pinned_digests_survive_gc_reap_at_any_age() {
+        use super::super::cache::LayerCache;
+
+        let dir = TempDir::new("snap-pinskew").unwrap();
+        let layers = LayerCache::new(dir.path().join("layers"));
+        let snapshots = SnapshotCache::beside_layer_cache(&layers);
+        let digest = digest(21);
+        let staging = snapshots.begin_publish(&digest).unwrap().unwrap();
+        assert!(layers.live_pins().contains(&digest));
+        let skewed = SystemTime::now() + Duration::from_secs(10 * 86_400);
+        assert_eq!(snapshots.reap_stale(Duration::ZERO, skewed), 0);
+        assert!(staging.exists());
+        drop(staging);
+        assert!(layers.live_pins().is_empty());
+        assert_eq!(snapshots.reap_stale(Duration::ZERO, skewed), 1);
+    }
+
+    /// Commits over a crashed publish swap atomically: the previous
+    /// baseline moves aside and disappears only after the staged
+    /// tree installs, stale swap dirs clear out, and the marker lands.
+    #[test]
+    fn commit_swap_replaces_baseline_without_gaps() {
+        let dir = TempDir::new("snap-swap").unwrap();
+        let snapshots = cache(dir.path());
+        let digest = digest(22);
+        let snapshot = snapshots
+            .rootfs_path(&digest)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        // Simulate a crashed publish: baseline without its marker,
+        // plus a leftover swap dir from an older crash.
+        std::fs::create_dir_all(snapshot.join("rootfs")).unwrap();
+        std::fs::write(snapshot.join("rootfs").join("f"), b"old").unwrap();
+        std::fs::create_dir_all(snapshot.join(".tmp.old.9-9")).unwrap();
+        let staging = snapshots.begin_publish(&digest).unwrap().unwrap();
+        std::fs::write(staging.join("f"), b"new").unwrap();
+        let rootfs = snapshots.commit_publish(&digest, &staging, None).unwrap();
+        assert!(snapshots.is_complete(&digest));
+        assert_eq!(std::fs::read(rootfs.join("f")).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&snapshot)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp.old."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(!staging.exists());
+    }
+
+    /// Symlink staging and planted rootfs links never install: both
+    /// refuse loudly and the link targets stay untouched.
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_symlink_staging_and_rootfs() {
+        let dir = TempDir::new("snap-symrefuse").unwrap();
+        let snapshots = cache(dir.path());
+        std::fs::create_dir_all(snapshots.dir()).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        let link = snapshots.dir().join("staging-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = snapshots
+            .commit_publish(&digest(23), &link, None)
+            .unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(!snapshots.is_complete(&digest(23)));
+        let planted = digest(24);
+        let snapshot = snapshots
+            .rootfs_path(&planted)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::os::unix::fs::symlink(&outside, snapshot.join("rootfs")).unwrap();
+        let real = snapshots.dir().join("real-staging");
+        std::fs::create_dir(&real).unwrap();
+        let err = snapshots.commit_publish(&planted, &real, None).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"secret");
     }
 }

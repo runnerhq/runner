@@ -10,6 +10,7 @@
 use super::cow::{
     cow_clone_file, cow_clone_tree_excluding, mirror_mode, mirror_symlink, remove_file_or_symlink,
 };
+use crate::auth::store::{lock_path_for, StoreLock};
 use std::path::{Path, PathBuf};
 
 /// Entry names skipped at every depth during capture (and preserved
@@ -28,7 +29,22 @@ pub struct SnapshotMeta {
     /// SHA-256 of sorted paths, lengths, and contents. Absent on older snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    /// Manifest digest generation: absent (or 1) for the legacy
+    /// content-only digest, 2 for mode-inclusive digests. Unknown
+    /// generations fail closed during verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<u32>,
 }
+
+/// Manifest generation written by new captures (mode-inclusive).
+const CURRENT_MANIFEST_VERSION: u32 = 2;
+
+/// Chunk size for streamed manifest hashing (O(1) RAM per file).
+const DIGEST_CHUNK_LEN: usize = 65536;
+
+/// Crash-debris grace for foreign `.tmp.*` names no holder pid
+/// parses from (pid-bearing staging reaps by liveness, clock-free).
+const STAGING_DEBRIS_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Outcome of one restore: content reverted plus untracked extras
 /// deleted (the latter only under `force`).
@@ -75,17 +91,19 @@ pub type SnapshotResult<T> = Result<T, SnapshotError>;
 /// by concurrent same-process captures.
 static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// One snapshot tree entry hashed into `manifest_sha256`.
+/// One snapshot tree entry hashed into `manifest_sha256`
+/// (metadata only — file bytes stream straight into the digest and
+/// never sit in RAM).
 enum ManifestKind {
-    Dir,
-    File { len: u64, bytes: Vec<u8> },
+    Dir { mode: u32 },
+    File { len: u64, mode: u32 },
     Link(String),
 }
 
 fn collect_manifest(
     root: &Path,
     rel: &Path,
-    out: &mut Vec<(String, ManifestKind)>,
+    out: &mut Vec<(PathBuf, ManifestKind)>,
 ) -> SnapshotResult<()> {
     let dir = root.join(rel);
     let read = std::fs::read_dir(&dir).map_err(|err| {
@@ -101,52 +119,113 @@ fn collect_manifest(
         let meta = std::fs::symlink_metadata(root.join(&child)).map_err(|err| {
             SnapshotError::Io(format!("snapshot stat {}: {err}", child.display()))
         })?;
-        let key = child.to_string_lossy().replace('\\', "/");
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(root.join(&child)).map_err(|err| {
                 SnapshotError::Io(format!("snapshot link {}: {err}", child.display()))
             })?;
             out.push((
-                key,
+                child,
                 ManifestKind::Link(target.to_string_lossy().into_owned()),
             ));
         } else if meta.is_dir() {
-            out.push((key, ManifestKind::Dir));
+            let mode = entry_mode(&meta, true);
             collect_manifest(root, &child, out)?;
+            out.push((child, ManifestKind::Dir { mode }));
         } else {
-            let bytes = std::fs::read(root.join(&child)).map_err(|err| {
-                SnapshotError::Io(format!("snapshot read {}: {err}", child.display()))
-            })?;
-            let len = bytes.len() as u64;
-            out.push((key, ManifestKind::File { len, bytes }));
+            out.push((
+                child,
+                ManifestKind::File {
+                    len: meta.len(),
+                    mode: entry_mode(&meta, false),
+                },
+            ));
         }
     }
     Ok(())
 }
 
-fn manifest_digest(tree: &Path) -> SnapshotResult<String> {
+/// Normalized permission bits hashed with each entry: the POSIX mode
+/// masked to `0o7777` (setuid/setgid/sticky included, file-type bits
+/// excluded) on Unix; conventional defaults off Unix.
+fn entry_mode(meta: &std::fs::Metadata, is_dir: bool) -> u32 {
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        if is_dir {
+            0o755
+        } else {
+            0o644
+        }
+    }
+}
+
+/// Slash-joined digest key for one relative entry path.
+fn manifest_key(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Digest over sorted entry keys, kinds, lengths, modes, and
+/// streamed contents. `include_modes` selects the v2 generation;
+/// without it the digest is byte-identical to the legacy v1 value
+/// (the same bytes feed the hash, only streamed), so old snapshots
+/// verify without a second code path.
+fn manifest_digest(tree: &Path, include_modes: bool) -> SnapshotResult<String> {
     use sha2::{Digest, Sha256};
     let mut entries = Vec::new();
     collect_manifest(tree, Path::new(""), &mut entries)?;
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.sort_by_key(|entry| manifest_key(&entry.0));
     let mut hasher = Sha256::new();
-    for (path, kind) in entries {
-        hasher.update(path.as_bytes());
+    let mut chunk = vec![0u8; DIGEST_CHUNK_LEN];
+    for (rel, kind) in &entries {
+        hasher.update(manifest_key(rel).as_bytes());
         hasher.update([0]);
         match kind {
-            ManifestKind::Dir => hasher.update(b"d"),
+            ManifestKind::Dir { mode } => {
+                hasher.update(b"d");
+                if include_modes {
+                    hasher.update(mode.to_le_bytes());
+                }
+            }
             ManifestKind::Link(target) => {
                 hasher.update(b"l");
                 hasher.update(target.as_bytes());
             }
-            ManifestKind::File { len, bytes } => {
+            ManifestKind::File { len, mode } => {
                 hasher.update(b"f");
                 hasher.update(len.to_le_bytes());
-                hasher.update(&bytes);
+                if include_modes {
+                    hasher.update(mode.to_le_bytes());
+                }
+                hash_file_bytes(&tree.join(rel), &mut hasher, &mut chunk)?;
             }
         }
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Stream one file into the manifest digest in 64 KiB chunks (O(1)
+/// memory no matter the file size).
+fn hash_file_bytes(path: &Path, hasher: &mut sha2::Sha256, chunk: &mut [u8]) -> SnapshotResult<()> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| SnapshotError::Io(format!("snapshot read {}: {err}", path.display())))?;
+    loop {
+        let filled = file
+            .read(chunk)
+            .map_err(|err| SnapshotError::Io(format!("snapshot read {}: {err}", path.display())))?;
+        if filled == 0 {
+            break;
+        }
+        hasher.update(&chunk[..filled]);
+    }
+    Ok(())
 }
 
 fn verify_manifest(dir: &Path) -> SnapshotResult<()> {
@@ -154,15 +233,290 @@ fn verify_manifest(dir: &Path) -> SnapshotResult<()> {
         .map_err(|err| SnapshotError::Io(format!("cannot read snapshot metadata: {err}")))?;
     let meta: SnapshotMeta = serde_json::from_str(&text)
         .map_err(|err| SnapshotError::Io(format!("cannot decode snapshot metadata: {err}")))?;
-    if let Some(expected) = meta.manifest_sha256.as_deref() {
-        let actual = manifest_digest(&dir.join("tree"))?;
-        if actual != expected {
-            return Err(SnapshotError::Io(format!(
-                "snapshot integrity mismatch {actual} != {expected}"
+    let Some(expected) = meta.manifest_sha256.as_deref() else {
+        return Ok(());
+    };
+    match meta.manifest_version.unwrap_or(1) {
+        1 => {
+            let actual = manifest_digest(&dir.join("tree"), false)?;
+            if actual != expected {
+                return Err(SnapshotError::Io(format!(
+                    "snapshot integrity mismatch {actual} != {expected}"
+                )));
+            }
+        }
+        CURRENT_MANIFEST_VERSION => {
+            let actual = manifest_digest(&dir.join("tree"), true)?;
+            if actual != expected {
+                return Err(SnapshotError::Io(format!(
+                    "snapshot integrity mismatch {actual} != {expected} (content or permissions changed)"
+                )));
+            }
+        }
+        other => {
+            return Err(SnapshotError::Invalid(format!(
+                "snapshot '{}' uses unsupported manifest version {other}",
+                meta.name
             )));
         }
     }
     Ok(())
+}
+
+/// Cross-process exclusivity for store mutations, via the sibling
+/// `<store>.lock` file (outside the store directory, so it can never
+/// collide with a user snapshot name).
+fn acquire_store_lock(root: &Path) -> SnapshotResult<StoreLock> {
+    StoreLock::acquire(&lock_path_for(root)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            SnapshotError::Io(
+                "snapshot store busy (another snapshot operation holds it); please retry"
+                    .to_string(),
+            )
+        } else {
+            SnapshotError::Io(format!("cannot lock snapshot store: {e}"))
+        }
+    })
+}
+
+/// Best-effort directory fsync (platforms that refuse directory
+/// handles simply skip it).
+fn sync_dir(path: &Path) {
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.sync_all();
+    }
+}
+
+/// Durable metadata write: temp file, content fsync, atomic rename,
+/// staging-dir fsync. A crash leaves the previous sidecar or nothing
+/// — never a torn `meta.json`.
+fn persist_meta(staging: &Path, meta: &SnapshotMeta) -> SnapshotResult<()> {
+    let body = serde_json::to_string_pretty(meta)
+        .map_err(|e| SnapshotError::Io(format!("cannot encode snapshot metadata: {e}")))?;
+    let tmp = staging.join(format!(".tmp.meta-{}", unique_tag()));
+    std::fs::write(&tmp, &body)
+        .map_err(|e| SnapshotError::Io(format!("cannot record snapshot metadata: {e}")))?;
+    if let Ok(file) = std::fs::File::open(&tmp) {
+        let _ = file.sync_data();
+    }
+    std::fs::rename(&tmp, staging.join("meta.json"))
+        .map_err(|e| SnapshotError::Io(format!("cannot record snapshot metadata: {e}")))?;
+    sync_dir(staging);
+    Ok(())
+}
+
+/// Holder pid parsed from store staging names (`.tmp.{pid}-…` and
+/// `.tmp.del-{pid}-…`); foreign shapes yield `None`.
+fn staging_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".tmp.")?;
+    let rest = rest.strip_prefix("del-").unwrap_or(rest);
+    let pid: u32 = rest.split('-').next()?.parse().ok()?;
+    if pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+/// Cross-process liveness probe for staging holders. Only a clean
+/// ESRCH proves death (EPERM means alive but unpermitted);
+/// unprobable pids are dead, never holders.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) performs no action — it only probes
+    // existence. pid > 0 is checked above (0 would address the
+    // process group, never a holder).
+    let probed = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if probed == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Whether a `.tmp.*` store entry may be reaped while holding the
+/// store lock: pid-bearing staging by holder liveness on Unix
+/// (clock-free), foreign or unprobable names only past the debris
+/// grace (unreadable ages are kept, never guessed).
+fn staging_is_reapable(path: &Path, name: &str) -> bool {
+    match staging_pid(name) {
+        Some(pid) => holder_is_reapable(path, pid),
+        None => staging_is_older_than(path, STAGING_DEBRIS_GRACE),
+    }
+}
+
+/// Pid-bearing debris reaps by holder liveness on Unix
+/// (clock-free); elsewhere only past the debris grace.
+#[cfg(unix)]
+fn holder_is_reapable(_path: &Path, pid: u32) -> bool {
+    !pid_is_live(pid)
+}
+
+/// Pid-bearing debris reaps by holder liveness on Unix
+/// (clock-free); elsewhere only past the debris grace.
+#[cfg(not(unix))]
+fn holder_is_reapable(path: &Path, pid: u32) -> bool {
+    let _ = pid;
+    staging_is_older_than(path, STAGING_DEBRIS_GRACE)
+}
+
+fn staging_is_older_than(path: &Path, grace: std::time::Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(|mtime| {
+            std::time::SystemTime::now()
+                .duration_since(mtime)
+                .unwrap_or_default()
+                >= grace
+        })
+        .unwrap_or(false)
+}
+
+/// Sweep dead `.tmp.*` crash debris from the store. Callers hold the
+/// store lock: live same-store publishers are excluded, pid checks
+/// cover pre-lock-era leftovers, and symlinks are never touched.
+fn sweep_dead_staging(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".tmp.") {
+            continue;
+        }
+        if entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        if staging_is_reapable(&entry.path(), &name) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Best-effort user-writable bit so repeat restores over captured
+/// `0555`/`0444` trees can replace and remove again: directories
+/// gain `u+rwx`, files `u+rw` (read-only attributes cleared
+/// elsewhere). Symlinks are never followed or altered; failures
+/// stay silent here — the mutating pass surfaces them.
+fn ensure_user_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let extra = if meta.file_type().is_dir() {
+            0o700
+        } else {
+            0o200
+        };
+        let mode = meta.permissions().mode() | extra;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            // Clearing the read-only attribute is the correct Windows
+            // spelling; the lint's Unix world-writable concern cannot
+            // apply to this cfg'd-out-on-Unix block.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+/// Grant the whole worktree counterpart user-writable bits before a
+/// restore's fill and sweep (exclusions skipped, symlinks never
+/// descended). Runs only after the extras gate, so refusals still
+/// modify nothing; captured modes land afterwards (files via the
+/// clone, directories via Phase D).
+fn ensure_tree_writable(worktree: &Path) {
+    let mut stack = vec![worktree.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        ensure_user_writable(&dir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if is_excluded(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                stack.push(path);
+            } else {
+                ensure_user_writable(&path);
+            }
+        }
+    }
+}
+
+/// Refuse symlink directory escapes in worktree targets: the
+/// worktree root and every intermediate component of `rel` must be
+/// real directories. The leaf itself may be anything — links and
+/// missing paths are handled by the atomic replacer.
+fn ensure_no_symlink_escape(worktree: &Path, rel: &Path) -> SnapshotResult<()> {
+    let root = std::fs::symlink_metadata(worktree)
+        .map_err(|e| SnapshotError::Io(format!("cannot inspect {}: {e}", worktree.display())))?;
+    if root.file_type().is_symlink() {
+        return Err(SnapshotError::Invalid(format!(
+            "refusing restore through symlinked worktree {}",
+            worktree.display()
+        )));
+    }
+    let mut acc = worktree.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        acc.push(component);
+        match std::fs::symlink_metadata(&acc) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SnapshotError::Invalid(format!(
+                    "refusing restore through symlinked directory {}",
+                    acc.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Redact secret values from human-facing text (future CLI rendering
+/// for snapshot paths and errors). Every non-empty secret is
+/// replaced with `[redacted]`; empty needles never match.
+pub fn scrub_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        out = out.replace(secret, "[redacted]");
+    }
+    out
 }
 
 /// Unique per-call tag for staging directories, tombstones, and
@@ -277,6 +631,24 @@ impl WorkspaceSnapshots {
         ))
     }
 
+    /// Snapshot store for a plain directory (no `.git` required):
+    /// `<dir>/.runner/snapshots`. For repository discovery see
+    /// [`for_repository`](Self::for_repository).
+    pub fn for_directory(dir: &Path) -> Self {
+        Self::new(dir.join(".runner").join("snapshots"))
+    }
+
+    /// Capture `worktree` into the store rooted at `store_dir`
+    /// directly (no repository discovery; see [`create`](Self::create)
+    /// for the capture rules).
+    pub fn create_at(
+        store_dir: &Path,
+        worktree: &Path,
+        name: &str,
+    ) -> SnapshotResult<SnapshotMeta> {
+        Self::new(store_dir.to_path_buf()).create(worktree, name)
+    }
+
     /// Store root (created lazily by capture, never here).
     pub fn dir(&self) -> &Path {
         &self.root
@@ -284,7 +656,25 @@ impl WorkspaceSnapshots {
 
     fn snapshot_dir(&self, name: &str) -> SnapshotResult<PathBuf> {
         validate_snapshot_name(name)?;
-        Ok(self.root.join(name))
+        let dir = self.root.join(name);
+        if std::fs::symlink_metadata(&dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(SnapshotError::Invalid(format!(
+                "snapshot path is a symlink, refusing: '{name}'"
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Lock the store when it exists; missing stores have nothing to
+    /// serialize, and callers report them as unknown snapshots.
+    fn lock_if_present(&self) -> SnapshotResult<Option<StoreLock>> {
+        if self.root.symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(acquire_store_lock(&self.root)?))
     }
 
     /// Capture the worktree into a named snapshot (VCS metadata and
@@ -295,6 +685,7 @@ impl WorkspaceSnapshots {
     /// cleaned — never the final name.
     pub fn create(&self, worktree: &Path, name: &str) -> SnapshotResult<SnapshotMeta> {
         let dir = self.snapshot_dir(name)?;
+        ensure_no_symlink_escape(worktree, Path::new(""))?;
         if std::fs::symlink_metadata(&dir).is_ok() {
             return Err(SnapshotError::Invalid(format!(
                 "snapshot already exists: '{name}'"
@@ -302,13 +693,23 @@ impl WorkspaceSnapshots {
         }
         std::fs::create_dir_all(&self.root)
             .map_err(|e| SnapshotError::Io(format!("cannot create snapshot store: {e}")))?;
+        // Serialize captures against concurrent mutations; the
+        // existence check repeats under the lock so losers fail
+        // cleanly without a wasted clone.
+        let _store_guard = acquire_store_lock(&self.root)?;
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Err(SnapshotError::Invalid(format!(
+                "snapshot already exists: '{name}'"
+            )));
+        }
+        sweep_dead_staging(&self.root);
         let staging = self.root.join(format!(".tmp.{}", unique_tag()));
         let tree = staging.join("tree");
         if let Err(e) = cow_clone_tree_excluding(worktree, &tree, WORKSPACE_EXCLUDES) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(SnapshotError::Io(format!("snapshot capture failed: {e}")));
         }
-        let manifest_sha256 = match manifest_digest(&tree) {
+        let manifest_sha256 = match manifest_digest(&tree, true) {
             Ok(digest) => Some(digest),
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -323,14 +724,11 @@ impl WorkspaceSnapshots {
                 .unwrap_or(0),
             source: worktree.to_path_buf(),
             manifest_sha256,
+            manifest_version: Some(CURRENT_MANIFEST_VERSION),
         };
-        let body = serde_json::to_string_pretty(&meta)
-            .map_err(|e| SnapshotError::Io(format!("cannot encode snapshot metadata: {e}")))?;
-        if let Err(e) = std::fs::write(staging.join("meta.json"), body) {
+        if let Err(e) = persist_meta(&staging, &meta) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(SnapshotError::Io(format!(
-                "cannot record snapshot metadata: {e}"
-            )));
+            return Err(e);
         }
         // Atomic publish: a complete snapshot appears under its name
         // in one step (readers never see a partial tree). A lost
@@ -346,6 +744,7 @@ impl WorkspaceSnapshots {
                 "cannot publish snapshot '{name}': {e}"
             )));
         }
+        sync_dir(&self.root);
         Ok(meta)
     }
 
@@ -370,6 +769,11 @@ impl WorkspaceSnapshots {
     ) -> SnapshotResult<RestoreStats> {
         let dir = self.snapshot_dir(name)?;
         require_complete_snapshot(&dir, name)?;
+        // Pin the baseline against concurrent removals for the whole
+        // restore; missing stores fail fast above with no side effects.
+        let _store_guard = self.lock_if_present()?;
+        ensure_no_symlink_escape(worktree, Path::new(""))?;
+        require_complete_snapshot(&dir, name)?;
         verify_manifest(&dir)?;
         let tree = dir.join("tree");
         let mut stats = RestoreStats::default();
@@ -384,6 +788,12 @@ impl WorkspaceSnapshots {
                 describe_extras(&extras),
             )));
         }
+        // Repeat restores over captured `0555`/`0444` trees would
+        // otherwise fail replacing and removing: grant user-writable
+        // bits first (after the gate, so refusals modify nothing).
+        // Captured modes land afterwards — files via the clone,
+        // directories via Phase D.
+        ensure_tree_writable(worktree);
         // Phases B and C run inside a closure so Phase D still
         // executes when they fail: recreated private directories
         // must land their captured modes even on a partial
@@ -396,6 +806,7 @@ impl WorkspaceSnapshots {
             // Phase C: delete genuine extras (mismatched counterparts
             // were already replaced above and no longer qualify).
             for extra in &extras {
+                ensure_no_symlink_escape(worktree, extra)?;
                 if tree.join(extra).symlink_metadata().is_ok() {
                     continue;
                 }
@@ -464,6 +875,13 @@ impl WorkspaceSnapshots {
             if entry.file_name().to_string_lossy().starts_with(".tmp.") {
                 continue;
             }
+            if entry
+                .file_type()
+                .map(|kind| kind.is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             let body = std::fs::read(entry.path().join("meta.json"));
             let Ok(body) = body else {
                 continue;
@@ -487,11 +905,19 @@ impl WorkspaceSnapshots {
                 "unknown snapshot: '{name}'"
             )));
         }
+        let _store_guard = self.lock_if_present()?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Err(SnapshotError::Invalid(format!(
+                "unknown snapshot: '{name}'"
+            )));
+        }
+        sweep_dead_staging(&self.root);
         let tombstone = self.root.join(format!(".tmp.del-{}", unique_tag()));
         std::fs::rename(&dir, &tombstone)
             .map_err(|e| SnapshotError::Io(format!("cannot remove snapshot '{name}': {e}")))?;
         std::fs::remove_dir_all(&tombstone)
             .map_err(|e| SnapshotError::Io(format!("cannot remove snapshot '{name}': {e}")))?;
+        sync_dir(&self.root);
         Ok(())
     }
 }
@@ -1274,5 +1700,301 @@ mod tests {
         assert!(store.list().is_empty());
         assert!(store.remove("v1").is_err());
         assert!(store.remove("../evil").is_err());
+    }
+
+    /// Streamed digests stay correct on files far larger than the 64
+    /// KiB chunk: content round-trips through capture and restore.
+    #[test]
+    fn streamed_digest_verifies_large_files() {
+        let dir = crate::test_support::TempDir::new("snap-stream").unwrap();
+        let repo = fake_repo(dir.path());
+        let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(repo.join("big.bin"), &big).unwrap();
+        let store = store_for(&repo);
+        let meta = store.create(&repo, "v1").unwrap();
+        assert_eq!(meta.manifest_version, Some(2));
+        assert!(meta.manifest_sha256.is_some());
+        std::fs::write(repo.join("big.bin"), b"dirty").unwrap();
+        store.restore(&repo, "v1", false).unwrap();
+        assert_eq!(std::fs::read(repo.join("big.bin")).unwrap(), big);
+    }
+
+    /// Mode tampering fails verification: setuid bits and `+x` flips
+    /// on the baseline break the v2 digest before anything restores.
+    #[cfg(unix)]
+    #[test]
+    fn tampered_modes_reject_with_clear_message() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TempDir::new("snap-modetamper").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        store.create(&repo, "v1").unwrap();
+        let captured = store.dir().join("v1").join("tree").join("main.rs");
+        std::fs::set_permissions(&captured, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let err = store.restore(&repo, "v1", true).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("snapshot integrity mismatch"), "{message}");
+        assert!(message.contains("permissions"), "{message}");
+        assert_eq!(
+            std::fs::read(repo.join("main.rs")).unwrap(),
+            b"fn main() {}"
+        );
+        // Plain `+x` flips trip the same wire.
+        std::fs::set_permissions(&captured, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = store.restore(&repo, "v1", true).unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot integrity mismatch"),
+            "{err}"
+        );
+    }
+
+    /// Legacy v1 manifests keep their content-only semantics: mode
+    /// drift passes, content tampering still fails loudly.
+    #[cfg(unix)]
+    #[test]
+    fn legacy_v1_manifest_ignores_modes_but_catches_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TempDir::new("snap-legacy-modes").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        store.create(&repo, "v1").unwrap();
+        // Rewrite the sidecar as a v1 record (content-only digest,
+        // no version marker).
+        let tree = store.dir().join("v1").join("tree");
+        let meta_path = store.dir().join("v1").join("meta.json");
+        let mut meta: SnapshotMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.manifest_sha256 = Some(manifest_digest(&tree, false).unwrap());
+        meta.manifest_version = None;
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+        // Mode-only drift verifies and restores.
+        let captured = tree.join("main.rs");
+        std::fs::set_permissions(&captured, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        std::fs::write(repo.join("main.rs"), b"dirty").unwrap();
+        store.restore(&repo, "v1", false).unwrap();
+        assert_eq!(
+            std::fs::read(repo.join("main.rs")).unwrap(),
+            b"fn main() {}"
+        );
+        // Content tampering still fails.
+        std::fs::write(&captured, b"tampered").unwrap();
+        let err = store.restore(&repo, "v1", true).unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot integrity mismatch"),
+            "{err}"
+        );
+    }
+
+    /// Unknown manifest generations fail closed with an actionable
+    /// invalid-params error (never a false integrity alarm).
+    #[test]
+    fn unknown_manifest_version_fails_closed() {
+        let dir = crate::test_support::TempDir::new("snap-version").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        store.create(&repo, "v1").unwrap();
+        let meta_path = store.dir().join("v1").join("meta.json");
+        let mut meta: SnapshotMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.manifest_version = Some(99);
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+        let err = store.restore(&repo, "v1", true).unwrap_err();
+        assert!(matches!(err, SnapshotError::Invalid(_)), "{err}");
+        assert!(
+            err.to_string().contains("unsupported manifest version"),
+            "{err}"
+        );
+    }
+
+    /// Repeat restores over captured `0555`/`0444` trees: the second
+    /// restore succeeds (no EACCES) and exact modes land every time.
+    #[cfg(unix)]
+    #[test]
+    fn repeat_restore_over_restricted_trees() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TempDir::new("snap-repeat").unwrap();
+        let repo = fake_repo(dir.path());
+        let locked = repo.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(locked.join("ro.txt"), b"read-only").unwrap();
+        std::fs::set_permissions(
+            locked.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let store = store_for(&repo);
+        store.create(&repo, "v1").unwrap();
+        for _ in 0..2 {
+            // Loosen, mutate, plant an extra, then restore.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(locked.join("keep.txt"), b"mutated").unwrap();
+            std::fs::write(locked.join("extra.txt"), b"extra").unwrap();
+            store.restore(&repo, "v1", true).unwrap();
+            assert!(!locked.join("extra.txt").exists());
+            assert_eq!(std::fs::read(locked.join("keep.txt")).unwrap(), b"keep");
+            let mode = std::fs::metadata(&locked).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o555);
+            let file_mode = std::fs::metadata(locked.join("ro.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(file_mode & 0o7777, 0o444);
+        }
+        // Loosen every copy so TempDir drops without debris.
+        let baseline = store.dir().join("v1").join("tree").join("locked");
+        for dir in [&locked, &baseline] {
+            let _ = std::fs::set_permissions(
+                dir.join("ro.txt"),
+                std::fs::Permissions::from_mode(0o644),
+            );
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Symlink escapes refuse loudly: a symlinked worktree root and
+    /// planted symlink store entries never capture or restore, and
+    /// listing skips the plants.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escapes_refuse_loudly() {
+        let dir = crate::test_support::TempDir::new("snap-escape").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        store.create(&repo, "v1").unwrap();
+        // Symlinked worktree root: capture and restore both refuse.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let err = store.create(&alias, "evil").unwrap_err();
+        assert!(matches!(err, SnapshotError::Invalid(_)), "{err}");
+        let err = store.restore(&alias, "v1", true).unwrap_err();
+        assert!(matches!(err, SnapshotError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // Planted symlink store entry: restore, remove, and list all
+        // refuse to follow it.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, store.dir().join("planted")).unwrap();
+        assert!(matches!(
+            store.restore(&repo, "planted", true),
+            Err(SnapshotError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.remove("planted"),
+            Err(SnapshotError::Invalid(_))
+        ));
+        assert!(store.list().iter().all(|meta| meta.name != "planted"));
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+    }
+
+    /// A peer holding the store lock turns writers away with a busy
+    /// error; once released, the same write succeeds.
+    #[test]
+    fn store_lock_contention_fails_busy_then_recovers() {
+        use crate::auth::store::{lock_path_for, StoreLock};
+
+        let dir = crate::test_support::TempDir::new("snap-contend").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let lock_path = lock_path_for(store.dir());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = StoreLock::acquire(&lock_path).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(guard);
+        });
+        rx.recv().unwrap();
+        let err = store.create(&repo, "v1").unwrap_err();
+        assert!(matches!(err, SnapshotError::Io(_)), "{err}");
+        assert!(err.to_string().contains("busy"), "{err}");
+        holder.join().unwrap();
+        store.create(&repo, "v1").unwrap();
+        assert_eq!(store.list().len(), 1);
+    }
+
+    /// Dead crash debris sweeps on the next mutation while live
+    /// publishers' staging and planted symlinks survive.
+    #[cfg(unix)]
+    #[test]
+    fn dead_tmp_staging_sweeps_safely() {
+        let dir = crate::test_support::TempDir::new("snap-sweep").unwrap();
+        let repo = fake_repo(dir.path());
+        let store = store_for(&repo);
+        std::fs::create_dir_all(store.dir()).unwrap();
+        // Dead-holder debris (unprobable pids are dead by
+        // construction) plus a dead tombstone.
+        for name in [".tmp.4294967295-1-2", ".tmp.del-4294967294-3-4"] {
+            let debris = store.dir().join(name);
+            std::fs::create_dir_all(debris.join("tree")).unwrap();
+            std::fs::write(debris.join("tree").join("junk"), b"x").unwrap();
+        }
+        // Live-holder staging (own pid) must survive the sweep.
+        let live = store.dir().join(format!(".tmp.{}-5-6", std::process::id()));
+        std::fs::create_dir_all(&live).unwrap();
+        // Planted symlinks are never touched.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, store.dir().join(".tmp.link")).unwrap();
+        store.create(&repo, "v1").unwrap();
+        assert!(!store.dir().join(".tmp.4294967295-1-2").exists());
+        assert!(!store.dir().join(".tmp.del-4294967294-3-4").exists());
+        assert!(live.is_dir());
+        assert!(std::fs::symlink_metadata(store.dir().join(".tmp.link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(store.list().iter().any(|meta| meta.name == "v1"));
+    }
+
+    /// Plain (non-git) directories snapshot through `create_at` and
+    /// `for_directory` with no repository discovery.
+    #[test]
+    fn create_at_supports_plain_directories() {
+        let dir = crate::test_support::TempDir::new("snap-plain").unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("sub").join("file.txt"), b"v1").unwrap();
+        assert!(discover_repo_root(&work).is_err());
+        let store_dir = dir.path().join("store");
+        let meta = WorkspaceSnapshots::create_at(&store_dir, &work, "v1").unwrap();
+        assert_eq!(meta.name, "v1");
+        std::fs::write(work.join("sub").join("file.txt"), b"dirty").unwrap();
+        let store = WorkspaceSnapshots::new(store_dir);
+        store.restore(&work, "v1", false).unwrap();
+        assert_eq!(
+            std::fs::read(work.join("sub").join("file.txt")).unwrap(),
+            b"v1"
+        );
+        // `for_directory` anchors the same conventional layout.
+        let anchored = WorkspaceSnapshots::for_directory(&work);
+        assert!(anchored
+            .dir()
+            .ends_with(Path::new(".runner").join("snapshots")));
+    }
+
+    /// Secret scrubbing redacts every non-empty needle and never
+    /// matches empty ones.
+    #[test]
+    fn scrub_secrets_redacts_values() {
+        assert_eq!(
+            scrub_secrets("token abc123 here", &["abc123"]),
+            "token [redacted] here"
+        );
+        assert_eq!(
+            scrub_secrets("a-X-b-X-c", &["X"]),
+            "a-[redacted]-b-[redacted]-c"
+        );
+        assert_eq!(scrub_secrets("untouched", &["", "missing"]), "untouched");
+        assert_eq!(scrub_secrets("untouched", &[]), "untouched");
     }
 }
