@@ -70,20 +70,71 @@ pub fn default_policy_path() -> Option<std::path::PathBuf> {
 
 /// Load a fleet policy.
 ///
+/// Cap on policy file reads: policies are small TOML, never megabytes.
+pub const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024;
+
 /// A missing file is permissive. An existing file that cannot be read
-/// or parsed is an error (fail closed).
+/// or parsed is an error (fail closed). The path is judged without
+/// following links (leaf only, so symlinked ancestors keep working);
+/// symlinks, non-regular files, and oversize files fail closed
+/// instead of feeding the parser.
 pub fn load_checked(path: &std::path::Path) -> Result<(FleetPolicy, String), String> {
-    if !path.exists() {
-        return Ok((
-            FleetPolicy::permissive(),
-            format!(
-                "no policy file at {} — permissive fleet defaults",
-                path.display()
-            ),
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                FleetPolicy::permissive(),
+                format!(
+                    "no policy file at {} — permissive fleet defaults",
+                    path.display()
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(format!("unreadable {} ({err})", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink policy {}: resolve the link to a regular file",
+            path.display()
         ));
     }
-    let text = std::fs::read_to_string(path)
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular policy {}: expected a regular file",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
         .map_err(|err| format!("unreadable {} ({err})", path.display()))?;
+    // Re-verify the opened fd: open and check are two syscalls, so
+    // a swapped path must fail here instead. (No `O_NOFOLLOW`:
+    // `runner-enterprise` has no `libc` dependency.)
+    if !file
+        .metadata()
+        .map_err(|err| format!("unreadable {} ({err})", path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!(
+            "refusing non-regular policy {}: expected a regular file",
+            path.display()
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("unreadable {} ({err})", path.display()))?;
+    if bytes.len() > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "policy file exceeds {MAX_POLICY_FILE_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|err| format!("unreadable {} ({err})", path.display()))?;
     let policy = toml::from_str::<FleetPolicy>(&text)
         .map_err(|err| format!("rejecting {} ({err})", path.display()))?;
     Ok((
@@ -527,5 +578,42 @@ mod tests {
         let (fallback, note) = load_or_permissive(&path);
         assert_eq!(fallback, FleetPolicy::permissive());
         assert!(note.contains("rejecting"), "{note}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_policy_fails_closed_without_reading_target() {
+        let dir = runner_core::test_support::TempDir::new("policy-link").unwrap();
+        let target = dir.path().join("target.toml");
+        std::fs::write(&target, "spend_cap_cents = 1\n").unwrap();
+        let path = dir.path().join("fleet-policy.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = load_checked(&path).expect_err("link must refuse");
+        assert!(err.contains("refusing symlink policy"), "{err}");
+        assert!(!err.contains("permissive"), "{err}");
+        // The permissive fallback still applies, with the refusal
+        // carried in its note — and the target was never read.
+        let (fallback, note) = load_or_permissive(&path);
+        assert_eq!(fallback, FleetPolicy::permissive());
+        assert!(note.contains("refusing symlink policy"), "{note}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"spend_cap_cents = 1\n");
+    }
+
+    #[test]
+    fn non_regular_and_oversize_policy_fail_closed() {
+        let dir = runner_core::test_support::TempDir::new("policy-dir").unwrap();
+        // A directory at the policy path fails closed.
+        let sub = dir.path().join("fleet-policy.toml");
+        std::fs::create_dir(&sub).unwrap();
+        let err = load_checked(&sub).expect_err("dir must refuse");
+        assert!(err.contains("refusing non-regular policy"), "{err}");
+        // An oversize policy fails closed before parsing.
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::write(&sub, vec![b'#'; MAX_POLICY_FILE_BYTES + 1]).unwrap();
+        let err = load_checked(&sub).expect_err("oversize must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+        // Both surface through the permissive fallback's note.
+        let (_, note) = load_or_permissive(&sub);
+        assert!(note.contains("exceeds"), "{note}");
     }
 }

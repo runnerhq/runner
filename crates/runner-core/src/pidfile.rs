@@ -15,6 +15,34 @@ use nix::unistd::Pid;
 /// Privileged PID file path.
 pub const PID_PATH: &str = "/run/runner.pid";
 
+/// Cap on PID file reads: a decimal pid plus whitespace, never more.
+pub const MAX_PID_FILE_BYTES: usize = 128;
+
+/// Guard for PID paths: symlinks and non-regular files fail closed
+/// with `InvalidInput`. `Ok(false)` is the missing-path case the
+/// callers treat as their normal empty state. Only the leaf is
+/// inspected, so symlinked ancestors keep working.
+fn refuse_symlink_or_non_regular(path: &Path, context: &str) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{context} is a symlink, refusing: {}", path.display()),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{context} is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(true)
+}
+
 /// Unprivileged fallback PID file path.
 pub fn fallback_pid_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".runner").join("runner.pid"))
@@ -25,13 +53,41 @@ pub fn fallback_pid_path() -> Option<PathBuf> {
 pub fn resolve_pid_path() -> PathBuf {
     let primary = PathBuf::from(PID_PATH);
     if let Some(parent) = primary.parent() {
-        let probe = parent.join(".runner-write-probe");
-        if std::fs::create_dir_all(parent).is_ok() && std::fs::write(&probe, b"").is_ok() {
-            let _ = std::fs::remove_file(&probe);
+        if std::fs::create_dir_all(parent).is_ok() && write_probe_succeeds(parent) {
             return primary;
         }
     }
     fallback_pid_path().unwrap_or(primary)
+}
+
+/// Pid-scoped exclusive writability probe: a planted probe link
+/// fails closed instead of clobbering a target, and concurrent
+/// resolvers never share a probe name.
+#[cfg(not(windows))]
+fn write_probe_succeeds(parent: &Path) -> bool {
+    let probe = parent.join(format!(".runner-write-probe.{}", std::process::id()));
+    // A planted link refuses the probe outright (fall back); a
+    // stale regular probe from a crashed run is cleared so it
+    // cannot wedge the privileged path.
+    match refuse_symlink_or_non_regular(&probe, "write probe") {
+        Err(_) => return false,
+        Ok(true) => {
+            if std::fs::remove_file(&probe).is_err() {
+                return false;
+            }
+        }
+        Ok(false) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let probed = options.open(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    probed
 }
 
 /// Windows PID file: `%LOCALAPPDATA%\runner\runner.pid` (always
@@ -43,17 +99,88 @@ pub fn resolve_pid_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("runner.pid"))
 }
 
-/// Write the current process id.
+/// Write the current process id through an exclusive sibling
+/// temp plus atomic rename. A planted link at the destination
+/// fails closed instead of steering the pid into a target.
 pub fn write_current_pid(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, std::process::id().to_string())
+    refuse_symlink_or_non_regular(path, "pid file")?;
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let staged = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(std::process::id().to_string().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged
 }
 
-/// Read a PID file.
+/// Read a PID file: the symlink guard, then an `O_NOFOLLOW` open
+/// on Unix plus an `is_file` re-verification, then at most
+/// `MAX_PID_FILE_BYTES + 1` bytes (past the cap fails with
+/// `InvalidData`). Missing files report `NotFound` as before.
 pub fn read_pid(path: &Path) -> io::Result<u32> {
-    let text = std::fs::read_to_string(path)?;
+    if !refuse_symlink_or_non_regular(path, "pid file")? {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pid file is not a regular file: {}", path.display()),
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(MAX_PID_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PID_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pid file exceeds {MAX_PID_FILE_BYTES} bytes"),
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     text.trim()
         .parse::<u32>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -217,9 +344,16 @@ pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
     true
 }
 
-/// Remove a PID file, ignoring missing files.
+/// Remove a PID file, ignoring missing files. Symlinks and
+/// non-regular files are left untouched: only a regular file is
+/// ever unlinked.
 pub fn remove(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    let regular = std::fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        .unwrap_or(false);
+    if regular {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +407,60 @@ mod tests {
         signal_daemon(pid, false).expect("terminate sleeper");
         assert!(wait_for_exit(pid, std::time::Duration::from_secs(10)));
         let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_read_and_write_refuse_symlinks_without_touching_targets() {
+        let tmp = crate::test_support::TempDir::new("pid-link").unwrap();
+        let dir = tmp.path();
+        let target = dir.join("target");
+        std::fs::write(&target, b"4242").unwrap();
+        let link = dir.join("runner.pid");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Reads refuse instead of following the link ...
+        let err = read_pid(&link).expect_err("link must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // ... writes refuse instead of steering the pid into it ...
+        let err = write_current_pid(&link).expect_err("link must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // ... removals leave the link (and target) untouched ...
+        remove(&link);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"4242");
+        // ... and a real file still round-trips through the atomic path.
+        std::fs::remove_file(&link).unwrap();
+        write_current_pid(&link).unwrap();
+        assert_eq!(read_pid(&link).unwrap(), std::process::id());
+        remove(&link);
+        assert!(!link.exists());
+    }
+
+    #[test]
+    fn pid_files_refuse_non_regular_and_oversize() {
+        let tmp = crate::test_support::TempDir::new("pid-dir").unwrap();
+        let dir = tmp.path();
+        // A directory at the pid path fails closed on both legs.
+        let sub = dir.join("runner.pid");
+        std::fs::create_dir(&sub).unwrap();
+        let err = read_pid(&sub).expect_err("dir must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = write_current_pid(&sub).expect_err("dir must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        remove(&sub);
+        assert!(sub.is_dir());
+        // Past the cap fails with InvalidData, not a huge allocation.
+        let big = dir.join("big.pid");
+        std::fs::write(&big, vec![b'9'; MAX_PID_FILE_BYTES + 1]).unwrap();
+        let err = read_pid(&big).expect_err("oversize must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Missing files still report NotFound.
+        let err = read_pid(&dir.join("absent.pid")).expect_err("missing must err");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }
