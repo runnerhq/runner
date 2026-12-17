@@ -1,4 +1,4 @@
-//! Transparent LAN cache: content-addressed disk store with LRU eviction.
+//! Transparent LAN cache: content-addressed disk store with S3-FIFO eviction.
 //!
 //! Backs the `ACTIONS_CACHE_URL` proxy server. Layout under the cache dir:
 //!
@@ -8,12 +8,13 @@
 //! * `chunks/<aa>/<sha256>` — shared FastCDC pieces of CAS objects.
 //! * `recipes/<sha256>.json` — one recipe per chunked CAS object.
 //! * `assemblies/<sha256>` — flat reassembly of a multi-chunk object.
+//! * `wal/log` — CRC-32 frames replayed before the next index snapshot.
 //!
 //! All operations are synchronous behind one short mutex (LAN-scale
 //! critical sections; no async locks across file IO). A corrupt index
 //! starts fresh with a loud log: cache loss means misses, never money.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -124,6 +125,81 @@ struct StoreInner {
     cas_op: crate::latency::LatencyHistogram,
     /// Live references to shared chunk files, keyed by chunk digest.
     chunk_refs: HashMap<String, u32>,
+    /// In-memory S3-FIFO. Rebuilt on open; not stored in `index.json`.
+    fifo: S3Fifo,
+}
+
+const GHOST_CAP: usize = 1024;
+
+/// Small admit queue, main queue, and a bounded ghost of evicted keys.
+#[derive(Debug)]
+struct S3Fifo {
+    small: VecDeque<u64>,
+    main: VecDeque<u64>,
+    freq: HashMap<u64, u8>,
+    ghost: VecDeque<String>,
+}
+
+impl S3Fifo {
+    fn new() -> Self {
+        Self {
+            small: VecDeque::new(),
+            main: VecDeque::new(),
+            freq: HashMap::new(),
+            ghost: VecDeque::new(),
+        }
+    }
+
+    fn seed_main(&mut self, ids: impl IntoIterator<Item = u64>) {
+        let mut ids: Vec<u64> = ids.into_iter().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.main.push_back(id);
+            self.freq.insert(id, 1);
+        }
+    }
+
+    fn logical_key(scope: &str, version: &str, key: &str) -> String {
+        format!("{scope}\0{version}\0{key}")
+    }
+
+    fn forget(&mut self, id: u64) {
+        self.small.retain(|queued| *queued != id);
+        self.main.retain(|queued| *queued != id);
+        self.freq.remove(&id);
+    }
+
+    fn note_hit(&mut self, id: u64) {
+        if let Some(freq) = self.freq.get_mut(&id) {
+            *freq = freq.saturating_add(1).min(3);
+        }
+    }
+
+    fn admit(&mut self, id: u64, logical: &str) {
+        if let Some(pos) = self.ghost.iter().position(|key| key == logical) {
+            self.ghost.remove(pos);
+            self.main.push_back(id);
+        } else {
+            self.small.push_back(id);
+        }
+        self.freq.insert(id, 0);
+    }
+
+    fn remember_ghost(&mut self, logical: String) {
+        if self.ghost.iter().any(|key| key == &logical) {
+            return;
+        }
+        self.ghost.push_back(logical);
+        while self.ghost.len() > GHOST_CAP {
+            self.ghost.pop_front();
+        }
+    }
+
+    /// Oldest id that is not the row currently being committed.
+    fn take_unprotected(queue: &mut VecDeque<u64>, protected: u64) -> Option<u64> {
+        let pos = queue.iter().position(|id| *id != protected)?;
+        queue.remove(pos)
+    }
 }
 
 /// Upload-stage failures (mapped to HTTP statuses by the server).
@@ -483,21 +559,103 @@ fn sweep_named_dir(dir: &Path, child: &str, keep: impl Fn(&str) -> bool) {
     }
 }
 
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(dir)
+            .map_err(|err| format!("cannot open cache dir {}: {err}", dir.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("cannot sync cache dir {}: {err}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn wal_entry(entry: &CacheEntryMeta) -> crate::cache::wal::EntryRecord {
+    crate::cache::wal::EntryRecord {
+        id: entry.id,
+        scope: entry.scope.clone(),
+        key: entry.key.clone(),
+        version: entry.version.clone(),
+        file: entry.file.clone(),
+        size: entry.size,
+        created_unix_secs: entry.created_unix_secs,
+        accessed_unix_secs: entry.accessed_unix_secs,
+        hits: entry.hits,
+        sha256: entry.sha256.clone(),
+        recipe: entry.recipe.clone(),
+    }
+}
+
+fn meta_from_wal(entry: crate::cache::wal::EntryRecord) -> CacheEntryMeta {
+    CacheEntryMeta {
+        id: entry.id,
+        scope: entry.scope,
+        key: entry.key,
+        version: entry.version,
+        file: entry.file,
+        size: entry.size,
+        created_unix_secs: entry.created_unix_secs,
+        accessed_unix_secs: entry.accessed_unix_secs,
+        hits: entry.hits,
+        sha256: entry.sha256,
+        recipe: entry.recipe,
+    }
+}
+
+/// Apply the durable prefix of `wal/log` onto an index loaded from disk.
+/// Missing files and ids already present are skipped. Evicting an
+/// absent id is a no-op. This does not delete chunk bytes.
+fn apply_wal(dir: &Path, index: &mut IndexFile) -> Result<(), String> {
+    let records = crate::cache::wal::Wal::open(dir).replay()?;
+    for record in records {
+        match record {
+            crate::cache::wal::Record::Commit(entry) | crate::cache::wal::Record::CasPut(entry) => {
+                if index.entries.iter().any(|row| row.id == entry.id) {
+                    continue;
+                }
+                if !dir.join(&entry.file).is_file() {
+                    continue;
+                }
+                if entry.id >= index.next_id {
+                    index.next_id = entry.id.saturating_add(1);
+                }
+                index.entries.push(meta_from_wal(entry));
+            }
+            crate::cache::wal::Record::Evict { id } => {
+                index.entries.retain(|row| row.id != id);
+            }
+            crate::cache::wal::Record::Clear {
+                all: true,
+                accessed_before: _,
+            } => {
+                index.entries.clear();
+                index.stats = CacheStatsData::default();
+            }
+            crate::cache::wal::Record::Clear {
+                all: false,
+                accessed_before: Some(cutoff),
+            } => {
+                index.entries.retain(|row| row.accessed_unix_secs >= cutoff);
+            }
+            crate::cache::wal::Record::Clear {
+                all: false,
+                accessed_before: None,
+            } => {}
+        }
+    }
+    Ok(())
+}
+
 impl CacheStore {
     /// Open (creating) a store, loading the index and sweeping orphaned
     /// `.tmp` uploads. A corrupt index starts fresh (logged loudly).
     pub fn open(dir: &Path, max_bytes: u64) -> Result<Self, String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create cache dir {}: {e}", dir.display()))?;
-        // Sweep orphaned uploads from crashed/materialized runs.
-        if let Ok(read) = std::fs::read_dir(dir) {
-            for entry in read.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "tmp") {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
         let index_path = dir.join("index.json");
         let mut index = match std::fs::read_to_string(&index_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => IndexFile {
@@ -542,6 +700,17 @@ impl CacheStore {
                 }
             },
         };
+        apply_wal(dir, &mut index)?;
+        // Sweep orphaned uploads only after replay, so a committed
+        // file named by the log is not treated as debris.
+        if let Ok(read) = std::fs::read_dir(dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "tmp") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         // Drop rows whose archives vanished out-of-band.
         index.entries.retain(|e| dir.join(&e.file).is_file());
         // Sweep archives no row references: pre-v1.7.0 files (hashed
@@ -577,6 +746,8 @@ impl CacheStore {
             .collect();
         sweep_chunk_debris(dir, &chunk_refs, &live_recipes);
         drop(live_recipes);
+        let mut fifo = S3Fifo::new();
+        fifo.seed_main(entries.keys().copied());
         let store = Self {
             dir: dir.to_path_buf(),
             max_bytes,
@@ -587,6 +758,7 @@ impl CacheStore {
                 stats: index.stats,
                 cas_op: crate::latency::LatencyHistogram::default(),
                 chunk_refs,
+                fifo,
             })),
         };
         store.persist()?;
@@ -626,6 +798,8 @@ impl CacheStore {
         }
         std::fs::rename(&tmp, self.dir.join("index.json"))
             .map_err(|e| format!("cannot commit index: {e}"))?;
+        sync_dir(&self.dir)?;
+        crate::cache::wal::Wal::open(&self.dir).reset()?;
         Ok(())
     }
 
@@ -669,6 +843,7 @@ impl CacheStore {
                     stored.accessed_unix_secs = now_unix_secs();
                     stored.hits += 1;
                 }
+                inner.fifo.note_hit(id);
                 Some(entry)
             }
             None => {
@@ -844,11 +1019,14 @@ impl CacheStore {
             .filter(|(_, e)| e.scope == scope && e.version == version && e.key == key)
             .map(|(id, _)| *id)
             .collect();
+        let mut records = Vec::new();
         for id in displaced {
             if let Some(old) = inner.entries.remove(&id) {
+                records.push(crate::cache::wal::Record::Evict { id: old.id });
                 self.release_removed(&mut inner, &old);
             }
         }
+        let logical = S3Fifo::logical_key(&scope, &version, &key);
         inner.entries.insert(
             id,
             CacheEntryMeta {
@@ -866,27 +1044,14 @@ impl CacheStore {
             },
         );
         inner.stats.bytes_uploaded += size;
-        // LRU eviction: least-recently-accessed first, never the commit.
-        loop {
-            let total: u64 = inner.entries.values().map(|e| e.size).sum();
-            if total <= self.max_bytes {
-                break;
-            }
-            let victim = inner
-                .entries
-                .values()
-                .filter(|e| e.id != id)
-                .min_by_key(|e| (e.accessed_unix_secs, e.id))
-                .map(|e| e.id);
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(evicted) = inner.entries.remove(&victim) {
-                self.release_removed(&mut inner, &evicted);
-            }
-        }
+        inner.fifo.admit(id, &logical);
+        self.evict_to_budget(&mut inner, id, &mut records);
         let entry = inner.entries.get(&id).cloned();
+        if let Some(saved) = entry.clone() {
+            records.push(crate::cache::wal::Record::Commit(wal_entry(&saved)));
+        }
         drop(inner);
+        self.append_wal(&records).map_err(StoreError::Io)?;
         self.persist().map_err(StoreError::Io)?;
         entry.ok_or(StoreError::UnknownUpload(id))
     }
@@ -922,6 +1087,7 @@ impl CacheStore {
             if let Some(entry) = inner.entries.get_mut(&id) {
                 entry.accessed_unix_secs = now_unix_secs();
             }
+            inner.fifo.note_hit(id);
         }
     }
 
@@ -994,12 +1160,15 @@ impl CacheStore {
             })
             .map(|entry| entry.id)
             .collect();
+        let mut records = Vec::new();
         for id in ids {
             if let Some(entry) = inner.entries.remove(&id) {
+                records.push(crate::cache::wal::Record::Evict { id: entry.id });
                 self.release_removed(&mut inner, &entry);
             }
         }
         drop(inner);
+        let _ = self.append_wal(&records);
         let _ = self.persist();
     }
 
@@ -1133,30 +1302,21 @@ impl CacheStore {
             },
         );
         inner.stats.cas_puts += 1;
-        loop {
-            let total: u64 = inner.entries.values().map(|entry| entry.size).sum();
-            if total <= self.max_bytes {
-                break;
-            }
-            let victim = inner
-                .entries
-                .values()
-                .filter(|entry| entry.id != id)
-                .min_by_key(|entry| (entry.accessed_unix_secs, entry.id))
-                .map(|entry| entry.id);
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(evicted) = inner.entries.remove(&victim) {
-                self.release_removed(&mut inner, &evicted);
-            }
+        let logical = S3Fifo::logical_key(scope, CAS_VERSION, expected);
+        inner.fifo.admit(id, &logical);
+        let mut records = Vec::new();
+        self.evict_to_budget(&mut inner, id, &mut records);
+        if let Some(saved) = inner.entries.get(&id).cloned() {
+            records.push(crate::cache::wal::Record::CasPut(wal_entry(&saved)));
         }
         drop(inner);
+        self.append_wal(&records)?;
         self.persist()?;
         Ok(true)
     }
 
     fn release_removed(&self, inner: &mut StoreInner, entry: &CacheEntryMeta) {
+        inner.fifo.forget(entry.id);
         let keep_recipe = entry.recipe.as_deref().is_some_and(|rel| {
             inner
                 .entries
@@ -1164,6 +1324,71 @@ impl CacheStore {
                 .any(|other| other.recipe.as_deref() == Some(rel))
         });
         release_entry(&self.dir, &mut inner.chunk_refs, keep_recipe, entry);
+    }
+
+    fn append_wal(&self, records: &[crate::cache::wal::Record]) -> Result<(), String> {
+        let wal = crate::cache::wal::Wal::open(&self.dir);
+        for record in records {
+            wal.append(record)?;
+        }
+        Ok(())
+    }
+
+    /// Shrink until `max_bytes`. One-hit rows leave `small` before a
+    /// multi-hit row leaves `main`. `protected` is the id just inserted.
+    fn evict_to_budget(
+        &self,
+        inner: &mut StoreInner,
+        protected: u64,
+        records: &mut Vec<crate::cache::wal::Record>,
+    ) {
+        let limit = inner.entries.len().saturating_mul(8).saturating_add(4);
+        for _ in 0..limit {
+            let total: u64 = inner.entries.values().map(|entry| entry.size).sum();
+            if total <= self.max_bytes {
+                return;
+            }
+            if let Some(id) = S3Fifo::take_unprotected(&mut inner.fifo.small, protected) {
+                let freq = inner.fifo.freq.get(&id).copied().unwrap_or(0);
+                if freq == 0 {
+                    self.evict_id(inner, id, true, records);
+                } else {
+                    inner.fifo.freq.insert(id, 0);
+                    inner.fifo.main.push_back(id);
+                }
+                continue;
+            }
+            if let Some(id) = S3Fifo::take_unprotected(&mut inner.fifo.main, protected) {
+                let freq = inner.fifo.freq.get(&id).copied().unwrap_or(0);
+                if freq == 0 {
+                    self.evict_id(inner, id, false, records);
+                } else {
+                    inner.fifo.freq.insert(id, freq - 1);
+                    inner.fifo.main.push_back(id);
+                }
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn evict_id(
+        &self,
+        inner: &mut StoreInner,
+        id: u64,
+        ghost: bool,
+        records: &mut Vec<crate::cache::wal::Record>,
+    ) {
+        let Some(evicted) = inner.entries.remove(&id) else {
+            inner.fifo.forget(id);
+            return;
+        };
+        if ghost {
+            let logical = S3Fifo::logical_key(&evicted.scope, &evicted.version, &evicted.key);
+            inner.fifo.remember_ghost(logical);
+        }
+        records.push(crate::cache::wal::Record::Evict { id: evicted.id });
+        self.release_removed(inner, &evicted);
     }
 
     fn cas_key_present(&self, scope: &str, digest: &str) -> bool {
@@ -1229,6 +1454,7 @@ impl CacheStore {
             if let Some(entry) = inner.entries.get_mut(&id) {
                 entry.accessed_unix_secs = now_unix_secs();
             }
+            inner.fifo.note_hit(id);
         }
         let entry = inner.entries.get(&id)?;
         Some(CasLocated {
@@ -1311,11 +1537,26 @@ impl CacheStore {
                 self.release_removed(&mut inner, &entry);
             }
         }
-        if older_than_days.is_none() {
+        let record = if older_than_days.is_none() {
             inner.stats = CacheStatsData::default();
-        }
+            inner.fifo.ghost.clear();
+            Some(crate::cache::wal::Record::Clear {
+                all: true,
+                accessed_before: None,
+            })
+        } else if !victims.is_empty() {
+            Some(crate::cache::wal::Record::Clear {
+                all: false,
+                accessed_before: cutoff,
+            })
+        } else {
+            None
+        };
         let removed = victims.len();
         drop(inner);
+        if let Some(record) = record {
+            let _ = self.append_wal(&[record]);
+        }
         let _ = self.persist();
         (removed, freed)
     }
@@ -1337,15 +1578,18 @@ impl CacheStore {
             .map(|e| e.id)
             .collect();
         let mut freed = 0u64;
+        let mut records = Vec::new();
         for id in &victims {
             if let Some(entry) = inner.entries.remove(id) {
                 freed += entry.size;
+                records.push(crate::cache::wal::Record::Evict { id: entry.id });
                 self.release_removed(&mut inner, &entry);
             }
         }
         let removed = victims.len();
         drop(inner);
         if removed > 0 {
+            let _ = self.append_wal(&records);
             let _ = self.persist();
         }
         (removed, freed)
@@ -2234,5 +2478,109 @@ mod tests {
             .expect("legacy row is still a lookup hit");
         assert!(entry.recipe.is_none());
         assert_eq!(std::fs::read(dir.path().join(&entry.file)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn s3_fifo_evicts_a_one_hit_row_before_a_hot_row() {
+        let (_dir, store) = store(30);
+        commit_bytes(&store, GLOBAL_SCOPE, "hot", "v", b"0123456789");
+        for _ in 0..3 {
+            assert!(store
+                .lookup(GLOBAL_SCOPE, "v", &["hot".to_string()])
+                .is_some());
+        }
+        commit_bytes(&store, GLOBAL_SCOPE, "cold-1", "v", b"0123456789");
+        commit_bytes(&store, GLOBAL_SCOPE, "cold-2", "v", b"0123456789");
+        commit_bytes(&store, GLOBAL_SCOPE, "cold-3", "v", b"0123456789");
+        assert!(store
+            .lookup(GLOBAL_SCOPE, "v", &["hot".to_string()])
+            .is_some());
+        assert!(store
+            .lookup(GLOBAL_SCOPE, "v", &["cold-1".to_string()])
+            .is_none());
+        assert!(store.stats().size_bytes <= 30);
+    }
+
+    #[test]
+    fn s3_fifo_ghost_reinsert_survives_the_next_one_hit() {
+        let (_dir, store) = store(20);
+        commit_bytes(&store, GLOBAL_SCOPE, "a", "v", b"0123456789");
+        commit_bytes(&store, GLOBAL_SCOPE, "b", "v", b"0123456789");
+        commit_bytes(&store, GLOBAL_SCOPE, "c", "v", b"0123456789");
+        assert!(store
+            .lookup(GLOBAL_SCOPE, "v", &["a".to_string()])
+            .is_none());
+        commit_bytes(&store, GLOBAL_SCOPE, "a", "v", b"0123456789");
+        commit_bytes(&store, GLOBAL_SCOPE, "d", "v", b"0123456789");
+        assert!(store
+            .lookup(GLOBAL_SCOPE, "v", &["a".to_string()])
+            .is_some());
+        assert!(store.stats().size_bytes <= 20);
+    }
+
+    #[test]
+    fn wal_replay_keeps_a_valid_commit_ahead_of_a_torn_tail() {
+        let dir = TempDir::new("cache-wal-crash").unwrap();
+        std::fs::write(dir.path().join("flat-a"), b"aaaaaaaaaa").unwrap();
+        std::fs::write(dir.path().join("flat-b"), b"bbbbbbbbbb").unwrap();
+        std::fs::write(
+            dir.path().join("index.json"),
+            serde_json::json!({
+                "version": 1,
+                "next_id": 2,
+                "entries": [{
+                    "id": 1,
+                    "scope": "global",
+                    "key": "a",
+                    "version": "v",
+                    "file": "flat-a",
+                    "size": 10,
+                    "created_unix_secs": 1,
+                    "accessed_unix_secs": 1,
+                    "hits": 0
+                }],
+                "stats": {
+                    "hits": 0,
+                    "misses": 0,
+                    "bytes_served": 0,
+                    "bytes_uploaded": 0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let wal = crate::cache::wal::Wal::open(dir.path());
+        wal.append(&crate::cache::wal::Record::Commit(
+            crate::cache::wal::EntryRecord {
+                id: 2,
+                scope: GLOBAL_SCOPE.to_string(),
+                key: "b".to_string(),
+                version: "v".to_string(),
+                file: "flat-b".to_string(),
+                size: 10,
+                created_unix_secs: 2,
+                accessed_unix_secs: 2,
+                hits: 0,
+                sha256: None,
+                recipe: None,
+            },
+        ))
+        .unwrap();
+        let mut torn = std::fs::read(dir.path().join("wal").join("log")).unwrap();
+        torn.extend_from_slice(&100u32.to_le_bytes());
+        torn.extend_from_slice(&[1, 2, 3]);
+        std::fs::write(dir.path().join("wal").join("log"), torn).unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        assert!(store
+            .lookup(GLOBAL_SCOPE, "v", &["a".to_string()])
+            .is_some());
+        let hit = store
+            .lookup(GLOBAL_SCOPE, "v", &["b".to_string()])
+            .expect("replayed commit");
+        assert_eq!(hit.size, 10);
+        assert_eq!(
+            std::fs::read(dir.path().join("flat-b")).unwrap(),
+            b"bbbbbbbbbb"
+        );
     }
 }

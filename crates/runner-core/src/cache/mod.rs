@@ -7,5 +7,6 @@
 pub mod cdc;
 pub mod server;
 pub mod store;
+pub mod wal;
 
 pub use store::{CacheStatsSnapshot, CacheStore};
