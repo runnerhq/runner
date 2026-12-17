@@ -71,6 +71,104 @@ fn valid_scope_segment(segment: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
+const FORK_SUFFIX: &str = "--untrusted";
+
+/// Trust class carried by an existing scope string. No extra path
+/// segment and no `--ref-` token: a fork is the `--untrusted` suffix
+/// `effective_cache_scope` already appends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefClass {
+    Default,
+    Fork,
+}
+
+/// Parsed `owner/repo` or `owner/repo--untrusted` scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scope {
+    pub owner_repo: String,
+    pub ref_class: RefClass,
+    pub fork_isolated: bool,
+}
+
+impl Scope {
+    /// `None` for `global`, a bare `--untrusted` repo, extra slashes,
+    /// or a segment `valid_scope_segment` rejects.
+    fn parse(scope: &str) -> Option<Self> {
+        if scope == GLOBAL_SCOPE || scope.is_empty() {
+            return None;
+        }
+        let mut parts = scope.split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if !valid_scope_segment(owner) {
+            return None;
+        }
+        if let Some(base_repo) = repo.strip_suffix(FORK_SUFFIX) {
+            if !valid_scope_segment(base_repo) {
+                return None;
+            }
+            Some(Self {
+                owner_repo: format!("{owner}/{base_repo}"),
+                ref_class: RefClass::Fork,
+                fork_isolated: true,
+            })
+        } else if valid_scope_segment(repo) {
+            Some(Self {
+                owner_repo: format!("{owner}/{repo}"),
+                ref_class: RefClass::Default,
+                fork_isolated: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Store key for writes. Fork traffic stays on the `--untrusted` sibling.
+    fn write_scope(&self) -> String {
+        if self.fork_isolated {
+            format!("{}{FORK_SUFFIX}", self.owner_repo)
+        } else {
+            self.owner_repo.clone()
+        }
+    }
+}
+
+/// Exact scope for `global` and trusted repos. A fork string writes
+/// only to itself; reads may also consult the trusted base.
+fn write_scope_str(scope: &str) -> String {
+    match Scope::parse(scope) {
+        Some(parsed) => parsed.write_scope(),
+        None => scope.to_string(),
+    }
+}
+
+fn read_scope_chain(scope: &str) -> Vec<String> {
+    match Scope::parse(scope) {
+        Some(parsed) if parsed.fork_isolated => vec![parsed.write_scope(), parsed.owner_repo],
+        _ => vec![scope.to_string()],
+    }
+}
+
+/// Peer HTTP client: never follow redirects. A failed timed build
+/// retries without the extra timeouts, still with no redirects.
+fn federation_http() -> reqwest::Client {
+    if let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(60))
+        .build()
+    {
+        return client;
+    }
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 fn bad_request(msg: &str) -> axum::response::Response {
     (
         StatusCode::BAD_REQUEST,
@@ -138,7 +236,7 @@ impl CacheServerState {
             public_base,
             token: base64_url_no_pad(&token_bytes),
             download_secret: secret,
-            http: reqwest::Client::new(),
+            http: federation_http(),
             peers: std::sync::Arc::new(MdnsPeerResolver::new()),
             federation,
             donor_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
@@ -392,17 +490,22 @@ async fn lookup_cache_for(
         )
             .into_response();
     }
-    match state.store.lookup(scope, &version, &keys) {
-        Some(entry) => lookup_hit(state, &entry).into_response(),
-        None => match federate_lookup(state, scope, &version, &keys).await {
-            // Imported from a peer: re-resolve locally so the response
-            // carries our own signed URL and a consistent hit record.
-            Some(_) => match state.store.lookup(scope, &version, &keys) {
-                Some(entry) => lookup_hit(state, &entry).into_response(),
-                None => StatusCode::NO_CONTENT.into_response(),
-            },
+    // Fork readers may fall upward to the trusted repo. They never
+    // write that hit back, and a trusted reader never sees the fork.
+    for candidate in read_scope_chain(scope) {
+        if let Some(entry) = state.store.lookup(&candidate, &version, &keys) {
+            return lookup_hit(state, &entry).into_response();
+        }
+    }
+    let federate_scope = write_scope_str(scope);
+    match federate_lookup(state, &federate_scope, &version, &keys).await {
+        // Imported from a peer: re-resolve locally so the response
+        // carries our own signed URL and a consistent hit record.
+        Some(_) => match state.store.lookup(&federate_scope, &version, &keys) {
+            Some(entry) => lookup_hit(state, &entry).into_response(),
             None => StatusCode::NO_CONTENT.into_response(),
         },
+        None => StatusCode::NO_CONTENT.into_response(),
     }
 }
 
@@ -498,9 +601,9 @@ struct ProbeHit {
     peer_base_url: String,
 }
 
-/// SSRF pin: the advertised download must live on the probed
-/// peer's exact origin (scheme, host, port). Relative URLs and
-/// parse failures refuse closed (no request is ever issued).
+/// SSRF pin: the advertised download must live on the probed peer's
+/// exact origin (scheme, host, port) and on an artifact or CAS path.
+/// Relative URLs, off-path URLs, and parse failures refuse closed.
 fn same_origin_pin(peer_base_url: &str, location: &str) -> bool {
     let (Ok(base), Ok(target)) = (
         reqwest::Url::parse(peer_base_url),
@@ -508,9 +611,12 @@ fn same_origin_pin(peer_base_url: &str, location: &str) -> bool {
     ) else {
         return false;
     };
+    let path = target.path();
+    let allowed = path.starts_with("/_apis/artifactcache/artifacts/") || path.starts_with("/cas/");
     target.scheme() == base.scheme()
         && target.host_str() == base.host_str()
         && target.port_or_known_default() == base.port_or_known_default()
+        && allowed
 }
 
 /// Metadata probe against one peer: hit coordinates on 200-with-JSON,
@@ -529,7 +635,11 @@ async fn probe_peer(
         .header("authorization", format!("Bearer {}", peer.token))
         .timeout(std::time::Duration::from_millis(PEER_LOOKUP_TIMEOUT_MS));
     request = request.query(&[("keys", keys.join(",")), ("version", version.to_string())]);
-    let hit: serde_json::Value = request.send().await.ok()?.json().await.ok()?;
+    let response = request.send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let hit: serde_json::Value = response.json().await.ok()?;
     Some(ProbeHit {
         key: hit.get("cacheKey")?.as_str()?.to_string(),
         location: hit.get("archiveLocation")?.as_str()?.to_string(),
@@ -566,8 +676,14 @@ async fn stream_probe_hit(
         return None;
     }
     let key = hit.key;
-    let download = state.http.get(&hit.location).send().await.ok()?;
-    if !download.status().is_success() {
+    let download = state
+        .http
+        .get(&hit.location)
+        .timeout(peer_stream_total_timeout(state.store.max_bytes()))
+        .send()
+        .await
+        .ok()?;
+    if download.status() != reqwest::StatusCode::OK {
         return None;
     }
     // Lengthless responses are refused: the commit must verify an
@@ -838,6 +954,8 @@ async fn reserve_cache_for(
     if !authorized(&headers, &state.token) {
         return unauthorized();
     }
+    let scope = write_scope_str(scope);
+    let scope = scope.as_str();
     let (Some(key), Some(version)) = (
         body.get("key").and_then(|v| v.as_str()),
         body.get("version").and_then(|v| v.as_str()),
@@ -1428,6 +1546,8 @@ async fn cas_put_for(
     if !valid_cas_digest(sha256) {
         return bad_request("sha256 must be 64 lowercase hex characters");
     }
+    let scope_owned = write_scope_str(scope);
+    let scope = scope_owned.as_str();
     let max_bytes = state.store.max_bytes();
     let declared = headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -2104,7 +2224,7 @@ mod tests {
     fn hit_body(key: &str, base: &str, digest: Option<&str>) -> serde_json::Value {
         let mut body = serde_json::json!({
             "cacheKey": key,
-            "archiveLocation": format!("{base}/download"),
+            "archiveLocation": format!("{base}/_apis/artifactcache/artifacts/1"),
         });
         if let Some(digest) = digest {
             body["digest"] = serde_json::Value::String(digest.to_string());
@@ -2164,7 +2284,7 @@ mod tests {
                 }),
             )
             .route(
-                "/download",
+                "/_apis/artifactcache/artifacts/1",
                 get({
                     let downloads = downloads.clone();
                     let bytes = config.download_bytes.clone();
@@ -2425,7 +2545,7 @@ mod tests {
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let hit = serde_json::json!({
             "cacheKey": "cut-blob",
-            "archiveLocation": format!("{base}/download"),
+            "archiveLocation": format!("{base}/cas/cut"),
         })
         .to_string();
         tokio::spawn(async move {
@@ -3310,12 +3430,21 @@ mod tests {
     fn origin_pin_matches_exact_origins_only() {
         assert!(same_origin_pin(
             "http://127.0.0.1:8787",
-            "http://127.0.0.1:8787/download"
+            "http://127.0.0.1:8787/_apis/artifactcache/artifacts/1"
         ));
         assert!(same_origin_pin(
             "https://peer.lan",
-            "https://peer.lan:443/x"
+            "https://peer.lan:443/cas/abc"
         ));
+        assert!(!same_origin_pin(
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/download"
+        ));
+        assert!(!same_origin_pin(
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/admin"
+        ));
+        assert!(!same_origin_pin("https://peer.lan", "https://peer.lan/x"));
         for bad in [
             "http://127.0.0.1:8788/download",
             "http://127.0.0.1/download",
@@ -3338,7 +3467,7 @@ mod tests {
             spawn_script_peer("evil-blob", hit_config(Duration::from_millis(50), b"EVIL")).await;
         let liar_body = serde_json::json!({
             "cacheKey": "ssrf-blob",
-            "archiveLocation": format!("{}/download", evil.base),
+            "archiveLocation": format!("{}/_apis/artifactcache/artifacts/1", evil.base),
             "digest": hex_digest(b"whatever"),
         });
         let mut liar_config = hit_config(Duration::from_millis(10), b"LIAR");
@@ -3376,5 +3505,211 @@ mod tests {
             .unwrap();
         let path = state.store.archive_path(entry.id).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"HEALTHY");
+    }
+
+    #[test]
+    fn scope_parse_splits_default_and_fork() {
+        let trusted = Scope::parse("acme/app").unwrap();
+        assert_eq!(trusted.owner_repo, "acme/app");
+        assert_eq!(trusted.ref_class, RefClass::Default);
+        assert!(!trusted.fork_isolated);
+        assert_eq!(trusted.write_scope(), "acme/app");
+        let fork = Scope::parse("acme/app--untrusted").unwrap();
+        assert_eq!(fork.owner_repo, "acme/app");
+        assert_eq!(fork.ref_class, RefClass::Fork);
+        assert!(fork.fork_isolated);
+        assert_eq!(fork.write_scope(), "acme/app--untrusted");
+        for bad in [
+            "global",
+            "",
+            "acme/app--untrusted/extra",
+            "acme/..",
+            "acme/bad!",
+            "acme/--untrusted",
+        ] {
+            assert!(Scope::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn commit_via_handlers(
+        state: &CacheServerState,
+        token: &str,
+        scope: &str,
+        key: &str,
+        bytes: &[u8],
+    ) {
+        let headers = cas_headers(token, None);
+        let reserved = reserve_cache_for(
+            state,
+            headers.clone(),
+            &serde_json::json!({ "key": key, "version": "v1" }),
+            scope,
+        )
+        .await;
+        assert_eq!(reserved.status(), StatusCode::CREATED);
+        let id = response_json(reserved).await["cacheId"].as_u64().unwrap();
+        let mut upload_headers = headers.clone();
+        let end = bytes.len() as u64 - 1;
+        upload_headers.insert("content-range", format!("bytes 0-{end}/*").parse().unwrap());
+        let uploaded = upload_chunk_for(
+            state.clone(),
+            upload_headers,
+            id,
+            axum::body::Body::from(bytes.to_vec()),
+        )
+        .await;
+        assert_eq!(uploaded.status(), StatusCode::OK);
+        let committed = commit_cache_for(
+            state,
+            headers,
+            id,
+            &serde_json::json!({ "size": bytes.len() as u64 }),
+        )
+        .await;
+        assert_eq!(committed.status(), StatusCode::OK);
+    }
+
+    async fn lookup_key(
+        state: &CacheServerState,
+        token: &str,
+        scope: &str,
+        key: &str,
+    ) -> axum::response::Response {
+        let mut params = HashMap::new();
+        params.insert("keys".to_string(), key.to_string());
+        params.insert("version".to_string(), "v1".to_string());
+        lookup_cache_for(state, cas_headers(token, None), &params, scope).await
+    }
+
+    #[tokio::test]
+    async fn fork_reads_trusted_cache_and_cannot_overwrite_it() {
+        let dir = crate::test_support::TempDir::new("fork-trust").unwrap();
+        let store = CacheStore::open(dir.path(), 1 << 20).unwrap();
+        let state = CacheServerState::new(store, "http://127.0.0.1".to_string());
+        let token = state.token.clone();
+        let trusted = "acme/app";
+        let fork = "acme/app--untrusted";
+        commit_via_handlers(&state, &token, trusted, "shared", b"safe").await;
+        let hit = lookup_key(&state, &token, fork, "shared").await;
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(response_json(hit).await["cacheKey"], "shared");
+        commit_via_handlers(&state, &token, fork, "shared", b"fork").await;
+        let trusted_entry = state
+            .store
+            .lookup(trusted, "v1", &["shared".to_string()])
+            .unwrap();
+        let path = state.store.archive_path(trusted_entry.id).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"safe");
+        let fork_entry = state
+            .store
+            .lookup(fork, "v1", &["shared".to_string()])
+            .unwrap();
+        let fork_path = state.store.archive_path(fork_entry.id).unwrap();
+        assert_eq!(std::fs::read(fork_path).unwrap(), b"fork");
+        commit_via_handlers(&state, &token, fork, "fork-only", b"nope").await;
+        let miss = lookup_key(&state, &token, trusted, "fork-only").await;
+        assert_eq!(miss.status(), StatusCode::NO_CONTENT);
+    }
+
+    async fn spawn_status_peer(status: StatusCode, body: serde_json::Value) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/_apis/artifactcache/cache",
+                get(move || {
+                    let body = body.clone();
+                    async move { (status, Json(body)) }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn probe_redirect_does_not_dial_the_trap() {
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                match trap.accept().await {
+                    Ok(_) => {
+                        hits_task.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        let trap_url = format!("http://{trap_addr}/secret");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/_apis/artifactcache/cache",
+                get(move || {
+                    let trap_url = trap_url.clone();
+                    async move {
+                        (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, trap_url)],
+                            "go",
+                        )
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let peer = CachePeer {
+            node_id: "redir".to_string(),
+            base_url: base,
+            token: "t".to_string(),
+        };
+        let hit = probe_peer(
+            &federation_http(),
+            &peer,
+            GLOBAL_SCOPE,
+            "v1",
+            &["k".to_string()],
+        )
+        .await;
+        assert!(hit.is_none());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_ignores_non_200_even_with_hit_json() {
+        let base = spawn_status_peer(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "cacheKey": "k",
+                "archiveLocation": "http://127.0.0.1:9/cas/nope",
+            }),
+        )
+        .await;
+        let peer = CachePeer {
+            node_id: "err".to_string(),
+            base_url: base,
+            token: "t".to_string(),
+        };
+        let hit = probe_peer(
+            &federation_http(),
+            &peer,
+            GLOBAL_SCOPE,
+            "v1",
+            &["k".to_string()],
+        )
+        .await;
+        assert!(hit.is_none());
     }
 }
