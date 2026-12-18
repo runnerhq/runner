@@ -4,7 +4,6 @@
 //! dependency. Nothing here starts a display server.
 
 use std::io::Write;
-use std::path::Path;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -237,11 +236,12 @@ pub fn diff_dirty_tiles(
     Ok(tiles)
 }
 
+#[cfg(target_os = "linux")]
 fn binary_on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| Path::new(&dir).join(name).is_file())
+    std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
 }
 
 /// Describe headless display backends without launching them.
