@@ -370,7 +370,7 @@ stages (`S` through `Y2`, `33b11cb..558d562`).
   machine/bench persistence and systemd unit guards (`X`), and
   symlink-safe image prune/`init`/browser URL guards (`Y2`).
 
-## Planned Horizon (Post-v2.30.0): Candidates Z–AE
+## Planned Horizon (Post-v2.30.0): Candidates Z–AJ
 
 Unshipped in-process pure-Rust designs. They stay inside the
 zero-dependency single static binary and add no runtime daemon.
@@ -423,6 +423,49 @@ zero-dependency single static binary and add no runtime daemon.
   `CloudHypervisor`/`WindowsHcs` probes, and fixing the
   pre-existing `tests/test_egress_guard.rs:72` parallel `ETXTBSY`
   flake.
+- **Candidate AF — Zero-Secret Placeholder Proxy, Machine Identity
+  & Egress Controls**: host-side outbound HTTPS secret proxy
+  substituting sandbox-visible placeholders with workspace/direct
+  secrets on egress (preventing in-sandbox key exfiltration), signed
+  per-machine workload identity assertions (`machine_id`/`tenant_id`
+  JWTs without embedded credentials), declarative per-sandbox egress
+  policies (block-all, domain/CIDR allowlists), and operator-supplied
+  upstream HTTP/SOCKS5 proxy chaining.
+- **Candidate AG — Live Hot-Resize, Wake-on-Request, Shared
+  Workspace Volume & Storage Lifecycle**: zero-restart live
+  vCPU/RAM/disk resize across running containers and microVMs
+  (preserving open PTY sessions), configurable idle auto-pause with
+  transparent wake-on-exec/SSH/ingress plus max-run cooldown
+  enforcement, non-FUSE workspace shared volumes mounted across
+  tenant sandboxes, retention archival/deletion policies with pause
+  sync checks, OCI-image-to-snapshot import, machine `key=value`
+  labels, and streaming console logs + bulk file transfer helpers.
+- **Candidate AH — Port Publishing, Lifecycle Webhooks, Fork Branch
+  Hooks & Multi-OS Targets**: one-command HTTPS preview tunnels for
+  sandbox ports (public or token-gated links plus custom-domain
+  reverse-proxy support), configurable outbound signed webhooks on
+  machine/snapshot state transitions, pluggable pre/post-fork
+  database/state branching hooks, GPU capacity wait queues (`--queue`)
+  + private OpenAI-compatible inference templates, pre-warmed macOS
+  CI/simulator pools, Android/ADB sandbox backend, and a lightweight
+  desktop ADE SSH/URI bridge.
+- **Candidate AI — Full Control-Plane Dashboard Parity, Workspaces
+  & CI Explanation Checks**: interactive create/fork/snapshot wizards,
+  filterable OS/GPU snapshot catalog (official + workspace), `⌘K`
+  command search and bulk row selection, workspace switcher/members/
+  OAuth apps, Secrets/API-Keys/Webhooks/Endpoints/Usage panels with
+  hourly and daily start-rate quotas, onboarding repo-connect wizard,
+  and CI commit check-run diagnostics explaining rejected or
+  interrupted jobs.
+- **Candidate AJ — Agent-First Docs (`/llms.txt`), Agent Operator
+  Manual & Compliance Readiness**: machine-readable `/llms.txt`,
+  `/llms-full.txt`, and `.md` doc variants, expanded single-command
+  `runner mcp init` installers, dedicated `docs/agent-manual.md`
+  (covering `runner` workflows, headless browser options, and optional
+  non-headless Kimi WebBridge extension + CLI setup alongside tested
+  alternatives), acceptable-use anti-abuse telemetry guardrails, and
+  self-hostable SOC 2/DPA/sub-processor control-attestation evidence
+  exports.
 
 ## Shipped in v2.25.0: Candidate S — Resource-Aware Best-Fit Routing, GPU Elasticity & AI/Human Selection Controls
 
