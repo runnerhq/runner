@@ -3,9 +3,10 @@
 //! Idle state comes from `loginctl` session properties (zero new
 //! dependencies): a graphical session (`x11`/`wayland`/`mir`) counts as
 //! idle when logind reports `IdleHint=yes` past the threshold, or when
-//! the screen is locked (`LockedHint=yes`). Any probe failure, and any
-//! host without a graphical session, reads as Active (fail-safe keeps
-//! headroom). Desktops that never publish idle hints simply never
+//! the screen is locked (`LockedHint=yes`). Boost engages only when
+//! every graphical session is idle or locked. Any probe failure, and
+//! any host without a graphical session, reads as Active (fail-safe
+//! keeps headroom). Desktops that never publish idle hints simply never
 //! boost; a locked screen always does.
 
 /// Idle duration before boost engages (spec section 3.4).
@@ -155,6 +156,30 @@ pub fn session_is_idle(
     false
 }
 
+/// One session's contribution to the all-sessions idle rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionIdle {
+    pub graphical: bool,
+    pub idle_or_locked: bool,
+}
+
+/// Idle only when at least one session is graphical and every
+/// graphical session is idle or locked. An empty list is Active.
+/// A locked graphical session beside an active one is Active.
+pub fn all_sessions_idle(sessions: &[SessionIdle]) -> bool {
+    let mut any_graphical = false;
+    for session in sessions {
+        if !session.graphical {
+            continue;
+        }
+        any_graphical = true;
+        if !session.idle_or_locked {
+            return false;
+        }
+    }
+    any_graphical
+}
+
 /// Monotonic clock in µs since boot, via `/proc/uptime`.
 pub fn monotonic_us() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/uptime").ok()?;
@@ -162,10 +187,35 @@ pub fn monotonic_us() -> Option<u64> {
     Some((secs * 1_000_000.0) as u64)
 }
 
-/// Probe desktop idle state. Idle when any graphical session idled
+/// Probe desktop idle state. Idle when every graphical session idled
 /// past `idle_secs` (or is locked); Active otherwise — including all
 /// errors and headless hosts (fail-safe keeps headroom).
 pub fn poll_desktop_idle(idle_secs: u64) -> IdleState {
+    #[cfg(windows)]
+    {
+        crate::power::windows::read_session_idle(idle_secs)
+    }
+    #[cfg(not(windows))]
+    {
+        if loginctl_bin().is_file() {
+            poll_loginctl_idle(idle_secs)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                crate::power::macos::read_macos_idle(idle_secs)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                IdleState::Active
+            }
+        }
+    }
+}
+
+/// `loginctl` probe. Linux prefers `CLOCK_BOOTTIME` and falls back to
+/// `/proc/uptime`.
+#[cfg(not(windows))]
+fn poll_loginctl_idle(idle_secs: u64) -> IdleState {
     fn run(args: &[&str]) -> Option<String> {
         let out = std::process::Command::new(loginctl_bin())
             .args(args)
@@ -180,22 +230,106 @@ pub fn poll_desktop_idle(idle_secs: u64) -> IdleState {
         Some(text) => text,
         None => return IdleState::Active,
     };
-    let now = monotonic_us().unwrap_or(0);
-    for id in parse_sessions_list(&text).iter().take(16) {
+    let now = crate::power::boottime_us()
+        .or_else(monotonic_us)
+        .unwrap_or(0);
+    let mut sessions = Vec::new();
+    for id in parse_sessions_list(&text) {
         let props = match run(&[
             "show-session",
-            id,
+            &id,
             "-p",
             "Type,IdleHint,IdleSinceHintMonotonic,LockedHint",
         ]) {
             Some(text) => parse_session_props(&text),
             None => continue,
         };
-        if session_is_idle(&props, idle_secs, now) {
-            return IdleState::Idle;
+        sessions.push(SessionIdle {
+            graphical: is_graphical_session(&props),
+            idle_or_locked: session_is_idle(&props, idle_secs, now),
+        });
+    }
+    if all_sessions_idle(&sessions) {
+        IdleState::Idle
+    } else {
+        IdleState::Active
+    }
+}
+
+const SAMPLE_ACTIVE: u8 = 0;
+const SAMPLE_IDLE: u8 = 1;
+
+/// Background idle probe. The supervisor reads the atomics and waits
+/// on [`AfkWatcher::restore_notify`] for Idle → Active. The thread
+/// owns `loginctl` and the platform probes, so the 250 ms tick never
+/// spawns a process under the state write lock.
+pub struct AfkWatcher {
+    state: std::sync::atomic::AtomicU8,
+    input_seq: std::sync::atomic::AtomicU64,
+    has_sample: std::sync::atomic::AtomicBool,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl AfkWatcher {
+    fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(SAMPLE_ACTIVE),
+            input_seq: std::sync::atomic::AtomicU64::new(0),
+            has_sample: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
-    IdleState::Active
+
+    /// Start the probe thread. `idle_secs` is captured for the
+    /// process lifetime of the thread.
+    pub fn start(idle_secs: u64) -> std::sync::Arc<Self> {
+        let watcher = std::sync::Arc::new(Self::new());
+        let probe = std::sync::Arc::clone(&watcher);
+        let _ = std::thread::Builder::new()
+            .name("runner-afk".to_string())
+            .spawn(move || loop {
+                probe.publish(poll_desktop_idle(idle_secs));
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            });
+        watcher
+    }
+
+    /// Publish one sample. Idle → Active bumps [`Self::input_seq`]
+    /// and wakes [`Self::restore_notify`]. Other transitions do not.
+    pub fn publish(&self, activity: IdleState) {
+        use std::sync::atomic::Ordering;
+        let next = match activity {
+            IdleState::Active => SAMPLE_ACTIVE,
+            IdleState::Idle => SAMPLE_IDLE,
+        };
+        let prev = self.state.swap(next, Ordering::AcqRel);
+        self.has_sample.store(true, Ordering::Release);
+        if prev == SAMPLE_IDLE && next == SAMPLE_ACTIVE {
+            self.input_seq.fetch_add(1, Ordering::AcqRel);
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn activity(&self) -> IdleState {
+        use std::sync::atomic::Ordering;
+        if self.state.load(Ordering::Acquire) == SAMPLE_IDLE {
+            IdleState::Idle
+        } else {
+            IdleState::Active
+        }
+    }
+
+    pub fn has_sample(&self) -> bool {
+        self.has_sample.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn input_seq(&self) -> u64 {
+        self.input_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn restore_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.notify)
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +399,53 @@ mod tests {
             ("IdleSinceHintMonotonic", "soon"),
         ]);
         assert!(!session_is_idle(&broken, 300, now));
+    }
+
+    #[test]
+    fn all_sessions_idle_requires_every_graphical_session() {
+        let mixed = [
+            SessionIdle {
+                graphical: true,
+                idle_or_locked: true,
+            },
+            SessionIdle {
+                graphical: true,
+                idle_or_locked: false,
+            },
+        ];
+        assert!(!all_sessions_idle(&mixed));
+        let idle = [
+            SessionIdle {
+                graphical: true,
+                idle_or_locked: true,
+            },
+            SessionIdle {
+                graphical: false,
+                idle_or_locked: false,
+            },
+        ];
+        assert!(all_sessions_idle(&idle));
+        assert!(!all_sessions_idle(&[]));
+    }
+
+    #[tokio::test]
+    async fn watcher_publish_bumps_seq_and_notifies_without_loginctl() {
+        let watcher = AfkWatcher::new();
+        let seq = watcher.input_seq();
+        watcher.publish(IdleState::Idle);
+        assert_eq!(watcher.input_seq(), seq);
+        assert_eq!(watcher.activity(), IdleState::Idle);
+        let notify = watcher.restore_notify();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        watcher.publish(IdleState::Active);
+        assert_eq!(watcher.input_seq(), seq + 1);
+        tokio::time::timeout(std::time::Duration::from_millis(50), notified)
+            .await
+            .unwrap();
+        assert_eq!(watcher.activity(), IdleState::Active);
+        assert!(watcher.has_sample());
     }
 
     // Executes a POSIX shell stub; AFK probing is unsupported on Windows.

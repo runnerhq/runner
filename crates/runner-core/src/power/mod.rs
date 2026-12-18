@@ -11,7 +11,12 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 /// Unified power transition observed on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +96,113 @@ pub fn start() -> Option<PowerWatcher> {
     }
 }
 
+struct HandoverGate {
+    generation: AtomicU64,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+fn handover_gate() -> &'static HandoverGate {
+    static GATE: OnceLock<HandoverGate> = OnceLock::new();
+    GATE.get_or_init(|| HandoverGate {
+        generation: AtomicU64::new(0),
+        mu: Mutex::new(()),
+        cv: Condvar::new(),
+    })
+}
+
+fn handover_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
+/// Monotonic count of completed handovers. A waiter snapshots this
+/// before publishing `PreparingSleep` so a signal from a previous
+/// cycle cannot satisfy the new wait.
+pub fn handover_generation() -> u64 {
+    handover_gate().generation.load(Ordering::Acquire)
+}
+
+/// Wake every handover waiter. Safe to call with nobody waiting:
+/// the generation still advances and both the condvar and the
+/// `Notify` treat an empty waiter set as a no-op.
+pub fn signal_handover_done() {
+    let gate = handover_gate();
+    gate.generation.fetch_add(1, Ordering::Release);
+    gate.cv.notify_all();
+    handover_notify().notify_waiters();
+}
+
+/// Block until [`signal_handover_done`] advances past `snapshot`, or
+/// until `timeout` elapses. Returns whether a signal was observed.
+/// Used from the macOS power callback, which is not a tokio task.
+pub fn wait_handover(snapshot: u64, timeout: Duration) -> bool {
+    let gate = handover_gate();
+    if gate.generation.load(Ordering::Acquire) != snapshot {
+        return true;
+    }
+    let guard = match gate.mu.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let wait = gate.cv.wait_timeout_while(guard, timeout, |_| {
+        gate.generation.load(Ordering::Acquire) == snapshot
+    });
+    match wait {
+        Ok((_, status)) => !status.timed_out(),
+        Err(poisoned) => {
+            let (guard, status) = poisoned.into_inner();
+            drop(guard);
+            !status.timed_out()
+        }
+    }
+}
+
+/// Async form of [`wait_handover`] for the Linux monitor task.
+pub async fn wait_handover_async(snapshot: u64, timeout: Duration) -> bool {
+    if handover_generation() != snapshot {
+        return true;
+    }
+    let notified = handover_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if handover_generation() != snapshot {
+        return true;
+    }
+    tokio::time::timeout(timeout, notified).await.is_ok()
+}
+
+/// `CLOCK_BOOTTIME` in nanoseconds, which keeps advancing while the
+/// host is suspended. `None` when the clock is unavailable, including
+/// every non-Linux target.
+pub fn boottime_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a live local out-pointer; the call only
+        // writes that struct.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+        if rc != 0 {
+            return None;
+        }
+        let sec = u64::try_from(ts.tv_sec).ok()?;
+        let nsec = u64::try_from(ts.tv_nsec).ok()?;
+        Some(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`boottime_ns`] in microseconds.
+pub fn boottime_us() -> Option<u64> {
+    boottime_ns().map(|ns| ns / 1_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +229,26 @@ mod tests {
         tx.send(PowerEvent::LidClosed).unwrap();
         assert_eq!(first.recv().await.unwrap(), PowerEvent::LidClosed);
         assert_eq!(second.recv().await.unwrap(), PowerEvent::LidClosed);
+    }
+
+    #[test]
+    fn handover_wait_sees_a_prior_signal() {
+        let snapshot = handover_generation();
+        signal_handover_done();
+        assert!(wait_handover(snapshot, Duration::from_millis(5)));
+        assert_ne!(handover_generation(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn handover_signal_wakes_without_a_waiter_and_with_one() {
+        signal_handover_done();
+        let snapshot = handover_generation();
+        assert!(wait_handover_async(snapshot.wrapping_sub(1), Duration::from_millis(5)).await);
+        let wait =
+            tokio::spawn(
+                async move { wait_handover_async(snapshot, Duration::from_secs(2)).await },
+            );
+        signal_handover_done();
+        assert!(wait.await.unwrap());
     }
 }

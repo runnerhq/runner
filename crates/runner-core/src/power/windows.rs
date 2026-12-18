@@ -9,6 +9,7 @@
 /// values on Windows builds.
 pub const WM_POWERBROADCAST: u32 = 536;
 pub const PBT_APMSUSPEND: u32 = 4;
+pub const PBT_APMRESUMESUSPEND: u32 = 7;
 pub const PBT_APMRESUMEAUTOMATIC: u32 = 18;
 pub const PBT_POWERSETTINGCHANGE: u32 = 32787;
 
@@ -24,7 +25,7 @@ pub fn map_wparam(wparam: u32) -> Option<crate::power::PowerEvent> {
         PBT_APMSUSPEND => Some(crate::power::PowerEvent::PreparingSleep {
             delay_ms: WINDOWS_SLEEP_DELAY_MS,
         }),
-        PBT_APMRESUMEAUTOMATIC => Some(crate::power::PowerEvent::Resumed),
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(crate::power::PowerEvent::Resumed),
         _ => None,
     }
 }
@@ -40,39 +41,186 @@ pub fn map_lid_byte(closed_byte: u8) -> crate::power::PowerEvent {
     }
 }
 
-/// Spawn the pump thread; `false` (with a loud note) when window
-/// creation or registration fails. Rendezvous-bounded so boot never
-/// blocks on a broken backend.
-/// RAII sleep veto: `ES_CONTINUOUS | ES_SYSTEM_REQUIRED`, reset
-/// to plain `ES_CONTINUOUS` on drop.
+/// Milliseconds since `last_input_dw_time` on a wrapping `u32` tick
+/// (`GetTickCount` / `LASTINPUTINFO.dwTime`).
+pub fn idle_ms_since(last_input_dw_time: u32, now_tick: u32) -> u32 {
+    now_tick.wrapping_sub(last_input_dw_time)
+}
+
+/// `SYSTEM_POWER_STATUS.ACLineStatus`: `0` is battery, `1` (online),
+/// `255` (unknown), and every other value count as AC.
+pub fn classify_system_power_status(ac_line_status: u8) -> crate::governor::thermal::PowerState {
+    if ac_line_status == 0 {
+        crate::governor::thermal::PowerState::Discharging
+    } else {
+        crate::governor::thermal::PowerState::Ac
+    }
+}
+
+/// Live battery reading. Windows-only; other targets never call it.
 #[cfg(windows)]
-pub struct WakeLockGuard;
+pub fn read_windows_power_state() -> crate::governor::thermal::PowerState {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is a live out-struct of the documented layout.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok == 0 {
+        crate::governor::thermal::PowerState::Ac
+    } else {
+        classify_system_power_status(status.ACLineStatus)
+    }
+}
+
+/// Session-0-safe idle. Service sessions and any FFI failure read as
+/// Active so a headless host never drops its reserved headroom.
+#[cfg(windows)]
+pub fn read_session_idle(idle_secs: u64) -> crate::governor::afk::IdleState {
+    use crate::governor::afk::IdleState;
+    // SAFETY: each call is a documented Win32 query. Null handles and
+    // failed returns become Active; buffers we pass are live locals.
+    unsafe {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        let mut session = 0u32;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return IdleState::Active;
+        }
+        let console = WTSGetActiveConsoleSessionId();
+        if session == 0 || session != console {
+            return IdleState::Active;
+        }
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() || desk == INVALID_HANDLE_VALUE {
+            return IdleState::Active;
+        }
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let named = GetUserObjectInformationW(
+            desk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        CloseDesktop(desk);
+        if named == 0 {
+            return IdleState::Active;
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..end]);
+        if name != "Default" {
+            return IdleState::Idle;
+        }
+        let mut info = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        if GetLastInputInfo(&mut info) == 0 {
+            return IdleState::Active;
+        }
+        let idle_ms = idle_ms_since(info.dw_time, GetTickCount()) as u64;
+        if idle_ms >= idle_secs.saturating_mul(1000) {
+            IdleState::Idle
+        } else {
+            IdleState::Active
+        }
+    }
+}
+
+#[cfg(windows)]
+const DESKTOP_READOBJECTS: u32 = 0x0001;
+#[cfg(windows)]
+const UOI_NAME: i32 = 2;
+
+#[cfg(windows)]
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    fn WTSGetActiveConsoleSessionId() -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+    fn OpenInputDesktop(
+        flags: u32,
+        inherit: i32,
+        desired: u32,
+    ) -> windows_sys::Win32::Foundation::HANDLE;
+    fn CloseDesktop(desktop: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    fn GetUserObjectInformationW(
+        object: windows_sys::Win32::Foundation::HANDLE,
+        index: i32,
+        info: *mut std::ffi::c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
+/// RAII execution-required request. The handle is a `usize` so the
+/// guard stays `Send + Sync`. Display-required is never requested.
+#[cfg(windows)]
+pub struct WakeLockGuard {
+    request: usize,
+}
 
 #[cfg(windows)]
 impl WakeLockGuard {
-    /// Acquire the veto; `None` when the system refuses (a zero
-    /// return from `SetThreadExecutionState`).
+    /// Acquire the veto; `None` when power management refuses.
     pub fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Power::{
-            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+            PowerCreateRequest, PowerRequestExecutionRequired, PowerSetRequest,
         };
-        // SAFETY: flag-only call, no pointers.
-        let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-        if prev == 0 {
-            None
-        } else {
-            Some(Self)
+        use windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
+        use windows_sys::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+        let mut reason: Vec<u16> = "runner job in flight\0".encode_utf16().collect();
+        let context = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: reason.as_mut_ptr(),
+            },
+        };
+        // SAFETY: `context` and `reason` stay live for the call.
+        // Power management copies the string before returning.
+        // A null handle and `INVALID_HANDLE_VALUE` are both refusal.
+        let handle = unsafe { PowerCreateRequest(&context) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
         }
+        let armed = unsafe { PowerSetRequest(handle, PowerRequestExecutionRequired) };
+        if armed == 0 {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self {
+            request: handle as usize,
+        })
     }
 }
 
 #[cfg(windows)]
 impl Drop for WakeLockGuard {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
-        // SAFETY: flag-only call, no pointers.
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Power::{PowerClearRequest, PowerRequestExecutionRequired};
+        let handle = self.request as HANDLE;
+        // SAFETY: `request` came from a successful PowerCreateRequest.
         unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
+            PowerClearRequest(handle, PowerRequestExecutionRequired);
+            CloseHandle(handle);
         }
     }
 }
@@ -161,12 +309,63 @@ fn pump(ready: std::sync::mpsc::Sender<bool>) {
             let _ = ready.send(false);
             return;
         }
+        // Session 0 has no interactive window station. The callback
+        // registration sits beside the HWND pump so a service still
+        // observes suspend and resume. Failure here leaves the HWND
+        // path in place.
+        register_suspend_callback();
         let _ = ready.send(true);
         let mut message: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// `PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK)`.
+/// The parameters are leaked for process lifetime, same as the HWND.
+#[cfg(windows)]
+fn register_suspend_callback() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Power::{
+        PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    let params = Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(suspend_resume_callback),
+        Context: std::ptr::null_mut(),
+    }));
+    let mut registration = std::ptr::null_mut();
+    // SAFETY: `params` is leaked and outlives the registration.
+    let status = unsafe {
+        PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            params as HANDLE,
+            &mut registration,
+        )
+    };
+    if status != 0 {
+        eprintln!("[runner] power watcher: suspend callback unavailable ({status})");
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn suspend_resume_callback(
+    _context: *const std::ffi::c_void,
+    typ: u32,
+    _setting: *const std::ffi::c_void,
+) -> u32 {
+    let event = match typ {
+        PBT_APMSUSPEND => Some(crate::power::PowerEvent::PreparingSleep {
+            delay_ms: WINDOWS_SLEEP_DELAY_MS,
+        }),
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(crate::power::PowerEvent::Resumed),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let _ = tx().send(event);
+    }
+    0
 }
 
 /// Hidden-window proc: route power messages, default the rest.
@@ -248,8 +447,24 @@ mod tests {
             map_wparam(PBT_APMRESUMEAUTOMATIC),
             Some(PowerEvent::Resumed)
         );
+        assert_eq!(map_wparam(PBT_APMRESUMESUSPEND), Some(PowerEvent::Resumed));
         assert_eq!(map_wparam(PBT_POWERSETTINGCHANGE), None);
         assert_eq!(map_wparam(0), None);
+    }
+
+    #[test]
+    fn idle_tick_wraps_on_u32() {
+        assert_eq!(idle_ms_since(u32::MAX - 10, 5), 16);
+        assert_eq!(idle_ms_since(1_000, 1_500), 500);
+    }
+
+    #[test]
+    fn power_status_zero_is_battery_and_unknown_is_ac() {
+        use crate::governor::thermal::PowerState;
+        assert_eq!(classify_system_power_status(0), PowerState::Discharging);
+        assert_eq!(classify_system_power_status(1), PowerState::Ac);
+        assert_eq!(classify_system_power_status(255), PowerState::Ac);
+        assert_eq!(classify_system_power_status(2), PowerState::Ac);
     }
 
     #[test]
@@ -276,12 +491,26 @@ mod tests {
     #[test]
     fn consts_match_windows_sys() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            PBT_APMRESUMEAUTOMATIC as SYS_RESUME, PBT_APMSUSPEND as SYS_SUSPEND,
-            PBT_POWERSETTINGCHANGE as SYS_SETTING, WM_POWERBROADCAST as SYS_BROADCAST,
+            PBT_APMRESUMEAUTOMATIC as SYS_RESUME, PBT_APMRESUMESUSPEND as SYS_RESUME_SUSPEND,
+            PBT_APMSUSPEND as SYS_SUSPEND, PBT_POWERSETTINGCHANGE as SYS_SETTING,
+            WM_POWERBROADCAST as SYS_BROADCAST,
         };
         assert_eq!(WM_POWERBROADCAST, SYS_BROADCAST);
         assert_eq!(PBT_APMSUSPEND, SYS_SUSPEND);
         assert_eq!(PBT_APMRESUMEAUTOMATIC, SYS_RESUME);
+        assert_eq!(PBT_APMRESUMESUSPEND, SYS_RESUME_SUSPEND);
         assert_eq!(PBT_POWERSETTINGCHANGE, SYS_SETTING);
+        assert_eq!(
+            windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
+            2
+        );
+        assert_eq!(
+            windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+            0
+        );
+        assert_eq!(
+            windows_sys::Win32::System::Power::PowerRequestExecutionRequired,
+            3
+        );
     }
 }

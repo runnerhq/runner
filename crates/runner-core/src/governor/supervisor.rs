@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock};
 
-use super::afk::{poll_desktop_idle, AfkBoost, AfkMode, IdleState, PROBE_EVERY};
+use super::afk::{AfkBoost, AfkMode, IdleState, PROBE_EVERY};
 use super::cgroup::weight_for_cpu_psi_with;
 #[cfg(unix)]
 use super::cgroup::CgroupSlice;
@@ -201,6 +201,9 @@ pub struct SupervisorState {
     pub afk_idle_secs: u64,
     /// Wall time of the last desktop-idle probe (5s throttle).
     pub afk_last_probe: Option<Instant>,
+    /// Latest lock-free idle sample from [`super::afk::AfkWatcher`].
+    /// `None` until the watcher has published.
+    pub afk_observed: Option<IdleState>,
     reservations: HashMap<String, Reservation>,
     reservation_hooks: Option<Arc<dyn crate::mcp::reservation::ReservationHooks>>,
     reservation_limits: crate::config::ReservationLimits,
@@ -266,6 +269,11 @@ pub struct SupervisorState {
     pub thermal_throttled: bool,
     /// On battery power: halt new job intake.
     pub discharging: bool,
+    /// Consecutive `Discharging` samples. One AC sample clears this
+    /// and the latch. Intake halts only at [`BROWNOUT_DEBOUNCE_TICKS`].
+    pub brownout_ticks: u8,
+    /// `CLOCK_BOOTTIME` at the last tick, when the clock exists.
+    pub last_boot_ns: Option<u64>,
     /// Sleep-drain latch: set on pre-sleep, cleared on resume. While
     /// set, published slots clamp to zero (no new intake).
     pub sleep_halted: bool,
@@ -293,6 +301,7 @@ impl SupervisorState {
             selection_policy: crate::mesh::peer::SelectionPolicy::default(),
             afk_idle_secs: 300,
             afk_last_probe: None,
+            afk_observed: None,
             reservations: HashMap::new(),
             reservation_hooks: None,
             reservation_limits: crate::config::ReservationLimits::default(),
@@ -352,6 +361,8 @@ impl SupervisorState {
             temp_c: None,
             thermal_throttled: false,
             discharging: false,
+            brownout_ticks: 0,
+            last_boot_ns: None,
             sleep_halted: false,
             prevent_sleep_on_ac: false,
             last_tick_wall: std::time::SystemTime::now(),
@@ -380,25 +391,34 @@ impl SupervisorState {
     pub fn poll_workstation_guards(&mut self) {
         let temp = super::thermal::package_temp_c();
         self.temp_c = temp;
-        match (self.thermal_throttled, temp) {
-            (false, Some(t)) if t >= super::thermal::THERMAL_THROTTLE_C => {
-                eprintln!("runner: thermal throttle engaged at {t:.1}°C");
-                self.thermal_throttled = true;
+        // OS `Some(true)` engages beside the 85/78 band. `None` does
+        // not force a throttle or a release; the band still does.
+        let os_hot = super::thermal::os_thermal_throttled() == Some(true);
+        let hot = os_hot || temp.is_some_and(|t| t >= super::thermal::THERMAL_THROTTLE_C);
+        let cool = !os_hot && temp.is_none_or(|t| t < super::thermal::THERMAL_RELEASE_C);
+        if !self.thermal_throttled && hot {
+            match temp {
+                Some(t) => eprintln!("runner: thermal throttle engaged at {t:.1}°C"),
+                None => eprintln!("runner: thermal throttle engaged by OS thermal pressure"),
             }
-            (true, Some(t)) if t < super::thermal::THERMAL_RELEASE_C => {
-                eprintln!("runner: thermal throttle released at {t:.1}°C");
-                self.thermal_throttled = false;
+            self.thermal_throttled = true;
+        } else if self.thermal_throttled && cool {
+            match temp {
+                Some(t) => eprintln!("runner: thermal throttle released at {t:.1}°C"),
+                None => eprintln!("runner: thermal throttle released"),
             }
-            (true, None) => self.thermal_throttled = false,
-            _ => {}
+            self.thermal_throttled = false;
         }
-        let discharging = super::thermal::power_state() == super::thermal::PowerState::Discharging;
-        if discharging && !self.discharging {
+        let sample = super::thermal::power_state() == super::thermal::PowerState::Discharging;
+        let was = self.discharging;
+        let (ticks, latched) = apply_brownout(self.brownout_ticks, self.discharging, sample);
+        self.brownout_ticks = ticks;
+        self.discharging = latched;
+        if latched && !was {
             eprintln!("runner: on battery power; halting new job intake");
-        } else if !discharging && self.discharging {
+        } else if !latched && was {
             eprintln!("runner: AC power restored; resuming job intake");
         }
-        self.discharging = discharging;
     }
 
     /// Seed WAN peers, donor caps, and governor thresholds from config.
@@ -445,8 +465,12 @@ impl SupervisorState {
                 if !due {
                     return;
                 }
+                // Atomics only. The watcher thread owns loginctl.
+                let Some(activity) = self.afk_observed else {
+                    return;
+                };
                 self.afk_last_probe = Some(Instant::now());
-                match poll_desktop_idle(self.afk_idle_secs) {
+                match activity {
                     IdleState::Idle => self.afk.on_idle_timeout(),
                     IdleState::Active => self.afk.on_user_input(),
                 }
@@ -1552,6 +1576,83 @@ fn sync_wake_lock(
     }
 }
 
+/// Same transition as [`sync_wake_lock`], off the supervisor write
+/// lock. `WakeLockGuard::acquire` polls logind for up to a second.
+async fn sync_wake_lock_off_runtime(
+    wake_lock: &mut Option<crate::power::WakeLockGuard>,
+    prevent_sleep_on_ac: bool,
+    discharging: bool,
+    in_flight: u32,
+) {
+    let mut lock = wake_lock.take();
+    let joined = tokio::task::spawn_blocking(move || {
+        sync_wake_lock(&mut lock, prevent_sleep_on_ac, discharging, in_flight);
+        lock
+    })
+    .await;
+    *wake_lock = joined.unwrap_or(None);
+}
+
+fn afk_restore_weight() -> u32 {
+    #[cfg(windows)]
+    {
+        9
+    }
+    #[cfg(not(windows))]
+    {
+        super::cgroup::WEIGHT_NORMAL
+    }
+}
+
+fn slot_base(boosted: bool) -> u32 {
+    #[cfg(unix)]
+    {
+        detect_slots(boosted).map(|r| r.slots).unwrap_or(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = boosted;
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+    }
+}
+
+fn refresh_slots(guard: &mut SupervisorState, weight: u32) {
+    guard.last_weight = Some(weight);
+    let base = slot_base(guard.afk.boosted());
+    let slots = guard.clamp_slots_for_reservations(
+        guard.clamp_slots(effective_slots(base, &guard.last_snapshot)),
+    );
+    guard.last_slots = sleep_clamped_slots(
+        guard.sleep_halted,
+        apply_workstation_guards(slots, guard.thermal_throttled, guard.discharging),
+    );
+}
+
+/// Idle → Active fast path. Returns the weight to apply when the
+/// boost latch actually drops.
+async fn apply_afk_restore(
+    state: &SharedState,
+    watcher: &super::afk::AfkWatcher,
+    seen: &mut u64,
+) -> Option<u32> {
+    let seq = watcher.input_seq();
+    if seq == *seen {
+        return None;
+    }
+    *seen = seq;
+    let mut guard = state.write().await;
+    if !guard.afk.boosted() {
+        return None;
+    }
+    guard.afk.on_user_input();
+    guard.afk_observed = Some(IdleState::Active);
+    let weight = afk_restore_weight();
+    refresh_slots(&mut guard, weight);
+    Some(weight)
+}
+
 /// Flush the cache index when a store is attached. Returns whether a
 /// flush ran (the sleep arm's observable; shutdown arms keep their
 /// own error-logging variant).
@@ -1582,19 +1683,48 @@ async fn power_event_or_pending(
     }
 }
 
-/// Sleep seconds worth reporting on resume: 60+ second gaps with
-/// live jobs suggest jobs ran (or died) unwatched. Backward clock
-/// jumps report nothing.
+/// Consecutive battery samples required before intake halts.
+pub const BROWNOUT_DEBOUNCE_TICKS: u8 = 3;
+
+/// One power sample. `Discharging` increments the counter and latches
+/// at [`BROWNOUT_DEBOUNCE_TICKS`]. One AC sample clears both.
+fn apply_brownout(ticks: u8, latched: bool, discharging_sample: bool) -> (u8, bool) {
+    if discharging_sample {
+        let ticks = ticks.saturating_add(1);
+        let latched = latched || ticks >= BROWNOUT_DEBOUNCE_TICKS;
+        (ticks, latched)
+    } else {
+        (0, false)
+    }
+}
+
+/// Sleep seconds worth reporting on resume. Both the wall gap and the
+/// boot-time gap must be at least 60 seconds, and a job must be in
+/// flight. A wall jump with a small boot delta (clock step, not
+/// suspend) reports nothing.
 fn reportable_sleep_secs(
-    last_tick_wall: std::time::SystemTime,
-    now: std::time::SystemTime,
+    wall_delta_secs: u64,
+    boot_delta_secs: u64,
     in_flight: u32,
 ) -> Option<u64> {
-    let secs = now
-        .duration_since(last_tick_wall)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    (secs >= 60 && in_flight > 0).then_some(secs)
+    (in_flight > 0 && wall_delta_secs >= 60 && boot_delta_secs >= 60).then_some(wall_delta_secs)
+}
+
+fn wall_delta_secs(last: std::time::SystemTime, now: std::time::SystemTime) -> u64 {
+    now.duration_since(last).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Linux uses `CLOCK_BOOTTIME`. Other targets pass the wall delta
+/// through so today's wall-clock behavior stays.
+fn boot_delta_secs(last_boot_ns: Option<u64>, wall_delta: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(prev), Some(now_ns)) = (last_boot_ns, crate::power::boottime_ns()) {
+            return now_ns.saturating_sub(prev) / 1_000_000_000;
+        }
+    }
+    let _ = last_boot_ns;
+    wall_delta
 }
 
 /// One power transition: latch/flush on sleep, restore on resume,
@@ -1609,16 +1739,16 @@ async fn handle_power_event(state: &SharedState, event: crate::power::PowerEvent
             );
             state.write().await.halt_for_sleep();
             flush_cache_index(state).await;
+            crate::power::signal_handover_done();
         }
         PowerEvent::Resumed => {
             eprintln!("runner: power event: host resumed from sleep; restoring intake");
             {
                 let guard = state.read().await;
-                if let Some(secs) = reportable_sleep_secs(
-                    guard.last_tick_wall,
-                    std::time::SystemTime::now(),
-                    guard.in_flight,
-                ) {
+                let now = std::time::SystemTime::now();
+                let wall = wall_delta_secs(guard.last_tick_wall, now);
+                let boot = boot_delta_secs(guard.last_boot_ns, wall);
+                if let Some(secs) = reportable_sleep_secs(wall, boot, guard.in_flight) {
                     eprintln!(
                         "runner: clock skew detected ({}s sleep with {} in-flight jobs); \
                          evaluating forge job health",
@@ -1688,7 +1818,7 @@ async fn run_supervisor_inner_windows(
     };
     // Static memory backstop (90% of RAM), applied once: per-tick
     // dynamics ride weights, not moving ceilings.
-    if let (Some(job), Ok((_, total, _))) = (job, super::windows::read_memory()) {
+    if let (Some(job), Ok((_, total, _))) = (job.as_ref(), super::windows::read_memory()) {
         let cap = (total as f64 * 0.9) as u64;
         if let Err(e) = job.set_memory_cap(cap) {
             eprintln!("[runner] failed to apply memory cap: {e}");
@@ -1696,6 +1826,10 @@ async fn run_supervisor_inner_windows(
     }
     let mut sensor = super::windows::WindowsSensor::default();
     let mut wake_lock: Option<crate::power::WakeLockGuard> = None;
+    let idle_secs = state.read().await.afk_idle_secs;
+    let afk_watcher = super::afk::AfkWatcher::start(idle_secs);
+    let afk_notify = afk_watcher.restore_notify();
+    let mut afk_seq = 0u64;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(
         super::psi::POLL_INTERVAL_MS,
     ));
@@ -1724,34 +1858,49 @@ async fn run_supervisor_inner_windows(
                     }
                 };
                 let now = Instant::now();
-                let mut guard = state.write().await;
-                guard.prune_expired(now);
-                guard.last_snapshot = snapshot;
-                guard.poll_workstation_guards();
-                guard.poll_afk();
-                let weight = tick_weight_windows(&guard, &snapshot, now);
-                guard.last_weight = Some(weight);
-                let base = std::thread::available_parallelism()
-                    .map(|n| n.get() as u32)
-                    .unwrap_or(1);
-                let slots = guard.clamp_slots_for_reservations(guard.clamp_slots(
-                    effective_slots(base, &snapshot),
-                ));
-                guard.last_slots = sleep_clamped_slots(
-                    guard.sleep_halted,
-                    apply_workstation_guards(slots, guard.thermal_throttled, guard.discharging),
-                );
-                guard.last_tick_wall = std::time::SystemTime::now();
-                sync_wake_lock(
-                    &mut wake_lock,
-                    guard.prevent_sleep_on_ac,
-                    guard.discharging,
-                    guard.in_flight,
-                );
-                drop(guard);
-                if let Some(job) = job {
+                let (weight, prevent, discharging, in_flight) = {
+                    let mut guard = state.write().await;
+                    guard.prune_expired(now);
+                    guard.last_snapshot = snapshot;
+                    guard.poll_workstation_guards();
+                    if afk_watcher.has_sample() {
+                        guard.afk_observed = Some(afk_watcher.activity());
+                    }
+                    guard.poll_afk();
+                    let weight = tick_weight_windows(&guard, &snapshot, now);
+                    guard.last_weight = Some(weight);
+                    let base = std::thread::available_parallelism()
+                        .map(|n| n.get() as u32)
+                        .unwrap_or(1);
+                    let slots = guard.clamp_slots_for_reservations(guard.clamp_slots(
+                        effective_slots(base, &snapshot),
+                    ));
+                    guard.last_slots = sleep_clamped_slots(
+                        guard.sleep_halted,
+                        apply_workstation_guards(slots, guard.thermal_throttled, guard.discharging),
+                    );
+                    guard.last_tick_wall = std::time::SystemTime::now();
+                    guard.last_boot_ns = crate::power::boottime_ns();
+                    (
+                        weight,
+                        guard.prevent_sleep_on_ac,
+                        guard.discharging,
+                        guard.in_flight,
+                    )
+                };
+                sync_wake_lock_off_runtime(&mut wake_lock, prevent, discharging, in_flight).await;
+                if let Some(job) = job.as_ref() {
                     if let Err(e) = job.set_cpu_weight(weight) {
                         eprintln!("[runner] failed to apply cpu weight={weight}: {e}");
+                    }
+                }
+            }
+            _ = afk_notify.notified() => {
+                if let Some(weight) = apply_afk_restore(&state, &afk_watcher, &mut afk_seq).await {
+                    if let Some(job) = job.as_ref() {
+                        if let Err(e) = job.set_cpu_weight(weight) {
+                            eprintln!("[runner] failed to apply cpu weight={weight}: {e}");
+                        }
                     }
                 }
             }
@@ -1777,6 +1926,10 @@ async fn run_supervisor_inner(
     let poller = PsiPoller::spawn();
     let mut rx = poller.subscribe();
     let mut wake_lock: Option<crate::power::WakeLockGuard> = None;
+    let idle_secs = state.read().await.afk_idle_secs;
+    let afk_watcher = super::afk::AfkWatcher::start(idle_secs);
+    let afk_notify = afk_watcher.restore_notify();
+    let mut afk_seq = 0u64;
     eprintln!("runner: supervisor loop started (250ms PSI cadence)");
 
     loop {
@@ -1801,32 +1954,47 @@ async fn run_supervisor_inner(
                 }
                 let snapshot = *rx.borrow_and_update();
                 let now = Instant::now();
-                let mut guard = state.write().await;
-                guard.prune_expired(now);
-                guard.last_snapshot = snapshot;
-                guard.poll_workstation_guards();
-                guard.poll_afk();
-                let weight = tick_weight(&guard, &snapshot, now);
-                guard.last_weight = Some(weight);
-                let base = detect_slots(guard.afk.boosted()).map(|r| r.slots).unwrap_or(1);
-                let slots = guard.clamp_slots_for_reservations(guard.clamp_slots(
-                    effective_slots(base, &snapshot),
-                ));
-                guard.last_slots = sleep_clamped_slots(
-                    guard.sleep_halted,
-                    apply_workstation_guards(slots, guard.thermal_throttled, guard.discharging),
-                );
-                guard.last_tick_wall = std::time::SystemTime::now();
-                sync_wake_lock(
-                    &mut wake_lock,
-                    guard.prevent_sleep_on_ac,
-                    guard.discharging,
-                    guard.in_flight,
-                );
-                drop(guard);
+                let (weight, prevent, discharging, in_flight) = {
+                    let mut guard = state.write().await;
+                    guard.prune_expired(now);
+                    guard.last_snapshot = snapshot;
+                    guard.poll_workstation_guards();
+                    if afk_watcher.has_sample() {
+                        guard.afk_observed = Some(afk_watcher.activity());
+                    }
+                    guard.poll_afk();
+                    let weight = tick_weight(&guard, &snapshot, now);
+                    guard.last_weight = Some(weight);
+                    let base = detect_slots(guard.afk.boosted()).map(|r| r.slots).unwrap_or(1);
+                    let slots = guard.clamp_slots_for_reservations(guard.clamp_slots(
+                        effective_slots(base, &snapshot),
+                    ));
+                    guard.last_slots = sleep_clamped_slots(
+                        guard.sleep_halted,
+                        apply_workstation_guards(slots, guard.thermal_throttled, guard.discharging),
+                    );
+                    guard.last_tick_wall = std::time::SystemTime::now();
+                    guard.last_boot_ns = crate::power::boottime_ns();
+                    (
+                        weight,
+                        guard.prevent_sleep_on_ac,
+                        guard.discharging,
+                        guard.in_flight,
+                    )
+                };
+                sync_wake_lock_off_runtime(&mut wake_lock, prevent, discharging, in_flight).await;
                 if writable {
                     if let Err(e) = slice.set_weight(weight) {
                         eprintln!("runner: failed to apply cpu.weight={weight}: {e}");
+                    }
+                }
+            }
+            _ = afk_notify.notified() => {
+                if let Some(weight) = apply_afk_restore(&state, &afk_watcher, &mut afk_seq).await {
+                    if writable {
+                        if let Err(e) = slice.set_weight(weight) {
+                            eprintln!("runner: failed to apply cpu.weight={weight}: {e}");
+                        }
                     }
                 }
             }
@@ -1916,15 +2084,24 @@ mod tests {
     // idle resumes, and backward clock jumps stay silent.
     #[test]
     fn sleep_skew_reports_long_gaps_with_jobs() {
-        let now = std::time::SystemTime::now();
-        let ago = |secs: u64| now - std::time::Duration::from_secs(secs);
-        assert_eq!(reportable_sleep_secs(ago(90), now, 2), Some(90));
-        assert_eq!(reportable_sleep_secs(ago(30), now, 2), None);
-        assert_eq!(reportable_sleep_secs(ago(90), now, 0), None);
-        assert_eq!(
-            reportable_sleep_secs(now + std::time::Duration::from_secs(5), now, 2),
-            None
-        );
+        assert_eq!(reportable_sleep_secs(90, 90, 2), Some(90));
+        assert_eq!(reportable_sleep_secs(30, 30, 2), None);
+        assert_eq!(reportable_sleep_secs(90, 90, 0), None);
+        assert_eq!(reportable_sleep_secs(0, 0, 2), None);
+        assert_eq!(reportable_sleep_secs(120, 1, 2), None);
+        assert_eq!(reportable_sleep_secs(120, 120, 2), Some(120));
+    }
+
+    #[test]
+    fn brownout_latches_on_the_third_sample_and_clears_on_ac() {
+        let (ticks, latched) = apply_brownout(0, false, true);
+        assert_eq!((ticks, latched), (1, false));
+        let (ticks, latched) = apply_brownout(ticks, latched, true);
+        assert_eq!((ticks, latched), (2, false));
+        let (ticks, latched) = apply_brownout(ticks, latched, true);
+        assert_eq!((ticks, latched), (3, true));
+        let (ticks, latched) = apply_brownout(ticks, latched, false);
+        assert_eq!((ticks, latched), (0, false));
     }
 
     // The clamshell policy holds only while configured, AC-powered,

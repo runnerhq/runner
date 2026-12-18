@@ -5,6 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+
 /// Grace window behind `PreparingSleep`: logind waits up to
 /// `InhibitDelayMaxSec` (5 s default) for delay locks to release,
 /// and ours stays held, so consumers get the full window minus
@@ -51,6 +54,54 @@ pub fn lid_transition(prev_open: Option<bool>, open: bool) -> Option<crate::powe
     }
 }
 
+/// Delay-inhibitor lifecycle. The live child follows the same
+/// transitions; tests drive the pure latch and never spawn
+/// `systemd-inhibit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverState {
+    /// Delay lock is held, waiting for the flush to finish.
+    Armed,
+    /// Flush finished; the delay lock was released early.
+    Released,
+    /// The grace window elapsed before the flush signaled.
+    Expired,
+}
+
+/// Restartable view of [`HandoverState`]. `release_early` is
+/// idempotent: only `Armed` moves, and it moves to `Released`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoverLatch {
+    state: HandoverState,
+}
+
+impl HandoverLatch {
+    pub fn armed() -> Self {
+        Self {
+            state: HandoverState::Armed,
+        }
+    }
+
+    pub fn state(self) -> HandoverState {
+        self.state
+    }
+
+    pub fn release_early(&mut self) {
+        if self.state == HandoverState::Armed {
+            self.state = HandoverState::Released;
+        }
+    }
+
+    pub fn expire(&mut self) {
+        if self.state == HandoverState::Armed {
+            self.state = HandoverState::Expired;
+        }
+    }
+
+    pub fn respawn(&mut self) {
+        self.state = HandoverState::Armed;
+    }
+}
+
 /// First readable lid `state` file under `root`
 /// (`/proc/acpi/button/lid` in production).
 pub fn find_lid_state_file_under(root: &Path) -> Option<PathBuf> {
@@ -79,20 +130,25 @@ impl WakeLockGuard {
     /// (a spawned holder that logind refuses must never read as
     /// held). `None` when logind is unreachable.
     pub fn acquire() -> Option<Self> {
-        let child = std::process::Command::new("systemd-inhibit")
-            .args([
-                "--what=idle:sleep",
-                "--mode=block",
-                "--who=runner",
-                "--why=Runner active compilation",
-                "sleep",
-                "infinity",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
+        let mut cmd = std::process::Command::new("systemd-inhibit");
+        cmd.args([
+            "--what=idle:sleep",
+            "--mode=block",
+            "--who=runner",
+            "--why=Runner active compilation",
+            "sleep",
+            "infinity",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        // SAFETY: hook runs in the forked child before exec and only
+        // installs the parent-death signal (or exits if the parent
+        // is already gone).
+        unsafe {
+            cmd.pre_exec(parent_death_hook());
+        }
+        let child = cmd.spawn().ok()?;
         let guard = Self { child };
         // Registration races the spawn: poll briefly, then give up
         // instead of lying (drop reaps the useless holder).
@@ -104,6 +160,106 @@ impl WakeLockGuard {
         }
         None
     }
+}
+
+/// Child-side hook: `SIGTERM` if the parent dies, and `_exit` when
+/// the parent is already gone so `sleep infinity` cannot survive it.
+#[cfg(target_os = "linux")]
+fn parent_death_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+    // SAFETY: `getpid` only reads this process's id, captured in the
+    // parent and compared inside the child after fork.
+    let expected = unsafe { libc::getpid() };
+    move || {
+        // SAFETY: numeric `prctl` only. `_exit` runs only when the
+        // parent already died during the spawn window.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0,
+                0,
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::getppid() } != expected {
+            unsafe { libc::_exit(1) };
+        }
+        Ok(())
+    }
+}
+
+/// Delay-mode inhibitor child plus the latch that releases it.
+#[cfg(target_os = "linux")]
+struct SleepHandoverToken {
+    child: Option<tokio::process::Child>,
+    latch: HandoverLatch,
+}
+
+#[cfg(target_os = "linux")]
+impl SleepHandoverToken {
+    async fn spawn() -> Self {
+        Self {
+            child: spawn_delay_child().ok(),
+            latch: HandoverLatch::armed(),
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.latch.state() == HandoverState::Armed
+    }
+
+    fn delay_ms(&self) -> u64 {
+        if self.child.is_some() {
+            LINUX_SLEEP_DELAY_MS
+        } else {
+            0
+        }
+    }
+
+    fn release_early(&mut self) {
+        if self.latch.state() == HandoverState::Armed {
+            self.child.take();
+            self.latch.release_early();
+        }
+    }
+
+    fn expire(&mut self) {
+        if self.latch.state() == HandoverState::Armed {
+            self.child.take();
+            self.latch.expire();
+        }
+    }
+
+    async fn respawn(&mut self) {
+        self.child.take();
+        self.child = spawn_delay_child().ok();
+        self.latch.respawn();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_delay_child() -> std::io::Result<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new("systemd-inhibit");
+    cmd.args([
+        "--what=sleep",
+        "--mode=delay",
+        "--who=runner",
+        "--why=runner pre-sleep handover",
+        "sleep",
+        "infinity",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    // SAFETY: same child-side hook as the block inhibitor.
+    unsafe {
+        cmd.pre_exec(parent_death_hook());
+    }
+    cmd.spawn()
 }
 
 /// True when our inhibitor row is visible in logind.
@@ -156,26 +312,12 @@ pub fn spawn(tx: tokio::sync::broadcast::Sender<crate::power::PowerEvent>) -> bo
 async fn monitor_loop(tx: tokio::sync::broadcast::Sender<crate::power::PowerEvent>) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    // Delay lock first: logind now waits out our window on sleep.
-    // `sleep infinity` holds it until we die; kill_on_drop reaps it
-    // with the daemon (SIGKILL orphans are visible in
-    // `systemd-inhibit --list`, same as any crashed inhibitor).
-    let holder = tokio::process::Command::new("systemd-inhibit")
-        .args([
-            "--what=sleep",
-            "--mode=delay",
-            "--who=runner",
-            "--why=runner pre-sleep handover",
-            "sleep",
-            "infinity",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
-    let inhibited = holder.is_ok();
-    if !inhibited {
+    // Delay lock first: logind waits out our window on sleep. The
+    // child dies with the parent (`PR_SET_PDEATHSIG`) and is dropped
+    // as soon as the flush signals, instead of being held for the
+    // whole grace period.
+    let mut handover = SleepHandoverToken::spawn().await;
+    if handover.delay_ms() == 0 {
         eprintln!("[runner] power watcher: inhibitor unlockable; sleep events carry no delay");
     }
     let mut monitor = match tokio::process::Command::new("gdbus")
@@ -210,7 +352,6 @@ async fn monitor_loop(tx: tokio::sync::broadcast::Sender<crate::power::PowerEven
     let mut lid_tick = tokio::time::interval(std::time::Duration::from_secs(LID_POLL_SECS));
     let lid_file = find_lid_state_file_under(Path::new("/proc/acpi/button/lid"));
     let mut lid_open: Option<bool> = None;
-    let delay_ms = if inhibited { LINUX_SLEEP_DELAY_MS } else { 0 };
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -224,10 +365,29 @@ async fn monitor_loop(tx: tokio::sync::broadcast::Sender<crate::power::PowerEven
                 };
                 match parse_gdbus_prepare(&line) {
                     Some(true) => {
+                        if !handover.is_armed() {
+                            handover.respawn().await;
+                        }
+                        // Snapshot before publishing so a flush that
+                        // signals during this wait is not missed, and
+                        // a stale signal from the previous cycle is.
+                        let snapshot = crate::power::handover_generation();
+                        let delay_ms = handover.delay_ms();
                         let _ = tx.send(crate::power::PowerEvent::PreparingSleep { delay_ms });
+                        let woke = crate::power::wait_handover_async(
+                            snapshot,
+                            std::time::Duration::from_millis(delay_ms),
+                        )
+                        .await;
+                        if woke {
+                            handover.release_early();
+                        } else {
+                            handover.expire();
+                        }
                     }
                     Some(false) => {
                         let _ = tx.send(crate::power::PowerEvent::Resumed);
+                        handover.respawn().await;
                     }
                     None => {}
                 }
@@ -243,9 +403,6 @@ async fn monitor_loop(tx: tokio::sync::broadcast::Sender<crate::power::PowerEven
             }
         }
     }
-    // `holder` is intentionally never touched again: it lives until
-    // this task ends so the delay lock stays held for the daemon's
-    // whole lifetime (kill_on_drop reaps it on shutdown).
 }
 
 #[cfg(test)]
@@ -310,6 +467,18 @@ mod tests {
         drop(guard);
         let guard = WakeLockGuard::acquire().expect("re-acquire after release");
         drop(guard);
+    }
+
+    #[test]
+    fn handover_release_is_idempotent_and_respawn_rearms() {
+        let mut latch = HandoverLatch::armed();
+        assert_eq!(latch.state(), HandoverState::Armed);
+        latch.release_early();
+        assert_eq!(latch.state(), HandoverState::Released);
+        latch.release_early();
+        assert_eq!(latch.state(), HandoverState::Released);
+        latch.respawn();
+        assert_eq!(latch.state(), HandoverState::Armed);
     }
 
     #[test]
