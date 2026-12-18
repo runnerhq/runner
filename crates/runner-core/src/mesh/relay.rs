@@ -7,7 +7,7 @@
 //! `https` URL in front of this cleartext listener; the binary does
 //! not terminate TLS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,10 @@ pub const RELAY_PATH: &str = "/v1/mesh/relay";
 pub const HEADER_SESSION: &str = "x-runner-relay-session";
 /// Strictly increasing per-session admission counter.
 pub const HEADER_SEQ: &str = "x-runner-relay-seq";
+/// SHA-256 of the next reveal preimage, 64 lowercase hex characters.
+pub const HEADER_RELAY_COMMIT: &str = "x-runner-relay-commit";
+/// Previous preimage, 64 lowercase hex characters.
+pub const HEADER_RELAY_REVEAL: &str = "x-runner-relay-reveal";
 /// One datagram, matching the UDP receive cap.
 pub const MAX_DATAGRAM: usize = 65535;
 /// Live associations on one coordinator.
@@ -38,6 +42,8 @@ pub const MAX_SESSIONS: usize = 64;
 pub const MAX_RESPONSE_FRAMES: usize = 8;
 /// Encoded response cap.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// Overflow frames kept across polls. Oldest frames are shed past this.
+pub const MAX_PENDING_BYTES: usize = MAX_RESPONSE_BYTES;
 /// How long a response waits for a reverse datagram.
 pub const LONG_POLL: Duration = Duration::from_secs(1);
 /// Idle association lifetime.
@@ -264,6 +270,12 @@ pub struct RelayClient {
     session_hex: String,
     next_seq: AtomicU64,
     token: String,
+    /// Reveal chain. Never held across `.await`.
+    continuity: Mutex<RelayContinuity>,
+}
+
+struct RelayContinuity {
+    prev: Option<[u8; 32]>,
 }
 
 impl RelayClient {
@@ -309,6 +321,7 @@ impl RelayClient {
             session_hex,
             next_seq: AtomicU64::new(0),
             token: token.to_string(),
+            continuity: Mutex::new(RelayContinuity { prev: None }),
         })
     }
 
@@ -326,13 +339,29 @@ impl RelayClient {
             )));
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let response = self
+        let (reveal, commit, next) = {
+            let guard = self
+                .continuity
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let mut next = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut next);
+            let reveal = guard.prev.map(|prev| encode_session_id(&prev));
+            let commit = encode_session_id(&sha256_32(&next));
+            (reveal, commit, next)
+        };
+        let mut request = self
             .http
             .post(self.endpoint.clone())
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(HEADER_SESSION, &self.session_hex)
             .header(HEADER_SEQ, seq.to_string())
-            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(HEADER_RELAY_COMMIT, commit)
+            .header(header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(reveal) = reveal {
+            request = request.header(HEADER_RELAY_REVEAL, reveal);
+        }
+        let response = request
             .body(datagram.to_vec())
             .send()
             .await
@@ -345,6 +374,13 @@ impl RelayClient {
         }
         if !status.is_success() {
             return Err(RelayExchangeError::from_status(status));
+        }
+        {
+            let mut guard = self
+                .continuity
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            guard.prev = Some(next);
         }
         let bytes = response
             .bytes()
@@ -408,8 +444,11 @@ struct SessionSlot {
     last_seq: u64,
     last_seen: Instant,
     rx: Option<mpsc::Receiver<Vec<u8>>>,
-    /// One frame that did not fit in the previous response.
-    pending: Option<Vec<u8>>,
+    /// Frames that did not fit the previous response, oldest first.
+    pending: VecDeque<Vec<u8>>,
+    pending_bytes: usize,
+    /// SHA-256 the next reveal must match. `None` is a legacy session.
+    commit: Option<[u8; 32]>,
     /// `register_relay` is in flight and `rx` is not installed yet.
     opening: bool,
 }
@@ -444,7 +483,7 @@ struct RestoreRxOnDrop {
     state: Arc<RelayState>,
     session_id: [u8; 32],
     rx: Option<mpsc::Receiver<Vec<u8>>>,
-    overflow: Option<Vec<u8>>,
+    overflow: VecDeque<Vec<u8>>,
 }
 
 impl Drop for RestoreRxOnDrop {
@@ -454,8 +493,8 @@ impl Drop for RestoreRxOnDrop {
         };
         let mut sessions = lock_sessions(&self.state.sessions);
         if let Some(slot) = sessions.get_mut(&self.session_id) {
-            if slot.pending.is_none() {
-                slot.pending = self.overflow.take();
+            for frame in self.overflow.drain(..) {
+                push_pending(&mut slot.pending, &mut slot.pending_bytes, frame);
             }
             slot.rx = Some(rx);
             slot.last_seen = Instant::now();
@@ -594,6 +633,22 @@ async fn handle_relay(
     else {
         return (StatusCode::BAD_REQUEST, Vec::new()).into_response();
     };
+    let commit_hdr = header_id(&headers, HEADER_RELAY_COMMIT);
+    let reveal_hdr = header_id(&headers, HEADER_RELAY_REVEAL);
+    let advance = {
+        let sessions = lock_sessions(&state.sessions);
+        match sessions.get(&session_id).and_then(|slot| slot.commit) {
+            Some(expected) => {
+                let ok = reveal_hdr.is_some_and(|reveal| sha256_32(&reveal) == expected)
+                    && commit_hdr.is_some();
+                if !ok {
+                    return (StatusCode::FORBIDDEN, Vec::new()).into_response();
+                }
+                commit_hdr
+            }
+            None => None,
+        }
+    };
     let payload = match state.authority.check_token(token) {
         InviteCheck::Valid(payload) => {
             state.note_auth_ok(ip);
@@ -615,18 +670,35 @@ async fn handle_relay(
             return (StatusCode::UNAUTHORIZED, Vec::new()).into_response();
         }
     };
-    let admitted = admit_session(&state, session_id, &payload.nonce, seq).await;
+    let initial_commit = if state
+        .sessions
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains_key(&session_id)
+    {
+        None
+    } else {
+        commit_hdr
+    };
+    let admitted = admit_session(&state, session_id, &payload.nonce, seq, initial_commit).await;
     let (rx, pending) = match admitted {
         Admit::Ready(rx, pending) => (rx, pending),
         Admit::Conflict => return (StatusCode::CONFLICT, Vec::new()).into_response(),
-        Admit::TooMany => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()).into_response(),
+        Admit::TooMany => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                Vec::<u8>::new(),
+            )
+                .into_response();
+        }
         Admit::Failed => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response(),
     };
     let mut held = RestoreRxOnDrop {
         state: Arc::clone(&state),
         session_id,
         rx: Some(rx),
-        overflow: None,
+        overflow: VecDeque::new(),
     };
     if !body.is_empty()
         && state
@@ -642,6 +714,14 @@ async fn handle_relay(
     };
     let (frames, overflow) = drain_for(rx, LONG_POLL, pending).await;
     held.overflow = overflow;
+    if let Some(next) = advance {
+        let mut sessions = lock_sessions(&state.sessions);
+        if let Some(slot) = sessions.get_mut(&session_id) {
+            if slot.commit.is_some() {
+                slot.commit = Some(next);
+            }
+        }
+    }
     match encode_frames(&frames) {
         Ok(bytes) => (StatusCode::OK, bytes).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response(),
@@ -720,7 +800,7 @@ impl RelayState {
 }
 
 enum Admit {
-    Ready(mpsc::Receiver<Vec<u8>>, Option<Vec<u8>>),
+    Ready(mpsc::Receiver<Vec<u8>>, VecDeque<Vec<u8>>),
     Conflict,
     TooMany,
     Failed,
@@ -734,6 +814,7 @@ async fn admit_session(
     session_id: [u8; 32],
     nonce: &str,
     seq: u64,
+    initial_commit: Option<[u8; 32]>,
 ) -> Admit {
     {
         let mut sessions = lock_sessions(&state.sessions);
@@ -750,7 +831,8 @@ async fn admit_session(
             let Some(rx) = slot.rx.take() else {
                 return Admit::Conflict;
             };
-            let pending = slot.pending.take();
+            let pending = std::mem::take(&mut slot.pending);
+            slot.pending_bytes = 0;
             slot.last_seq = seq;
             slot.last_seen = Instant::now();
             return Admit::Ready(rx, pending);
@@ -765,7 +847,9 @@ async fn admit_session(
                 last_seq: seq,
                 last_seen: Instant::now(),
                 rx: None,
-                pending: None,
+                pending: VecDeque::new(),
+                pending_bytes: 0,
+                commit: initial_commit,
                 opening: true,
             },
         );
@@ -789,7 +873,8 @@ async fn admit_session(
     let Some(rx) = slot.rx.take() else {
         return Admit::Failed;
     };
-    let pending = slot.pending.take();
+    let pending = std::mem::take(&mut slot.pending);
+    slot.pending_bytes = 0;
     Admit::Ready(rx, pending)
 }
 
@@ -799,14 +884,22 @@ async fn admit_session(
 async fn drain_for(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     budget: Duration,
-    mut pending: Option<Vec<u8>>,
-) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+    mut pending: VecDeque<Vec<u8>>,
+) -> (Vec<Vec<u8>>, VecDeque<Vec<u8>>) {
     let mut frames = Vec::new();
     let mut used = 0usize;
-    if let Some(frame) = pending.take() {
+    let mut overflow = VecDeque::new();
+    while let Some(frame) = pending.pop_front() {
         match accept_frame(&mut frames, &mut used, frame) {
             Ok(()) => {}
-            Err(frame) => return (frames, Some(frame)),
+            Err(frame) => {
+                overflow.push_back(frame);
+                overflow.append(&mut pending);
+                while let Ok(extra) = rx.try_recv() {
+                    overflow.push_back(extra);
+                }
+                return (frames, overflow);
+            }
         }
     }
     let deadline = Instant::now() + budget;
@@ -825,12 +918,45 @@ async fn drain_for(
         match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Some(frame)) => match accept_frame(&mut frames, &mut used, frame) {
                 Ok(()) => {}
-                Err(frame) => return (frames, Some(frame)),
+                Err(frame) => {
+                    overflow.push_back(frame);
+                    while let Ok(extra) = rx.try_recv() {
+                        overflow.push_back(extra);
+                    }
+                    return (frames, overflow);
+                }
             },
             Ok(None) | Err(_) => break,
         }
     }
-    (frames, None)
+    while let Ok(extra) = rx.try_recv() {
+        overflow.push_back(extra);
+    }
+    (frames, overflow)
+}
+
+fn push_pending(queue: &mut VecDeque<Vec<u8>>, pending_bytes: &mut usize, frame: Vec<u8>) {
+    *pending_bytes = pending_bytes.saturating_add(frame.len());
+    queue.push_back(frame);
+    while *pending_bytes > MAX_PENDING_BYTES {
+        let Some(old) = queue.pop_front() else {
+            break;
+        };
+        *pending_bytes = pending_bytes.saturating_sub(old.len());
+    }
+}
+
+fn sha256_32(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn header_id(headers: &HeaderMap, name: &str) -> Option<[u8; 32]> {
+    let text = headers.get(name)?.to_str().ok()?;
+    parse_session_id(text).ok()
 }
 
 /// `Ok` keeps the frame. `Err` returns it untouched because it
@@ -970,14 +1096,48 @@ mod tests {
             tx.send(frame.clone()).await.unwrap();
         }
         drop(tx);
-        let (first, overflow) = drain_for(&mut rx, Duration::from_millis(200), None).await;
+        let (first, overflow) =
+            drain_for(&mut rx, Duration::from_millis(200), VecDeque::new()).await;
         assert_eq!(first.len(), 4, "first response should stop before 256 KiB");
-        let overflow = overflow.expect("fifth frame is held");
-        assert_eq!(overflow, frame);
+        assert_eq!(overflow.len(), 1, "fifth frame is held");
+        assert_eq!(overflow[0], frame);
         assert!(encode_frames(&first).is_ok());
-        let (second, rest) = drain_for(&mut rx, Duration::from_millis(50), Some(overflow)).await;
-        assert!(rest.is_none());
+        let (second, rest) = drain_for(&mut rx, Duration::from_millis(50), overflow).await;
+        assert!(rest.is_empty());
         assert_eq!(second, vec![frame]);
+    }
+
+    #[tokio::test]
+    async fn ten_small_frames_return_the_tail_in_order() {
+        let (tx, mut rx) = mpsc::channel(16);
+        for index in 0..10u8 {
+            tx.send(vec![index; 8]).await.unwrap();
+        }
+        drop(tx);
+        let (first, overflow) =
+            drain_for(&mut rx, Duration::from_millis(50), VecDeque::new()).await;
+        assert_eq!(first.len(), MAX_RESPONSE_FRAMES);
+        assert_eq!(overflow.len(), 10 - MAX_RESPONSE_FRAMES);
+        let (second, rest) = drain_for(&mut rx, Duration::from_millis(20), overflow).await;
+        assert!(rest.is_empty());
+        let mut ids: Vec<u8> = first.iter().map(|frame| frame[0]).collect();
+        ids.extend(second.iter().map(|frame| frame[0]));
+        assert_eq!(ids, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pending_queue_sheds_the_oldest_frames() {
+        let mut queue = VecDeque::new();
+        let mut pending_bytes = 0usize;
+        for index in 0..8u8 {
+            push_pending(&mut queue, &mut pending_bytes, vec![index; 50_000]);
+        }
+        assert!(pending_bytes <= MAX_PENDING_BYTES);
+        let ids: Vec<u8> = queue.iter().map(|frame| frame[0]).collect();
+        assert!(ids[0] > 0, "the oldest frame must be shed");
+        let mut ordered = ids.clone();
+        ordered.sort();
+        assert_eq!(ids, ordered);
     }
 
     struct Quiet;
@@ -1231,7 +1391,7 @@ mod tests {
         let session_id = [3u8; 32];
         // First admission installs the nonce; put the receiver back
         // so later attempts reach the nonce check.
-        let rx = match admit_session(&state, session_id, "correct-nonce-001", 1).await {
+        let rx = match admit_session(&state, session_id, "correct-nonce-001", 1, None).await {
             Admit::Ready(rx, _) => rx,
             _ => panic!("first admission must succeed"),
         };
@@ -1241,17 +1401,17 @@ mod tests {
             .rx = Some(rx);
         // Equal-length mismatch.
         assert!(matches!(
-            admit_session(&state, session_id, "correct-nonce-002", 2).await,
+            admit_session(&state, session_id, "correct-nonce-002", 2, None).await,
             Admit::Conflict
         ));
         // Mismatched-length mismatch.
         assert!(matches!(
-            admit_session(&state, session_id, "short", 2).await,
+            admit_session(&state, session_id, "short", 2, None).await,
             Admit::Conflict
         ));
         // Matching nonce still admits with a higher seq.
         assert!(matches!(
-            admit_session(&state, session_id, "correct-nonce-001", 2).await,
+            admit_session(&state, session_id, "correct-nonce-001", 2, None).await,
             Admit::Ready(_, _)
         ));
     }

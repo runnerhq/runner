@@ -10,6 +10,7 @@
 //! production hardening.
 
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,136 @@ use boringtun::noise::{Tunn, TunnResult};
 pub const DEFAULT_KEEPALIVE_SECS: u16 = 25;
 /// Maximum WireGuard datagram scratch space.
 pub const WG_BUF_SIZE: usize = 2048;
+/// RFC 8899 BASE_PLPMTU. Also the first confirmed size.
+pub const PMTU_BASE: u16 = 1200;
+/// First probe size. Equal to the base so the search starts confirmed.
+pub const PMTU_START: u16 = 1200;
+/// Search ceiling for the userspace probe.
+pub const PMTU_CEIL: u16 = 1420;
+/// Failed probes before the search falls back to the confirmed size.
+pub const MAX_PMTU_PROBES: u8 = 3;
+/// How long a completed search waits before raising the ceiling again.
+pub const PMTU_RAISE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// RFC 8899 packetization-layer PMTUD phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpmtuPhase {
+    /// Confirmed at the base size. No larger probe has been acked.
+    Base,
+    /// A probe larger than `confirmed` is in flight or ready.
+    Searching,
+    /// The ceiling has been confirmed, or the search fell back.
+    SearchComplete,
+    /// The base size itself was rejected.
+    Error,
+}
+
+/// Userspace DPLPMTUD. No kernel PMTU discovery and no extra crates.
+#[derive(Debug, Clone)]
+pub struct DplpmtudState {
+    phase: PlpmtuPhase,
+    confirmed: u16,
+    probe: u16,
+    ceiling: u16,
+    timeouts: u8,
+    last_raise: Instant,
+}
+
+impl Default for DplpmtudState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DplpmtudState {
+    /// Start confirmed at [`PMTU_BASE`] with the ceiling open.
+    pub fn new() -> Self {
+        Self {
+            phase: PlpmtuPhase::Base,
+            confirmed: PMTU_BASE,
+            probe: PMTU_START,
+            ceiling: PMTU_CEIL,
+            timeouts: 0,
+            last_raise: Instant::now(),
+        }
+    }
+
+    /// Largest size acknowledged so far.
+    pub fn confirmed_mtu(&self) -> u16 {
+        self.confirmed
+    }
+
+    /// Current search phase.
+    pub fn phase(&self) -> PlpmtuPhase {
+        self.phase
+    }
+
+    /// Size to probe next. Completed and error phases report `confirmed`.
+    pub fn next_probe_size(&self) -> u16 {
+        match self.phase {
+            PlpmtuPhase::Base | PlpmtuPhase::Searching => self.probe,
+            PlpmtuPhase::SearchComplete | PlpmtuPhase::Error => self.confirmed,
+        }
+    }
+
+    /// A probe of `size` was acknowledged.
+    pub fn on_probe_ack(&mut self, size: u16, _now: Instant) {
+        self.confirmed = size;
+        self.timeouts = 0;
+        if size >= self.ceiling {
+            self.confirmed = self.ceiling.min(size);
+            self.probe = self.ceiling;
+            self.phase = PlpmtuPhase::SearchComplete;
+            return;
+        }
+        self.phase = PlpmtuPhase::Searching;
+        let next = size.saturating_add(1);
+        let span = self.ceiling.saturating_sub(next);
+        self.probe = next.saturating_add(span / 2).max(next).min(self.ceiling);
+    }
+
+    /// A probe was not acknowledged. The third failure falls back.
+    pub fn on_probe_timeout(&mut self, _now: Instant) {
+        self.timeouts = self.timeouts.saturating_add(1);
+        if self.timeouts < MAX_PMTU_PROBES {
+            return;
+        }
+        self.probe = self.confirmed;
+        self.ceiling = self.confirmed;
+        self.phase = if self.confirmed >= PMTU_BASE {
+            PlpmtuPhase::SearchComplete
+        } else {
+            PlpmtuPhase::Error
+        };
+    }
+
+    /// The network rejected the probed size (`EMSGSIZE` or equivalent).
+    pub fn on_emtu_too_big(&mut self, _now: Instant) {
+        self.timeouts = 0;
+        self.probe = self.confirmed;
+        self.ceiling = self.confirmed;
+        self.phase = if self.confirmed <= PMTU_BASE {
+            PlpmtuPhase::Error
+        } else {
+            PlpmtuPhase::Searching
+        };
+    }
+
+    /// After [`PMTU_RAISE_INTERVAL`], a completed search may climb again.
+    pub fn maybe_raise(&mut self, now: Instant) {
+        if self.phase != PlpmtuPhase::SearchComplete {
+            return;
+        }
+        if now.saturating_duration_since(self.last_raise) < PMTU_RAISE_INTERVAL {
+            return;
+        }
+        self.last_raise = now;
+        self.ceiling = PMTU_CEIL;
+        self.timeouts = 0;
+        self.probe = self.confirmed.saturating_add(1).min(self.ceiling);
+        self.phase = PlpmtuPhase::Searching;
+    }
+}
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -230,6 +361,7 @@ pub enum SessionEvent {
 /// Point-to-point encrypted session (Noise handshake + transport).
 pub struct WireGuardSession {
     tunn: Tunn,
+    pmtud: DplpmtudState,
 }
 
 impl WireGuardSession {
@@ -249,7 +381,20 @@ impl WireGuardSession {
         };
         let index = rand::random::<u32>();
         let tunn = Tunn::new(private.into(), peer.into(), None, keepalive, index, None);
-        Ok(Self { tunn })
+        Ok(Self {
+            tunn,
+            pmtud: DplpmtudState::new(),
+        })
+    }
+
+    /// Current packetization-layer PMTU search.
+    pub fn pmtud(&self) -> &DplpmtudState {
+        &self.pmtud
+    }
+
+    /// Mutable packetization-layer PMTU search.
+    pub fn pmtud_mut(&mut self) -> &mut DplpmtudState {
+        &mut self.pmtud
     }
 
     /// Begin (or re-begin) the handshake; returns initiation bytes.
@@ -280,7 +425,7 @@ impl WireGuardSession {
     /// session. Single-step: exactly one boringtun call, so a `Reply`
     /// is always exactly one transmittable datagram.
     pub fn handle_datagram(&mut self, src: Option<IpAddr>, datagram: &[u8]) -> SessionEvent {
-        let mut dst = vec![0u8; WG_BUF_SIZE];
+        let mut dst = vec![0u8; datagram.len().max(WG_BUF_SIZE)];
         match self.tunn.decapsulate(src, datagram, &mut dst) {
             TunnResult::WriteToNetwork(bytes) => SessionEvent::Reply(bytes.to_vec()),
             TunnResult::WriteToTunnelV4(bytes, _) | TunnResult::WriteToTunnelV6(bytes, _) => {
@@ -1008,6 +1153,59 @@ mod tests {
         }
         while a.poll_outgoing().is_some() {}
         while b.poll_outgoing().is_some() {}
+    }
+
+    #[test]
+    fn large_datagram_decapsulates_past_two_kib() {
+        let alice_keys = generate_keypair();
+        let bob_keys = generate_keypair();
+        let mut alice =
+            WireGuardSession::new(&alice_keys.private_b64, &bob_keys.public_b64, 0).unwrap();
+        let mut bob =
+            WireGuardSession::new(&bob_keys.private_b64, &alice_keys.public_b64, 0).unwrap();
+        establish(&mut alice, &mut bob);
+        let mut inner = vec![0x45u8; 3000];
+        let len = u16::try_from(inner.len()).unwrap().to_be_bytes();
+        inner[2] = len[0];
+        inner[3] = len[1];
+        let sealed = alice.encrypt(&inner).unwrap();
+        assert!(
+            sealed.len() > WG_BUF_SIZE,
+            "sealed datagram is only {} bytes",
+            sealed.len()
+        );
+        assert_eq!(
+            bob.handle_datagram(None, &sealed),
+            SessionEvent::ToTunnel(inner)
+        );
+    }
+
+    #[test]
+    fn dplpmtud_acks_timeouts_and_emtu() {
+        let t0 = std::time::Instant::now();
+        let mut state = DplpmtudState::new();
+        assert_eq!(state.phase(), PlpmtuPhase::Base);
+        assert_eq!(state.confirmed_mtu(), PMTU_BASE);
+        state.on_probe_ack(PMTU_BASE, t0);
+        assert_eq!(state.phase(), PlpmtuPhase::Searching);
+        assert!(state.next_probe_size() > PMTU_BASE);
+        state.on_probe_timeout(t0);
+        state.on_probe_timeout(t0);
+        assert_ne!(state.phase(), PlpmtuPhase::SearchComplete);
+        state.on_probe_timeout(t0);
+        assert_eq!(state.phase(), PlpmtuPhase::SearchComplete);
+        assert_eq!(state.next_probe_size(), PMTU_BASE);
+
+        let mut grown = DplpmtudState::new();
+        grown.on_probe_ack(1300, t0);
+        grown.on_emtu_too_big(t0);
+        assert_eq!(grown.confirmed_mtu(), 1300);
+        assert_eq!(grown.phase(), PlpmtuPhase::Searching);
+        assert_eq!(grown.next_probe_size(), 1300);
+
+        let mut base = DplpmtudState::new();
+        base.on_emtu_too_big(t0);
+        assert_eq!(base.phase(), PlpmtuPhase::Error);
     }
 
     #[test]

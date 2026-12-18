@@ -114,6 +114,12 @@ pub struct TransportConfig {
 
 /// Pump tick: Noise timers + queue drain + waiter pruning.
 const PUMP_TICK: Duration = Duration::from_secs(1);
+/// Minimum gap between authenticated path switches after the first roam.
+const ROAM_HOLDDOWN: Duration = Duration::from_millis(500);
+/// How long packets from the previous UDP path are still delivered.
+const PREV_UDP_TTL: Duration = Duration::from_secs(2);
+/// Relay frames at or below this size are keepalives and are shed first.
+const RELAY_KEEPALIVE_MAX: usize = 32;
 /// Max inbound UDP datagram (plaintext announces stay far below).
 const MAX_DATAGRAM: usize = 64 * 1024;
 /// Backstop lifetime for pump-routed STUN transactions (callers time
@@ -187,6 +193,14 @@ enum Cmd {
         node_id: String,
         reply: oneshot::Sender<Result<Option<PathMetrics>, String>>,
     },
+    SessionMtu {
+        node_id: String,
+        reply: oneshot::Sender<Result<Option<u16>, String>>,
+    },
+    RelayDrops {
+        node_id: String,
+        reply: oneshot::Sender<Result<Option<u64>, String>>,
+    },
 }
 
 struct SessionEntry {
@@ -194,6 +208,10 @@ struct SessionEntry {
     endpoint: Endpoint,
     established: bool,
     metrics: Option<PathMetrics>,
+    relay_drops: u64,
+    last_adopt: Option<Instant>,
+    pending_roam: Option<(Endpoint, u8)>,
+    prev_udp: Option<(SocketAddr, Instant)>,
 }
 
 struct Waiter {
@@ -418,6 +436,18 @@ impl PeerTransport {
         Self::roundtrip(&self.cmd, |reply| Cmd::ReadPathMetrics { node_id, reply }).await
     }
 
+    /// Confirmed userspace PMTU for `node_id`, if the session exists.
+    pub async fn session_mtu(&self, node_id: &str) -> Result<Option<u16>, String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::SessionMtu { node_id, reply }).await
+    }
+
+    /// Relay egress frames dropped because the uplink queue was full.
+    pub async fn relay_drops(&self, node_id: &str) -> Result<Option<u64>, String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::RelayDrops { node_id, reply }).await
+    }
+
     /// Proactively start the Noise handshake (post-announce on the
     /// coordinator side, so activation doesn't wait for an offer).
     pub async fn initiate(&self, node_id: &str) -> Result<(), String> {
@@ -471,22 +501,64 @@ async fn pump(mut p: Pump) {
     }
 }
 
+/// `EMSGSIZE` / `WSAEMSGSIZE`. `ErrorKind::MessageTooLarge` is unstable.
+fn is_emsgsize(err: &std::io::Error) -> bool {
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(code) if code == libc::EMSGSIZE => true,
+        #[cfg(windows)]
+        Some(10040) => true,
+        _ => false,
+    }
+}
+
 impl Pump {
-    async fn transmit(&self, endpoint: Endpoint, bytes: &[u8]) {
+    async fn transmit(&mut self, endpoint: Endpoint, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         match endpoint {
             Endpoint::Udp(addr) => {
                 if let Err(e) = self.socket.send_to(bytes, addr).await {
+                    if is_emsgsize(&e) {
+                        if let Some(node_id) = self.addr_to_node.get(&addr).cloned() {
+                            if let Some(entry) = self.sessions.get_mut(&node_id) {
+                                entry.session.pmtud_mut().on_emtu_too_big(Instant::now());
+                            }
+                        }
+                    }
                     eprintln!("runner: peer transport send to {addr}: {e}");
                 }
             }
-            Endpoint::Relay(id) => match self.relay_tx.get(&id) {
-                Some(egress) => {
-                    if egress.try_send(bytes.to_vec()).is_err() {
+            Endpoint::Relay(id) => {
+                let queued = self
+                    .relay_tx
+                    .get(&id)
+                    .map(|egress| egress.try_send(bytes.to_vec()));
+                match queued {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) => {
+                        self.note_relay_drop(id, bytes.len());
                         eprintln!("runner: relay egress for {endpoint} is full or gone");
                     }
+                    None => eprintln!("runner: relay egress for {endpoint} is not registered"),
                 }
-                None => eprintln!("runner: relay egress for {endpoint} is not registered"),
-            },
+            }
+        }
+    }
+
+    /// Count a saturated relay send. Keepalives (`len <= 32`) are the
+    /// frames shed when the queue is already full; data frames are
+    /// counted on the same failure.
+    fn note_relay_drop(&mut self, id: [u8; 32], len: usize) {
+        let Some(node_id) = self.relay_to_node.get(&id).cloned() else {
+            return;
+        };
+        if let Some(entry) = self.sessions.get_mut(&node_id) {
+            entry.relay_drops = entry.relay_drops.saturating_add(1);
+        }
+        if len > RELAY_KEEPALIVE_MAX {
+            eprintln!("runner: relay egress dropped a data frame ({len} bytes)");
         }
     }
 
@@ -532,6 +604,10 @@ impl Pump {
                                 endpoint,
                                 established: false,
                                 metrics: None,
+                                relay_drops: 0,
+                                last_adopt: None,
+                                pending_roam: None,
+                                prev_udp: None,
                             },
                         );
                         let _ = reply.send(Ok(()));
@@ -675,6 +751,17 @@ impl Pump {
                 let metrics = self.sessions.get(&node_id).and_then(|entry| entry.metrics);
                 let _ = reply.send(Ok(metrics));
             }
+            Cmd::SessionMtu { node_id, reply } => {
+                let mtu = self
+                    .sessions
+                    .get(&node_id)
+                    .map(|entry| entry.session.pmtud().confirmed_mtu());
+                let _ = reply.send(Ok(mtu));
+            }
+            Cmd::RelayDrops { node_id, reply } => {
+                let drops = self.sessions.get(&node_id).map(|entry| entry.relay_drops);
+                let _ = reply.send(Ok(drops));
+            }
         }
     }
 
@@ -750,9 +837,12 @@ impl Pump {
             return;
         }
         // Trial across sessions in node-id order for roaming/data.
+        // The decrypted event is delivered; it is not discarded.
+        let first = bytes.first().copied().unwrap_or(0);
         for node_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
-            if self.feed_trial(&node_id, Endpoint::Udp(src), bytes).await {
-                self.adopt(Endpoint::Udp(src), &node_id);
+            if let Some(event) = self.try_roam_datagram(&node_id, Endpoint::Udp(src), bytes) {
+                self.handle_session_event(&node_id, Endpoint::Udp(src), first, event, bytes.len())
+                    .await;
                 return;
             }
         }
@@ -813,15 +903,18 @@ impl Pump {
         }
     }
 
-    /// Feed one datagram to a session; returns true when accepted.
-    async fn feed_trial(&mut self, node_id: &str, src: Endpoint, bytes: &[u8]) -> bool {
-        let Some(entry) = self.sessions.get_mut(node_id) else {
-            return false;
-        };
-        !matches!(
-            entry.session.handle_datagram(src.source_ip(), bytes),
-            SessionEvent::Invalid
-        )
+    /// Decrypt one datagram for a roam trial. `Invalid` means "not this session".
+    fn try_roam_datagram(
+        &mut self,
+        node_id: &str,
+        src: Endpoint,
+        bytes: &[u8],
+    ) -> Option<SessionEvent> {
+        let entry = self.sessions.get_mut(node_id)?;
+        match entry.session.handle_datagram(src.source_ip(), bytes) {
+            SessionEvent::Invalid => None,
+            event => Some(event),
+        }
     }
 
     async fn feed(&mut self, node_id: &str, src: Endpoint, bytes: &[u8]) {
@@ -830,12 +923,36 @@ impl Pump {
             Some(entry) => entry.session.handle_datagram(src.source_ip(), bytes),
             None => return,
         };
+        self.handle_session_event(node_id, src, first, event, bytes.len())
+            .await;
+    }
+
+    /// Deliver one decrypted event and, when the rules allow, move the path.
+    async fn handle_session_event(
+        &mut self,
+        node_id: &str,
+        src: Endpoint,
+        first: u8,
+        event: SessionEvent,
+        outer_len: usize,
+    ) {
+        let established = self
+            .sessions
+            .get(node_id)
+            .is_some_and(|entry| entry.established);
+        let migrate = match (&event, established) {
+            (SessionEvent::ToTunnel(_), true) => true,
+            (SessionEvent::Quiet | SessionEvent::Invalid, _) => false,
+            (_, false) => first == 1 || first == 2,
+            _ => false,
+        };
+        self.consider_roam(node_id, src, established, migrate);
+        if matches!(event, SessionEvent::ToTunnel(_)) && matches!(src, Endpoint::Udp(_)) {
+            self.note_udp_progress(node_id, outer_len);
+        }
         match event {
             SessionEvent::Reply(out) => {
-                // Handshake progress adopts the source that answered
-                // and drops the other in-flight candidate bindings.
-                if first == 1 || first == 2 {
-                    self.adopt(src, node_id);
+                if !established && (first == 1 || first == 2) {
                     self.note_path_win(node_id, src);
                 }
                 let endpoint = self.sessions[node_id].endpoint;
@@ -849,7 +966,6 @@ impl Pump {
                 }
             }
             SessionEvent::ToTunnel(packet) => {
-                self.adopt(src, node_id);
                 self.note_path_win(node_id, src);
                 self.mark_established(node_id).await;
                 match decode_message(&packet) {
@@ -910,13 +1026,112 @@ impl Pump {
         }
     }
 
+    /// Move to `src` when the hold-down allows it. The caller still delivers the event.
+    fn consider_roam(&mut self, node_id: &str, src: Endpoint, established: bool, migrate: bool) {
+        if !migrate {
+            return;
+        }
+        let Endpoint::Udp(addr) = src else {
+            if !established {
+                self.adopt(src, node_id);
+            }
+            return;
+        };
+        let now = Instant::now();
+        let current = self.sessions.get(node_id).map(|entry| entry.endpoint);
+        if current == Some(src) {
+            if let Some(entry) = self.sessions.get_mut(node_id) {
+                entry.pending_roam = None;
+            }
+            return;
+        }
+        if let Some(entry) = self.sessions.get(node_id) {
+            if let Some((prev, at)) = entry.prev_udp {
+                if prev == addr && now.saturating_duration_since(at) <= PREV_UDP_TTL {
+                    return;
+                }
+            }
+        }
+        if !established {
+            self.adopt(src, node_id);
+            return;
+        }
+        let last_adopt = self
+            .sessions
+            .get(node_id)
+            .and_then(|entry| entry.last_adopt);
+        let held = last_adopt.is_some_and(|at| now.saturating_duration_since(at) < ROAM_HOLDDOWN);
+        if last_adopt.is_none() || !held {
+            self.adopt(src, node_id);
+            if let Some(entry) = self.sessions.get_mut(node_id) {
+                entry.last_adopt = Some(now);
+                entry.pending_roam = None;
+            }
+            return;
+        }
+        let pending = self
+            .sessions
+            .get(node_id)
+            .and_then(|entry| entry.pending_roam);
+        match pending {
+            Some((endpoint, count)) if endpoint == src => {
+                let count = count.saturating_add(1);
+                if count >= 2 {
+                    self.adopt(src, node_id);
+                    if let Some(entry) = self.sessions.get_mut(node_id) {
+                        entry.last_adopt = Some(now);
+                        entry.pending_roam = None;
+                    }
+                } else if let Some(entry) = self.sessions.get_mut(node_id) {
+                    entry.pending_roam = Some((src, count));
+                }
+            }
+            _ => {
+                if let Some(entry) = self.sessions.get_mut(node_id) {
+                    entry.pending_roam = Some((src, 1));
+                }
+            }
+        }
+    }
+
+    /// Acknowledge the current probe when a UDP payload is at least that size.
+    fn note_udp_progress(&mut self, node_id: &str, outer_len: usize) {
+        let Some(probe) = self
+            .sessions
+            .get(node_id)
+            .map(|entry| entry.session.pmtud().next_probe_size())
+        else {
+            return;
+        };
+        if outer_len < usize::from(probe) {
+            return;
+        }
+        if let Some(entry) = self.sessions.get_mut(node_id) {
+            entry
+                .session
+                .pmtud_mut()
+                .on_probe_ack(probe, Instant::now());
+        }
+    }
+
     /// Adopt a roaming source for a session.
     fn adopt(&mut self, src: Endpoint, node_id: &str) {
+        let previous = self.sessions.get(node_id).map(|entry| entry.endpoint);
+        if let (Some(Endpoint::Udp(prev)), Endpoint::Udp(next)) = (previous, src) {
+            if prev != next {
+                if let Some(entry) = self.sessions.get_mut(node_id) {
+                    entry.prev_udp = Some((prev, Instant::now()));
+                }
+            }
+        }
         if self.sessions.contains_key(node_id) {
             self.unbind_node(node_id);
             self.bind_endpoint(node_id, src);
             if let Some(entry) = self.sessions.get_mut(node_id) {
                 entry.endpoint = src;
+            }
+            if let Some((prev, _)) = self.sessions.get(node_id).and_then(|entry| entry.prev_udp) {
+                self.addr_to_node.insert(prev, node_id.to_string());
             }
         }
     }
@@ -939,8 +1154,23 @@ impl Pump {
     }
 
     async fn on_tick(&mut self) {
+        let now = Instant::now();
         // Noise timers + queue drain per session.
         for node_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+            if let Some(entry) = self.sessions.get_mut(&node_id) {
+                entry.session.pmtud_mut().maybe_raise(now);
+            }
+            if let Some((prev, at)) = self.sessions.get(&node_id).and_then(|entry| entry.prev_udp) {
+                if now.saturating_duration_since(at) > PREV_UDP_TTL {
+                    let current = self.sessions.get(&node_id).map(|entry| entry.endpoint);
+                    if current != Some(Endpoint::Udp(prev)) {
+                        self.addr_to_node.remove(&prev);
+                    }
+                    if let Some(entry) = self.sessions.get_mut(&node_id) {
+                        entry.prev_udp = None;
+                    }
+                }
+            }
             let timer_bytes = self
                 .sessions
                 .get_mut(&node_id)
@@ -953,7 +1183,6 @@ impl Pump {
         }
         // Expire STUN transactions whose caller vanished (live
         // callers time out sooner and retry with a fresh id).
-        let now = Instant::now();
         self.stun_pending.retain_mut(|pending| {
             if pending.deadline <= now {
                 if let Some(reply) = pending.reply.take() {
@@ -1229,5 +1458,114 @@ mod tests {
             .expect("c unanswered")
             .expect("c offer failed");
         assert!(accept_c.accepted);
+    }
+
+    fn job_result(job_id: u64) -> PeerMessage {
+        PeerMessage::JobResult(super::super::proto::JobResult {
+            proto: super::super::proto::PROTO_TAG.to_string(),
+            provider: "mesh".to_string(),
+            job_id,
+            exit_code: Some(0),
+            killed: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn roaming_delivers_the_first_payload_and_holds_down_flaps() {
+        use super::super::peer::{SessionEvent, WireGuardSession};
+        let bob_keys = test_keys();
+        let alice_keys = test_keys();
+        let (bob, recorder, bob_addr) = spawn_recorder_with(bob_keys.clone()).await;
+        let mut alice =
+            WireGuardSession::new(&alice_keys.private_b64, &bob_keys.public_b64, 0).unwrap();
+        let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bob.add_session(
+            "alice",
+            &alice_keys.public_b64,
+            sock_a.local_addr().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut outbound = alice.initiate_handshake().unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        for _ in 0..6 {
+            if outbound.is_empty() {
+                break;
+            }
+            sock_a.send_to(&outbound, bob_addr).await.unwrap();
+            let received =
+                tokio::time::timeout(Duration::from_millis(200), sock_a.recv_from(&mut buf)).await;
+            let Ok(Ok((n, _))) = received else {
+                break;
+            };
+            outbound = match alice.handle_datagram(None, &buf[..n]) {
+                SessionEvent::Reply(bytes) => bytes,
+                _ => Vec::new(),
+            };
+        }
+        for _ in 0..50 {
+            if bob.established("alice").await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bob.established("alice").await.unwrap());
+
+        let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let frame = super::super::proto::encode_message(&job_result(1)).unwrap();
+        let sealed = alice.encrypt(&frame).unwrap();
+        assert_eq!(
+            sealed.first().copied(),
+            Some(4),
+            "expected a transport data packet"
+        );
+        sock_b.send_to(&sealed, bob_addr).await.unwrap();
+        for _ in 0..50 {
+            if !recorder.messages.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let got = recorder.messages.lock().unwrap().len();
+        assert_eq!(
+            got,
+            1,
+            "endpoint {:?}",
+            bob.active_udp_endpoint("alice").await
+        );
+        assert_eq!(
+            bob.active_udp_endpoint("alice").await.unwrap(),
+            Some(sock_b.local_addr().unwrap())
+        );
+
+        let sock_c = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sealed_c = alice
+            .encrypt(&super::super::proto::encode_message(&job_result(2)).unwrap())
+            .unwrap();
+        sock_c.send_to(&sealed_c, bob_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            bob.active_udp_endpoint("alice").await.unwrap(),
+            Some(sock_b.local_addr().unwrap()),
+            "one frame inside the hold-down must not switch"
+        );
+        let sealed_c2 = alice
+            .encrypt(&super::super::proto::encode_message(&job_result(3)).unwrap())
+            .unwrap();
+        sock_c.send_to(&sealed_c2, bob_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            bob.active_udp_endpoint("alice").await.unwrap(),
+            Some(sock_c.local_addr().unwrap())
+        );
+
+        let spoof = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        spoof.send_to(&[1, 0, 0, 0], bob_addr).await.unwrap();
+        spoof.send_to(&[9, 9, 9, 9], bob_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            bob.active_udp_endpoint("alice").await.unwrap(),
+            Some(sock_c.local_addr().unwrap())
+        );
     }
 }

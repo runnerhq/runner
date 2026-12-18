@@ -611,3 +611,125 @@ async fn relay_announce_stays_on_its_own_session() {
     assert_eq!(got[0].1, Endpoint::Relay(id_b));
     assert!(!tx.established("node-a").await.unwrap());
 }
+
+struct QuietHandler;
+
+impl PeerHandler for QuietHandler {
+    fn on_announce<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _announce: JoinAnnounce,
+        _src: Endpoint,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+
+    fn on_established<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _node_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+
+    fn on_message<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _node_id: &'a str,
+        _msg: PeerMessage,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+}
+
+#[tokio::test]
+async fn relay_commit_rejects_a_reveal_less_hijack() {
+    let auth = authority();
+    let token = invite_token(&auth, 3600, "continuity");
+    let tx = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: generate_keypair(),
+        },
+        Arc::new(QuietHandler),
+    )
+    .await
+    .unwrap();
+    let relay = RelayServer::spawn("127.0.0.1:0".parse().unwrap(), auth, tx)
+        .await
+        .unwrap();
+    let base = format!("http://{}", relay.local_addr());
+    let client = Arc::new(RelayClient::connect(&base, &token).await.unwrap());
+    client.exchange(&[]).await.unwrap();
+    let session = encode_session_id(&client.session_id());
+    let url = format!("http://{}{RELAY_PATH}", relay.local_addr());
+    let status = post_relay(&http(), &url, &token, &session, 2, Vec::new()).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    client.exchange(&[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_overflow_frames_are_returned_on_the_next_poll() {
+    let auth = authority();
+    let token = invite_token(&auth, 3600, "overflow");
+    let tx = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: generate_keypair(),
+        },
+        Arc::new(QuietHandler),
+    )
+    .await
+    .unwrap();
+    let relay = RelayServer::spawn("127.0.0.1:0".parse().unwrap(), auth, tx.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{}", relay.local_addr());
+    let client = Arc::new(RelayClient::connect(&base, &token).await.unwrap());
+    let session = client.session_id();
+    let polling = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.exchange(&[]).await })
+    };
+    for _ in 0..50 {
+        if relay.session_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(relay.session_count(), 1);
+    let peer_key = generate_keypair();
+    tx.add_session_endpoint("bob", &peer_key.public_b64, Endpoint::Relay(session))
+        .await
+        .unwrap();
+    for job_id in 1..=12 {
+        tx.send(
+            "bob",
+            PeerMessage::JobResult(JobResult {
+                proto: PROTO_TAG.to_string(),
+                provider: "github".to_string(),
+                job_id,
+                exit_code: Some(0),
+                killed: false,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let first = polling.await.unwrap().unwrap();
+    let second = client.exchange(&[]).await.unwrap();
+    assert!(
+        !first.is_empty(),
+        "the open poll should observe queued frames"
+    );
+    assert!(first.len() <= 8);
+    if first.len() == 8 {
+        assert!(
+            !second.is_empty(),
+            "frames that did not fit the first poll must survive"
+        );
+    }
+    let mut seen = first;
+    seen.extend(second);
+    assert!(seen.windows(2).all(|pair| pair[0] != pair[1]));
+}
