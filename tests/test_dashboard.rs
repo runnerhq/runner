@@ -1,9 +1,11 @@
 //! Dashboard console tests: SSE metrics emission and role
 //! gating over loopback TCP (no external network).
 
+use base64::Engine;
 use runner::control_plane::auth::{Role, SessionStore};
 use runner::control_plane::fleet::FleetRegistry;
 use runner::control_plane::server::{serve_on, AppState};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -315,9 +317,9 @@ async fn dashboard_page_serves_single_bundle_airgapped() {
         "id=\"spend-now\"",
         "id=\"spend-cap\"",
         "id=\"btn-purge\"",
-        "data-action=\\\"drain\\\"",
-        "data-action=\\\"undrain\\\"",
-        "data-action=\\\"terminate\\\"",
+        "actionButton(\"drain\"",
+        "actionButton(\"undrain\"",
+        "actionButton(\"terminate\"",
         "data-action=\"purge-cloud\"",
         "doDrain(",
         "doUndrain(",
@@ -337,9 +339,132 @@ async fn dashboard_page_serves_single_bundle_airgapped() {
         assert!(page.contains(marker), "missing {marker}");
     }
     // Air-gapped: no remote URLs, no external scripts.
-    for banned in ["https://", "http://", "<script src", "<link href"] {
+    for banned in [
+        "https://",
+        "http://",
+        "<script src",
+        "<link href",
+        "style=",
+        "innerHTML",
+        "eval(",
+    ] {
         assert!(!page.contains(banned), "leaks {banned}");
     }
+}
+
+fn header_str<'a>(res: &'a reqwest::Response, name: &str) -> &'a str {
+    res.headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+fn assert_common_security_headers(res: &reqwest::Response) {
+    let csp = header_str(res, "content-security-policy");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(!csp.contains("'unsafe-inline'"), "{csp}");
+    assert!(!csp.contains("'unsafe-eval'"), "{csp}");
+    assert!(!csp.contains("'unsafe-hashes'"), "{csp}");
+    assert_eq!(header_str(res, "x-frame-options"), "DENY");
+    assert_eq!(header_str(res, "x-content-type-options"), "nosniff");
+    assert_eq!(header_str(res, "referrer-policy"), "no-referrer");
+    assert_eq!(header_str(res, "cache-control"), "no-store");
+}
+
+/// Exact inner bytes of every inline `<script>` or `<style>` block.
+fn inline_block_bodies(html: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut bodies = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(&open) {
+        let after_name = &rest[start + open.len()..];
+        let Some(gt) = after_name.find('>') else {
+            break;
+        };
+        let body_and = &after_name[gt + 1..];
+        let Some(end) = body_and.find(&close) else {
+            break;
+        };
+        bodies.push(body_and[..end].to_string());
+        rest = &body_and[end + close.len()..];
+    }
+    bodies
+}
+
+fn csp_sha256_token(body: &str) -> String {
+    let digest = Sha256::digest(body.as_bytes());
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+}
+
+#[tokio::test]
+async fn security_headers_hash_dashboard_and_lock_down_api() {
+    let (_audit_dir, ledger) = hermetic_ledger("security-headers-hash-dashboard-and-lock-down-api");
+    let (base, _) = spawn_dashboard(
+        Some("local-secret".to_string()),
+        Duration::from_secs(60),
+        None,
+        ledger,
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let api_csp = "default-src 'none'; frame-ancestors 'none'";
+
+    for path in ["/", "/dashboard"] {
+        let res = http.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK, "{path}");
+        assert_common_security_headers(&res);
+        let csp = header_str(&res, "content-security-policy").to_string();
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("style-src 'self'"), "{csp}");
+        let page = res.text().await.unwrap();
+        let scripts = inline_block_bodies(&page, "script");
+        let styles = inline_block_bodies(&page, "style");
+        assert_eq!(scripts.len(), 2, "{path}");
+        assert_eq!(styles.len(), 1, "{path}");
+        for body in scripts.iter().chain(styles.iter()) {
+            let token = csp_sha256_token(body);
+            assert!(csp.contains(&token), "{token} missing from {csp}");
+        }
+        assert_eq!(csp.matches("'sha256-").count(), 3, "{csp}");
+    }
+
+    for path in ["/api/v1/fleet", "/health"] {
+        let res = http.get(format!("{base}{path}")).send().await.unwrap();
+        assert_common_security_headers(&res);
+        assert_eq!(
+            header_str(&res, "content-security-policy"),
+            api_csp,
+            "{path}"
+        );
+    }
+
+    let stream = http
+        .get(format!("{base}/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_common_security_headers(&stream);
+    assert_eq!(header_str(&stream, "content-security-policy"), api_csp);
+    assert_eq!(header_str(&stream, "x-accel-buffering"), "no");
+    drop(stream);
+
+    let metrics = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth("local-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+    assert_common_security_headers(&metrics);
+    assert_eq!(header_str(&metrics, "content-security-policy"), api_csp);
+    assert_eq!(
+        header_str(&metrics, "content-type"),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
 }
 
 #[tokio::test]

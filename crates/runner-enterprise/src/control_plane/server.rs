@@ -2,15 +2,17 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
+use base64::Engine;
 use runner_sandbox::oci::cache;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::auth::{grant_expired, Grant, OidcManager, Role, SessionStore};
 use super::fleet::{FleetRegistry, HeartbeatPayload, RunnerRegistration};
@@ -200,6 +202,155 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 async fn dashboard() -> impl IntoResponse {
     Html(DASHBOARD_HTML)
+}
+
+/// Inline `<script>` and `<style>` bodies, exact bytes between the tags.
+#[derive(Debug)]
+struct AssetBlocks {
+    scripts: Vec<String>,
+    styles: Vec<String>,
+}
+
+/// CSP for every non-document route (API, auth, metrics, health, 404).
+const API_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; frame-ancestors 'none'";
+
+/// Pull every inline script and style block out of `html`.
+///
+/// Inner bytes are not trimmed: the CSP hash is the exact text the
+/// browser hashes. An unclosed tag, or a page with no script or no
+/// style block, is an error so the policy cannot fall open.
+fn extract_asset_blocks(html: &str) -> Result<AssetBlocks, String> {
+    let mut scripts = Vec::new();
+    let mut styles = Vec::new();
+    let mut index = 0;
+    while index < html.len() {
+        let tail = &html[index..];
+        let script_at = tail.find("<script");
+        let style_at = tail.find("<style");
+        let (kind, rel) = match (script_at, style_at) {
+            (Some(script), Some(style)) if script <= style => ("script", script),
+            (Some(_), Some(style)) => ("style", style),
+            (Some(script), None) => ("script", script),
+            (None, Some(style)) => ("style", style),
+            (None, None) => break,
+        };
+        let start = index + rel;
+        let name_end = start + 1 + kind.len();
+        let boundary = html.as_bytes().get(name_end).copied();
+        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            index = start + 1;
+            continue;
+        }
+        let open_rel = html[name_end..]
+            .find('>')
+            .ok_or_else(|| format!("unclosed <{kind}>"))?;
+        let body_start = name_end + open_rel + 1;
+        let closer = format!("</{kind}>");
+        let Some(body_rel) = html[body_start..].find(&closer) else {
+            return Err(format!("unclosed <{kind}>"));
+        };
+        let body = html[body_start..body_start + body_rel].to_string();
+        if kind == "script" {
+            scripts.push(body);
+        } else {
+            styles.push(body);
+        }
+        index = body_start + body_rel + closer.len();
+    }
+    if scripts.is_empty() {
+        return Err("missing <script> block".to_string());
+    }
+    if styles.is_empty() {
+        return Err("missing <style> block".to_string());
+    }
+    Ok(AssetBlocks { scripts, styles })
+}
+
+/// CSP Level 3 hash-source token for one inline block.
+fn csp_sha256_token(body: &str) -> String {
+    let digest = Sha256::digest(body.as_bytes());
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+}
+
+fn html_content_security_policy(blocks: &AssetBlocks) -> String {
+    let scripts = blocks
+        .scripts
+        .iter()
+        .map(|body| csp_sha256_token(body))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let styles = blocks
+        .styles
+        .iter()
+        .map(|body| csp_sha256_token(body))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "default-src 'none'; script-src 'self' {scripts}; style-src 'self' {styles}; \
+         connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+}
+
+/// Memoized document policy. A broken bundle panics rather than
+/// serving a policy with `'unsafe-inline'`.
+fn dashboard_html_csp() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| {
+        let blocks = extract_asset_blocks(DASHBOARD_HTML).expect("dashboard HTML CSP blocks");
+        html_content_security_policy(&blocks)
+    })
+}
+
+fn content_security_policy(path: &str) -> &'static str {
+    if path == "/" || path == "/dashboard" {
+        dashboard_html_csp()
+    } else {
+        API_CONTENT_SECURITY_POLICY
+    }
+}
+
+/// Stamp every response with a hashed CSP and the anti-framing set.
+/// Document routes get the full HTML policy; everything else gets
+/// `default-src 'none'`. Does not touch `content-type` or `location`.
+async fn security_headers_layer(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    let csp = content_security_policy(&path);
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_str(csp).expect("csp is header-safe"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    if path == "/api/v1/stream" {
+        headers.insert(
+            axum::http::HeaderName::from_static("x-accel-buffering"),
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
+    response
 }
 
 async fn fleet_inventory(State(state): State<AppState>) -> impl IntoResponse {
@@ -2922,6 +3073,7 @@ pub fn router(state: AppState) -> axum::Router {
             post(control_machine_route),
         )
         .route("/api/v1/machines/:name/exec", post(exec_machine_route))
+        .layer(axum::middleware::from_fn(security_headers_layer))
         .with_state(state)
 }
 
@@ -3941,6 +4093,48 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_csp_hashes_match_inline_blocks() {
+        let blocks = super::extract_asset_blocks(super::DASHBOARD_HTML).expect("blocks");
+        assert_eq!(blocks.scripts.len(), 2, "script blocks");
+        assert_eq!(blocks.styles.len(), 1, "style blocks");
+        let html = super::dashboard_html_csp();
+        for body in blocks.scripts.iter().chain(blocks.styles.iter()) {
+            let token = super::csp_sha256_token(body);
+            assert!(html.contains(&token), "{token} missing from {html}");
+        }
+        assert!(html.starts_with("default-src 'none'; script-src 'self' "));
+        assert!(html.contains("style-src 'self' "));
+        assert!(html.contains("frame-ancestors 'none'"));
+        assert_eq!(html, super::content_security_policy("/"));
+        assert_eq!(html, super::content_security_policy("/dashboard"));
+        let api = super::API_CONTENT_SECURITY_POLICY;
+        assert_eq!(api, "default-src 'none'; frame-ancestors 'none'");
+        for path in [
+            "/api/v1/fleet",
+            "/api/v1/stream",
+            "/metrics",
+            "/auth/login",
+            "/health",
+            "/nope",
+        ] {
+            assert_eq!(super::content_security_policy(path), api, "{path}");
+        }
+        assert_ne!(html, api);
+        for banned in ["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"] {
+            assert!(!html.contains(banned), "{html}");
+            assert!(!api.contains(banned), "{api}");
+        }
+    }
+
+    #[test]
+    fn asset_blocks_reject_missing_and_unclosed_tags() {
+        let missing = super::extract_asset_blocks("<script>only</script>").unwrap_err();
+        assert!(missing.contains("missing <style>"), "{missing}");
+        let unclosed = super::extract_asset_blocks("<style>a</style><script>nope").unwrap_err();
+        assert!(unclosed.contains("unclosed <script>"), "{unclosed}");
+    }
+
+    #[test]
     fn dashboard_renders_machine_and_tenant_sections() {
         let html = super::DASHBOARD_HTML;
         // Sections, tables, and live renderers exist.
@@ -3960,11 +4154,12 @@ mod tests {
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
-        // Escaping + role gating on every machine row/button.
+        // Text nodes, not markup interpolation, plus role gating.
         for needle in [
-            "esc(tenant)",
-            "esc(t.tenant_id",
-            "esc(m.profile",
+            "textContent",
+            "m.tenant_id",
+            "t.tenant_id",
+            "m.profile",
             "canUse(\"operator\")",
             "Requires operator role",
         ] {
@@ -4421,6 +4616,14 @@ fXL9DeXj9ZE8sN5/6a1wehDrEoTabC8wEg7kYi+91O/DH4BTGY3mHPjfG6Yp2w8M
             .unwrap();
         let login = http.get(format!("{base}/auth/login")).send().await.unwrap();
         assert_eq!(login.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            login
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some(super::API_CONTENT_SECURITY_POLICY)
+        );
+        assert!(login.headers().get("location").is_some());
         let location = login.headers()["location"].to_str().unwrap().to_string();
         assert!(
             location.contains("code_challenge_method=S256"),

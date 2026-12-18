@@ -216,6 +216,7 @@ try {
   #storewarn { display: none; }
   .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center;
     flex-wrap: wrap; }
+  .stack { margin-top: 12px; }
   #action-status { color: var(--muted); font-size: 13px; }
   footer { margin-top: 30px; padding-top: 14px;
     border-top: 1px solid var(--border); color: var(--faint);
@@ -321,7 +322,7 @@ try {
       <div class="card"><div class="label">Cache size</div><div class="value mono" id="oci-mb">–</div></div>
       <div class="card"><div class="label">Last event</div><div class="value mono" id="tick">–</div></div>
     </div>
-    <div class="card" style="margin-top:12px">
+    <div class="card stack">
       <div class="gauge"><div class="row"><span>Blob presence</span><span id="oci-t">–</span></div>
         <div class="bar"><div id="oci-bar"></div></div></div>
       <div class="actions">
@@ -345,7 +346,7 @@ try {
       <thead><tr><th>Device</th><th>SKU</th><th>Free</th><th>Total</th><th>Compute</th></tr></thead>
       <tbody id="gpus"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
     </table></div>
-    <div class="card" style="margin-top:12px">
+    <div class="card stack">
       <div class="row"><span>Default selection policy</span>
         <select id="policy-select" aria-label="default selection policy">
           <option value="best-fit">best-fit</option>
@@ -369,11 +370,11 @@ try {
       <div class="card"><div class="label">Spend cap</div><div class="value mono" id="spend-cap">–</div></div>
       <div class="card"><div class="label">Active nodes</div><div class="value mono" id="cloud-count">–</div></div>
     </div>
-    <div class="card table-card" style="margin-top:12px"><table>
+    <div class="card table-card stack"><table>
       <thead><tr><th>Node ID</th><th>Provider</th><th>Status</th><th>Name</th><th>Action</th></tr></thead>
       <tbody id="cloud-nodes"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
     </table></div>
-    <div class="card" style="margin-top:12px">
+    <div class="card stack">
       <div class="actions">
         <button data-action="purge-cloud" id="btn-purge" class="btn-danger">Purge idle nodes</button>
         <span id="cloud-status"></span>
@@ -395,7 +396,7 @@ try {
         <th>State</th><th>Tenant</th><th>Actions</th></tr></thead>
       <tbody id="machines"><tr><td colspan="6" class="empty">waiting for stream…</td></tr></tbody>
     </table></div>
-    <div class="card" style="margin-top:12px">
+    <div class="card stack">
       <div class="actions"><span id="machine-status"></span></div>
       <pre id="machine-exec-out" class="mono"></pre>
     </div>
@@ -437,11 +438,6 @@ function gauge(id, v) {
   if (v == null || isNaN(v)) { bar.style.width = "0%"; bar.style.setProperty("--fill", "var(--faint)"); txt.textContent = "n/a"; return; }
   bar.style.width = Math.min(100, v) + "%"; bar.style.setProperty("--fill", color(v));
   txt.textContent = v.toFixed(1) + "%";
-}
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, function (c) {
-    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-  });
 }
 function setText(id, v) {
   document.getElementById(id).textContent = (v == null || v === "") ? "–" : String(v);
@@ -655,11 +651,11 @@ async function doMachineExec(id) {
     var el = document.getElementById("machine-exec-out");
     if (!res.ok) {
       machineStatus("exec " + id + " failed (" + res.status + ")", true);
-      el.innerHTML = esc((out && out.error) ? String(out.error) : "");
+      el.textContent = (out && out.error) ? String(out.error) : "";
       return;
     }
     machineStatus("exec " + id + " exit " + out.code + (out.timeout ? " (timeout)" : ""), false);
-    el.innerHTML = "stdout:\n" + esc(out.stdout || "") + "\n\nstderr:\n" + esc(out.stderr || "");
+    el.textContent = "stdout:\n" + (out.stdout || "") + "\n\nstderr:\n" + (out.stderr || "");
   } catch (e) { machineStatus("exec " + id + " failed: unreachable", true); }
 }
 function isStale(token, myId) {
@@ -716,28 +712,236 @@ function renderGovernor(gov) {
   setText("m-inflight", gov.in_flight);
   setText("m-queue", gov.queue_depth);
 }
+var tableSlots = new WeakMap();
+var MAX_TABLE_ROWS = 1024;
+var TABLE_CREATE_CHUNK = 64;
+var ND = "\u2013";
+function actionButton(action, id, label, danger, enabled, title) {
+  return {
+    action: action,
+    id: id == null ? "" : String(id),
+    label: label,
+    danger: !!danger,
+    enabled: !!enabled,
+    title: enabled ? "" : (title || "Requires operator role")
+  };
+}
+function tableSlot(tbody) {
+  var slot = tableSlots.get(tbody);
+  if (!slot) {
+    slot = { gen: 0, rows: new Map() };
+    tableSlots.set(tbody, slot);
+  }
+  return slot;
+}
+function paintTextCell(td, spec) {
+  var text = spec.text == null ? "" : String(spec.text);
+  var span, cls;
+  if (spec.pill) {
+    if (td.className !== "") td.className = "";
+    span = td.firstChild;
+    if (!span || span.nodeType !== 1 || span.tagName !== "SPAN" || span.className !== "pill" || td.childNodes.length !== 1) {
+      td.textContent = "";
+      span = document.createElement("span");
+      span.className = "pill";
+      td.appendChild(span);
+    }
+    if (span.textContent !== text) span.textContent = text;
+    return;
+  }
+  cls = spec.mono ? "mono" : "";
+  if (td.className !== cls) td.className = cls;
+  if (td.childNodes.length !== 1 || td.firstChild.nodeType !== 3) {
+    td.textContent = text;
+    return;
+  }
+  if (td.textContent !== text) td.textContent = text;
+}
+function paintButtonCell(td, buttons) {
+  var nodes = [];
+  var i, node, extra, spec, btn, id, cls, disabled, title;
+  for (i = 0; i < td.childNodes.length; i++) {
+    node = td.childNodes[i];
+    if (node.nodeType === 1 && node.tagName === "BUTTON") nodes.push(node);
+  }
+  for (i = td.childNodes.length - 1; i >= 0; i--) {
+    node = td.childNodes[i];
+    if (!(node.nodeType === 1 && node.tagName === "BUTTON")) td.removeChild(node);
+  }
+  while (nodes.length > buttons.length) {
+    extra = nodes.pop();
+    if (extra === document.activeElement) {
+      nodes.push(extra);
+      break;
+    }
+    if (extra.parentNode === td) td.removeChild(extra);
+  }
+  for (i = 0; i < buttons.length; i++) {
+    spec = buttons[i];
+    btn = nodes[i];
+    if (!btn) {
+      btn = document.createElement("button");
+      nodes[i] = btn;
+    }
+    if (btn.getAttribute("data-action") !== spec.action) btn.setAttribute("data-action", spec.action);
+    id = spec.id == null ? "" : String(spec.id);
+    if (btn.getAttribute("data-id") !== id) btn.setAttribute("data-id", id);
+    if (btn.textContent !== spec.label) btn.textContent = spec.label;
+    cls = spec.danger ? "btn-danger" : "";
+    if (btn.className !== cls) btn.className = cls;
+    disabled = !spec.enabled;
+    if (btn.disabled !== disabled) btn.disabled = disabled;
+    title = spec.title || "";
+    if (btn.title !== title) btn.title = title;
+  }
+  for (i = 0; i < buttons.length; i++) {
+    btn = nodes[i];
+    if (!btn) continue;
+    if (td.childNodes[i] !== btn) td.insertBefore(btn, td.childNodes[i] || null);
+  }
+}
+function paintEmptyRow(tr, colSpan, msg) {
+  var td;
+  while (tr.cells.length > 1) tr.removeChild(tr.lastChild);
+  td = tr.cells[0];
+  if (!td) {
+    td = document.createElement("td");
+    tr.appendChild(td);
+  }
+  if (td.colSpan !== colSpan) td.colSpan = colSpan;
+  if (td.className !== "empty") td.className = "empty";
+  if (td.childNodes.length !== 1 || td.firstChild.nodeType !== 3) {
+    td.textContent = msg;
+    return;
+  }
+  if (td.textContent !== msg) td.textContent = msg;
+}
+function paintDataRow(tr, cells) {
+  var i, td, spec;
+  while (tr.cells.length > cells.length) tr.removeChild(tr.lastChild);
+  for (i = 0; i < cells.length; i++) {
+    td = tr.cells[i];
+    if (!td) {
+      td = document.createElement("td");
+      tr.appendChild(td);
+    }
+    if (td.colSpan !== 1) td.colSpan = 1;
+    spec = cells[i];
+    if (spec.buttons) paintButtonCell(td, spec.buttons);
+    else paintTextCell(td, spec);
+  }
+}
+function reconcileTable(tbody, colSpan, emptyMsg, rows, keyFn, cellsFn) {
+  var slot = tableSlot(tbody);
+  var gen = ++slot.gen;
+  var wanted = [];
+  var seen = {};
+  var keep = {};
+  var drop = [];
+  var newItems = [];
+  var i, raw, item, child, key, row;
+  if (!rows || !rows.length) {
+    wanted.push({ key: "__empty", empty: emptyMsg, colSpan: colSpan });
+  } else {
+    var limit = rows.length > MAX_TABLE_ROWS ? MAX_TABLE_ROWS : rows.length;
+    for (i = 0; i < limit; i++) {
+      raw = String(keyFn(rows[i], i));
+      if (seen[raw]) raw = raw + "#" + i;
+      seen[raw] = true;
+      wanted.push({ key: "r:" + raw, cells: cellsFn(rows[i], i) });
+    }
+    if (rows.length > MAX_TABLE_ROWS) {
+      wanted.push({
+        key: "__window",
+        empty: "showing 1024 of " + rows.length,
+        colSpan: colSpan
+      });
+    }
+  }
+  for (i = 0; i < wanted.length; i++) keep[wanted[i].key] = true;
+  slot.rows.forEach(function (existing, rowKey) {
+    if (!keep[rowKey]) drop.push(rowKey);
+  });
+  for (i = 0; i < drop.length; i++) {
+    row = slot.rows.get(drop[i]);
+    if (row && row.parentNode === tbody && row !== document.activeElement) tbody.removeChild(row);
+    slot.rows.delete(drop[i]);
+  }
+  for (i = tbody.children.length - 1; i >= 0; i--) {
+    child = tbody.children[i];
+    key = child.getAttribute("data-k");
+    if (!key || slot.rows.get(key) !== child) {
+      if (child !== document.activeElement) tbody.removeChild(child);
+    }
+  }
+  function paintOne(entry) {
+    if (slot.gen !== gen) return;
+    var tr = slot.rows.get(entry.key);
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.setAttribute("data-k", entry.key);
+      slot.rows.set(entry.key, tr);
+    }
+    if (entry.empty != null) paintEmptyRow(tr, entry.colSpan, entry.empty);
+    else paintDataRow(tr, entry.cells);
+  }
+  function placeAll() {
+    if (slot.gen !== gen) return;
+    var prev = null;
+    var n, node, after;
+    for (n = 0; n < wanted.length; n++) {
+      node = slot.rows.get(wanted[n].key);
+      if (!node) continue;
+      after = prev ? prev.nextSibling : tbody.firstChild;
+      if (after !== node) tbody.insertBefore(node, after);
+      prev = node;
+    }
+  }
+  for (i = 0; i < wanted.length; i++) {
+    item = wanted[i];
+    if (slot.rows.has(item.key)) paintOne(item);
+    else newItems.push(item);
+  }
+  placeAll();
+  function createChunk(start) {
+    if (slot.gen !== gen) return;
+    var end = start + TABLE_CREATE_CHUNK;
+    var n;
+    if (end > newItems.length) end = newItems.length;
+    for (n = start; n < end; n++) paintOne(newItems[n]);
+    placeAll();
+    if (end < newItems.length) {
+      if (typeof requestAnimationFrame === "function" && newItems.length > TABLE_CREATE_CHUNK) {
+        requestAnimationFrame(function () { createChunk(end); });
+      } else {
+        createChunk(end);
+      }
+    }
+  }
+  if (newItems.length) createChunk(0);
+}
 function renderJobs(jobs) {
   var tb = document.getElementById("jobs");
   if (jobs == null) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">daemon offline (unobserved)</td></tr>';
-    return;
-  }
-  if (!jobs.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">no active jobs on this host</td></tr>';
+    reconcileTable(tb, 5, "daemon offline (unobserved)", [], null, null);
     return;
   }
   var now = Date.now();
-  var off = canUse("operator") ? "" : " disabled title=\"Requires operator role\"";
-  tb.innerHTML = jobs.map(function (j) {
+  var enabled = canUse("operator");
+  reconcileTable(tb, 5, "no active jobs on this host", jobs, function (j) {
+    return j.id == null ? "" : String(j.id);
+  }, function (j) {
     var age = (j.started_unix_ms == null)
-      ? "–" : Math.max(0, Math.round((now - j.started_unix_ms) / 1000)) + "s";
-    var id = (j.id == null) ? "–" : j.id;
-    return "<tr><td class=\"mono\">" + esc(id) + "</td><td>" +
-      esc(j.name == null ? "–" : j.name) + "</td><td>" +
-      esc(j.provider == null ? "–" : j.provider) + "</td><td>" + esc(age) +
-      "</td><td><button class=\"btn-danger\" data-action=\"cancel\" data-id=\"" + esc(String(j.id == null ? "" : j.id)) +
-      "\"" + off + ">Cancel</button></td></tr>";
-  }).join("");
+      ? ND : Math.max(0, Math.round((now - j.started_unix_ms) / 1000)) + "s";
+    var id = (j.id == null) ? ND : j.id;
+    return [
+      { text: id, mono: true },
+      { text: j.name == null ? ND : j.name },
+      { text: j.provider == null ? ND : j.provider },
+      { text: age },
+      { buttons: [actionButton("cancel", j.id == null ? "" : j.id, "Cancel", true, enabled)] }
+    ];
+  });
 }
 function renderOci(oci) {
   oci = oci || {};
@@ -760,29 +964,30 @@ function renderOci(oci) {
 function renderSwarms(swarms) {
   var tb = document.getElementById("swarms");
   if (swarms == null) {
-    tb.innerHTML = '<tr><td colspan="9" class="empty">daemon offline (unobserved)</td></tr>';
+    reconcileTable(tb, 9, "daemon offline (unobserved)", [], null, null);
     return;
   }
-  if (!swarms.length) {
-    tb.innerHTML = '<tr><td colspan="9" class="empty">no swarm sessions running</td></tr>';
-    return;
-  }
-  var off = canUse("admin") ? "" : " disabled title=\"Requires admin role\"";
-  tb.innerHTML = swarms.map(function (s) {
+  var enabled = canUse("admin");
+  reconcileTable(tb, 9, "no swarm sessions running", swarms, function (s) {
+    return s.swarm_id == null ? "" : String(s.swarm_id);
+  }, function (s) {
     var cpu = (s.cpu_weight_allocated == null || s.cpu_weight_max == null)
-      ? "–" : (s.cpu_weight_allocated + " / " + s.cpu_weight_max);
+      ? ND : (s.cpu_weight_allocated + " / " + s.cpu_weight_max);
     var mem = (s.memory_allocated_mb == null || s.memory_max_mb == null)
-      ? "–" : (s.memory_allocated_mb + " / " + s.memory_max_mb + " MB");
-    var spent = (s.spent_usd == null) ? "–" : ("$" + Number(s.spent_usd).toFixed(2));
-    return "<tr><td class=\"mono\">" + esc(s.swarm_id == null ? "–" : s.swarm_id) + "</td><td>" +
-      "<span class=\"pill\">" + esc(s.status == null ? "–" : s.status) + "</span></td><td>" +
-      esc(s.member_count == null ? "–" : s.member_count) + "</td><td>" +
-      esc(s.waiting_count == null ? "–" : s.waiting_count) + "</td><td>" +
-      esc(s.active_jobs == null ? "–" : s.active_jobs) + "</td><td>" +
-      esc(cpu) + "</td><td>" + esc(mem) + "</td><td class=\"mono\">" + esc(spent) +
-      "</td><td><button class=\"btn-danger\" data-action=\"kill\" data-id=\"" +
-      esc(String(s.swarm_id == null ? "" : s.swarm_id)) + "\"" + off + ">Kill</button></td></tr>";
-  }).join("");
+      ? ND : (s.memory_allocated_mb + " / " + s.memory_max_mb + " MB");
+    var spent = (s.spent_usd == null) ? ND : ("$" + Number(s.spent_usd).toFixed(2));
+    return [
+      { text: s.swarm_id == null ? ND : s.swarm_id, mono: true },
+      { text: s.status == null ? ND : s.status, pill: true },
+      { text: s.member_count == null ? ND : s.member_count },
+      { text: s.waiting_count == null ? ND : s.waiting_count },
+      { text: s.active_jobs == null ? ND : s.active_jobs },
+      { text: cpu },
+      { text: mem },
+      { text: spent, mono: true },
+      { buttons: [actionButton("kill", s.swarm_id == null ? "" : s.swarm_id, "Kill", true, enabled, "Requires admin role")] }
+    ];
+  });
 }
 function fmtMb(mb) {
   if (mb == null) return "–";
@@ -791,19 +996,20 @@ function fmtMb(mb) {
 function renderGpus(devices) {
   var tb = document.getElementById("gpus");
   if (devices == null) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">daemon offline (unobserved)</td></tr>';
+    reconcileTable(tb, 5, "daemon offline (unobserved)", [], null, null);
     return;
   }
-  if (!devices.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">no local GPUs sensed</td></tr>';
-    return;
-  }
-  tb.innerHTML = devices.map(function (d) {
-    return "<tr><td class=\"mono\">" + esc(d.id == null ? "–" : d.id) + "</td><td>" +
-      esc(d.sku == null ? "–" : d.sku) + "</td><td class=\"mono\">" + esc(fmtMb(d.free_mb)) +
-      "</td><td class=\"mono\">" + esc(fmtMb(d.total_mb)) + "</td><td class=\"mono\">" +
-      esc(d.compute_cap == null ? "–" : d.compute_cap) + "</td></tr>";
-  }).join("");
+  reconcileTable(tb, 5, "no local GPUs sensed", devices, function (d, i) {
+    return d.id == null ? ("gpu-" + i) : String(d.id);
+  }, function (d) {
+    return [
+      { text: d.id == null ? ND : d.id, mono: true },
+      { text: d.sku == null ? ND : d.sku },
+      { text: fmtMb(d.free_mb), mono: true },
+      { text: fmtMb(d.total_mb), mono: true },
+      { text: d.compute_cap == null ? ND : d.compute_cap, mono: true }
+    ];
+  });
 }
 function renderPolicy(policy) {
   var sel = document.getElementById("policy-select");
@@ -815,37 +1021,39 @@ function renderPolicy(policy) {
 function renderPeers(peers, drained) {
   var tb = document.getElementById("peers");
   if (peers == null) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">daemon offline (unobserved)</td></tr>';
-    return;
-  }
-  if (!peers.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">no WAN peers joined</td></tr>';
+    reconcileTable(tb, 6, "daemon offline (unobserved)", [], null, null);
     return;
   }
   drained = drained || {};
-  var off = canUse("operator") ? "" : " disabled title=\"Requires operator role\"";
-  tb.innerHTML = peers.map(function (p) {
+  var enabled = canUse("operator");
+  reconcileTable(tb, 6, "no WAN peers joined", peers, function (p) {
+    return p.node_id == null ? "" : String(p.node_id);
+  }, function (p) {
     var id = p.node_id == null ? "" : p.node_id;
     var reason = drained[p.node_id];
-    var badge = (reason == null)
-      ? "–"
-      : "<span class=\"pill\">drained: " + esc(reason) + "</span>";
-    var skus = (p.gpu_skus && p.gpu_skus.length) ? p.gpu_skus.join(", ") : "–";
-    var count = (p.gpu_count == null) ? "" : (" ×" + p.gpu_count);
-    var action = (reason == null)
-      ? "<button data-action=\"drain\" data-id=\"" + esc(id) + "\"" + off + ">Drain</button>"
-      : "<button data-action=\"undrain\" data-id=\"" + esc(id) + "\"" + off + ">Undrain</button>";
-    return "<tr><td class=\"mono\">" + esc(id || "–") + "</td><td>" +
-      "<span class=\"pill\">" + esc(p.status == null ? "–" : p.status) + "</span></td><td>" +
-      badge + "</td><td class=\"mono\">" + esc(p.max_cores == null ? "–" : p.max_cores) +
-      "</td><td>" + esc(skus) + esc(count) + "</td><td>" + action + "</td></tr>";
-  }).join("");
+    var skus = (p.gpu_skus && p.gpu_skus.length) ? p.gpu_skus.join(", ") : ND;
+    var count = (p.gpu_count == null) ? "" : (" \u00d7" + p.gpu_count);
+    var drainedCell = (reason == null)
+      ? { text: ND }
+      : { text: "drained: " + reason, pill: true };
+    var button = (reason == null)
+      ? actionButton("drain", id, "Drain", false, enabled)
+      : actionButton("undrain", id, "Undrain", false, enabled);
+    return [
+      { text: id || ND, mono: true },
+      { text: p.status == null ? ND : p.status, pill: true },
+      drainedCell,
+      { text: p.max_cores == null ? ND : p.max_cores, mono: true },
+      { text: skus + count },
+      { buttons: [button] }
+    ];
+  });
 }
 function renderCloud(cloud) {
   var tb = document.getElementById("cloud-nodes");
   if (cloud == null) {
     setText("spend-now", null); setText("spend-cap", null); setText("cloud-count", null);
-    tb.innerHTML = '<tr><td colspan="5" class="empty">daemon offline (unobserved)</td></tr>';
+    reconcileTable(tb, 5, "daemon offline (unobserved)", [], null, null);
     return;
   }
   var spend = (cloud.spend_usd == null) ? null : ("$" + Number(cloud.spend_usd).toFixed(2));
@@ -855,72 +1063,73 @@ function renderCloud(cloud) {
   setText("spend-cap", cap);
   var nodes = cloud.nodes || [];
   setText("cloud-count", nodes.length);
-  if (!nodes.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">no active cloud nodes</td></tr>';
-    return;
-  }
-  var off = canUse("operator") ? "" : " disabled title=\"Requires operator role\"";
-  tb.innerHTML = nodes.map(function (n) {
+  var enabled = canUse("operator");
+  reconcileTable(tb, 5, "no active cloud nodes", nodes, function (n) {
+    return n.id == null ? "" : String(n.id);
+  }, function (n) {
     var id = n.id == null ? "" : n.id;
-    return "<tr><td class=\"mono\">" + esc(id || "–") + "</td><td>" +
-      esc(n.provider == null ? "–" : n.provider) + "</td><td>" +
-      "<span class=\"pill\">" + esc(n.status == null ? "–" : n.status) + "</span></td><td class=\"mono\">" +
-      esc(n.name == null ? "–" : n.name) +
-      "</td><td><button class=\"btn-danger\" data-action=\"terminate\" data-id=\"" + esc(id) +
-      "\"" + off + ">Terminate</button></td></tr>";
-  }).join("");
+    return [
+      { text: id || ND, mono: true },
+      { text: n.provider == null ? ND : n.provider },
+      { text: n.status == null ? ND : n.status, pill: true },
+      { text: n.name == null ? ND : n.name, mono: true },
+      { buttons: [actionButton("terminate", id, "Terminate", true, enabled)] }
+    ];
+  });
 }
 function renderMachines(machines) {
   var tb = document.getElementById("machines");
   if (machines == null) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">control plane unreachable (unobserved)</td></tr>';
+    reconcileTable(tb, 6, "control plane unreachable (unobserved)", [], null, null);
     return;
   }
-  if (!machines.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">no machines provisioned yet</td></tr>';
-    return;
-  }
-  var off = canUse("operator") ? "" : " disabled title=\"Requires operator role\"";
-  tb.innerHTML = machines.map(function (m) {
+  var enabled = canUse("operator");
+  reconcileTable(tb, 6, "no machines provisioned yet", machines, function (m) {
+    return m.name == null ? "" : String(m.name);
+  }, function (m) {
     var name = m.name == null ? "" : m.name;
-    var tenant = (m.tenant_id == null || m.tenant_id === "") ? "–" : m.tenant_id;
-    return "<tr><td class=\"mono\">" + esc(name || "–") + "</td><td>" +
-      esc(m.backend == null ? "–" : m.backend) + "</td><td>" +
-      esc(m.profile == null ? "–" : m.profile) + "</td><td>" +
-      "<span class=\"pill\">" + esc(m.state == null ? "–" : m.state) + "</span></td><td class=\"mono\">" +
-      esc(tenant) + "</td><td>" +
-      "<button data-action=\"machine-start\" data-id=\"" + esc(name) + "\"" + off + ">Start</button> " +
-      "<button data-action=\"machine-stop\" data-id=\"" + esc(name) + "\"" + off + ">Stop</button> " +
-      "<button data-action=\"machine-exec\" data-id=\"" + esc(name) + "\"" + off + ">Exec</button> " +
-      "<button class=\"btn-danger\" data-action=\"machine-rm\" data-id=\"" + esc(name) + "\"" + off + ">Rm</button>" +
-      "</td></tr>";
-  }).join("");
+    var tenant = (m.tenant_id == null || m.tenant_id === "") ? ND : m.tenant_id;
+    return [
+      { text: name || ND, mono: true },
+      { text: m.backend == null ? ND : m.backend },
+      { text: m.profile == null ? ND : m.profile },
+      { text: m.state == null ? ND : m.state, pill: true },
+      { text: tenant, mono: true },
+      { buttons: [
+        actionButton("machine-start", name, "Start", false, enabled),
+        actionButton("machine-stop", name, "Stop", false, enabled),
+        actionButton("machine-exec", name, "Exec", false, enabled),
+        actionButton("machine-rm", name, "Rm", true, enabled)
+      ] }
+    ];
+  });
 }
 function renderTenants(tenants) {
   var tb = document.getElementById("tenants");
   if (tenants == null) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">control plane unreachable (unobserved)</td></tr>';
+    reconcileTable(tb, 5, "control plane unreachable (unobserved)", [], null, null);
     return;
   }
-  if (!tenants.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">no tenants registered yet</td></tr>';
-    return;
-  }
-  tb.innerHTML = tenants.map(function (t) {
+  reconcileTable(tb, 5, "no tenants registered yet", tenants, function (t) {
+    return t.tenant_id == null ? "" : String(t.tenant_id);
+  }, function (t) {
     var profiles = (t.allowed_profiles == null || !t.allowed_profiles.length)
       ? "all" : t.allowed_profiles.join(", ");
-    var usage = (t.machine_count == null ? "–" : t.machine_count) +
-      " / " + (t.max_machines == null ? "–" : t.max_machines);
-    return "<tr><td class=\"mono\">" + esc(t.tenant_id || "–") + "</td><td>" +
-      esc(t.name == null ? "–" : t.name) + "</td><td class=\"mono\">" +
-      esc(t.machine_count == null ? "–" : t.machine_count) + "</td><td class=\"mono\">" +
-      esc(usage) + "</td><td>" + esc(profiles) + "</td></tr>";
-  }).join("");
+    var usage = (t.machine_count == null ? ND : t.machine_count) +
+      " / " + (t.max_machines == null ? ND : t.max_machines);
+    return [
+      { text: t.tenant_id || ND, mono: true },
+      { text: t.name == null ? ND : t.name },
+      { text: t.machine_count == null ? ND : t.machine_count, mono: true },
+      { text: usage, mono: true },
+      { text: profiles }
+    ];
+  });
 }
 function renderHardware(hw) {
   var tb = document.getElementById("hardware");
   if (hw == null) {
-    tb.innerHTML = '<tr><td colspan="2" class="empty">control plane unreachable (unobserved)</td></tr>';
+    reconcileTable(tb, 2, "control plane unreachable (unobserved)", [], null, null);
     return;
   }
   function qos(hw) {
@@ -990,15 +1199,17 @@ function renderHardware(hw) {
     ["Storage (fs / cow)", storage(hw)],
     ["VM caps", vmcaps(hw)],
   ];
-  tb.innerHTML = rows.map(function (r) {
-    var v = (r[1] == null || r[1] === "") ? "–" : r[1];
-    return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(v) + "</td></tr>";
-  }).join("");
+  reconcileTable(tb, 2, "", rows, function (r) {
+    return r[0];
+  }, function (r) {
+    var v = (r[1] == null || r[1] === "") ? ND : r[1];
+    return [{ text: r[0] }, { text: v, mono: true }];
+  });
 }
 function renderHa(ha) {
   var tb = document.getElementById("ha");
   if (ha == null) {
-    tb.innerHTML = '<tr><td colspan="2" class="empty">control plane unreachable (unobserved)</td></tr>';
+    reconcileTable(tb, 2, "control plane unreachable (unobserved)", [], null, null);
     return;
   }
   var rows = [
@@ -1010,10 +1221,12 @@ function renderHa(ha) {
     ["Deadline active", ha.local_deadline_active == null ? null : (ha.local_deadline_active ? "yes" : "no")],
     ["Backend", ha.backend_kind],
   ];
-  tb.innerHTML = rows.map(function (r) {
-    var v = (r[1] == null || r[1] === "") ? "–" : r[1];
-    return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(v) + "</td></tr>";
-  }).join("");
+  reconcileTable(tb, 2, "", rows, function (r) {
+    return r[0];
+  }, function (r) {
+    var v = (r[1] == null || r[1] === "") ? ND : r[1];
+    return [{ text: r[0] }, { text: v, mono: true }];
+  });
 }
 function renderTables(evt) {
   var psi = evt.psi || {};
@@ -1067,20 +1280,21 @@ async function refresh() {
       (cache && typeof cache.size_bytes === "number")
         ? (cache.size_bytes / 1048576).toFixed(1) + " MB" : "–";
     var tb = document.getElementById("fleet");
-    if (!runners.length) {
-      tb.innerHTML = '<tr><td colspan="7" class="empty">no runners registered yet</td></tr>';
-      return;
-    }
-    tb.innerHTML = runners.map(function (r) {
+    reconcileTable(tb, 7, "no runners registered yet", runners, function (r) {
       var g = r.registration || {};
-      return "<tr><td>" + esc(g.runner_id || "–") + "</td><td>" + esc(g.hostname || "–") +
-        "</td><td>" + esc((g.supported_providers || []).join(", ")) + "</td><td>" +
-        esc(g.capacity == null ? "–" : g.capacity) + "</td><td>" +
-        esc(r.active_jobs == null ? "–" : r.active_jobs) + "</td><td>" +
-        esc(r.psi_pressure == null ? "–" : Number(r.psi_pressure).toFixed(1) + "%") +
-        "</td><td>" + esc(r.last_heartbeat_secs_ago == null ? "–" : r.last_heartbeat_secs_ago + "s ago") +
-        "</td></tr>";
-    }).join("");
+      return g.runner_id || "";
+    }, function (r) {
+      var g = r.registration || {};
+      return [
+        { text: g.runner_id || ND },
+        { text: g.hostname || ND },
+        { text: (g.supported_providers || []).join(", ") },
+        { text: g.capacity == null ? ND : g.capacity },
+        { text: r.active_jobs == null ? ND : r.active_jobs },
+        { text: r.psi_pressure == null ? ND : Number(r.psi_pressure).toFixed(1) + "%" },
+        { text: r.last_heartbeat_secs_ago == null ? ND : r.last_heartbeat_secs_ago + "s ago" }
+      ];
+    });
   } catch (e) {
     pollDown = true;
     paintBanner();
