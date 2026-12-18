@@ -1769,9 +1769,377 @@ where
     Err("unsupported on Windows: vsock transport".to_string())
 }
 
+/// Browser-facing mux command. The control plane forwards these
+/// from POST bodies; the driver applies them on the guest session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxWebCommand {
+    /// PTY input bytes (already decoded, size-capped by the caller).
+    Input(Vec<u8>),
+    /// Terminal size.
+    Resize(u16, u16),
+    /// Claim the writer lease.
+    Takeover,
+    /// Release the writer lease.
+    Handoff,
+    /// Leave the session. Guest panes keep running.
+    Detach,
+}
+
+/// Browser-facing mux event. Payloads are standard base64 so the
+/// SSE frame stays JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxWebEvent {
+    /// Attach succeeded.
+    Ready {
+        /// Pane the browser is driving.
+        pane: u16,
+        /// Panes known at hello time (or the one just created).
+        panes: Vec<u16>,
+    },
+    /// Raw PTY bytes.
+    Data {
+        /// Source pane.
+        pane: u16,
+        /// Ring sequence.
+        seq: u64,
+        /// Standard-base64 payload.
+        data_b64: String,
+    },
+    /// Full screen redraw (`VtSnapshot::render`).
+    Resync {
+        /// Source pane.
+        pane: u16,
+        /// Snapshot sequence.
+        seq: u64,
+        /// Standard-base64 ANSI program.
+        text_b64: String,
+    },
+    /// Activity heartbeat.
+    Activity {
+        /// Source pane.
+        pane: u16,
+        /// Snake-case activity name.
+        state: String,
+        /// Optional human detail.
+        detail: Option<String>,
+    },
+    /// Pane process exited.
+    Exited {
+        /// Source pane.
+        pane: u16,
+        /// Process status.
+        code: i32,
+    },
+    /// Guest no longer has this pane.
+    PaneGone {
+        /// Missing pane.
+        pane: u16,
+    },
+    /// Driver or guest failure.
+    Error {
+        /// Human message. Never a keystroke log.
+        message: String,
+    },
+}
+
+/// `1..=512` on both axes, via the guest-agent PTY check.
+pub fn validate_pty_dims(cols: u16, rows: u16) -> Result<(), String> {
+    runner_guest_agent::validate_pty_spec(&runner_guest_agent::PtySpec { cols, rows })
+}
+
+/// Running-microvm vsock path for a web attach.
+///
+/// Uses [`crate::machine_runtime::MachineRuntime::microvm_attach_parts`]
+/// so the microvm, `Running`, size, and `run/v.sock` checks stay in
+/// one place. The exec request itself is unused: mux speaks frames,
+/// not a one-shot `ExecRequest`.
+pub fn resolve_mux_web_uds(
+    runtime: &crate::machine_runtime::MachineRuntime,
+    name: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<std::path::PathBuf, String> {
+    validate_pty_dims(cols, rows)?;
+    let (path, _) = runtime.microvm_attach_parts(
+        name,
+        "/bin/sh",
+        runner_guest_agent::PtySpec { cols, rows },
+        Duration::from_secs(1),
+    )?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn web_b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(unix)]
+fn activity_label(state: runner_guest_agent::mux::ActivityState) -> String {
+    match state {
+        runner_guest_agent::mux::ActivityState::Idle => "idle",
+        runner_guest_agent::mux::ActivityState::Working => "working",
+        runner_guest_agent::mux::ActivityState::Blocked => "blocked",
+        runner_guest_agent::mux::ActivityState::Done => "done",
+        runner_guest_agent::mux::ActivityState::Errored => "errored",
+    }
+    .to_string()
+}
+
+#[cfg(unix)]
+async fn resolve_web_pane(
+    session: &mut MuxSession,
+    hello: &MuxHelloParams,
+    welcome: &MuxWelcome,
+) -> Result<Option<u16>, String> {
+    if let Some(requested) = hello.pane {
+        if welcome.panes.contains(&requested) {
+            return Ok(Some(requested));
+        }
+    }
+    if let Some(first) = welcome.panes.first().copied() {
+        return Ok(Some(first));
+    }
+    if hello.read_only {
+        return Ok(None);
+    }
+    let pane = session
+        .create_pane_wait(
+            hello.cols,
+            hello.rows,
+            vec!["/bin/sh".to_string()],
+            "/".to_string(),
+            Vec::new(),
+        )
+        .await?;
+    Ok(Some(pane))
+}
+
+/// Apply one guest frame. `Ok(true)` means the browser subscriber
+/// is gone and the caller must detach.
+#[cfg(unix)]
+async fn publish_web_frame(
+    session: &mut MuxSession,
+    event_tx: &tokio::sync::mpsc::Sender<MuxWebEvent>,
+    frame: runner_guest_agent::mux::MuxFrame,
+) -> Result<bool, String> {
+    use runner_guest_agent::mux::{ActivityState, ControlMsg, FrameKind};
+    match frame.kind {
+        FrameKind::Data => {
+            session.ack(frame.pane, frame.seq).await?;
+            let event = MuxWebEvent::Data {
+                pane: frame.pane,
+                seq: frame.seq,
+                data_b64: web_b64(&frame.payload),
+            };
+            return Ok(event_tx.send(event).await.is_err());
+        }
+        FrameKind::Resize | FrameKind::Ack => return Ok(false),
+        FrameKind::Control => {}
+    }
+    let msg = ControlMsg::decode(&frame.payload).map_err(|e| format!("decode mux control: {e}"))?;
+    match msg {
+        ControlMsg::Resync { pane, snapshot } => {
+            let event = MuxWebEvent::Resync {
+                pane,
+                seq: snapshot.seq,
+                text_b64: web_b64(&snapshot.render()),
+            };
+            Ok(event_tx.send(event).await.is_err())
+        }
+        ControlMsg::ActivityUpdate {
+            pane,
+            state,
+            detail,
+            ..
+        } => {
+            let shown = if detail.is_empty() {
+                None
+            } else {
+                Some(detail.clone())
+            };
+            if event_tx
+                .send(MuxWebEvent::Activity {
+                    pane,
+                    state: activity_label(state),
+                    detail: shown,
+                })
+                .await
+                .is_err()
+            {
+                return Ok(true);
+            }
+            if matches!(state, ActivityState::Done | ActivityState::Errored) {
+                let code = detail
+                    .strip_prefix("exit ")
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .unwrap_or(if state == ActivityState::Done { 0 } else { 1 });
+                return Ok(event_tx
+                    .send(MuxWebEvent::Exited { pane, code })
+                    .await
+                    .is_err());
+            }
+            Ok(false)
+        }
+        ControlMsg::ErrMsg { code, .. } if code == "no-such-pane" => Ok(event_tx
+            .send(MuxWebEvent::PaneGone { pane: frame.pane })
+            .await
+            .is_err()),
+        ControlMsg::ErrMsg { message, .. } => {
+            Ok(event_tx.send(MuxWebEvent::Error { message }).await.is_err())
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(unix)]
+async fn detach_web(session: &mut MuxSession) {
+    let _ = session.detach().await;
+    let _ = session.close().await;
+}
+
+/// Drive a browser mux attach.
+///
+/// Polls commands with `try_recv` and then `recv_frame` for 50ms.
+/// `recv_frame` is never cancelled mid-header. A closed subscriber,
+/// a dropped command channel, or `Detach` leaves guest panes running.
+#[cfg(unix)]
+pub async fn drive_mux_web(
+    uds_path: std::path::PathBuf,
+    hello: MuxHelloParams,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<MuxWebCommand>,
+    event_tx: tokio::sync::mpsc::Sender<MuxWebEvent>,
+) -> Result<(), String> {
+    let (mut session, welcome) = MuxSession::connect(&uds_path, MUX_DIAL_TIMEOUT, &hello).await?;
+    let Some(pane) = resolve_web_pane(&mut session, &hello, &welcome).await? else {
+        return Err("read-only attach needs an existing pane".to_string());
+    };
+    session.set_pane(Some(pane));
+    let panes = if welcome.panes.is_empty() {
+        vec![pane]
+    } else {
+        welcome.panes
+    };
+    if event_tx
+        .send(MuxWebEvent::Ready { pane, panes })
+        .await
+        .is_err()
+    {
+        detach_web(&mut session).await;
+        return Ok(());
+    }
+    let mut last_ping = std::time::Instant::now();
+    loop {
+        if event_tx.is_closed() {
+            detach_web(&mut session).await;
+            return Ok(());
+        }
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(MuxWebCommand::Detach) => {
+                    detach_web(&mut session).await;
+                    return Ok(());
+                }
+                Ok(MuxWebCommand::Input(bytes)) => session.send_data(pane, &bytes).await?,
+                Ok(MuxWebCommand::Resize(cols, rows)) => {
+                    session.send_resize(pane, cols, rows).await?
+                }
+                Ok(MuxWebCommand::Takeover) => session.takeover(pane).await?,
+                Ok(MuxWebCommand::Handoff) => session.handoff(pane).await?,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    detach_web(&mut session).await;
+                    return Ok(());
+                }
+            }
+        }
+        match session.recv_frame(Duration::from_millis(50)).await {
+            Ok(None) => {
+                if session.last_rx().elapsed() >= MUX_KEEPALIVE
+                    && last_ping.elapsed() >= MUX_KEEPALIVE
+                {
+                    session.ping().await?;
+                    last_ping = std::time::Instant::now();
+                }
+            }
+            Ok(Some(frame)) => {
+                if publish_web_frame(&mut session, &event_tx, frame).await? {
+                    detach_web(&mut session).await;
+                    return Ok(());
+                }
+            }
+            Err(message) => {
+                detach_web(&mut session).await;
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Windows has no vsock. Callers surface this string as a transport error.
+#[cfg(windows)]
+pub async fn drive_mux_web(
+    uds_path: std::path::PathBuf,
+    hello: MuxHelloParams,
+    cmd_rx: tokio::sync::mpsc::Receiver<MuxWebCommand>,
+    event_tx: tokio::sync::mpsc::Sender<MuxWebEvent>,
+) -> Result<(), String> {
+    let _ = (uds_path, hello, cmd_rx, event_tx);
+    Err("unsupported on Windows: vsock transport".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_dims_accept_1_to_512_and_reject_the_edges() {
+        assert!(validate_pty_dims(1, 1).is_ok());
+        assert!(validate_pty_dims(512, 512).is_ok());
+        assert!(validate_pty_dims(80, 24).is_ok());
+        let zero = validate_pty_dims(0, 24).unwrap_err();
+        assert!(zero.contains("out of range"), "{zero}");
+        let huge = validate_pty_dims(80, 513).unwrap_err();
+        assert!(huge.contains("out of range"), "{huge}");
+    }
+
+    #[test]
+    fn mux_web_event_names_its_payload() {
+        let event = MuxWebEvent::Error {
+            message: "nope".to_string(),
+        };
+        let rendered = format!("{event:?}");
+        assert!(rendered.contains("nope"), "{rendered}");
+        let ready = MuxWebEvent::Ready {
+            pane: 1,
+            panes: vec![1],
+        };
+        assert!(format!("{ready:?}").contains("Ready"), "{ready:?}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drive_mux_web_is_unsupported_on_windows() {
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(1);
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(1);
+        let err = drive_mux_web(
+            std::path::PathBuf::from("x"),
+            MuxHelloParams {
+                client_id: "web".to_string(),
+                read_only: false,
+                cols: 80,
+                rows: 24,
+                pane: None,
+                last_gen: 0,
+                last_seq: 0,
+            },
+            cmd_rx,
+            event_tx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "unsupported on Windows: vsock transport");
+    }
 
     /// Serializes the PTY tests: the persistent agent loop reaps
     /// with `waitpid(-1)`, which cannot tell its own zombies from

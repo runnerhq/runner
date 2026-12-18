@@ -67,6 +67,8 @@ pub struct AppState {
     /// historical default caps; `Some` propagates allowlists and
     /// limits into every machine route.
     pub machines_config: Option<runner_core::config::SandboxMachinesConfig>,
+    /// Browser PTY sessions (Fetch SSE + POST, no WebSocket).
+    pub web_pty: Arc<super::pty::WebPtyRegistry>,
 }
 
 impl AppState {
@@ -95,6 +97,7 @@ impl AppState {
             tenant_file: None,
             machines_dir: None,
             machines_config: None,
+            web_pty: Arc::new(super::pty::WebPtyRegistry::new()),
         }
     }
 
@@ -313,6 +316,10 @@ fn content_security_policy(path: &str) -> &'static str {
     }
 }
 
+fn pty_stream_path(path: &str) -> bool {
+    path.starts_with("/api/v1/machines/") && path.ends_with("/pty/stream")
+}
+
 /// Stamp every response with a hashed CSP and the anti-framing set.
 /// Document routes get the full HTML policy; everything else gets
 /// `default-src 'none'`. Does not touch `content-type` or `location`.
@@ -344,7 +351,7 @@ async fn security_headers_layer(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    if path == "/api/v1/stream" {
+    if path == "/api/v1/stream" || pty_stream_path(&path) {
         headers.insert(
             axum::http::HeaderName::from_static("x-accel-buffering"),
             axum::http::HeaderValue::from_static("no"),
@@ -3028,6 +3035,382 @@ async fn exec_machine_route(
     }
 }
 
+fn pty_attach_status(error: &str) -> StatusCode {
+    if error.contains("read machine") || error.contains("unknown machine") {
+        StatusCode::NOT_FOUND
+    } else if error.contains("need running") {
+        StatusCode::CONFLICT
+    } else if error.contains("offline") {
+        StatusCode::BAD_GATEWAY
+    } else if error.contains("cap") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn pty_command_status(err: super::pty::PtyCommandError) -> StatusCode {
+    match err {
+        super::pty::PtyCommandError::NotFound => StatusCode::NOT_FOUND,
+        super::pty::PtyCommandError::Forbidden => StatusCode::FORBIDDEN,
+        super::pty::PtyCommandError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyStreamQuery {
+    client_id: String,
+    cols: u16,
+    rows: u16,
+    #[serde(default)]
+    pane: Option<u16>,
+    #[serde(default)]
+    read_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyInputBody {
+    session_id: String,
+    #[serde(default)]
+    data_b64: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyResizeBody {
+    session_id: String,
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct PtySessionBody {
+    session_id: String,
+}
+
+fn decode_pty_input(body: &PtyInputBody) -> Result<Vec<u8>, String> {
+    let bytes = if let Some(encoded) = &body.data_b64 {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|err| format!("pty input: {err}"))?
+    } else if let Some(text) = &body.data {
+        text.as_bytes().to_vec()
+    } else {
+        return Err("pty input needs data_b64 or data".to_string());
+    };
+    if bytes.len() > super::pty::MAX_PTY_INPUT_BYTES {
+        return Err(format!(
+            "pty input exceeds {} bytes",
+            super::pty::MAX_PTY_INPUT_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Drop-time detach audit. Attach is logged before the stream
+/// starts; this records the end without any keystroke bytes.
+struct PtyDetachAudit {
+    state: AppState,
+    message: String,
+}
+
+impl Drop for PtyDetachAudit {
+    fn drop(&mut self) {
+        let state = self.state.clone();
+        let message = std::mem::take(&mut self.message);
+        tokio::spawn(async move {
+            audit_mutation(&state, crate::audit::LogLevel::Info, message).await;
+        });
+    }
+}
+
+fn pty_sse(
+    session_id: &str,
+    event: runner_sandbox::vsock::MuxWebEvent,
+) -> axum::response::sse::Event {
+    use runner_sandbox::vsock::MuxWebEvent;
+    let (name, body) = match event {
+        MuxWebEvent::Ready { pane, panes } => (
+            "ready",
+            serde_json::json!({
+                "session_id": session_id,
+                "pane": pane,
+                "panes": panes,
+            }),
+        ),
+        MuxWebEvent::Data {
+            pane,
+            seq,
+            data_b64,
+        } => (
+            "data",
+            serde_json::json!({ "pane": pane, "seq": seq, "data_b64": data_b64 }),
+        ),
+        MuxWebEvent::Resync {
+            pane,
+            seq,
+            text_b64,
+        } => (
+            "resync",
+            serde_json::json!({ "pane": pane, "seq": seq, "text_b64": text_b64 }),
+        ),
+        MuxWebEvent::Activity {
+            pane,
+            state,
+            detail,
+        } => (
+            "activity",
+            serde_json::json!({ "pane": pane, "state": state, "detail": detail }),
+        ),
+        MuxWebEvent::Exited { pane, code } => {
+            ("exited", serde_json::json!({ "pane": pane, "code": code }))
+        }
+        MuxWebEvent::PaneGone { pane } => ("gone", serde_json::json!({ "pane": pane })),
+        MuxWebEvent::Error { message } => ("error", serde_json::json!({ "message": message })),
+    };
+    axum::response::sse::Event::default()
+        .event(name)
+        .json_data(body)
+        .unwrap_or_else(|_| axum::response::sse::Event::default().event("error"))
+}
+
+async fn pty_prepare(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    name: &str,
+) -> Result<(MachineCaller, runner_core::fs::machine::MachineRecord), Box<axum::response::Response>>
+{
+    use runner_core::fs::machine::validate_machine_name;
+    let caller = machine_caller(headers, state, Role::Operator).await?;
+    require_ha_active(state)?;
+    if let Err(error) = validate_machine_name(name) {
+        return Err(Box::new(api_error(StatusCode::BAD_REQUEST, error)));
+    }
+    let runtime = match control_machine_runtime(state) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return Err(Box::new(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error,
+            )))
+        }
+    };
+    let record = match runtime.store().load_machine(name) {
+        Ok(record) => record,
+        Err(_) => {
+            return Err(Box::new(api_error(
+                StatusCode::NOT_FOUND,
+                format!("unknown machine {name:?}"),
+            )))
+        }
+    };
+    if let Some(response) = check_tenant_ownership(&caller, &record) {
+        return Err(Box::new(response));
+    }
+    Ok((caller, record))
+}
+
+async fn pty_stream(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Query(query): Query<PtyStreamQuery>,
+) -> axum::response::Response {
+    let early = match machine_caller(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    if query.client_id.is_empty() || query.client_id.len() > 128 {
+        return api_error(StatusCode::BAD_REQUEST, "client_id must be 1..=128 bytes");
+    }
+    if let Err(error) = runner_sandbox::vsock::validate_pty_dims(query.cols, query.rows) {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    let _ = early;
+    let (caller, _record) = match pty_prepare(&state, &headers, &name).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let runtime = match control_machine_runtime(&state) {
+        Ok(runtime) => runtime,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let uds =
+        match runner_sandbox::vsock::resolve_mux_web_uds(&runtime, &name, query.cols, query.rows) {
+            Ok(path) => path,
+            Err(error) => return api_error(pty_attach_status(&error), error),
+        };
+    let (session_id, cmd_rx, guard) = match state
+        .web_pty
+        .reserve(name.clone(), caller.tenant_scope().map(str::to_string))
+    {
+        Ok(reserved) => reserved,
+        Err(error) => return api_error(StatusCode::SERVICE_UNAVAILABLE, error),
+    };
+    let hello = runner_sandbox::vsock::MuxHelloParams {
+        client_id: query.client_id,
+        read_only: query.read_only,
+        cols: query.cols,
+        rows: query.rows,
+        pane: query.pane,
+        last_gen: 0,
+        last_seq: 0,
+    };
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
+    let drive_tx = event_tx.clone();
+    tokio::spawn(async move {
+        if let Err(message) =
+            runner_sandbox::vsock::drive_mux_web(uds, hello, cmd_rx, event_tx).await
+        {
+            let _ = drive_tx
+                .send(runner_sandbox::vsock::MuxWebEvent::Error { message })
+                .await;
+        }
+    });
+    let actor = caller.actor();
+    audit_mutation(
+        &state,
+        crate::audit::LogLevel::Info,
+        format!("{actor} attached pty on machine '{name}'"),
+    )
+    .await;
+    let detach_audit = PtyDetachAudit {
+        state: state.clone(),
+        message: format!("{actor} detached pty on machine '{name}'"),
+    };
+    let expires_at = match &caller {
+        MachineCaller::Session(grant) => grant.expires_at,
+        MachineCaller::Tenant(_) => None,
+    };
+    let session_for_stream = session_id;
+    let events = futures_util::stream::unfold(
+        (event_rx, guard, detach_audit, expires_at),
+        move |(mut event_rx, guard, detach_audit, expires_at)| {
+            let session_id = session_for_stream.clone();
+            async move {
+                if grant_expired(expires_at, Instant::now()) {
+                    return None;
+                }
+                let event = event_rx.recv().await?;
+                if grant_expired(expires_at, Instant::now()) {
+                    return None;
+                }
+                let frame = Ok::<_, axum::Error>(pty_sse(&session_id, event));
+                Some((frame, (event_rx, guard, detach_audit, expires_at)))
+            }
+        },
+    );
+    axum::response::Sse::new(events).into_response()
+}
+
+async fn pty_dispatch(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    name: &str,
+    session_id: &str,
+    cmd: runner_sandbox::vsock::MuxWebCommand,
+    verb: Option<&str>,
+) -> axum::response::Response {
+    let (caller, _record) = match pty_prepare(state, headers, name).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    if let Err(error) = state
+        .web_pty
+        .send(session_id, name, caller.tenant_scope(), cmd)
+    {
+        return api_error(pty_command_status(error), "pty session refused");
+    }
+    if let Some(verb) = verb {
+        audit_mutation(
+            state,
+            crate::audit::LogLevel::Info,
+            format!("{} {verb} pty on machine '{name}'", caller.actor()),
+        )
+        .await;
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn pty_input(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<PtyInputBody>,
+) -> axum::response::Response {
+    let bytes = match decode_pty_input(&body) {
+        Ok(bytes) => bytes,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    pty_dispatch(
+        &state,
+        &headers,
+        &name,
+        &body.session_id,
+        runner_sandbox::vsock::MuxWebCommand::Input(bytes),
+        None,
+    )
+    .await
+}
+
+async fn pty_resize(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<PtyResizeBody>,
+) -> axum::response::Response {
+    if let Err(error) = runner_sandbox::vsock::validate_pty_dims(body.cols, body.rows) {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    pty_dispatch(
+        &state,
+        &headers,
+        &name,
+        &body.session_id,
+        runner_sandbox::vsock::MuxWebCommand::Resize(body.cols, body.rows),
+        None,
+    )
+    .await
+}
+
+async fn pty_takeover(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<PtySessionBody>,
+) -> axum::response::Response {
+    pty_dispatch(
+        &state,
+        &headers,
+        &name,
+        &body.session_id,
+        runner_sandbox::vsock::MuxWebCommand::Takeover,
+        Some("takeover"),
+    )
+    .await
+}
+
+async fn pty_handoff(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<PtySessionBody>,
+) -> axum::response::Response {
+    pty_dispatch(
+        &state,
+        &headers,
+        &name,
+        &body.session_id,
+        runner_sandbox::vsock::MuxWebCommand::Handoff,
+        Some("handoff"),
+    )
+    .await
+}
+
 /// Build the router (pure constructor; integration-tested over TCP).
 pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -3073,6 +3456,11 @@ pub fn router(state: AppState) -> axum::Router {
             post(control_machine_route),
         )
         .route("/api/v1/machines/:name/exec", post(exec_machine_route))
+        .route("/api/v1/machines/:name/pty/stream", get(pty_stream))
+        .route("/api/v1/machines/:name/pty/input", post(pty_input))
+        .route("/api/v1/machines/:name/pty/resize", post(pty_resize))
+        .route("/api/v1/machines/:name/pty/takeover", post(pty_takeover))
+        .route("/api/v1/machines/:name/pty/handoff", post(pty_handoff))
         .layer(axum::middleware::from_fn(security_headers_layer))
         .with_state(state)
 }
@@ -4112,6 +4500,7 @@ mod tests {
         for path in [
             "/api/v1/fleet",
             "/api/v1/stream",
+            "/api/v1/machines/box/pty/stream",
             "/metrics",
             "/auth/login",
             "/health",

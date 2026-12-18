@@ -3,5 +3,6 @@
 
 pub mod auth;
 pub mod fleet;
+pub mod pty;
 pub mod server;
 pub mod tenants;

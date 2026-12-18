@@ -217,6 +217,32 @@ try {
   .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center;
     flex-wrap: wrap; }
   .stack { margin-top: 12px; }
+  #pty-dialog { border: 1px solid var(--border); background: var(--panel-solid);
+    color: var(--fg); border-radius: var(--radius); padding: 16px; width: min(920px, 96vw); }
+  #pty-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+  #pty-screen { height: 320px; overflow: auto; margin: 8px 0; padding: 8px;
+    background: #05080f; color: #e9eff8; white-space: pre-wrap; }
+  #pty-screen div { min-height: 1em; }
+  .ansi-bold { font-weight: 700; }
+  .ansi-dim { opacity: 0.72; }
+  .ansi-italic { font-style: italic; }
+  .ansi-underline { text-decoration: underline; }
+  .ansi-fg-30 { color: #1a1a1a; }
+  .ansi-fg-31 { color: #ff6b6b; }
+  .ansi-fg-32 { color: #3ddc84; }
+  .ansi-fg-33 { color: #f5b83d; }
+  .ansi-fg-34 { color: #7aa8ff; }
+  .ansi-fg-35 { color: #d48cff; }
+  .ansi-fg-36 { color: #38e0c8; }
+  .ansi-fg-37 { color: #e9eff8; }
+  .ansi-fg-90 { color: #5b6b82; }
+  .ansi-fg-91 { color: #ff9a9a; }
+  .ansi-fg-92 { color: #8af0b8; }
+  .ansi-fg-93 { color: #ffd27a; }
+  .ansi-fg-94 { color: #b3cbff; }
+  .ansi-fg-95 { color: #e4b8ff; }
+  .ansi-fg-96 { color: #8ff3e4; }
+  .ansi-fg-97 { color: #ffffff; }
   #action-status { color: var(--muted); font-size: 13px; }
   footer { margin-top: 30px; padding-top: 14px;
     border-top: 1px solid var(--border); color: var(--faint);
@@ -400,6 +426,26 @@ try {
       <div class="actions"><span id="machine-status"></span></div>
       <pre id="machine-exec-out" class="mono"></pre>
     </div>
+    <dialog id="pty-dialog">
+      <div class="row"><strong id="pty-title">terminal</strong>
+        <span id="pty-status" class="badge">idle</span></div>
+      <div class="actions">
+        <button type="button" data-action="pty-80">80&#215;24</button>
+        <button type="button" data-action="pty-120">120&#215;36</button>
+        <button type="button" data-action="pty-takeover">Takeover</button>
+        <button type="button" data-action="pty-handoff">Handoff</button>
+        <button type="button" data-action="pty-clear">Clear</button>
+        <button type="button" data-action="pty-detach">Detach</button>
+      </div>
+      <pre id="pty-screen" class="mono"></pre>
+      <div class="actions">
+        <button type="button" data-action="pty-esc">Esc</button>
+        <button type="button" data-action="pty-c">Ctrl+C</button>
+        <button type="button" data-action="pty-d">Ctrl+D</button>
+        <button type="button" data-action="pty-l">Ctrl+L</button>
+        <button type="button" data-action="pty-tab">Tab</button>
+      </div>
+    </dialog>
   </section>
   <section>
     <h2>Tenants <span class="note">(live)</span></h2>
@@ -1099,6 +1145,7 @@ function renderMachines(machines) {
         actionButton("machine-start", name, "Start", false, enabled),
         actionButton("machine-stop", name, "Stop", false, enabled),
         actionButton("machine-exec", name, "Exec", false, enabled),
+        actionButton("machine-pty", name, "Terminal", false, enabled),
         actionButton("machine-rm", name, "Rm", true, enabled)
       ] }
     ];
@@ -1450,6 +1497,283 @@ function disconnect(silent) {
     streamBanner(null);
   }
 }
+var ptyOpen = false;
+var ptyMachine = "";
+var ptySession = null;
+var ptyAbort = null;
+var ptyChain = Promise.resolve();
+var ptyDecoder = null;
+var ptyPen = { bold: false, dim: false, italic: false, under: false, fg: "" };
+var ptyLine = null;
+var ptySpan = null;
+function ptyClass() {
+  var bits = [];
+  if (ptyPen.bold) bits.push("ansi-bold");
+  if (ptyPen.dim) bits.push("ansi-dim");
+  if (ptyPen.italic) bits.push("ansi-italic");
+  if (ptyPen.under) bits.push("ansi-underline");
+  if (ptyPen.fg) bits.push("ansi-fg-" + ptyPen.fg);
+  return bits.join(" ");
+}
+function ptyResetPen() {
+  ptyPen = { bold: false, dim: false, italic: false, under: false, fg: "" };
+  ptySpan = null;
+}
+function ptyClear() {
+  var pre = document.getElementById("pty-screen");
+  while (pre.firstChild) pre.removeChild(pre.firstChild);
+  ptyLine = document.createElement("div");
+  pre.appendChild(ptyLine);
+  ptySpan = null;
+  ptyResetPen();
+}
+function ptyEnsureSpan() {
+  var cls = ptyClass();
+  if (!ptySpan || ptySpan.className !== cls) {
+    ptySpan = document.createElement("span");
+    if (cls) ptySpan.className = cls;
+    ptyLine.appendChild(ptySpan);
+  }
+}
+function ptyWrite(ch) {
+  ptyEnsureSpan();
+  ptySpan.textContent += ch;
+}
+function ptyNewline() {
+  var pre = document.getElementById("pty-screen");
+  ptyLine = document.createElement("div");
+  pre.appendChild(ptyLine);
+  ptySpan = null;
+  while (pre.childNodes.length > 1000) pre.removeChild(pre.firstChild);
+  pre.scrollTop = pre.scrollHeight;
+}
+function ptyBackspace() {
+  if (!ptySpan || !ptySpan.textContent) return;
+  ptySpan.textContent = ptySpan.textContent.slice(0, -1);
+}
+function ptyBanned(cp) {
+  return (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0x200E || cp === 0x200F || (cp >= 0x80 && cp <= 0x9F);
+}
+function ptyApplySgr(raw) {
+  var parts = raw.length ? raw.split(";") : ["0"];
+  var i = 0;
+  while (i < parts.length) {
+    var n = parseInt(parts[i], 10);
+    if (isNaN(n)) { i++; continue; }
+    if (n === 0) ptyResetPen();
+    else if (n === 1) ptyPen.bold = true;
+    else if (n === 2) ptyPen.dim = true;
+    else if (n === 3) ptyPen.italic = true;
+    else if (n === 4) ptyPen.under = true;
+    else if (n === 22) { ptyPen.bold = false; ptyPen.dim = false; }
+    else if (n === 23) ptyPen.italic = false;
+    else if (n === 24) ptyPen.under = false;
+    else if ((n >= 30 && n <= 37) || (n >= 90 && n <= 97)) ptyPen.fg = String(n);
+    else if (n === 39) ptyPen.fg = "";
+    else if (n === 38 || n === 48) {
+      var mode = parseInt(parts[i + 1], 10);
+      if (mode === 5) i += 2;
+      else if (mode === 2) i += 4;
+      else i += 1;
+    }
+    i++;
+    ptySpan = null;
+  }
+}
+var ptyState = "ground";
+var ptyParams = "";
+function ptyFeed(text) {
+  var i, ch, cp, finalCode;
+  for (i = 0; i < text.length; i++) {
+    ch = text.charAt(i);
+    cp = text.charCodeAt(i);
+    if (ptyState === "ground") {
+      if (ch === "\n") ptyNewline();
+      else if (ch === "\r") { while (ptyLine.firstChild) ptyLine.removeChild(ptyLine.firstChild); ptySpan = null; }
+      else if (ch === "\t") ptyWrite("  ");
+      else if (ch === "\b") ptyBackspace();
+      else if (ch === "\u001b") ptyState = "esc";
+      else if (cp < 32 || cp === 127 || ptyBanned(cp)) continue;
+      else ptyWrite(ch);
+    } else if (ptyState === "esc") {
+      if (ch === "[") { ptyState = "csi"; ptyParams = ""; }
+      else if (ch === "]") { ptyState = "osc"; ptyParams = ""; }
+      else ptyState = "ground";
+    } else if (ptyState === "csi") {
+      if (ch === "\u001b") { ptyState = "esc"; continue; }
+      finalCode = cp;
+      if (finalCode >= 64 && finalCode <= 126) {
+        if (ch === "m") ptyApplySgr(ptyParams);
+        ptyState = "ground";
+        ptyParams = "";
+      } else ptyParams += ch;
+    } else if (ptyState === "osc") {
+      if (ch === "\u0007") ptyState = "ground";
+      else if (ch === "\u001b") ptyState = "osc-esc";
+    } else if (ptyState === "osc-esc") {
+      ptyState = "ground";
+    }
+  }
+}
+function ptyStatus(text) {
+  document.getElementById("pty-status").textContent = text;
+}
+function bytesToB64(bytes) {
+  var s = "";
+  var i;
+  for (i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+function b64ToBytes(b64) {
+  var bin = atob(b64);
+  var out = new Uint8Array(bin.length);
+  var i;
+  for (i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function ptyPost(path, body) {
+  if (!streamState.token) return ptyChain;
+  ptyChain = ptyChain.then(function () {
+    return fetch("/api/v1/machines/" + encodeURIComponent(ptyMachine) + path, {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + streamState.token,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(body)
+    });
+  }).catch(function () {});
+  return ptyChain;
+}
+function ptyBytes(bytes) {
+  if (!ptySession) return;
+  ptyPost("/pty/input", { session_id: ptySession, data_b64: bytesToB64(bytes) });
+}
+function ptyResize(cols, rows) {
+  if (!ptySession) return;
+  ptyPost("/pty/resize", { session_id: ptySession, cols: cols, rows: rows });
+}
+function ptyVerb(verb) {
+  if (!ptySession) return;
+  ptyPost("/pty/" + verb, { session_id: ptySession });
+}
+function ptyHandle(event, data) {
+  var msg;
+  try { msg = JSON.parse(data); } catch (e) { return; }
+  if (event === "ready") {
+    ptySession = msg.session_id || null;
+    ptyStatus("pane " + (msg.pane == null ? "?" : msg.pane));
+  } else if (event === "data" || event === "resync") {
+    if (event === "resync") {
+      ptyClear();
+      ptyDecoder = new TextDecoder("utf-8", { stream: true });
+    }
+    if (!ptyDecoder) ptyDecoder = new TextDecoder("utf-8", { stream: true });
+    var raw = msg.data_b64 || msg.text_b64 || "";
+    if (raw) ptyFeed(ptyDecoder.decode(b64ToBytes(raw), { stream: true }));
+  } else if (event === "activity") {
+    ptyStatus((msg.state || "idle") + (msg.detail ? " " + msg.detail : ""));
+  } else if (event === "exited") {
+    ptyStatus("exited " + (msg.code == null ? "" : msg.code));
+  } else if (event === "error") {
+    ptyStatus(msg.message || "error");
+  }
+}
+async function ptyConsume(res) {
+  var reader = res.body.getReader();
+  var decoder = new TextDecoder("utf-8", { stream: true });
+  var buf = "";
+  try {
+    for (;;) {
+      var chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+      var idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        var frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        var event = "message";
+        var data = "";
+        frame.split("\n").forEach(function (line) {
+          if (line.indexOf("event:") === 0) event = line.slice(6).trim();
+          else if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+        });
+        if (data) ptyHandle(event, data);
+      }
+    }
+  } catch (e) {}
+  if (ptyOpen) ptyStatus("detached");
+}
+function closePty() {
+  ptyOpen = false;
+  ptySession = null;
+  if (ptyAbort) {
+    try { ptyAbort.abort(); } catch (e) {}
+    ptyAbort = null;
+  }
+  var dlg = document.getElementById("pty-dialog");
+  if (dlg.open && dlg.close) dlg.close();
+  ptyStatus("idle");
+}
+async function connectPty(name) {
+  if (ptyAbort) { try { ptyAbort.abort(); } catch (e) {} }
+  ptyAbort = new AbortController();
+  ptyDecoder = new TextDecoder("utf-8", { stream: true });
+  var id = "web-";
+  var hex = "0123456789abcdef";
+  var n;
+  for (n = 0; n < 16; n++) id += hex.charAt(Math.floor(Math.random() * 16));
+  var url = "/api/v1/machines/" + encodeURIComponent(name) +
+    "/pty/stream?client_id=" + encodeURIComponent(id) + "&cols=80&rows=24";
+  var res;
+  try {
+    res = await fetch(url, {
+      headers: { "Authorization": "Bearer " + (streamState.token || "") },
+      signal: ptyAbort.signal
+    });
+  } catch (e) {
+    if (ptyOpen) ptyStatus("unreachable");
+    return;
+  }
+  if (!res.ok) { ptyStatus("failed " + res.status); return; }
+  ptyConsume(res);
+}
+function openPty(name) {
+  if (!name) return;
+  ptyMachine = name;
+  ptySession = null;
+  ptyOpen = true;
+  document.getElementById("pty-title").textContent = name;
+  ptyStatus("connecting");
+  ptyClear();
+  var dlg = document.getElementById("pty-dialog");
+  if (dlg.showModal && !dlg.open) dlg.showModal();
+  connectPty(name);
+}
+document.getElementById("pty-dialog").addEventListener("cancel", function (e) {
+  e.preventDefault();
+  ptyBytes([27]);
+});
+document.addEventListener("keydown", function (e) {
+  var dlg = document.getElementById("pty-dialog");
+  if (!ptyOpen || !dlg.open) return;
+  if (e.key === "Escape") { e.preventDefault(); ptyBytes([27]); return; }
+  if (e.ctrlKey && (e.key === "c" || e.key === "C")) { e.preventDefault(); ptyBytes([3]); return; }
+  if (e.ctrlKey && (e.key === "d" || e.key === "D")) { e.preventDefault(); ptyBytes([4]); return; }
+  if (e.ctrlKey && (e.key === "l" || e.key === "L")) { e.preventDefault(); ptyBytes([12]); return; }
+  if (e.key === "Tab") { e.preventDefault(); ptyBytes([9]); return; }
+  if (e.key === "Enter") { e.preventDefault(); ptyBytes([13]); return; }
+  if (e.key === "Backspace") { e.preventDefault(); ptyBytes([127]); return; }
+  if (e.key === "ArrowUp") { e.preventDefault(); ptyBytes([27, 91, 65]); return; }
+  if (e.key === "ArrowDown") { e.preventDefault(); ptyBytes([27, 91, 66]); return; }
+  if (e.key === "ArrowRight") { e.preventDefault(); ptyBytes([27, 91, 67]); return; }
+  if (e.key === "ArrowLeft") { e.preventDefault(); ptyBytes([27, 91, 68]); return; }
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    ptyBytes(Array.from(new TextEncoder().encode(e.key)));
+  }
+});
 document.addEventListener("click", function (e) {
   var el = e.target;
   var action = (el && el.dataset) ? el.dataset.action : null;
@@ -1465,6 +1789,18 @@ document.addEventListener("click", function (e) {
   else if (action === "machine-stop") doMachineControl(el.dataset.id, "stop", false);
   else if (action === "machine-exec") doMachineExec(el.dataset.id);
   else if (action === "machine-rm") doMachineControl(el.dataset.id, "rm", true);
+  else if (action === "machine-pty") openPty(el.dataset.id);
+  else if (action === "pty-80") ptyResize(80, 24);
+  else if (action === "pty-120") ptyResize(120, 36);
+  else if (action === "pty-takeover") ptyVerb("takeover");
+  else if (action === "pty-handoff") ptyVerb("handoff");
+  else if (action === "pty-clear") ptyClear();
+  else if (action === "pty-detach") closePty();
+  else if (action === "pty-esc") ptyBytes([27]);
+  else if (action === "pty-c") ptyBytes([3]);
+  else if (action === "pty-d") ptyBytes([4]);
+  else if (action === "pty-l") ptyBytes([12]);
+  else if (action === "pty-tab") ptyBytes([9]);
 });
 document.getElementById("policy-select").addEventListener("change", function (e) {
   doPolicy(e.target.value);

@@ -761,3 +761,324 @@ async fn audit_attributes_emailless_sso_by_subject() {
     assert!(body.contains("by sso:user-123 [operator]"), "{body}");
     assert!(!body.contains("local console"), "{body}");
 }
+
+async fn spawn_machines(
+    tag: &str,
+    ha: Option<runner::ha::HaCoordinator>,
+    tenant_file: Option<std::path::PathBuf>,
+) -> (
+    runner::test_support::TempDir,
+    String,
+    std::sync::Arc<runner::control_plane::auth::SessionStore>,
+    std::path::PathBuf,
+) {
+    let (dir_guard, ledger) = hermetic_ledger(tag);
+    let machines = dir_guard.path().join("machines");
+    std::fs::create_dir_all(&machines).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = runner::control_plane::server::AppState::new(
+        runner::control_plane::fleet::FleetRegistry::new(),
+        runner::control_plane::auth::SessionStore::new(Duration::from_secs(60)),
+        None,
+        None,
+        None,
+        Some(ledger),
+    )
+    .with_machines_dir(machines.clone());
+    if let Some(path) = tenant_file {
+        state = state.with_tenant_file(path);
+    }
+    if let Some(ha) = ha {
+        state = state.with_ha(ha);
+    }
+    let sessions = state.sessions.clone();
+    tokio::spawn(async move { runner::control_plane::server::serve_on(listener, state).await });
+    for _ in 0..50 {
+        if reqwest::get(format!("{base}/health")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (dir_guard, base, sessions, machines)
+}
+
+fn plant_microvm(dir: &std::path::Path, name: &str, running: bool, tenant: Option<&str>) {
+    use runner::fs::machine::{
+        MachineBackend, MachineState, MachineStore, NewMachineSpec, WorkloadProfile,
+    };
+    let store = MachineStore::open(dir.to_path_buf(), 16, 4).unwrap();
+    let mut spec = NewMachineSpec::named(
+        name,
+        MachineBackend::Microvm,
+        WorkloadProfile::AgentWorkspace,
+    );
+    spec.tenant_id = tenant.map(str::to_string);
+    store.create_machine(&spec).unwrap();
+    if running {
+        store.update_state(name, MachineState::Running).unwrap();
+        let run = dir.join(name).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::File::create(run.join("v.sock")).unwrap();
+    }
+}
+
+fn pty_stream_query(base: &str, name: &str, cols: u16) -> String {
+    format!("{base}/api/v1/machines/{name}/pty/stream?client_id=browser&cols={cols}&rows=24")
+}
+
+#[tokio::test]
+async fn pty_routes_gate_auth_role_size_state_tenant_and_ha() {
+    let (_dir, base, sessions, machines) = spawn_machines("pty-gates", None, None).await;
+    let http = reqwest::Client::new();
+    let missing = http
+        .get(pty_stream_query(&base, "box", 80))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let viewer = sessions.create(Some("v@x.y".to_string()), vec![]).await;
+    let viewer_res = http
+        .get(pty_stream_query(&base, "box", 80))
+        .bearer_auth(&viewer.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let operator = sessions
+        .create(Some("o@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let bad_size = http
+        .get(pty_stream_query(&base, "box", 0))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_size.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let unknown = http
+        .get(pty_stream_query(&base, "box", 80))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+    plant_microvm(&machines, "box", false, None);
+    let stopped = http
+        .get(pty_stream_query(&base, "box", 80))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), reqwest::StatusCode::CONFLICT);
+
+    let tenant_path = _dir.path().join("tenants.json");
+    let mut tenants =
+        runner::control_plane::tenants::TenantStore::open(tenant_path.clone()).unwrap();
+    let (_record, beta_key) = tenants
+        .create_tenant("beta", "Beta", 4, Vec::new())
+        .unwrap();
+    drop(tenants);
+    let (_dir2, base2, _sessions2, machines2) =
+        spawn_machines("pty-tenant", None, Some(tenant_path)).await;
+    // The tenant file was created in the first temp dir. Point the
+    // second server at a copy next to its own machines.
+    let _ = base2;
+    let _ = machines2;
+    plant_microvm(&machines, "owned", false, Some("acme"));
+    // Re-bind is unnecessary: the first server has no tenant file.
+    // Open a third plane that shares the planted store and the key.
+    let shared_tenants = _dir.path().join("tenants.json");
+    let (_dir3, base3, _sessions3, machines3) =
+        spawn_machines("pty-tenant-live", None, Some(shared_tenants)).await;
+    plant_microvm(&machines3, "owned", false, Some("acme"));
+    let foreign = http
+        .get(pty_stream_query(&base3, "owned", 80))
+        .bearer_auth(&beta_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let (_dir4, base4, sessions4, _machines4) = spawn_machines(
+        "pty-ha",
+        Some(runner::ha::HaCoordinator::memory("standby-1", 30_000)),
+        None,
+    )
+    .await;
+    let ha_operator = sessions4
+        .create(Some("h@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let fenced = http
+        .get(pty_stream_query(&base4, "box", 80))
+        .bearer_auth(&ha_operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fenced.status(), reqwest::StatusCode::CONFLICT);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_stream_round_trips_ready_data_input_resize_and_takeover() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let (_dir, base, sessions, machines) = spawn_machines("pty-mux", None, None).await;
+    plant_microvm(&machines, "box", true, None);
+    let listen =
+        runner::sandbox::vsock::guest_listen_path(&machines.join("box").join("run").join("v.sock"));
+    let guest = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !listen.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mux listener never bound"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut stream = UnixStream::connect(&listen).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        assert!(std::str::from_utf8(&line).unwrap().contains("mux/v1"));
+        let welcome = runner::guest_agent::mux::ControlMsg::Welcome {
+            slot_token: "0123456789abcdef0123456789abcdef".to_string(),
+            membership_gen: 1,
+            panes: vec![1],
+            heartbeat_ms: 30_000,
+        }
+        .frame(0, 0)
+        .unwrap();
+        stream.write_all(&welcome.encode()).unwrap();
+        let data = runner::guest_agent::mux::MuxFrame {
+            pane: 1,
+            seq: 4,
+            kind: runner::guest_agent::mux::FrameKind::Data,
+            payload: b"hi".to_vec(),
+        };
+        stream.write_all(&data.encode()).unwrap();
+        let mut saw_input = false;
+        let mut saw_resize = false;
+        let mut saw_take = false;
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            let mut header = [0u8; 15];
+            if let Err(err) = stream.read_exact(&mut header) {
+                seen.push(format!("read-header: {err}"));
+                break;
+            }
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let mut rest = vec![0u8; len - 15];
+            stream.read_exact(&mut rest).unwrap();
+            let mut bytes = header.to_vec();
+            bytes.extend_from_slice(&rest);
+            let frame = runner::guest_agent::mux::MuxFrame::decode(&bytes)
+                .unwrap()
+                .0;
+            seen.push(format!("{:?} {}", frame.kind, frame.payload.len()));
+            match frame.kind {
+                runner::guest_agent::mux::FrameKind::Data if frame.payload == b"abc" => {
+                    saw_input = true;
+                }
+                runner::guest_agent::mux::FrameKind::Resize => {
+                    let (cols, rows) =
+                        runner::guest_agent::mux::decode_resize(&frame.payload).unwrap();
+                    if cols == 100 && rows == 30 {
+                        saw_resize = true;
+                    }
+                }
+                runner::guest_agent::mux::FrameKind::Control => {
+                    if let Ok(runner::guest_agent::mux::ControlMsg::Takeover { pane: 1 }) =
+                        runner::guest_agent::mux::ControlMsg::decode(&frame.payload)
+                    {
+                        saw_take = true;
+                    }
+                }
+                _ => {}
+            }
+            if saw_input && saw_resize && saw_take {
+                break;
+            }
+        }
+        (saw_input, saw_resize, saw_take, seen)
+    });
+    let operator = sessions
+        .create(Some("o@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let http = reqwest::Client::new();
+    let mut res = http
+        .get(pty_stream_query(&base, "box", 80))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(header_str(&res, "x-accel-buffering"), "no");
+    let mut body = String::new();
+    let read = async {
+        while !(body.contains("event: ready") && body.contains("event: data")) {
+            let Some(chunk) = res.chunk().await.unwrap() else {
+                break;
+            };
+            body.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        body
+    };
+    let body = tokio::time::timeout(Duration::from_secs(8), read)
+        .await
+        .expect("pty sse");
+    assert!(body.contains("event: ready"), "{body}");
+    assert!(body.contains("aGk="), "{body}");
+    let session_id = {
+        let pat = "\"session_id\":\"";
+        let start = body.find(pat).expect("session") + pat.len();
+        let end = body[start..].find('"').unwrap();
+        body[start..start + end].to_string()
+    };
+    let input = http
+        .post(format!("{base}/api/v1/machines/box/pty/input"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({ "session_id": session_id, "data": "abc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(input.status(), reqwest::StatusCode::OK);
+    let resize = http
+        .post(format!("{base}/api/v1/machines/box/pty/resize"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({ "session_id": session_id, "cols": 100, "rows": 30 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resize.status(), reqwest::StatusCode::OK);
+    let takeover = http
+        .post(format!("{base}/api/v1/machines/box/pty/takeover"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({ "session_id": session_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(takeover.status(), reqwest::StatusCode::OK);
+    let (saw_input, saw_resize, saw_take, seen) =
+        tokio::task::spawn_blocking(|| guest.join().unwrap())
+            .await
+            .unwrap();
+    assert!(saw_input, "input frame, saw {seen:?}");
+    assert!(saw_resize, "resize frame");
+    assert!(saw_take, "takeover frame");
+}
