@@ -17,7 +17,9 @@ use super::peer::parse_job_requirements;
 use super::proto::{
     JobAccept, JobOffer, JobResult, JoinAccept, JoinAnnounce, NodeOrigin, PeerMessage, PROTO_TAG,
 };
-use super::stun::{local_addr_for, select_endpoint};
+use super::stun::{
+    collect_dial_candidates, local_addr_for, race_candidates, select_endpoint, StunCandidateFilter,
+};
 use super::transport::{Endpoint, PeerHandler, PeerTransport};
 use crate::config::{PeerRecord, RunnerConfig};
 use crate::governor::supervisor::SharedState;
@@ -202,25 +204,7 @@ impl CoordinatorRole {
         let Some(path) = &self.persist_path else {
             return;
         };
-        let mut stored = match RunnerConfig::load_from(path) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("runner: load config for peer persist failed: {e}");
-                return;
-            }
-        };
-        if let Some(existing) = stored
-            .peers
-            .iter_mut()
-            .find(|p| p.node_id == record.node_id)
-        {
-            *existing = record.clone();
-        } else {
-            stored.peers.push(record.clone());
-        }
-        if let Err(e) = stored.save_to(path) {
-            eprintln!("runner: persist peer {} failed: {e}", record.node_id);
-        }
+        persist_peer_at(path, record);
     }
 
     /// Drop peers idle past the TTL from live state and the
@@ -314,6 +298,28 @@ fn load_invite_nonces(path: &Path) -> Result<HashMap<String, u64>, String> {
         .collect())
 }
 
+fn persist_peer_at(path: &Path, record: &PeerRecord) {
+    let mut stored = match RunnerConfig::load_from(path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("runner: load config for peer persist failed: {e}");
+            return;
+        }
+    };
+    if let Some(existing) = stored
+        .peers
+        .iter_mut()
+        .find(|peer| peer.node_id == record.node_id)
+    {
+        *existing = record.clone();
+    } else {
+        stored.peers.push(record.clone());
+    }
+    if let Err(e) = stored.save_to(path) {
+        eprintln!("runner: persist peer {} failed: {e}", record.node_id);
+    }
+}
+
 fn persist_invite_nonces(path: &Path, nonces: &HashMap<String, u64>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -392,6 +398,49 @@ impl PeerHandler for CoordinatorRole {
             // Initiate immediately so activation doesn't wait for an offer.
             if let Err(e) = tx.initiate(&record.node_id).await {
                 eprintln!("runner: peer handshake with {} failed: {e}", record.node_id);
+            }
+            // A single candidate is the immediate path above. Extra UDP
+            // candidates race; a backup win replaces the stored endpoint.
+            if let Endpoint::Udp(observed) = src {
+                let local_ip = local_addr_for(observed).unwrap_or_else(|| observed.ip());
+                let cands = collect_dial_candidates(
+                    observed,
+                    &announce,
+                    local_ip,
+                    None,
+                    &StunCandidateFilter::default(),
+                );
+                if cands.len() > 1 {
+                    let tx = tx.clone();
+                    let node_id = record.node_id.clone();
+                    let chosen = endpoint.to_string();
+                    let state = self.state.clone();
+                    let persist_path = self.persist_path.clone();
+                    tokio::spawn(async move {
+                        match race_candidates(&tx, &node_id, &cands).await {
+                            Ok((winner, _)) if winner.to_string() != chosen => {
+                                let mut guard = state.write().await;
+                                let Some(mut updated) = guard
+                                    .peers()
+                                    .into_iter()
+                                    .find(|peer| peer.node_id == node_id)
+                                else {
+                                    return;
+                                };
+                                updated.endpoint = Some(winner.to_string());
+                                guard.add_peer(updated.clone());
+                                drop(guard);
+                                if let Some(path) = persist_path {
+                                    persist_peer_at(&path, &updated);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("runner: candidate race for {node_id} failed: {e}")
+                            }
+                        }
+                    });
+                }
             }
         })
     }

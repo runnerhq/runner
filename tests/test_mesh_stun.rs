@@ -25,9 +25,10 @@ use runner::mesh::proto::{
 };
 use runner::mesh::roles::{CoordinatorRole, PeerExecutor, PeerRole};
 use runner::mesh::stun::{
-    build_binding_response, classify_nat, discover_reflexive_addr, discover_via_transport,
-    local_addr_for, resolve_stun_servers, select_endpoint, stun_servers, NatClass,
-    STUN_MAGIC_COOKIE, STUN_TXID_LEN,
+    build_binding_response, classify_nat, collect_dial_candidates, discover_reflexive_addr,
+    discover_via_transport, local_addr_for, race_candidates, resolve_stun_servers,
+    resolve_stun_servers_filtered, select_endpoint, stun_servers, CandidateSource, NatClass,
+    ProbeCandidate, StunCandidateFilter, RACE_STAGGER, STUN_MAGIC_COOKIE, STUN_TXID_LEN,
 };
 use runner::mesh::transport::{Endpoint, PeerHandler, PeerTransport, TransportConfig};
 
@@ -669,4 +670,204 @@ async fn stun_silence_fails_closed_without_stall() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("deadline"), "{err}");
+}
+
+fn parse_addr(text: &str) -> SocketAddr {
+    text.parse().unwrap()
+}
+
+#[test]
+fn stun_filter_blocks_ssrf_targets_and_honors_allowlist() {
+    let filter = StunCandidateFilter::default();
+    let blocked = [
+        "1.1.1.1:0",
+        "127.0.0.1:3478",
+        "[::ffff:127.0.0.1]:3478",
+        "[::ffff:169.254.169.254]:80",
+        "169.254.169.254:80",
+        "[fe80::1]:1",
+        "10.1.2.3:1",
+        "172.16.0.1:1",
+        "192.168.1.1:1",
+        "[fc00::1]:1",
+        "224.0.0.1:1",
+        "0.0.0.0:1",
+        "192.0.2.1:1",
+        "255.255.255.255:1",
+        "[::]:1",
+        "[ff02::1]:1",
+    ];
+    for text in blocked {
+        assert!(
+            !filter.allows_addr(parse_addr(text)),
+            "{text} must be blocked"
+        );
+    }
+    assert!(filter.allows_addr(parse_addr("1.1.1.1:3478")));
+    assert!(filter.allows_addr(parse_addr("[2606:4700:4700::1111]:3478")));
+    assert!(
+        filter.allows_addr_or_allowlist(parse_addr("127.0.0.1:3478"), &["127.0.0.1".to_string()],)
+    );
+    assert!(!filter.allows_addr_or_allowlist(parse_addr("127.0.0.1:3478"), &[]));
+}
+
+#[tokio::test]
+async fn filtered_resolver_drops_blocked_literals() {
+    let filter = StunCandidateFilter::default();
+    let kept = resolve_stun_servers_filtered(
+        &["127.0.0.1:3478".to_string(), "1.1.1.1:3478".to_string()],
+        &filter,
+        &[],
+    )
+    .await;
+    assert_eq!(kept, vec![parse_addr("1.1.1.1:3478")]);
+    let allowed = resolve_stun_servers_filtered(
+        &["127.0.0.1:3478".to_string()],
+        &filter,
+        &["127.0.0.1:3478".to_string()],
+    )
+    .await;
+    assert_eq!(allowed, vec![parse_addr("127.0.0.1:3478")]);
+}
+
+fn dial_announce(lan: Option<&str>, reflexive: Option<&str>) -> JoinAnnounce {
+    JoinAnnounce {
+        proto: PROTO_TAG.to_string(),
+        node_id: "bob".to_string(),
+        pubkey_b64: "KEY".to_string(),
+        token: "runner1.e30.sig".to_string(),
+        listen_port: 40001,
+        max_cores: 4,
+        max_ram_mb: 8192,
+        max_vram_mb: None,
+        capabilities: Vec::new(),
+        reflexive: reflexive.map(str::to_string),
+        lan: lan.map(str::to_string),
+        host_id: None,
+        node_origin: runner::mesh::proto::NodeOrigin::OwnHardware,
+    }
+}
+
+#[test]
+fn collect_keeps_observed_documentation_address_and_drops_metadata_reflexive() {
+    let src = parse_addr("203.0.113.9:45001");
+    let local: IpAddr = "192.168.1.5".parse().unwrap();
+    let filter = StunCandidateFilter::default();
+    let cands = collect_dial_candidates(
+        src,
+        &dial_announce(Some("192.168.1.10:40001"), Some("169.254.169.254:80")),
+        local,
+        None,
+        &filter,
+    );
+    assert_eq!(cands[0].source, CandidateSource::LanMdns);
+    assert!(cands
+        .iter()
+        .any(|cand| cand.addr == src && cand.source == CandidateSource::Observed));
+    assert!(cands
+        .iter()
+        .all(|cand| cand.addr != parse_addr("169.254.169.254:80")));
+    let public = collect_dial_candidates(
+        src,
+        &dial_announce(None, Some("1.1.1.1:3478")),
+        local,
+        Some(NatClass::Cone),
+        &filter,
+    );
+    assert!(public
+        .iter()
+        .any(|cand| cand.source == CandidateSource::StunReflexive));
+    let symmetric = collect_dial_candidates(
+        src,
+        &dial_announce(None, Some("1.1.1.1:3478")),
+        local,
+        Some(NatClass::Symmetric),
+        &filter,
+    );
+    assert!(symmetric
+        .iter()
+        .all(|cand| cand.source != CandidateSource::StunReflexive));
+}
+
+struct SilentHandler;
+
+impl PeerHandler for SilentHandler {
+    fn on_announce<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _announce: JoinAnnounce,
+        _src: Endpoint,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+
+    fn on_established<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _node_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+
+    fn on_message<'a>(
+        &'a self,
+        _tx: &'a PeerTransport,
+        _node_id: &'a str,
+        _msg: PeerMessage,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+}
+
+#[tokio::test]
+async fn race_candidates_establishes_on_the_second_probe() {
+    let coord_keys = generate_keypair();
+    let peer_keys = generate_keypair();
+    let coord = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: coord_keys.clone(),
+        },
+        Arc::new(SilentHandler),
+    )
+    .await
+    .unwrap();
+    let peer = PeerTransport::spawn(
+        TransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            keys: peer_keys.clone(),
+        },
+        Arc::new(SilentHandler),
+    )
+    .await
+    .unwrap();
+    peer.add_session("coord", &coord_keys.public_b64, coord.local_addr())
+        .await
+        .unwrap();
+    let hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole = hole.local_addr().unwrap();
+    coord
+        .add_session("bob", &peer_keys.public_b64, blackhole)
+        .await
+        .unwrap();
+    let cands = [
+        ProbeCandidate {
+            addr: blackhole,
+            source: CandidateSource::Observed,
+            rtt_ms: None,
+        },
+        ProbeCandidate {
+            addr: peer.local_addr(),
+            source: CandidateSource::LanMdns,
+            rtt_ms: None,
+        },
+    ];
+    let started = std::time::Instant::now();
+    let (winner, metrics) = race_candidates(&coord, "bob", &cands).await.unwrap();
+    assert_eq!(winner, peer.local_addr());
+    assert!(started.elapsed() >= RACE_STAGGER);
+    assert_eq!(metrics.wins, 1);
+    assert!(metrics.loss_1k >= 1);
+    // Keep the blackhole socket alive until the race finishes.
+    drop(hole);
 }

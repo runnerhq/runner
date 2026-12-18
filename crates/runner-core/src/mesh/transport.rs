@@ -78,7 +78,7 @@ use super::proto::{
 };
 use super::stun::{
     build_binding_request, looks_like_stun_response, parse_binding_response, random_txid,
-    STUN_HEADER_LEN,
+    PathMetrics, STUN_HEADER_LEN,
 };
 
 /// Role callbacks for inbound traffic. Manual futures (no async-trait
@@ -174,12 +174,26 @@ enum Cmd {
         server: SocketAddr,
         reply: oneshot::Sender<Result<SocketAddr, String>>,
     },
+    ProbeCandidate {
+        node_id: String,
+        endpoint: SocketAddr,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ActiveUdpEndpoint {
+        node_id: String,
+        reply: oneshot::Sender<Result<Option<SocketAddr>, String>>,
+    },
+    ReadPathMetrics {
+        node_id: String,
+        reply: oneshot::Sender<Result<Option<PathMetrics>, String>>,
+    },
 }
 
 struct SessionEntry {
     session: WireGuardSession,
     endpoint: Endpoint,
     established: bool,
+    metrics: Option<PathMetrics>,
 }
 
 struct Waiter {
@@ -231,6 +245,7 @@ impl PeerTransport {
             relay_to_node: HashMap::new(),
             waiters: HashMap::new(),
             stun_pending: Vec::new(),
+            probe_starts: HashMap::new(),
         }));
         Ok(this)
     }
@@ -379,6 +394,30 @@ impl PeerTransport {
         .await
     }
 
+    /// Bind one more UDP candidate without dropping the others, and
+    /// transmit a forced handshake initiation.
+    pub async fn probe_candidate(&self, node_id: &str, endpoint: SocketAddr) -> Result<(), String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::ProbeCandidate {
+            node_id,
+            endpoint,
+            reply,
+        })
+        .await
+    }
+
+    /// UDP endpoint currently selected for `node_id`.
+    pub async fn active_udp_endpoint(&self, node_id: &str) -> Result<Option<SocketAddr>, String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::ActiveUdpEndpoint { node_id, reply }).await
+    }
+
+    /// Metrics recorded when a probe won, if any.
+    pub async fn path_metrics(&self, node_id: &str) -> Result<Option<PathMetrics>, String> {
+        let node_id = node_id.to_string();
+        Self::roundtrip(&self.cmd, |reply| Cmd::ReadPathMetrics { node_id, reply }).await
+    }
+
     /// Proactively start the Noise handshake (post-announce on the
     /// coordinator side, so activation doesn't wait for an offer).
     pub async fn initiate(&self, node_id: &str) -> Result<(), String> {
@@ -406,6 +445,7 @@ struct Pump {
     relay_to_node: HashMap<[u8; 32], String>,
     waiters: HashMap<(String, u64), Waiter>,
     stun_pending: Vec<StunPending>,
+    probe_starts: HashMap<SocketAddr, Instant>,
 }
 
 async fn pump(mut p: Pump) {
@@ -491,6 +531,7 @@ impl Pump {
                                 session,
                                 endpoint,
                                 established: false,
+                                metrics: None,
                             },
                         );
                         let _ = reply.send(Ok(()));
@@ -612,7 +653,54 @@ impl Pump {
                 });
                 self.transmit(Endpoint::Udp(server), &request).await;
             }
+            Cmd::ProbeCandidate {
+                node_id,
+                endpoint,
+                reply,
+            } => {
+                let result = self.probe_candidate(&node_id, endpoint).await;
+                let _ = reply.send(result);
+            }
+            Cmd::ActiveUdpEndpoint { node_id, reply } => {
+                let endpoint = self
+                    .sessions
+                    .get(&node_id)
+                    .and_then(|entry| match entry.endpoint {
+                        Endpoint::Udp(addr) => Some(addr),
+                        Endpoint::Relay(_) => None,
+                    });
+                let _ = reply.send(Ok(endpoint));
+            }
+            Cmd::ReadPathMetrics { node_id, reply } => {
+                let metrics = self.sessions.get(&node_id).and_then(|entry| entry.metrics);
+                let _ = reply.send(Ok(metrics));
+            }
         }
+    }
+
+    /// Bind `endpoint` alongside any in-flight candidates and transmit
+    /// a forced initiation. Does not clear earlier bindings.
+    async fn probe_candidate(&mut self, node_id: &str, endpoint: SocketAddr) -> Result<(), String> {
+        if !self.sessions.contains_key(node_id) {
+            return Err(format!("unknown peer node: {node_id}"));
+        }
+        if let Some(entry) = self.sessions.get_mut(node_id) {
+            if !entry.established {
+                entry.endpoint = Endpoint::Udp(endpoint);
+            }
+        }
+        self.addr_to_node.insert(endpoint, node_id.to_string());
+        self.probe_starts.insert(endpoint, Instant::now());
+        let bytes = self
+            .sessions
+            .get_mut(node_id)
+            .ok_or_else(|| format!("unknown peer node: {node_id}"))?
+            .session
+            .force_initiate_handshake()?;
+        if !bytes.is_empty() {
+            self.transmit(Endpoint::Udp(endpoint), &bytes).await;
+        }
+        Ok(())
     }
 
     /// Encode + encrypt + transmit one message on a known session.
@@ -744,6 +832,12 @@ impl Pump {
         };
         match event {
             SessionEvent::Reply(out) => {
+                // Handshake progress adopts the source that answered
+                // and drops the other in-flight candidate bindings.
+                if first == 1 || first == 2 {
+                    self.adopt(src, node_id);
+                    self.note_path_win(node_id, src);
+                }
                 let endpoint = self.sessions[node_id].endpoint;
                 self.transmit(endpoint, &out).await;
                 self.flush(node_id).await;
@@ -755,8 +849,9 @@ impl Pump {
                 }
             }
             SessionEvent::ToTunnel(packet) => {
-                self.mark_established(node_id).await;
                 self.adopt(src, node_id);
+                self.note_path_win(node_id, src);
+                self.mark_established(node_id).await;
                 match decode_message(&packet) {
                     Ok(PeerMessage::JobAccept(accept)) => {
                         // Keyed by sender AND job: one peer's accept
@@ -785,6 +880,33 @@ impl Pump {
                 self.flush(node_id).await;
             }
             SessionEvent::Invalid => {}
+        }
+    }
+
+    /// Record the first winning probe. Later packets keep that sample.
+    fn note_path_win(&mut self, node_id: &str, src: Endpoint) {
+        let Endpoint::Udp(addr) = src else {
+            return;
+        };
+        let already = self
+            .sessions
+            .get(node_id)
+            .is_some_and(|entry| entry.metrics.is_some());
+        if already {
+            return;
+        }
+        let rtt = self
+            .probe_starts
+            .get(&addr)
+            .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        if let Some(entry) = self.sessions.get_mut(node_id) {
+            entry.metrics = Some(PathMetrics {
+                rtt_ewma_ms: rtt,
+                loss_1k: 0,
+                last_ok: Instant::now(),
+                wins: 1,
+            });
         }
     }
 

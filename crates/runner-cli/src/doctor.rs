@@ -1721,11 +1721,17 @@ fn nat_verdict(facts: &NatFacts) -> Check {
 /// symmetric — the mesh degrades gracefully in all three cases.
 async fn check_nat(config: &runner_core::config::RunnerConfig) -> Check {
     use runner_core::mesh::stun::{
-        discover_via_transport, local_addr_for, resolve_stun_servers, stun_servers,
+        discover_via_transport, local_addr_for, resolve_stun_servers_filtered, stun_servers,
+        StunCandidateFilter,
     };
     use runner_core::mesh::transport::{PeerTransport, TransportConfig};
 
-    let servers = resolve_stun_servers(&stun_servers(&config.mesh)).await;
+    let servers = resolve_stun_servers_filtered(
+        &stun_servers(&config.mesh),
+        &StunCandidateFilter::default(),
+        &config.mesh.stun_allowlist,
+    )
+    .await;
     if servers.is_empty() {
         return nat_verdict(&NatFacts {
             reflexive: None,

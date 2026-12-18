@@ -236,8 +236,10 @@ pub async fn spawn_peer_transport(config: &RunnerConfig, state: SharedState, str
     };
     state.write().await.set_peer_transport(tx.clone());
     eprintln!("runner: WAN peer transport on 0.0.0.0:{port}");
-    let stun_servers = runner_core::mesh::stun::resolve_stun_servers(
+    let stun_servers = runner_core::mesh::stun::resolve_stun_servers_filtered(
         &runner_core::mesh::stun::stun_servers(&config.mesh),
+        &runner_core::mesh::stun::StunCandidateFilter::default(),
+        &config.mesh.stun_allowlist,
     )
     .await;
     // Self-discovery for JoinAccept replies (detached: accepts carry no

@@ -263,6 +263,19 @@ impl WireGuardSession {
         }
     }
 
+    /// Send a fresh initiation even when a handshake is already in
+    /// progress. Staggered probes need bytes on the wire; the
+    /// empty-datagram path returns `Done` in that case.
+    pub fn force_initiate_handshake(&mut self) -> Result<Vec<u8>, String> {
+        let mut dst = vec![0u8; WG_BUF_SIZE];
+        match self.tunn.format_handshake_initiation(&mut dst, true) {
+            TunnResult::WriteToNetwork(bytes) => Ok(bytes.to_vec()),
+            TunnResult::Done => Ok(Vec::new()),
+            TunnResult::Err(e) => Err(format!("handshake failed: {e:?}")),
+            _ => Err("unexpected handshake result".to_string()),
+        }
+    }
+
     /// Feed one UDP datagram (source optional until roaming) into the
     /// session. Single-step: exactly one boringtun call, so a `Reply`
     /// is always exactly one transmittable datagram.

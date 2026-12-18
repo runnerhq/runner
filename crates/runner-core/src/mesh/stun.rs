@@ -409,6 +409,323 @@ pub fn select_endpoint(
     (src, "observed")
 }
 
+/// Default-deny gate for STUN servers and reflexive dial targets.
+/// Every flag defaults to the strict setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StunCandidateFilter {
+    /// Accept globally routable unicast that is not otherwise blocked.
+    pub allow_public: bool,
+    /// Reject `127.0.0.0/8` and `::1`.
+    pub block_loopback: bool,
+    /// Reject RFC 1918 and `fc00::/7`.
+    pub block_private: bool,
+    /// Reject `169.254.0.0/16` and `fe80::/10`.
+    pub block_link_local: bool,
+}
+
+impl Default for StunCandidateFilter {
+    fn default() -> Self {
+        Self {
+            allow_public: true,
+            block_loopback: true,
+            block_private: true,
+            block_link_local: true,
+        }
+    }
+}
+
+/// Map an IPv4-mapped IPv6 address back to IPv4 before class checks.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+fn is_unspecified_block(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.is_unspecified(),
+    }
+}
+
+fn is_multicast_block(ip: IpAddr) -> bool {
+    ip.is_multicast()
+}
+
+fn is_reserved_v4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] >= 240,
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_documentation_v4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 192 && o[1] == 0 && o[2] == 2
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => (v6.octets()[0] & 0xfe) == 0xfc,
+    }
+}
+
+fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+impl StunCandidateFilter {
+    /// Class check for one IP after IPv4-mapped canonicalization.
+    pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
+        if is_unspecified_block(ip)
+            || is_multicast_block(ip)
+            || is_reserved_v4(ip)
+            || is_documentation_v4(ip)
+        {
+            return false;
+        }
+        if self.block_loopback && is_loopback_ip(ip) {
+            return false;
+        }
+        if self.block_private && is_private_ip(ip) {
+            return false;
+        }
+        if self.block_link_local && is_link_local_ip(ip) {
+            return false;
+        }
+        self.allow_public
+    }
+
+    /// Reject port 0, then apply [`Self::allows_ip`].
+    pub fn allows_addr(&self, addr: SocketAddr) -> bool {
+        if addr.port() == 0 {
+            return false;
+        }
+        self.allows_ip(addr.ip())
+    }
+
+    /// [`Self::allows_addr`], or an explicit allowlist hit.
+    ///
+    /// A `SocketAddr` entry must match the canonical address and port.
+    /// An `IpAddr` entry matches that IP on any port.
+    pub fn allows_addr_or_allowlist(&self, addr: SocketAddr, allowlist: &[String]) -> bool {
+        if self.allows_addr(addr) {
+            return true;
+        }
+        let canon = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
+        allowlist.iter().any(|entry| {
+            if let Ok(listed) = entry.parse::<SocketAddr>() {
+                let listed = SocketAddr::new(canonical_ip(listed.ip()), listed.port());
+                listed == canon
+            } else if let Ok(ip) = entry.parse::<IpAddr>() {
+                canonical_ip(ip) == canon.ip()
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Where a dial candidate came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSource {
+    /// The address the announce datagram arrived from.
+    Observed,
+    /// STUN-mapped address advertised by the peer.
+    StunReflexive,
+    /// Same-subnet LAN address from the announce.
+    LanMdns,
+    /// Relay association. Not produced by [`collect_dial_candidates`].
+    Relay,
+}
+
+/// One address the dialer may probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeCandidate {
+    pub addr: SocketAddr,
+    pub source: CandidateSource,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Outcome of a winning probe. Not serialized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathMetrics {
+    pub rtt_ewma_ms: f64,
+    pub loss_1k: u16,
+    pub last_ok: std::time::Instant,
+    pub wins: u32,
+}
+
+/// Delay between staggered dial attempts.
+pub const RACE_STAGGER: Duration = Duration::from_millis(250);
+
+/// Resolve STUN servers and drop addresses the filter rejects.
+///
+/// DNS answers are all inspected. Blocked addresses are logged and
+/// skipped. [`resolve_stun_servers`] stays unfiltered for loopback tests.
+pub async fn resolve_stun_servers_filtered(
+    servers: &[String],
+    filter: &StunCandidateFilter,
+    allowlist: &[String],
+) -> Vec<SocketAddr> {
+    let mut resolved = Vec::new();
+    for server in servers {
+        if let Ok(addr) = server.parse::<SocketAddr>() {
+            push_filtered(&mut resolved, addr, filter, allowlist);
+            continue;
+        }
+        match tokio::net::lookup_host(server.as_str()).await {
+            Ok(addrs) => {
+                let mut any = false;
+                for addr in addrs {
+                    any = true;
+                    push_filtered(&mut resolved, addr, filter, allowlist);
+                }
+                if !any {
+                    eprintln!("runner: STUN server {server} resolved to nothing; skipped");
+                }
+            }
+            Err(e) => eprintln!("runner: STUN server {server} unresolvable ({e}); skipped"),
+        }
+    }
+    resolved
+}
+
+fn push_filtered(
+    out: &mut Vec<SocketAddr>,
+    addr: SocketAddr,
+    filter: &StunCandidateFilter,
+    allowlist: &[String],
+) {
+    if filter.allows_addr_or_allowlist(addr, allowlist) {
+        let canon = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    } else {
+        eprintln!("runner: STUN server {addr} blocked by SSRF filter; skipped");
+    }
+}
+
+fn push_candidate(out: &mut Vec<ProbeCandidate>, addr: SocketAddr, source: CandidateSource) {
+    if out.iter().any(|cand| cand.addr == addr) {
+        return;
+    }
+    out.push(ProbeCandidate {
+        addr,
+        source,
+        rtt_ms: None,
+    });
+}
+
+/// Dial order: same-subnet LAN, then the observed source, then a
+/// filtered reflexive. Symmetric NAT skips the reflexive candidate
+/// because that mapping is destination-specific.
+pub fn collect_dial_candidates(
+    src: SocketAddr,
+    announce: &JoinAnnounce,
+    local_ip: IpAddr,
+    nat: Option<NatClass>,
+    filter: &StunCandidateFilter,
+) -> Vec<ProbeCandidate> {
+    let mut out = Vec::new();
+    if let Some(lan) = &announce.lan {
+        if let Ok(addr) = lan.parse::<SocketAddr>() {
+            let ip = canonical_ip(addr.ip());
+            if same_subnet(ip, canonical_ip(local_ip)) && !is_link_local_ip(ip) {
+                push_candidate(
+                    &mut out,
+                    SocketAddr::new(ip, addr.port()),
+                    CandidateSource::LanMdns,
+                );
+            }
+        }
+    }
+    push_candidate(&mut out, src, CandidateSource::Observed);
+    if !matches!(nat, Some(NatClass::Symmetric)) {
+        if let Some(reflexive) = &announce.reflexive {
+            if let Ok(addr) = reflexive.parse::<SocketAddr>() {
+                if filter.allows_addr(addr) {
+                    let ip = canonical_ip(addr.ip());
+                    push_candidate(
+                        &mut out,
+                        SocketAddr::new(ip, addr.port()),
+                        CandidateSource::StunReflexive,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Probe candidates 250 ms apart. The first established UDP endpoint wins.
+pub async fn race_candidates(
+    tx: &PeerTransport,
+    node_id: &str,
+    cands: &[ProbeCandidate],
+) -> Result<(SocketAddr, PathMetrics), String> {
+    if cands.is_empty() {
+        return Err("no dial candidates".to_string());
+    }
+    let mut probed = 0u32;
+    for (index, cand) in cands.iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(RACE_STAGGER).await;
+        }
+        if tx.established(node_id).await.unwrap_or(false) {
+            break;
+        }
+        tx.probe_candidate(node_id, cand.addr).await?;
+        probed += 1;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if tx.established(node_id).await.unwrap_or(false) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("no candidate established for {node_id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let addr = tx
+        .active_udp_endpoint(node_id)
+        .await?
+        .ok_or_else(|| format!("peer {node_id} established without a UDP endpoint"))?;
+    let mut metrics = tx.path_metrics(node_id).await?.unwrap_or(PathMetrics {
+        rtt_ewma_ms: 0.0,
+        loss_1k: 0,
+        last_ok: std::time::Instant::now(),
+        wins: 1,
+    });
+    let losses = probed.saturating_sub(1);
+    metrics.loss_1k = u16::try_from(losses).unwrap_or(u16::MAX);
+    metrics.wins = 1;
+    Ok((addr, metrics))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

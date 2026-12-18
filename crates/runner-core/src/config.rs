@@ -112,6 +112,11 @@ pub struct MeshConfig {
     /// still works; same-subnet dialing still works).
     #[serde(default)]
     pub stun_servers: Option<Vec<String>>,
+    /// Addresses the SSRF filter must still allow. Empty means no
+    /// exceptions. Omitted from serialized config when empty so older
+    /// files stay unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stun_allowlist: Vec<String>,
     /// Coordinator HTTP relay bind (`IP:port`). Unset disables the
     /// listener. Cleartext: loopback or a TLS terminator in front.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2939,6 +2944,8 @@ mod tests {
         let off: RunnerConfig = toml::from_str("[mesh]\nstun_servers = []\n").unwrap();
         assert_eq!(off.mesh.stun_servers, Some(vec![]));
         assert!(stun_servers(&off.mesh).is_empty());
+        assert!(unset.stun_allowlist.is_empty());
+        assert!(custom.mesh.stun_allowlist.is_empty());
     }
 
     #[test]

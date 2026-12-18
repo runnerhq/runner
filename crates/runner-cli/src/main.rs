@@ -1009,9 +1009,15 @@ async fn cmd_join(
 /// socket at announce time; this never fails the join.
 async fn report_nat_diagnostic(config: &RunnerConfig) {
     use runner_core::mesh::stun::{
-        discover_reflexive_addr, resolve_stun_servers, stun_servers, STUN_TIMEOUT,
+        discover_reflexive_addr, resolve_stun_servers_filtered, stun_servers, StunCandidateFilter,
+        STUN_TIMEOUT,
     };
-    let servers = resolve_stun_servers(&stun_servers(&config.mesh)).await;
+    let servers = resolve_stun_servers_filtered(
+        &stun_servers(&config.mesh),
+        &StunCandidateFilter::default(),
+        &config.mesh.stun_allowlist,
+    )
+    .await;
     let Some(server) = servers.first() else {
         return;
     };
