@@ -223,6 +223,11 @@ try {
   #pty-screen { height: 320px; overflow: auto; margin: 8px 0; padding: 8px;
     background: #05080f; color: #e9eff8; white-space: pre-wrap; }
   #pty-screen div { min-height: 1em; }
+  #screen-dialog { border: 1px solid var(--border); background: var(--panel-solid);
+    color: var(--fg); border-radius: var(--radius); padding: 16px; width: min(920px, 96vw); }
+  #screen-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+  #cu-canvas { width: 100%; height: auto; background: #05080f; margin: 8px 0;
+    image-rendering: pixelated; }
   .ansi-bold { font-weight: 700; }
   .ansi-dim { opacity: 0.72; }
   .ansi-italic { font-style: italic; }
@@ -444,6 +449,22 @@ try {
         <button type="button" data-action="pty-d">Ctrl+D</button>
         <button type="button" data-action="pty-l">Ctrl+L</button>
         <button type="button" data-action="pty-tab">Tab</button>
+      </div>
+    </dialog>
+    <dialog id="screen-dialog">
+      <div class="row"><strong id="screen-title">screen</strong>
+        <span id="screen-status" class="badge">Idle</span></div>
+      <div class="actions">
+        <button type="button" data-action="screen-take">Take Control</button>
+        <button type="button" data-action="screen-hand">Hand Back</button>
+        <button type="button" data-action="screen-close">Close</button>
+      </div>
+      <canvas id="cu-canvas" width="2" height="2"></canvas>
+      <div class="actions">
+        <button type="button" data-action="screen-meta">Meta</button>
+        <button type="button" data-action="screen-alttab">Alt+Tab</button>
+        <button type="button" data-action="screen-ctrlw">Ctrl+W</button>
+        <button type="button" data-action="screen-esc">Esc</button>
       </div>
     </dialog>
   </section>
@@ -1146,6 +1167,7 @@ function renderMachines(machines) {
         actionButton("machine-stop", name, "Stop", false, enabled),
         actionButton("machine-exec", name, "Exec", false, enabled),
         actionButton("machine-pty", name, "Terminal", false, enabled),
+        actionButton("machine-screen", name, "Screen", false, enabled),
         actionButton("machine-rm", name, "Rm", true, enabled)
       ] }
     ];
@@ -1774,6 +1796,160 @@ document.addEventListener("keydown", function (e) {
     ptyBytes(Array.from(new TextEncoder().encode(e.key)));
   }
 });
+var screenMachine = "";
+var screenGen = 1;
+var screenAbort = null;
+var screenOpen = false;
+var screenFbW = 2;
+var screenFbH = 2;
+function screenStatus(text) {
+  document.getElementById("screen-status").textContent = text;
+}
+function mapFb(clientX, clientY, viewW, viewH, fbW, fbH, dpr) {
+  if (!(viewW > 0) || !(viewH > 0) || !(dpr > 0) || !(fbW > 0) || !(fbH > 0)) return null;
+  if (!isFinite(clientX) || !isFinite(clientY)) return null;
+  var x = clientX / viewW * fbW;
+  var y = clientY / viewH * fbH;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  if (x >= fbW) x = fbW - 1;
+  if (y >= fbH) y = fbH - 1;
+  return [Math.floor(x), Math.floor(y)];
+}
+function screenPost(path, body) {
+  if (!streamState.token) return Promise.resolve();
+  return fetch("/api/v1/machines/" + encodeURIComponent(screenMachine) + path, {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + streamState.token,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  }).then(function (res) { return res.json().then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
+    .catch(function () { return { ok: false, status: 0, data: {} }; });
+}
+function screenArb(action, kind) {
+  var body = { action: action };
+  if (kind) body.actor_kind = kind;
+  screenPost("/arbitration", body).then(function (res) {
+    if (res.data && res.data.generation != null) screenGen = res.data.generation;
+    if (res.data && res.data.owner) {
+      var label = res.data.owner === "human" ? "Human" : (res.data.owner === "agent" ? "Agent" : "Idle");
+      screenStatus(label + " " + screenGen);
+    }
+  });
+}
+function screenKey(key) {
+  screenPost("/input", {
+    generation: screenGen,
+    actor_kind: "human",
+    action: { type: "press_key", key: key }
+  }).then(function (res) {
+    if (res.data && res.data.generation != null) screenGen = res.data.generation;
+    if (res.data && res.data.applied === false) screenStatus(res.data.fenced_reason || "fenced");
+  });
+}
+function screenClick(ev) {
+  var canvas = document.getElementById("cu-canvas");
+  var rect = canvas.getBoundingClientRect();
+  var dpr = window.devicePixelRatio || 1;
+  var mapped = mapFb(ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height, screenFbW, screenFbH, dpr);
+  if (!mapped) return;
+  screenPost("/input", {
+    generation: screenGen,
+    actor_kind: "human",
+    action: { type: "click", x: mapped[0], y: mapped[1], button: "left" }
+  }).then(function (res) {
+    if (res.data && res.data.generation != null) screenGen = res.data.generation;
+    if (res.data && res.data.applied === false) screenStatus(res.data.fenced_reason || "fenced");
+  });
+}
+function drawTile(tile) {
+  var canvas = document.getElementById("cu-canvas");
+  var ctx = canvas.getContext("2d");
+  var img = new Image();
+  img.onload = function () { ctx.drawImage(img, tile.x, tile.y); };
+  img.src = "data:image/png;base64," + tile.png_b64;
+}
+function screenFrame(msg) {
+  var canvas = document.getElementById("cu-canvas");
+  if (msg.width && msg.height && (canvas.width !== msg.width || canvas.height !== msg.height)) {
+    screenFbW = msg.width;
+    screenFbH = msg.height;
+    canvas.width = msg.width;
+    canvas.height = msg.height;
+  }
+  (msg.tiles || []).forEach(drawTile);
+}
+function screenHandle(event, data) {
+  var msg;
+  try { msg = JSON.parse(data); } catch (e) { return; }
+  if (event === "frame") screenFrame(msg);
+}
+async function screenConsume(res) {
+  var reader = res.body.getReader();
+  var decoder = new TextDecoder("utf-8", { stream: true });
+  var buf = "";
+  try {
+    for (;;) {
+      var chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+      var idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        var frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        var event = "message";
+        var data = "";
+        frame.split("\n").forEach(function (line) {
+          if (line.indexOf("event:") === 0) event = line.slice(6).trim();
+          else if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+        });
+        if (data) screenHandle(event, data);
+      }
+    }
+  } catch (e) {}
+}
+function closeScreen() {
+  screenOpen = false;
+  if (screenAbort) {
+    try { screenAbort.abort(); } catch (e) {}
+    screenAbort = null;
+  }
+  var dlg = document.getElementById("screen-dialog");
+  if (dlg.open && dlg.close) dlg.close();
+  screenStatus("Idle");
+}
+async function connectScreen(name) {
+  if (screenAbort) { try { screenAbort.abort(); } catch (e) {} }
+  screenAbort = new AbortController();
+  var url = "/api/v1/machines/" + encodeURIComponent(name) + "/screen/stream";
+  var res;
+  try {
+    res = await fetch(url, {
+      headers: { "Authorization": "Bearer " + (streamState.token || "") },
+      signal: screenAbort.signal
+    });
+  } catch (e) {
+    if (screenOpen) screenStatus("unreachable");
+    return;
+  }
+  if (!res.ok) { screenStatus("failed " + res.status); return; }
+  screenConsume(res);
+  screenArb("snapshot", null);
+}
+function openScreen(name) {
+  if (!name) return;
+  screenMachine = name;
+  screenOpen = true;
+  screenGen = 1;
+  document.getElementById("screen-title").textContent = name;
+  screenStatus("Idle");
+  var dlg = document.getElementById("screen-dialog");
+  if (dlg.showModal && !dlg.open) dlg.showModal();
+  connectScreen(name);
+}
+document.getElementById("cu-canvas").addEventListener("click", screenClick);
 document.addEventListener("click", function (e) {
   var el = e.target;
   var action = (el && el.dataset) ? el.dataset.action : null;
@@ -1790,6 +1966,14 @@ document.addEventListener("click", function (e) {
   else if (action === "machine-exec") doMachineExec(el.dataset.id);
   else if (action === "machine-rm") doMachineControl(el.dataset.id, "rm", true);
   else if (action === "machine-pty") openPty(el.dataset.id);
+  else if (action === "machine-screen") openScreen(el.dataset.id);
+  else if (action === "screen-take") screenArb("acquire", "human");
+  else if (action === "screen-hand") screenArb("hand_back", null);
+  else if (action === "screen-close") closeScreen();
+  else if (action === "screen-meta") screenKey("Meta");
+  else if (action === "screen-alttab") screenKey("Alt+Tab");
+  else if (action === "screen-ctrlw") screenKey("Ctrl+W");
+  else if (action === "screen-esc") screenKey("Esc");
   else if (action === "pty-80") ptyResize(80, 24);
   else if (action === "pty-120") ptyResize(120, 36);
   else if (action === "pty-takeover") ptyVerb("takeover");

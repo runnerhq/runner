@@ -69,6 +69,8 @@ pub struct AppState {
     pub machines_config: Option<runner_core::config::SandboxMachinesConfig>,
     /// Browser PTY sessions (Fetch SSE + POST, no WebSocket).
     pub web_pty: Arc<super::pty::WebPtyRegistry>,
+    /// Computer-use lock and framebuffer fanout.
+    pub computer_use: Arc<super::computer_use::ComputerUseState>,
 }
 
 impl AppState {
@@ -98,6 +100,7 @@ impl AppState {
             machines_dir: None,
             machines_config: None,
             web_pty: Arc::new(super::pty::WebPtyRegistry::new()),
+            computer_use: Arc::new(super::computer_use::ComputerUseState::new()),
         }
     }
 
@@ -320,6 +323,10 @@ fn pty_stream_path(path: &str) -> bool {
     path.starts_with("/api/v1/machines/") && path.ends_with("/pty/stream")
 }
 
+fn screen_stream_path(path: &str) -> bool {
+    path.starts_with("/api/v1/machines/") && path.ends_with("/screen/stream")
+}
+
 /// Stamp every response with a hashed CSP and the anti-framing set.
 /// Document routes get the full HTML policy; everything else gets
 /// `default-src 'none'`. Does not touch `content-type` or `location`.
@@ -351,7 +358,7 @@ async fn security_headers_layer(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    if path == "/api/v1/stream" || pty_stream_path(&path) {
+    if path == "/api/v1/stream" || pty_stream_path(&path) || screen_stream_path(&path) {
         headers.insert(
             axum::http::HeaderName::from_static("x-accel-buffering"),
             axum::http::HeaderValue::from_static("no"),
@@ -3411,6 +3418,247 @@ async fn pty_handoff(
     .await
 }
 
+fn owner_name(owner: super::computer_use::ArbitrationOwner) -> &'static str {
+    match owner {
+        super::computer_use::ArbitrationOwner::Idle => "idle",
+        super::computer_use::ArbitrationOwner::HumanTakeover => "human",
+        super::computer_use::ArbitrationOwner::AgentActive => "agent",
+    }
+}
+
+fn parse_owner(kind: &str) -> Result<super::computer_use::ArbitrationOwner, String> {
+    match kind {
+        "human" => Ok(super::computer_use::ArbitrationOwner::HumanTakeover),
+        "agent" => Ok(super::computer_use::ArbitrationOwner::AgentActive),
+        _ => Err(format!("actor_kind {kind:?} must be human or agent")),
+    }
+}
+
+fn arbitration_json(snap: &super::computer_use::ArbitrationSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "generation": snap.generation,
+        "owner": owner_name(snap.owner),
+        "owner_actor": snap.owner_actor,
+        "ro_viewers": snap.ro_viewers,
+    })
+}
+
+fn action_kind(action: &runner_sandbox::a11y::ComputerInputAction) -> &'static str {
+    use runner_sandbox::a11y::ComputerInputAction;
+    match action {
+        ComputerInputAction::Click { .. } => "click",
+        ComputerInputAction::DoubleClick { .. } => "double_click",
+        ComputerInputAction::Move { .. } => "move",
+        ComputerInputAction::Drag { .. } => "drag",
+        ComputerInputAction::TypeText { .. } => "type_text",
+        ComputerInputAction::PressKey { .. } => "press_key",
+        ComputerInputAction::Scroll { .. } => "scroll",
+    }
+}
+
+fn tile_json(tile: &runner_sandbox::display::DirtyTile) -> serde_json::Value {
+    serde_json::json!({
+        "x": tile.x,
+        "y": tile.y,
+        "w": tile.w,
+        "h": tile.h,
+        "png_b64": base64::engine::general_purpose::STANDARD.encode(&tile.png),
+    })
+}
+
+fn frame_sse(frame: &super::computer_use::FrameEvent) -> axum::response::sse::Event {
+    let tiles: Vec<_> = frame.tiles.iter().map(tile_json).collect();
+    axum::response::sse::Event::default()
+        .event("frame")
+        .json_data(serde_json::json!({
+            "seq": frame.seq,
+            "width": frame.width,
+            "height": frame.height,
+            "tiles": tiles,
+        }))
+        .unwrap_or_else(|_| axum::response::sse::Event::default().event("error"))
+}
+
+async fn screen_stream(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let caller = match pty_prepare(&state, &headers, &name).await {
+        Ok((caller, _)) => caller,
+        Err(response) => return *response,
+    };
+    let sub = match state.computer_use.displays.subscribe(&name) {
+        Ok(sub) => sub,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let expires_at = match &caller {
+        MachineCaller::Session(grant) => grant.expires_at,
+        MachineCaller::Tenant(_) => None,
+    };
+    let events = futures_util::stream::unfold(sub, move |mut sub| async move {
+        if grant_expired(expires_at, Instant::now()) {
+            return None;
+        }
+        let frame = sub.recv().await?;
+        if grant_expired(expires_at, Instant::now()) {
+            return None;
+        }
+        let event = Ok::<_, axum::Error>(frame_sse(&frame));
+        Some((event, sub))
+    });
+    axum::response::Sse::new(events).into_response()
+}
+
+async fn a11y_probe(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    if let Err(response) = pty_prepare(&state, &headers, &name).await {
+        return *response;
+    }
+    let probe = state.computer_use.a11y_probe();
+    Json(serde_json::json!({
+        "backend": probe.backend,
+        "available": probe.available,
+        "detail": probe.detail,
+    }))
+    .into_response()
+}
+
+async fn arbitration_get(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    if let Err(response) = pty_prepare(&state, &headers, &name).await {
+        return *response;
+    }
+    let snap = state.computer_use.locks.snapshot(&name, Instant::now());
+    Json(arbitration_json(&snap)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ArbitrationBody {
+    action: String,
+    #[serde(default)]
+    actor_kind: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+async fn arbitration_post(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<ArbitrationBody>,
+) -> axum::response::Response {
+    let (caller, _) = match pty_prepare(&state, &headers, &name).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let now = Instant::now();
+    let result = match body.action.as_str() {
+        "snapshot" => Ok(state.computer_use.locks.snapshot(&name, now).generation),
+        "acquire" => {
+            let kind = match body.actor_kind.as_deref().map(parse_owner) {
+                Some(Ok(kind)) => kind,
+                Some(Err(error)) => return api_error(StatusCode::BAD_REQUEST, error),
+                None => return api_error(StatusCode::BAD_REQUEST, "acquire needs actor_kind"),
+            };
+            let ttl = std::time::Duration::from_secs(body.ttl_secs.unwrap_or(60).clamp(1, 3600));
+            state
+                .computer_use
+                .locks
+                .acquire(&name, kind, &caller.actor(), ttl, now)
+        }
+        "hand_back" => state
+            .computer_use
+            .locks
+            .hand_back(&name, &caller.actor(), now),
+        _ => return api_error(StatusCode::BAD_REQUEST, "unknown arbitration action"),
+    };
+    match result {
+        Ok(generation) => {
+            audit_mutation(
+                &state,
+                crate::audit::LogLevel::Info,
+                format!(
+                    "{} arbitration {} gen {generation} on machine '{name}'",
+                    caller.actor(),
+                    body.action
+                ),
+            )
+            .await;
+            let snap = state.computer_use.locks.snapshot(&name, now);
+            Json(arbitration_json(&snap)).into_response()
+        }
+        Err(error) => api_error(StatusCode::CONFLICT, error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ComputerInputBody {
+    generation: u64,
+    actor_kind: String,
+    action: runner_sandbox::a11y::ComputerInputAction,
+}
+
+async fn computer_input(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(body): Json<ComputerInputBody>,
+) -> axum::response::Response {
+    let (caller, _) = match pty_prepare(&state, &headers, &name).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let kind = match parse_owner(&body.actor_kind) {
+        Ok(kind) => kind,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let now = Instant::now();
+    let generation = match state
+        .computer_use
+        .locks
+        .fence_action(&name, body.generation, kind, now)
+    {
+        Ok(generation) => generation,
+        Err(reason) => {
+            let snap = state.computer_use.locks.snapshot(&name, now);
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "applied": false,
+                    "generation": snap.generation,
+                    "fenced_reason": reason,
+                })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(error) = runner_sandbox::a11y::validate_computer_input(&body.action) {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    audit_mutation(
+        &state,
+        crate::audit::LogLevel::Info,
+        format!(
+            "{} input {} gen {generation} on machine '{name}'",
+            caller.actor(),
+            action_kind(&body.action)
+        ),
+    )
+    .await;
+    Json(serde_json::json!({
+        "applied": true,
+        "generation": generation,
+    }))
+    .into_response()
+}
+
 /// Build the router (pure constructor; integration-tested over TCP).
 pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -3461,6 +3709,13 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/v1/machines/:name/pty/resize", post(pty_resize))
         .route("/api/v1/machines/:name/pty/takeover", post(pty_takeover))
         .route("/api/v1/machines/:name/pty/handoff", post(pty_handoff))
+        .route("/api/v1/machines/:name/screen/stream", get(screen_stream))
+        .route("/api/v1/machines/:name/a11y", get(a11y_probe))
+        .route(
+            "/api/v1/machines/:name/arbitration",
+            get(arbitration_get).post(arbitration_post),
+        )
+        .route("/api/v1/machines/:name/input", post(computer_input))
         .layer(axum::middleware::from_fn(security_headers_layer))
         .with_state(state)
 }

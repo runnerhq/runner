@@ -1,7 +1,9 @@
 //! Ephemeral execution environment: wrapped official worker,
 //! mount isolation, network boundary, and the multi-tier [`driver`] engine.
 
+pub mod a11y;
 pub mod conpty;
+pub mod display;
 pub mod driver;
 pub mod ebpf;
 pub mod egress;

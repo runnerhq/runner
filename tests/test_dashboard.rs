@@ -1082,3 +1082,225 @@ async fn pty_stream_round_trips_ready_data_input_resize_and_takeover() {
     assert!(saw_resize, "resize frame");
     assert!(saw_take, "takeover frame");
 }
+
+async fn spawn_computer_use(
+    tag: &str,
+    ha: Option<runner::ha::HaCoordinator>,
+    tenant_file: Option<std::path::PathBuf>,
+) -> (
+    runner::test_support::TempDir,
+    String,
+    std::sync::Arc<runner::control_plane::auth::SessionStore>,
+    std::path::PathBuf,
+    std::sync::Arc<runner::control_plane::computer_use::ComputerUseState>,
+) {
+    let (dir_guard, ledger) = hermetic_ledger(tag);
+    let machines = dir_guard.path().join("machines");
+    std::fs::create_dir_all(&machines).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = runner::control_plane::server::AppState::new(
+        runner::control_plane::fleet::FleetRegistry::new(),
+        runner::control_plane::auth::SessionStore::new(Duration::from_secs(60)),
+        None,
+        None,
+        None,
+        Some(ledger),
+    )
+    .with_machines_dir(machines.clone());
+    if let Some(path) = tenant_file {
+        state = state.with_tenant_file(path);
+    }
+    if let Some(ha) = ha {
+        state = state.with_ha(ha);
+    }
+    let sessions = state.sessions.clone();
+    let computer_use = state.computer_use.clone();
+    tokio::spawn(async move { runner::control_plane::server::serve_on(listener, state).await });
+    for _ in 0..50 {
+        if reqwest::get(format!("{base}/health")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (dir_guard, base, sessions, machines, computer_use)
+}
+
+#[tokio::test]
+async fn computer_use_routes_gate_auth_role_tenant_and_ha() {
+    let (_dir, base, sessions, machines, _cu) = spawn_computer_use("cu-gates", None, None).await;
+    let http = reqwest::Client::new();
+    let missing = http
+        .get(format!("{base}/api/v1/machines/box/a11y"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let viewer = sessions.create(Some("v@x.y".to_string()), vec![]).await;
+    let viewer_res = http
+        .get(format!("{base}/api/v1/machines/box/screen/stream"))
+        .bearer_auth(&viewer.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let tenant_path = _dir.path().join("tenants.json");
+    let mut tenants =
+        runner::control_plane::tenants::TenantStore::open(tenant_path.clone()).unwrap();
+    let (_record, beta_key) = tenants
+        .create_tenant("beta", "Beta", 4, Vec::new())
+        .unwrap();
+    drop(tenants);
+    let (_dir2, base2, _sessions2, machines2, _cu2) =
+        spawn_computer_use("cu-tenant", None, Some(tenant_path)).await;
+    plant_microvm(&machines2, "owned", false, Some("acme"));
+    let foreign = http
+        .post(format!("{base2}/api/v1/machines/owned/input"))
+        .bearer_auth(&beta_key)
+        .json(&serde_json::json!({
+            "generation": 1,
+            "actor_kind": "agent",
+            "action": { "type": "click", "x": 0.0, "y": 0.0, "button": "left" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+    let _ = machines;
+
+    let (_dir3, base3, sessions3, _machines3, _cu3) = spawn_computer_use(
+        "cu-ha",
+        Some(runner::ha::HaCoordinator::memory("standby-1", 30_000)),
+        None,
+    )
+    .await;
+    let operator = sessions3
+        .create(Some("h@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let fenced = http
+        .get(format!("{base3}/api/v1/machines/box/arbitration"))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fenced.status(), reqwest::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn computer_use_fences_stale_generations_and_human_takeover() {
+    let (_dir, base, sessions, machines, _cu) = spawn_computer_use("cu-fence", None, None).await;
+    plant_microvm(&machines, "box", false, None);
+    let operator = sessions
+        .create(Some("o@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let http = reqwest::Client::new();
+    let acquired = http
+        .post(format!("{base}/api/v1/machines/box/arbitration"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({ "action": "acquire", "actor_kind": "agent" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acquired.status(), reqwest::StatusCode::OK);
+    let acquired: serde_json::Value = acquired.json().await.unwrap();
+    assert_eq!(acquired["generation"], 2);
+
+    let stale = http
+        .post(format!("{base}/api/v1/machines/box/input"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({
+            "generation": 1,
+            "actor_kind": "agent",
+            "action": { "type": "click", "x": 1.0, "y": 1.0, "button": "left" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+    let stale: serde_json::Value = stale.json().await.unwrap();
+    assert_eq!(stale["applied"], false);
+    assert!(
+        stale["fenced_reason"]
+            .as_str()
+            .unwrap()
+            .contains("stale generation"),
+        "{stale}"
+    );
+
+    let human = http
+        .post(format!("{base}/api/v1/machines/box/arbitration"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({ "action": "acquire", "actor_kind": "human" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(human.status(), reqwest::StatusCode::OK);
+    let human: serde_json::Value = human.json().await.unwrap();
+    let generation = human["generation"].as_u64().unwrap();
+    let blocked = http
+        .post(format!("{base}/api/v1/machines/box/input"))
+        .bearer_auth(&operator.token)
+        .json(&serde_json::json!({
+            "generation": generation,
+            "actor_kind": "agent",
+            "action": { "type": "press_key", "key": "Esc" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::CONFLICT);
+    let blocked: serde_json::Value = blocked.json().await.unwrap();
+    assert_eq!(blocked["applied"], false);
+    assert!(
+        blocked["fenced_reason"]
+            .as_str()
+            .unwrap()
+            .contains("human takeover"),
+        "{blocked}"
+    );
+}
+
+#[tokio::test]
+async fn screen_stream_emits_a_png_tile() {
+    let (_dir, base, sessions, machines, computer_use) =
+        spawn_computer_use("cu-screen", None, None).await;
+    plant_microvm(&machines, "box", false, None);
+    let rgba = vec![
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255,
+    ];
+    computer_use.displays.push("box", 2, 2, &rgba).unwrap();
+    let operator = sessions
+        .create(Some("o@x.y".to_string()), vec!["ops".to_string()])
+        .await;
+    let http = reqwest::Client::new();
+    let mut res = http
+        .get(format!("{base}/api/v1/machines/box/screen/stream"))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(header_str(&res, "x-accel-buffering"), "no");
+    let mut body = String::new();
+    let read = async {
+        while !body.contains("event: frame") {
+            let Some(chunk) = res.chunk().await.unwrap() else {
+                break;
+            };
+            body.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        body
+    };
+    let body = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("screen sse");
+    assert!(body.contains("event: frame"), "{body}");
+    let pat = "\"png_b64\":\"";
+    let start = body.find(pat).expect("png") + pat.len();
+    let end = body[start..].find('"').unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&body[start..start + end])
+        .unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{bytes:?}");
+}
