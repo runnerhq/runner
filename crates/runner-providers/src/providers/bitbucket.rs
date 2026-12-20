@@ -176,6 +176,8 @@ pub struct BitbucketClient {
     api_base: String,
     http: reqwest::Client,
     cached: tokio::sync::Mutex<Option<(String, Instant)>>,
+    pacer: Arc<super::pacing::ForgePacer>,
+    org: String,
 }
 
 impl BitbucketClient {
@@ -208,7 +210,31 @@ impl BitbucketClient {
             api_base: API_BASE.to_string(),
             http,
             cached: tokio::sync::Mutex::new(None),
+            pacer: Arc::new(super::pacing::ForgePacer::new()),
+            org: "bitbucket".to_string(),
         }
+    }
+
+    pub fn with_pacer(mut self, pacer: Arc<super::pacing::ForgePacer>) -> Self {
+        self.pacer = pacer;
+        self
+    }
+
+    pub fn with_org(mut self, org: impl Into<String>) -> Self {
+        self.org = org.into();
+        self
+    }
+
+    pub fn pacer(&self) -> &Arc<super::pacing::ForgePacer> {
+        &self.pacer
+    }
+
+    pub fn org(&self) -> &str {
+        &self.org
+    }
+
+    fn set_pacer(&mut self, pacer: Arc<super::pacing::ForgePacer>) {
+        self.pacer = pacer;
     }
 
     /// Point the OAuth grant at a custom token URL (tests).
@@ -277,6 +303,10 @@ impl BitbucketClient {
 
     /// Fetch a fresh OAuth token (client credentials grant).
     async fn refresh_token(&self) -> Result<(String, Instant)> {
+        let _permit = self
+            .pacer
+            .acquire(&self.org, super::pacing::ForgeLane::Claim)
+            .await;
         let res = self
             .http
             .post(&self.token_url)
@@ -285,6 +315,7 @@ impl BitbucketClient {
             .send()
             .await
             .context("bitbucket oauth failed")?;
+        super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
         if !res.status().is_success() {
             anyhow::bail!("bitbucket oauth: HTTP {}", res.status());
         }
@@ -319,6 +350,10 @@ impl BitbucketClient {
             .steps_endpoint(workspace, repo_slug, runner_uuid)
             .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
+        let _permit = self
+            .pacer
+            .acquire(&self.org, super::pacing::ForgeLane::Poll)
+            .await;
         let res = self
             .http
             .get(url)
@@ -326,6 +361,7 @@ impl BitbucketClient {
             .send()
             .await
             .context("bitbucket steps poll failed")?;
+        super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
         if res.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -351,6 +387,10 @@ impl BitbucketClient {
             .log_endpoint(workspace, repo_slug, step_uuid)
             .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
+        let _permit = self
+            .pacer
+            .acquire(&self.org, super::pacing::ForgeLane::Trace)
+            .await;
         let res = self
             .http
             .post(url)
@@ -359,6 +399,7 @@ impl BitbucketClient {
             .send()
             .await
             .context("bitbucket log append failed")?;
+        super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
         if !res.status().is_success() {
             anyhow::bail!("bitbucket log append: HTTP {}", res.status());
         }
@@ -377,18 +418,40 @@ impl BitbucketClient {
             .status_endpoint(workspace, repo_slug, step_uuid)
             .map_err(anyhow::Error::msg)?;
         let token = self.bearer_token().await?;
-        let res = self
-            .http
-            .put(url)
-            .bearer_auth(token)
-            .json(&BitbucketStepStatus::completed(success))
-            .send()
-            .await
-            .context("bitbucket step update failed")?;
-        if !res.status().is_success() {
-            anyhow::bail!("bitbucket step update: HTTP {}", res.status());
+        let mut last_status = None;
+        for attempt in 0..super::pacing::COMPLETION_MAX_ATTEMPTS {
+            let _permit = self
+                .pacer
+                .acquire(&self.org, super::pacing::ForgeLane::Completion)
+                .await;
+            let res = self
+                .http
+                .put(url.clone())
+                .bearer_auth(&token)
+                .json(&BitbucketStepStatus::completed(success))
+                .send()
+                .await
+                .context("bitbucket step update failed")?;
+            super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
+            if res.status().is_success() {
+                return Ok(());
+            }
+            last_status = Some(res.status());
+            let retry = matches!(
+                res.status(),
+                reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) && attempt + 1 < super::pacing::COMPLETION_MAX_ATTEMPTS;
+            drop(_permit);
+            if retry {
+                self.pacer.wait_floor(&self.org).await;
+                continue;
+            }
+            break;
         }
-        Ok(())
+        anyhow::bail!(
+            "bitbucket step update: HTTP {}",
+            last_status.unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+        );
     }
 }
 
@@ -490,9 +553,13 @@ impl BitbucketProvider {
         runner_uuid: impl Into<String>,
         labels: Vec<String>,
     ) -> Self {
+        let workspace = workspace.into();
         Self {
-            client: Some(BitbucketClient::new(oauth_client_id, oauth_client_secret)),
-            workspace: workspace.into(),
+            client: Some(
+                BitbucketClient::new(oauth_client_id, oauth_client_secret)
+                    .with_org(workspace.clone()),
+            ),
+            workspace,
             repo_slug: repo_slug.into(),
             runner_uuid: runner_uuid.into(),
             labels,
@@ -500,6 +567,32 @@ impl BitbucketProvider {
             pending: tokio::sync::Mutex::new(None),
             skip_checkout: false,
         }
+    }
+
+    pub fn with_pacer(mut self, pacer: Arc<super::pacing::ForgePacer>) -> Self {
+        if let Some(client) = self.client.as_mut() {
+            client.set_pacer(pacer);
+        }
+        self
+    }
+
+    pub fn with_org(mut self, org: impl Into<String>) -> Self {
+        let org = org.into();
+        if let Some(client) = self.client.as_mut() {
+            client.org = org;
+        }
+        self
+    }
+
+    pub fn pacer(&self) -> Option<&Arc<super::pacing::ForgePacer>> {
+        self.client.as_ref().map(BitbucketClient::pacer)
+    }
+
+    pub fn org(&self) -> &str {
+        self.client
+            .as_ref()
+            .map(BitbucketClient::org)
+            .unwrap_or(self.workspace.as_str())
     }
 
     pub fn disabled() -> Self {
@@ -850,11 +943,18 @@ pub async fn run_bitbucket_loop_with_gate(
     eprintln!("runner: bitbucket coordinator polling every {interval:?} (webhook wakeups armed)");
     let mut fence_logged = false;
     loop {
+        let sleep_for = match provider.pacer() {
+            Some(pacer) => interval.max(pacer.remaining_floor(provider.org())),
+            None => interval,
+        };
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {},
+            _ = tokio::time::sleep(sleep_for) => {},
             _ = wakeup.notified() => {
                 eprintln!("runner: webhook wakeup: polling bitbucket immediately");
             }
+        }
+        if let Some(pacer) = provider.pacer() {
+            pacer.wait_floor(provider.org()).await;
         }
         if ha_gate
             .as_ref()
@@ -1197,6 +1297,78 @@ mod tests {
             elapsed < std::time::Duration::from_secs(6),
             "hung past its timeout ({}ms)",
             elapsed.as_millis()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_step_retries_through_429_retry_after() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (token_base, token_server) = crate::test_stub::serve_once(
+            200,
+            "OK",
+            &[],
+            r#"{"access_token":"tok","expires_in":3600,"token_type":"Bearer"}"#,
+        );
+        let (api_base, stub) = crate::test_stub::serve_many(2, |_| {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (200, "OK", &[], "{}")
+            }
+        });
+        let client = BitbucketClient::new("id", "secret")
+            .with_token_url(token_base)
+            .with_api_base(api_base)
+            .with_org("acme");
+        let start = Instant::now();
+        client
+            .complete_step("acme", "web", "step-1", true)
+            .await
+            .unwrap();
+        token_server.join().unwrap();
+        stub.join();
+        assert!(
+            start.elapsed() >= Duration::from_millis(900),
+            "completion retry ignored Retry-After floor: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_steps_retry_after_floors_the_next_poll() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (token_base, token_server) = crate::test_stub::serve_once(
+            200,
+            "OK",
+            &[],
+            r#"{"access_token":"tok","expires_in":3600,"token_type":"Bearer"}"#,
+        );
+        let (api_base, stub) = crate::test_stub::serve_many(2, |_| {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (204, "No Content", &[], "")
+            }
+        });
+        let client = BitbucketClient::new("id", "secret")
+            .with_token_url(token_base)
+            .with_api_base(api_base)
+            .with_org("acme");
+        assert!(client.poll_steps("acme", "web", "runner").await.is_err());
+        let start = Instant::now();
+        assert!(client
+            .poll_steps("acme", "web", "runner")
+            .await
+            .unwrap()
+            .is_none());
+        token_server.join().unwrap();
+        stub.join();
+        assert!(
+            start.elapsed() >= Duration::from_millis(900),
+            "next poll ignored Retry-After floor: {:?}",
+            start.elapsed()
         );
     }
 }

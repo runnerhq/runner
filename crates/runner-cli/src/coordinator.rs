@@ -22,6 +22,7 @@ use runner_providers::github::webhooks::{
 };
 use runner_providers::providers::bitbucket::{run_bitbucket_loop_with_gate, BitbucketProvider};
 use runner_providers::providers::gitlab::{run_gitlab_loop_with_gate, GitlabProvider};
+use runner_providers::providers::pacing::ForgePacer;
 
 /// Scale-to-zero cadence for the standalone watchdog (idle threshold
 /// is 300s, so 30s granularity loses nothing and halves API traffic).
@@ -674,6 +675,7 @@ pub async fn spawn_coordinator_with_gate(
     // One kill ceiling for every forge (GitLab/Bitbucket configs carry
     // no per-forge timeout).
     let timeout = Duration::from_secs(config.coordinator.job_timeout_mins * 60);
+    let pacer = Arc::new(ForgePacer::new());
     if forges.contains(&Forge::Github) {
         spawn_github(
             config,
@@ -683,6 +685,7 @@ pub async fn spawn_coordinator_with_gate(
             sandboxed,
             strict,
             ha_gate.clone(),
+            pacer.clone(),
         )
         .await;
     }
@@ -691,11 +694,10 @@ pub async fn spawn_coordinator_with_gate(
         // future mismatch must skip one forge, never abort the daemon
         // (release profile is `panic = "abort"`).
         if let Some(token) = tokens.gitlab.clone() {
-            let provider = Arc::new(GitlabProvider::new(
-                config.gitlab.url.clone(),
-                token,
-                config.gitlab.tags.clone(),
-            ));
+            let provider = Arc::new(
+                GitlabProvider::new(config.gitlab.url.clone(), token, config.gitlab.tags.clone())
+                    .with_pacer(pacer.clone()),
+            );
             let interval = Duration::from_secs(config.gitlab.poll_secs.max(5));
             tokio::spawn(run_gitlab_loop_with_gate(
                 provider,
@@ -714,14 +716,17 @@ pub async fn spawn_coordinator_with_gate(
         if let (Some(id), Some(secret)) =
             (tokens.bitbucket_id.clone(), tokens.bitbucket_secret.clone())
         {
-            let provider = Arc::new(BitbucketProvider::new(
-                id,
-                secret,
-                config.bitbucket.workspace.clone(),
-                config.bitbucket.repo_slug.clone(),
-                config.bitbucket.runner_uuid.clone(),
-                config.bitbucket.labels.clone(),
-            ));
+            let provider = Arc::new(
+                BitbucketProvider::new(
+                    id,
+                    secret,
+                    config.bitbucket.workspace.clone(),
+                    config.bitbucket.repo_slug.clone(),
+                    config.bitbucket.runner_uuid.clone(),
+                    config.bitbucket.labels.clone(),
+                )
+                .with_pacer(pacer.clone()),
+            );
             let interval = Duration::from_secs(config.bitbucket.poll_secs.max(5));
             tokio::spawn(run_bitbucket_loop_with_gate(
                 provider,
@@ -739,6 +744,7 @@ pub async fn spawn_coordinator_with_gate(
 }
 
 /// GitHub branch of [`spawn_coordinator`] (pre-existing behavior).
+#[allow(clippy::too_many_arguments)]
 async fn spawn_github(
     config: &RunnerConfig,
     tokens: &ForgeTokens,
@@ -747,6 +753,7 @@ async fn spawn_github(
     sandboxed: bool,
     strict: bool,
     ha_gate: Option<Arc<AtomicBool>>,
+    pacer: Arc<ForgePacer>,
 ) {
     let coord = &config.coordinator;
     let Some(token) = tokens.github.clone() else {
@@ -754,7 +761,7 @@ async fn spawn_github(
         return;
     };
     let github = match GithubClient::new(token) {
-        Ok(client) => client,
+        Ok(client) => client.with_pacer(pacer),
         Err(e) => {
             eprintln!("runner: github client: {e}");
             return;
@@ -923,5 +930,24 @@ mod tests {
         // And no token can ever enable its forge.
         let none = tokens(None, None, None);
         assert!(enabled_forges(&config, &none).is_empty());
+    }
+
+    #[test]
+    fn shared_pacer_isolates_org_floors_across_forges() {
+        let pacer = Arc::new(ForgePacer::new());
+        let github = GithubClient::new("tok").unwrap().with_pacer(pacer.clone());
+        let gitlab = GitlabProvider::new("https://gitlab.example", "tok", Vec::new())
+            .with_pacer(pacer.clone());
+        let bitbucket = BitbucketProvider::new("id", "secret", "acme", "web", "uuid", Vec::new())
+            .with_pacer(pacer.clone());
+        assert!(Arc::ptr_eq(github.pacer(), &pacer));
+        assert!(Arc::ptr_eq(gitlab.pacer().unwrap(), &pacer));
+        assert!(Arc::ptr_eq(bitbucket.pacer().unwrap(), &pacer));
+        assert_eq!(github.pacer().remaining_floor("org-a"), Duration::ZERO);
+        assert_eq!(
+            gitlab.pacer().unwrap().remaining_floor("org-b"),
+            Duration::ZERO
+        );
+        assert_eq!(bitbucket.org(), "acme");
     }
 }

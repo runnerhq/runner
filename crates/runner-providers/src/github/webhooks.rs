@@ -210,6 +210,14 @@ impl QueuePoller {
         self.interval
     }
 
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn pacer(&self) -> &std::sync::Arc<crate::providers::pacing::ForgePacer> {
+        self.client.pacer()
+    }
+
     /// One poll: queued runs → queued mesh jobs. Sends
     /// `If-None-Match` when an ETag is cached (304 returns empty
     /// without parsing), follows same-origin `rel="next"` links up
@@ -230,12 +238,23 @@ impl QueuePoller {
         if let Some(etag) = cached_etag.as_deref() {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
+        let poll_permit = self
+            .pacer()
+            .acquire(&self.owner, crate::providers::pacing::ForgeLane::Poll)
+            .await;
         let res = self
             .client
             .authed(request)
             .send()
             .await
             .map_err(|e| format!("runs poll failed: {e}"))?;
+        crate::providers::pacing::record_if_limited(
+            self.pacer(),
+            &self.owner,
+            res.status(),
+            res.headers(),
+        );
+        drop(poll_permit);
         if res.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(Vec::new());
         }
@@ -265,12 +284,22 @@ impl QueuePoller {
         let mut pages = 1usize;
         while let (Some(url), true) = (next.take(), pages < MAX_POLL_PAGES) {
             let page_url = verified_poll_url(self.client.base_url(), &url)?;
+            let _page_permit = self
+                .pacer()
+                .acquire(&self.owner, crate::providers::pacing::ForgeLane::Poll)
+                .await;
             let res = self
                 .client
                 .authed(self.client.http().get(&page_url))
                 .send()
                 .await
                 .map_err(|e| format!("runs poll failed: {e}"))?;
+            crate::providers::pacing::record_if_limited(
+                self.pacer(),
+                &self.owner,
+                res.status(),
+                res.headers(),
+            );
             if !res.status().is_success() {
                 return Err(format!(
                     "runs poll: HTTP {}{}",
@@ -298,13 +327,40 @@ impl QueuePoller {
                 self.repo,
                 run.id
             );
+            let _jobs_permit = self
+                .pacer()
+                .acquire(&self.owner, crate::providers::pacing::ForgeLane::Poll)
+                .await;
             let res = self
                 .client
                 .authed(self.client.http().get(&jobs_url))
                 .send()
                 .await
                 .map_err(|e| format!("jobs poll failed: {e}"))?;
+            crate::providers::pacing::record_if_limited(
+                self.pacer(),
+                &self.owner,
+                res.status(),
+                res.headers(),
+            );
             if !res.status().is_success() {
+                let limited = matches!(
+                    res.status(),
+                    reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+                ) && crate::providers::pacing::classify_rate_limit_delay(
+                    res.status(),
+                    res.headers(),
+                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(3600),
+                )
+                .is_some();
+                if limited {
+                    return Err(format!(
+                        "jobs poll: HTTP {}{}",
+                        res.status(),
+                        rate_limit_hint(res.headers())
+                    ));
+                }
                 continue;
             }
             let body: serde_json::Value =
@@ -1589,12 +1645,16 @@ pub async fn run_coordinator_with_gate(
     let mut fairness_cursor: Option<u64> = None;
     let mut fence_logged = false;
     loop {
+        let sleep_for = poller
+            .interval()
+            .max(poller.pacer().remaining_floor(poller.owner()));
         tokio::select! {
-            _ = tokio::time::sleep(poller.interval()) => {},
+            _ = tokio::time::sleep(sleep_for) => {},
             _ = wakeup.notified() => {
                 eprintln!("runner: webhook wakeup: polling immediately");
             }
         }
+        poller.pacer().wait_floor(poller.owner()).await;
         if ha_gate
             .as_ref()
             .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Relaxed))
@@ -6055,5 +6115,56 @@ mod tests {
             assert_eq!(err, "refusing off-origin poll redirect");
         }
         assert!(verified_poll_url("not a url", "/x").is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_retry_after_floors_the_next_poll() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (base, stub) = crate::test_stub::serve_many(2, |request| {
+            if request.contains("status=queued") {
+                static STEP: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+                } else {
+                    (200, "OK", &[], r#"{"workflow_runs":[]}"#)
+                }
+            } else {
+                (200, "OK", &[], r#"{"workflow_runs":[]}"#)
+            }
+        });
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let err = poller.poll_once().await.unwrap_err();
+        assert!(err.contains("429"), "{err}");
+        let start = std::time::Instant::now();
+        poller.poll_once().await.unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(900),
+            "next poll ignored Retry-After floor: {:?}",
+            start.elapsed()
+        );
+        stub.join();
+    }
+
+    #[tokio::test]
+    async fn jobs_url_429_stops_further_job_fetches() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let jobs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jobs_seen = jobs.clone();
+        let (base, stub) = crate::test_stub::serve_many(2, move |request| {
+            if request.contains("/jobs") {
+                jobs_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (200, "OK", &[], r#"{"workflow_runs":[{"id":1},{"id":2}]}"#)
+            }
+        });
+        let github = GithubClient::new("tok").unwrap().with_base_url(base);
+        let poller = QueuePoller::new(github, "acme", "repo");
+        let err = poller.poll_once().await.unwrap_err();
+        stub.join();
+        assert!(err.contains("429"), "{err}");
+        assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

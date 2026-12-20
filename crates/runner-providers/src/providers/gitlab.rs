@@ -136,6 +136,16 @@ pub fn content_range(offset: usize, len: usize) -> String {
 pub struct GitlabClient {
     base_url: String,
     http: reqwest::Client,
+    pacer: Arc<super::pacing::ForgePacer>,
+    org: String,
+}
+
+fn gitlab_org_from_url(gitlab_url: &str) -> String {
+    reqwest::Url::parse(gitlab_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "gitlab".to_string())
 }
 
 impl GitlabClient {
@@ -159,10 +169,35 @@ impl GitlabClient {
         let http = http_client_builder(connect_timeout, request_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let gitlab_url = gitlab_url.into();
         Self {
-            base_url: format!("{}/api/v4", gitlab_url.into().trim_end_matches('/')),
+            org: gitlab_org_from_url(&gitlab_url),
+            base_url: format!("{}/api/v4", gitlab_url.trim_end_matches('/')),
             http,
+            pacer: Arc::new(super::pacing::ForgePacer::new()),
         }
+    }
+
+    pub fn with_pacer(mut self, pacer: Arc<super::pacing::ForgePacer>) -> Self {
+        self.pacer = pacer;
+        self
+    }
+
+    pub fn with_org(mut self, org: impl Into<String>) -> Self {
+        self.org = org.into();
+        self
+    }
+
+    pub fn pacer(&self) -> &Arc<super::pacing::ForgePacer> {
+        &self.pacer
+    }
+
+    pub fn org(&self) -> &str {
+        &self.org
+    }
+
+    fn set_pacer(&mut self, pacer: Arc<super::pacing::ForgePacer>) {
+        self.pacer = pacer;
     }
 
     pub fn base_url(&self) -> &str {
@@ -176,6 +211,10 @@ impl GitlabClient {
         info: &GitlabSystemInfo,
         tags: &[String],
     ) -> Result<Option<GitlabJob>> {
+        let _permit = self
+            .pacer
+            .acquire(&self.org, super::pacing::ForgeLane::Poll)
+            .await;
         let res = self
             .http
             .post(format!("{}/jobs/request", self.base_url))
@@ -183,6 +222,7 @@ impl GitlabClient {
             .send()
             .await
             .context("gitlab jobs/request failed")?;
+        super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
         match res.status() {
             s if s == reqwest::StatusCode::NO_CONTENT => Ok(None),
             s if s == reqwest::StatusCode::CREATED => {
@@ -207,6 +247,10 @@ impl GitlabClient {
             return Ok(());
         }
         validate_path_segment("job_id", &job_id.to_string()).map_err(anyhow::Error::msg)?;
+        let _permit = self
+            .pacer
+            .acquire(&self.org, super::pacing::ForgeLane::Trace)
+            .await;
         let res = self
             .http
             .patch(format!("{}/jobs/{job_id}/trace", self.base_url))
@@ -216,6 +260,7 @@ impl GitlabClient {
             .send()
             .await
             .context("gitlab trace append failed")?;
+        super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
         if !res.status().is_success() {
             anyhow::bail!("gitlab trace append: HTTP {}", res.status());
         }
@@ -228,17 +273,39 @@ impl GitlabClient {
             anyhow::bail!("gitlab job state must be success|failed, got {state:?}");
         }
         validate_path_segment("job_id", &job_id.to_string()).map_err(anyhow::Error::msg)?;
-        let res = self
-            .http
-            .put(format!("{}/jobs/{job_id}", self.base_url))
-            .json(&serde_json::json!({ "token": job_token, "state": state }))
-            .send()
-            .await
-            .context("gitlab job update failed")?;
-        if !res.status().is_success() {
-            anyhow::bail!("gitlab job update: HTTP {}", res.status());
+        let mut last_status = None;
+        for attempt in 0..super::pacing::COMPLETION_MAX_ATTEMPTS {
+            let _permit = self
+                .pacer
+                .acquire(&self.org, super::pacing::ForgeLane::Completion)
+                .await;
+            let res = self
+                .http
+                .put(format!("{}/jobs/{job_id}", self.base_url))
+                .json(&serde_json::json!({ "token": job_token, "state": state }))
+                .send()
+                .await
+                .context("gitlab job update failed")?;
+            super::pacing::record_if_limited(&self.pacer, &self.org, res.status(), res.headers());
+            if res.status().is_success() {
+                return Ok(());
+            }
+            last_status = Some(res.status());
+            let retry = matches!(
+                res.status(),
+                reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) && attempt + 1 < super::pacing::COMPLETION_MAX_ATTEMPTS;
+            drop(_permit);
+            if retry {
+                self.pacer.wait_floor(&self.org).await;
+                continue;
+            }
+            break;
         }
-        Ok(())
+        anyhow::bail!(
+            "gitlab job update: HTTP {}",
+            last_status.unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+        );
     }
 }
 
@@ -338,6 +405,31 @@ impl GitlabProvider {
             timeout: std::time::Duration::from_secs(3600),
             pending: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub fn with_pacer(mut self, pacer: Arc<super::pacing::ForgePacer>) -> Self {
+        if let Some(client) = self.client.as_mut() {
+            client.set_pacer(pacer);
+        }
+        self
+    }
+
+    pub fn with_org(mut self, org: impl Into<String>) -> Self {
+        if let Some(client) = self.client.as_mut() {
+            *client = client.clone().with_org(org);
+        }
+        self
+    }
+
+    pub fn pacer(&self) -> Option<&Arc<super::pacing::ForgePacer>> {
+        self.client.as_ref().map(GitlabClient::pacer)
+    }
+
+    pub fn org(&self) -> &str {
+        self.client
+            .as_ref()
+            .map(GitlabClient::org)
+            .unwrap_or("gitlab")
     }
 
     pub fn disabled() -> Self {
@@ -640,11 +732,18 @@ pub async fn run_gitlab_loop_with_gate(
     eprintln!("runner: gitlab coordinator polling every {interval:?} (webhook wakeups armed)");
     let mut fence_logged = false;
     loop {
+        let sleep_for = match provider.pacer() {
+            Some(pacer) => interval.max(pacer.remaining_floor(provider.org())),
+            None => interval,
+        };
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {},
+            _ = tokio::time::sleep(sleep_for) => {},
             _ = wakeup.notified() => {
                 eprintln!("runner: webhook wakeup: polling gitlab immediately");
             }
+        }
+        if let Some(pacer) = provider.pacer() {
+            pacer.wait_floor(provider.org()).await;
         }
         if ha_gate
             .as_ref()
@@ -898,6 +997,58 @@ mod tests {
             elapsed < std::time::Duration::from_secs(6),
             "hung past its timeout ({}ms)",
             elapsed.as_millis()
+        );
+    }
+
+    #[tokio::test]
+    async fn update_job_retries_through_429_retry_after() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (base, stub) = crate::test_stub::serve_many(2, |_| {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (200, "OK", &[], "{}")
+            }
+        });
+        let client = GitlabClient::new(base);
+        let start = std::time::Instant::now();
+        client.update_job(9, "JT", "success").await.unwrap();
+        stub.join();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(900),
+            "completion retry ignored Retry-After floor: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_job_retry_after_floors_the_next_poll() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (base, stub) = crate::test_stub::serve_many(2, |_| {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (204, "No Content", &[], "")
+            }
+        });
+        let client = GitlabClient::new(base);
+        assert!(client
+            .request_job("tok", &GitlabSystemInfo::local(), &[])
+            .await
+            .is_err());
+        let start = std::time::Instant::now();
+        assert!(client
+            .request_job("tok", &GitlabSystemInfo::local(), &[])
+            .await
+            .unwrap()
+            .is_none());
+        stub.join();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(900),
+            "next poll ignored Retry-After floor: {:?}",
+            start.elapsed()
         );
     }
 }

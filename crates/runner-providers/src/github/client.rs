@@ -49,6 +49,7 @@ pub struct GithubClient {
     base_url: String,
     token: String,
     http: reqwest::Client,
+    pacer: std::sync::Arc<crate::providers::pacing::ForgePacer>,
 }
 
 /// Shared HTTP client builder: versioned UA plus connect and
@@ -116,7 +117,21 @@ impl GithubClient {
             base_url: API_BASE.to_string(),
             token,
             http,
+            pacer: std::sync::Arc::new(crate::providers::pacing::ForgePacer::new()),
         })
+    }
+
+    /// Share a pacer across clients and forges.
+    pub fn with_pacer(
+        mut self,
+        pacer: std::sync::Arc<crate::providers::pacing::ForgePacer>,
+    ) -> Self {
+        self.pacer = pacer;
+        self
+    }
+
+    pub fn pacer(&self) -> &std::sync::Arc<crate::providers::pacing::ForgePacer> {
+        &self.pacer
     }
 
     /// Point the client at a custom API base (tests, GHES).

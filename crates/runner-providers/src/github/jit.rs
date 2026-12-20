@@ -131,7 +131,7 @@ pub async fn generate_org_jit(
     req: &JitRequest,
 ) -> Result<JitResponse, String> {
     validate_jit_segment("org", org)?;
-    post_jit(&client.org_jit_url(org), client, req).await
+    post_jit(&client.org_jit_url(org), client, req, org).await
 }
 
 /// Generate a JIT config for a single-repo runner.
@@ -143,14 +143,19 @@ pub async fn generate_repo_jit(
 ) -> Result<JitResponse, String> {
     validate_jit_segment("owner", owner)?;
     validate_jit_segment("repo", repo)?;
-    post_jit(&client.repo_jit_url(owner, repo), client, req).await
+    post_jit(&client.repo_jit_url(owner, repo), client, req, owner).await
 }
 
 async fn post_jit(
     url: &str,
     client: &super::client::GithubClient,
     req: &JitRequest,
+    scope: &str,
 ) -> Result<JitResponse, String> {
+    let _permit = client
+        .pacer()
+        .acquire(scope, crate::providers::pacing::ForgeLane::Claim)
+        .await;
     let res = client
         .authed(client.http().post(url))
         .json(req)
@@ -158,6 +163,7 @@ async fn post_jit(
         .await
         .map_err(|e| format!("generate-jitconfig failed: {e}"))?;
     let status = res.status();
+    crate::providers::pacing::record_if_limited(client.pacer(), scope, status, res.headers());
     refuse_jit_redirect(status)?;
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
         return Err(format!(
@@ -427,5 +433,41 @@ mod tests {
         let err = decode_jit_config(&over).expect_err("over-cap must refuse");
         assert!(err.contains("exceeds"), "{err}");
         assert!(!err.contains(&over[..64]), "blob echoed");
+    }
+
+    #[tokio::test]
+    async fn jit_retry_after_floors_the_next_mint() {
+        let _proxy = crate::test_stub::PROXY_ENV_MUTEX.lock().await;
+        let (base, stub) = crate::test_stub::serve_many(2, |request| {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let _ = request;
+            if STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (429, "Too Many Requests", &[("Retry-After", "1")], "{}")
+            } else {
+                (
+                    201,
+                    "Created",
+                    &[],
+                    r#"{"runner":{"id":1,"name":"runner-1"},"encoded_jit_config":"e30="}"#,
+                )
+            }
+        });
+        let client = crate::github::client::GithubClient::new("test-token")
+            .unwrap()
+            .with_base_url(base);
+        let err = generate_repo_jit(&client, "owner", "repo", &jit_request())
+            .await
+            .unwrap_err();
+        assert!(err.contains("429"), "{err}");
+        let start = std::time::Instant::now();
+        generate_repo_jit(&client, "owner", "repo", &jit_request())
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(900),
+            "next mint ignored Retry-After floor: {:?}",
+            start.elapsed()
+        );
+        stub.join();
     }
 }
