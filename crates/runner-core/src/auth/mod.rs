@@ -4,4 +4,4 @@
 pub mod device_flow;
 pub mod store;
 
-pub use store::{ProviderSlot, TokenStore};
+pub use store::{ProviderSlot, SecretString, TokenStore};

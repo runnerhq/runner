@@ -13,11 +13,133 @@
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use crate::config::{
     default_env_path, BITBUCKET_CLIENT_ID_ENV, BITBUCKET_CLIENT_SECRET_ENV, GITHUB_TOKEN_ENV,
     GITLAB_TOKEN_ENV,
 };
+
+/// Wipe `bytes` in place so the compiler cannot elide the stores.
+fn volatile_zero(bytes: &mut [u8]) {
+    compiler_fence(Ordering::SeqCst);
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a unique mutable reference into `bytes`.
+        unsafe {
+            std::ptr::write_volatile(byte, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn wipe_string(text: &mut str) {
+    // SAFETY: writing zeros keeps the buffer valid UTF-8.
+    unsafe {
+        volatile_zero(text.as_bytes_mut());
+    }
+}
+
+/// Heap secret that redacts in `Debug`/`Display` and wipes on drop.
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn wipe_in_place(&mut self) {
+        let spare = self.0.capacity().saturating_sub(self.0.len());
+        if spare > 0 {
+            self.0.extend(std::iter::repeat_n('\0', spare));
+        }
+        wipe_string(&mut self.0);
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl Clone for SecretString {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::fmt::Display for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_secret(self.expose(), other.expose())
+    }
+}
+
+impl Eq for SecretString {}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.wipe_in_place();
+    }
+}
+
+fn ct_eq_secret(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let max = a.len().max(b.len());
+    for index in 0..max {
+        let x = a.get(index).copied().unwrap_or(0);
+        let y = b.get(index).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+mod secret_serde {
+    use super::SecretString;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(value.expose())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SecretString, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Ok(SecretString::new(text))
+    }
+}
 
 /// Credential slot for one provider's token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,20 +324,22 @@ impl TokenStore {
             std::fs::create_dir_all(parent)?;
         }
         let _guard = StoreLock::acquire(&self.lock_path())?;
-        let current =
+        let mut current =
             match read_regular_private_file(&self.path, MAX_STORE_FILE_BYTES, "token store")? {
                 Some(bytes) => String::from_utf8(bytes).map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("token store is not UTF-8: {e}"),
-                    )
+                    let message = format!("token store is not UTF-8: {e}");
+                    let mut raw = e.into_bytes();
+                    volatile_zero(&mut raw);
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
                 })?,
                 None => String::new(),
             };
-        atomic_private_write(
+        let write = atomic_private_write(
             &self.path,
             upsert_env_var(&current, slot.env_var(), token.trim()).as_bytes(),
-        )?;
+        );
+        wipe_string(&mut current);
+        write?;
         Ok(self.path.clone())
     }
 
@@ -230,11 +354,20 @@ impl TokenStore {
         let bytes = read_regular_private_file(&self.path, MAX_STORE_FILE_BYTES, "token store")
             .ok()
             .flatten()?;
-        let text = String::from_utf8(bytes).ok()?;
-        crate::config::parse_env_file(&text)
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                let mut raw = err.into_bytes();
+                volatile_zero(&mut raw);
+                return None;
+            }
+        };
+        let masked = crate::config::parse_env_file(&text)
             .iter()
             .find(|(k, v)| k == slot.env_var() && !v.trim().is_empty())
-            .map(|(_, v)| mask_token(v))
+            .map(|(_, v)| mask_token(v));
+        wipe_string(&mut text);
+        masked
     }
 }
 
@@ -257,7 +390,8 @@ pub struct DeviceCredential {
     pub host: String,
     pub username: String,
     pub scopes: Vec<String>,
-    pub access_token: String,
+    #[serde(with = "secret_serde")]
+    pub access_token: SecretString,
 }
 
 impl std::fmt::Debug for DeviceCredential {
@@ -578,16 +712,22 @@ impl AuthStore {
         let _guard = StoreLock::acquire(&self.lock_path())?;
         let mut map = match self.read_store() {
             StoreRead::Missing => std::collections::HashMap::new(),
-            StoreRead::Bytes(bytes) => Self::parse_store_bytes(&bytes)
-                .map(|(map, _)| map)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            StoreRead::Bytes(mut bytes) => {
+                let parsed = Self::parse_store_bytes(&bytes)
+                    .map(|(map, _)| map)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                volatile_zero(&mut bytes);
+                parsed?
+            }
             StoreRead::Unreadable(e) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
         };
         map.insert(credential.host.clone(), credential.clone());
-        let bytes = Self::encode_map(&map)?;
-        self.write_bytes(&bytes)
+        let mut bytes = Self::encode_map(&map)?;
+        let write = self.write_bytes(&bytes);
+        volatile_zero(&mut bytes);
+        write
     }
 
     /// Credentials for one host (`None` when that forge is signed out).
@@ -625,8 +765,10 @@ impl AuthStore {
         &self,
         map: &std::collections::HashMap<String, DeviceCredential>,
     ) -> std::io::Result<()> {
-        let bytes = Self::encode_map(map)?;
-        self.write_bytes(&bytes)
+        let mut bytes = Self::encode_map(map)?;
+        let write = self.write_bytes(&bytes);
+        volatile_zero(&mut bytes);
+        write
     }
 
     /// Atomic private write of pre-encoded bytes (unique temp plus
@@ -926,7 +1068,7 @@ mod tests {
             host: "github.com".to_string(),
             username: "octocat".to_string(),
             scopes: vec!["repo".to_string()],
-            access_token: "[REDACTED]".to_string(),
+            access_token: SecretString::new("[REDACTED]"),
         }
     }
 
@@ -936,7 +1078,7 @@ mod tests {
             host: "git.example.com".to_string(),
             username: "dev".to_string(),
             scopes: vec!["api".to_string()],
-            access_token: "glpat-secret".to_string(),
+            access_token: SecretString::new("glpat-secret"),
         }
     }
 
@@ -1121,7 +1263,7 @@ mod tests {
         let store = AuthStore::new(path.clone());
         let migrated = store.load_forge("github.com").unwrap();
         assert_eq!(migrated.username, "octocat");
-        assert_eq!(migrated.access_token, "[REDACTED]");
+        assert_eq!(migrated.access_token.expose(), "[REDACTED]");
         // The migrated record carries its canonical host, so a
         // re-save lands on the same key instead of forking a "" one.
         assert_eq!(migrated.host, "github.com");
@@ -1233,5 +1375,65 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("symlink"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"");
+    }
+
+    #[test]
+    fn secret_string_debug_and_display_are_redacted() {
+        let secret = SecretString::new("gho_super_secret");
+        let debug = format!("{secret:?}");
+        let display = format!("{secret}");
+        assert_eq!(debug, "<redacted>");
+        assert_eq!(display, "<redacted>");
+        assert!(!debug.contains("gho_super_secret"));
+        assert!(!display.contains("gho_super_secret"));
+        assert_eq!(secret.expose(), "gho_super_secret");
+        assert!(!secret.is_empty());
+        assert!(SecretString::new("").is_empty());
+    }
+
+    #[test]
+    fn secret_string_equality_is_constant_time_xor() {
+        let left = SecretString::new("same-token");
+        let right = SecretString::from("same-token");
+        let other = SecretString::from("same-tokeN".to_string());
+        assert_eq!(left, right);
+        assert_ne!(left, other);
+        assert_ne!(left, SecretString::new("same-token-longer"));
+        let cloned = left.clone();
+        assert_eq!(cloned.expose(), "same-token");
+    }
+
+    #[test]
+    fn secret_string_wipes_full_capacity_before_drop() {
+        let mut inner = String::with_capacity(64);
+        inner.push_str("wipe-me");
+        assert!(inner.capacity() > inner.len());
+        let mut secret = SecretString(inner);
+        let capacity = secret.0.capacity();
+        secret.wipe_in_place();
+        assert_eq!(secret.0.len(), capacity);
+        assert!(secret.0.as_bytes().iter().all(|byte| *byte == 0));
+        let spare = unsafe { secret.0.as_mut_vec() };
+        assert_eq!(spare.len(), spare.capacity());
+        assert!(spare.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn auth_store_json_keeps_plain_access_token_string() {
+        let dir = crate::test_support::TempDir::new("auth-plain-json").unwrap();
+        let path = dir.path().join("auth.json");
+        let store = AuthStore::new(path.clone());
+        store.save(&credential()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["github.com"]["access_token"], "[REDACTED]");
+        assert_eq!(
+            store
+                .load_forge("github.com")
+                .unwrap()
+                .access_token
+                .expose(),
+            "[REDACTED]"
+        );
     }
 }

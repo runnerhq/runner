@@ -1544,7 +1544,7 @@ fn cmd_auth_git_credential(operation: &str) -> Result<()> {
         // Unrenderable values (line breaks) answer empty, exactly
         // like a miss: git falls through to the next helper.
         if let Some(answer) =
-            render_credential_answer(&credential.username, &credential.access_token)
+            render_credential_answer(&credential.username, credential.access_token.expose())
         {
             print!("{answer}");
         }

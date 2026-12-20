@@ -194,7 +194,7 @@ impl std::fmt::Debug for DeviceCode {
 #[derive(Clone, PartialEq, Eq)]
 pub enum TokenPoll {
     Granted {
-        access_token: String,
+        access_token: super::store::SecretString,
         scope: String,
     },
     /// Keep polling after the interval.
@@ -258,7 +258,7 @@ pub fn parse_token_response(body: &serde_json::Value) -> Result<TokenPoll, Strin
         .filter(|v| !v.is_empty())
     {
         return Ok(TokenPoll::Granted {
-            access_token: token.to_string(),
+            access_token: super::store::SecretString::new(token),
             scope: body
                 .get("scope")
                 .and_then(|v| v.as_str())
@@ -504,7 +504,8 @@ impl DeviceFlowClient {
                     access_token,
                     scope,
                 } => {
-                    let (username, scopes) = self.fetch_identity(&access_token, &scope).await?;
+                    let (username, scopes) =
+                        self.fetch_identity(access_token.expose(), &scope).await?;
                     return Ok(super::store::DeviceCredential {
                         forge: self.forge.clone(),
                         host: self.host.clone(),
@@ -533,6 +534,7 @@ impl DeviceFlowClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::SecretString;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -572,7 +574,7 @@ mod tests {
             }))
             .unwrap(),
             TokenPoll::Granted {
-                access_token: "gho_x".to_string(),
+                access_token: SecretString::new("gho_x"),
                 scope: "repo".to_string(),
             }
         );
@@ -642,7 +644,7 @@ mod tests {
         assert!(!rendered.contains("SECRET-DEVICE"), "{rendered}");
         assert!(rendered.contains("ABCD-1234"), "{rendered}");
         let poll = TokenPoll::Granted {
-            access_token: "SECRET-TOKEN".to_string(),
+            access_token: SecretString::new("SECRET-TOKEN"),
             scope: String::new(),
         };
         assert!(!format!("{poll:?}").contains("SECRET-TOKEN"));
@@ -835,7 +837,7 @@ mod tests {
         );
         assert_eq!(credential.username, "octocat");
         assert_eq!(credential.scopes, vec!["repo", "read:user"]);
-        assert_eq!(credential.access_token, "gho_win");
+        assert_eq!(credential.access_token.expose(), "gho_win");
     }
 
     #[test]
@@ -979,7 +981,7 @@ mod tests {
         // grant body supplies scopes via fallback.
         assert_eq!(credential.username, "dev");
         assert_eq!(credential.scopes, vec!["api"]);
-        assert_eq!(credential.access_token, "glpat_win");
+        assert_eq!(credential.access_token.expose(), "glpat_win");
     }
 
     #[tokio::test]

@@ -237,6 +237,7 @@ pub fn render_credential_answer(username: &str, password: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runner_core::auth::store::SecretString;
 
     fn entry(key: &str, user: &str) -> (String, DeviceCredential) {
         (
@@ -246,7 +247,7 @@ mod tests {
                 host: key.to_string(),
                 username: user.to_string(),
                 scopes: vec![],
-                access_token: format!("token-for-{user}"),
+                access_token: SecretString::new(format!("token-for-{user}")),
             },
         )
     }

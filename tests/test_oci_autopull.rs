@@ -292,7 +292,7 @@ async fn image_pull_list_prune_roundtrip() {
 #[tokio::test]
 async fn image_pull_with_auth_store_stays_anonymous_on_loopback() {
     use runner_cli::commands::image::{open_store, pull_image};
-    use runner_core::auth::store::{AuthStore, DeviceCredential};
+    use runner_core::auth::store::{AuthStore, DeviceCredential, SecretString};
 
     let registry = spawn_mock_registry().await;
     let dir = runner_core::test_support::TempDir::new("oci-image-auth").unwrap();
@@ -303,7 +303,7 @@ async fn image_pull_with_auth_store_stays_anonymous_on_loopback() {
         host: "github.com".to_string(),
         username: "octocat".to_string(),
         scopes: vec!["repo".to_string()],
-        access_token: "[REDACTED]".to_string(),
+        access_token: SecretString::new("[REDACTED]"),
     })
     .unwrap();
     let image = format!("{}/e2e:test", registry.base);

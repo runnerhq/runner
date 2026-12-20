@@ -267,6 +267,7 @@ pub fn logout_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runner_core::auth::store::SecretString;
 
     // Windows launches via ShellExecuteW (no child process), so
     // there is no command shape to pin there.
@@ -291,7 +292,7 @@ mod tests {
                 host: host.to_string(),
                 username: format!("user-of-{forge}"),
                 scopes: vec!["repo".to_string()],
-                access_token: "[REDACTED]".to_string(),
+                access_token: SecretString::new("[REDACTED]"),
             },
         )
     }
@@ -316,7 +317,7 @@ mod tests {
                 host: "github.com".to_string(),
                 username: "octocat".to_string(),
                 scopes: vec![],
-                access_token: "t".to_string(),
+                access_token: SecretString::new("t"),
             },
         )]);
         assert!(bare.contains("no scopes granted"), "{bare}");
@@ -429,7 +430,7 @@ mod tests {
                 host: "github.com".to_string(),
                 username: "octocat".to_string(),
                 scopes: vec![],
-                access_token: "t".to_string(),
+                access_token: SecretString::new("t"),
             })
             .unwrap();
         assert_eq!(logout_all(&store).unwrap(), "signed out");
@@ -453,7 +454,7 @@ mod tests {
                     host: host.to_string(),
                     username: "u".to_string(),
                     scopes: vec![],
-                    access_token: "t".to_string(),
+                    access_token: SecretString::new("t"),
                 })
                 .unwrap();
         }

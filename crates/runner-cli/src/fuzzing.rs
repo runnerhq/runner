@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 
-use runner_core::auth::store::DeviceCredential;
+use runner_core::auth::store::{DeviceCredential, SecretString};
 
 use crate::commands::git_credential::{
     git_credential_lookup, host_is_loopback, parse_credential_request, read_credential_block,
@@ -44,7 +44,7 @@ fn entry(key: &str, user: &str, token: &str) -> (String, DeviceCredential) {
             host: key.to_string(),
             username: user.to_string(),
             scopes: Vec::new(),
-            access_token: token.to_string(),
+            access_token: SecretString::new(token),
         },
     )
 }
@@ -70,13 +70,14 @@ fn check_request(entries: &[(String, DeviceCredential)], request: &CredentialReq
     if remote.is_empty() {
         if let Some(credential) = found {
             assert_ne!(
-                credential.access_token, "tenant-token",
+                credential.access_token.expose(),
+                "tenant-token",
                 "bare host received the tenant token"
             );
         }
     }
     if let Some(credential) = found {
-        assert_answer_is_clean(&credential.username, &credential.access_token);
+        assert_answer_is_clean(&credential.username, credential.access_token.expose());
     }
 }
 
@@ -97,7 +98,7 @@ fn check_canned(entries: &[(String, DeviceCredential)]) {
     };
     let found = git_credential_lookup(entries, &tenant);
     assert_eq!(
-        found.map(|credential| credential.access_token.as_str()),
+        found.map(|credential| credential.access_token.expose()),
         Some("tenant-token")
     );
     let bare = CredentialRequest {
@@ -107,7 +108,7 @@ fn check_canned(entries: &[(String, DeviceCredential)]) {
     };
     let found = git_credential_lookup(entries, &bare);
     assert_eq!(
-        found.map(|credential| credential.access_token.as_str()),
+        found.map(|credential| credential.access_token.expose()),
         Some("https-token")
     );
     let clear = CredentialRequest {
@@ -122,7 +123,7 @@ fn check_canned(entries: &[(String, DeviceCredential)]) {
         path: None,
     };
     assert_eq!(
-        git_credential_lookup(entries, &local).map(|credential| credential.access_token.as_str()),
+        git_credential_lookup(entries, &local).map(|credential| credential.access_token.expose()),
         Some("loop-token")
     );
     assert!(!host_is_loopback("127.0.0.1.evil.com"));

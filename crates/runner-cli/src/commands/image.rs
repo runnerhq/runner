@@ -49,7 +49,10 @@ pub async fn pull_image(
     if let Some(auth) = auth_store {
         if let Some(key) = super::auth::registry_forge_key(&reference.registry) {
             if let Some(credential) = auth.load_forge(&key) {
-                client = client.with_basic_auth(credential.username, credential.access_token);
+                client = client.with_basic_auth(
+                    credential.username,
+                    credential.access_token.expose().to_string(),
+                );
             }
         }
     }
