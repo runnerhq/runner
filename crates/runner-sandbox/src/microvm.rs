@@ -872,9 +872,32 @@ pub fn probe_kvm() -> bool {
 pub enum HypervisorBackend {
     /// Firecracker over `/dev/kvm` (needs [`VmCapabilities::kvm`]).
     Firecracker,
+    /// Cloud Hypervisor probe-only backend; launches stay fail-closed.
+    CloudHypervisor,
+    /// Windows Host Compute System probe-only backend; launches stay fail-closed.
+    WindowsHcs,
     /// No hypervisor: microVM launches fail closed before spawn.
     #[default]
     Disabled,
+}
+
+/// Firecracker is the only launchable backend. Probe-only variants
+/// fail closed with a descriptive error before any spawn.
+pub fn require_launchable_backend(backend: HypervisorBackend) -> Result<(), String> {
+    match backend {
+        HypervisorBackend::Firecracker => Ok(()),
+        HypervisorBackend::Disabled => {
+            Err("microVM launch refused: hypervisor backend is disabled".to_string())
+        }
+        HypervisorBackend::CloudHypervisor => Err(
+            "microVM launch refused: Cloud Hypervisor is probe-only and unsupported for launch"
+                .to_string(),
+        ),
+        HypervisorBackend::WindowsHcs => Err(
+            "microVM launch refused: Windows HCS is probe-only and unsupported for launch"
+                .to_string(),
+        ),
+    }
 }
 
 /// Host virtualization capabilities for Tier-1 launches. Every
@@ -891,6 +914,10 @@ pub struct VmCapabilities {
     /// The guest VMGenID device is expected (host correlation
     /// metadata; recorded, not emulated).
     pub vmgenid: bool,
+    /// A `cloud-hypervisor` executable is on PATH and KVM is usable.
+    pub cloud_hypervisor: bool,
+    /// Windows `vmcompute.dll` exports `HcsEnumerateComputeSystems`.
+    pub windows_hcs: bool,
 }
 
 /// Probe host virtualization capabilities. Linux tests each leg
@@ -906,12 +933,103 @@ pub fn probe_vm_capabilities() -> VmCapabilities {
             // mints correlation ids (see `fresh_vmgenid`) that
             // travel in the reseed frame and fork artifacts.
             vmgenid: false,
+            cloud_hypervisor: probe_cloud_hypervisor(),
+            windows_hcs: false,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        VmCapabilities {
+            windows_hcs: probe_windows_hcs(),
+            ..VmCapabilities::default()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         VmCapabilities::default()
     }
+}
+
+/// True when both a Cloud Hypervisor binary and KVM are available.
+pub fn probe_cloud_hypervisor_with(bin_found: bool, kvm_ok: bool) -> bool {
+    bin_found && kvm_ok
+}
+
+/// Scan PATH for a regular executable named `cloud-hypervisor`.
+pub fn probe_cloud_hypervisor() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        probe_cloud_hypervisor_with(cloud_hypervisor_on_path(), probe_kvm())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cloud_hypervisor_on_path() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("cloud-hypervisor");
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when Windows HCS exports `HcsEnumerateComputeSystems`.
+pub fn probe_windows_hcs() -> bool {
+    #[cfg(windows)]
+    {
+        probe_windows_hcs_live()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_hcs_live() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    static HCS_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *HCS_AVAILABLE.get_or_init(|| {
+        let wide: Vec<u16> = "vmcompute.dll\0".encode_utf16().collect();
+        // SAFETY: System32-only search avoids CWD DLL hijacking;
+        // handle is null-checked before resolving the symbol.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return false;
+        }
+        let name = b"HcsEnumerateComputeSystems\0";
+        // SAFETY: `module` is a live library handle; `name` is NUL-terminated.
+        let proc = unsafe { GetProcAddress(module, name.as_ptr()) };
+        proc.is_some()
+    })
 }
 
 /// True when a `userfaultfd` object can be created
@@ -2931,8 +3049,28 @@ mod tests {
         assert_eq!(caps.userfaultfd, probe_userfaultfd());
         assert!(!caps.vmgenid);
         assert_eq!(HypervisorBackend::default(), HypervisorBackend::Disabled);
-        #[cfg(not(target_os = "linux"))]
+        assert!(!VmCapabilities::default().cloud_hypervisor);
+        assert!(!VmCapabilities::default().windows_hcs);
+        assert_eq!(caps.cloud_hypervisor, probe_cloud_hypervisor());
+        assert_eq!(caps.windows_hcs, probe_windows_hcs());
+        #[cfg(not(any(target_os = "linux", windows)))]
         assert_eq!(caps, VmCapabilities::default());
+    }
+
+    #[test]
+    fn cloud_hypervisor_probe_truth_table_and_backends_fail_closed() {
+        assert!(!probe_cloud_hypervisor_with(false, false));
+        assert!(!probe_cloud_hypervisor_with(true, false));
+        assert!(!probe_cloud_hypervisor_with(false, true));
+        assert!(probe_cloud_hypervisor_with(true, true));
+        assert!(require_launchable_backend(HypervisorBackend::Firecracker).is_ok());
+        let cloud = require_launchable_backend(HypervisorBackend::CloudHypervisor).unwrap_err();
+        assert!(cloud.contains("Cloud Hypervisor"), "{cloud}");
+        assert!(cloud.contains("probe-only"), "{cloud}");
+        let hcs = require_launchable_backend(HypervisorBackend::WindowsHcs).unwrap_err();
+        assert!(hcs.contains("Windows HCS"), "{hcs}");
+        assert!(hcs.contains("probe-only"), "{hcs}");
+        assert!(require_launchable_backend(HypervisorBackend::Disabled).is_err());
     }
 
     #[test]

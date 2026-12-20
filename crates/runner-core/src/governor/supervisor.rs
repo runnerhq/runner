@@ -260,6 +260,8 @@ pub struct SupervisorState {
     pub last_snapshot: PsiSnapshot,
     pub last_weight: Option<u32>,
     pub last_slots: u32,
+    /// Host commit/Darwin memory pressure, independent of Linux PSI.
+    pub host_memory_pressure: PressureLevel,
     /// Operator CPU PSI thresholds (warn/crit) seeded from config.
     pub psi_warn: f64,
     pub psi_crit: f64,
@@ -335,6 +337,7 @@ impl SupervisorState {
             last_snapshot: PsiSnapshot::default(),
             last_weight: None,
             last_slots: 1,
+            host_memory_pressure: PressureLevel::Normal,
             // Threshold defaults follow the snapshot units (PSI stall
             // % on Linux, busy % on Windows); operator config still
             // overrides both via `seed_from_config`.
@@ -1118,6 +1121,32 @@ impl SupervisorState {
         self.queue_wait
     }
 
+    /// Record host commit/Darwin memory pressure. Critical clamps slots to 0.
+    pub fn update_host_memory_pressure(&mut self, band: PressureLevel) {
+        self.host_memory_pressure = band;
+        if band == PressureLevel::Critical {
+            self.last_slots = 0;
+        }
+    }
+
+    /// Sample host memory pressure without touching supervisor state.
+    pub fn sample_host_memory_pressure() -> PressureLevel {
+        #[cfg(windows)]
+        {
+            super::windows::read_commit_charge()
+                .map(|charge| super::memory::classify_commit_pressure(charge.commit_pct))
+                .unwrap_or(PressureLevel::Normal)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin::mac_pressure_level(super::darwin::read_mac_memory_pressure())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            PressureLevel::Normal
+        }
+    }
+
     pub fn sandbox_start(&self) -> crate::latency::LatencyHistogram {
         self.sandbox_start
     }
@@ -1449,6 +1478,23 @@ pub fn clamp_slots_for_reserved(slots: u32, reserved_cores: f64, reserved_ram_mb
     let cpu_slots = (reserved_cores / JOB_MIN_CORES).floor().max(0.0) as u32;
     let mem_slots = u32::try_from(reserved_ram_mb / JOB_MIN_MEM_MB).unwrap_or(u32::MAX);
     slots.saturating_sub(cpu_slots.max(mem_slots))
+}
+
+/// Apply host memory-pressure to a slot budget.
+/// Normal keeps `base_slots`; Warning keeps at least 1 unless the base
+/// is already 0; Critical collapses to 0.
+pub fn apply_memory_pressure_slots(base_slots: u32, band: PressureLevel) -> u32 {
+    match band {
+        PressureLevel::Normal => base_slots,
+        PressureLevel::Warning => {
+            if base_slots == 0 {
+                0
+            } else {
+                (base_slots * 3 / 4).max(1)
+            }
+        }
+        PressureLevel::Critical => 0,
+    }
 }
 
 /// Effective slots under live pressure (Phase 1b policy): any critical
@@ -3180,5 +3226,27 @@ mod tests {
         assert_eq!(view.sample_count, 1);
         assert_eq!(view.timeline[0].revision.as_deref(), Some("aaa"));
         assert!(state.flake_snapshot(Some("unit"), Some("acme/app")).len() == 1);
+    }
+
+    #[test]
+    fn memory_pressure_slots_and_crit_clamp() {
+        assert_eq!(apply_memory_pressure_slots(0, PressureLevel::Normal), 0);
+        assert_eq!(apply_memory_pressure_slots(1, PressureLevel::Normal), 1);
+        assert_eq!(apply_memory_pressure_slots(4, PressureLevel::Normal), 4);
+        assert_eq!(apply_memory_pressure_slots(8, PressureLevel::Normal), 8);
+        assert_eq!(apply_memory_pressure_slots(0, PressureLevel::Warning), 0);
+        assert_eq!(apply_memory_pressure_slots(1, PressureLevel::Warning), 1);
+        assert_eq!(apply_memory_pressure_slots(4, PressureLevel::Warning), 3);
+        assert_eq!(apply_memory_pressure_slots(8, PressureLevel::Warning), 6);
+        assert_eq!(apply_memory_pressure_slots(0, PressureLevel::Critical), 0);
+        assert_eq!(apply_memory_pressure_slots(1, PressureLevel::Critical), 0);
+        assert_eq!(apply_memory_pressure_slots(4, PressureLevel::Critical), 0);
+        assert_eq!(apply_memory_pressure_slots(8, PressureLevel::Critical), 0);
+        let mut state = SupervisorState::new();
+        state.last_slots = 8;
+        state.update_host_memory_pressure(PressureLevel::Critical);
+        assert_eq!(state.host_memory_pressure, PressureLevel::Critical);
+        assert_eq!(state.last_slots, 0);
+        let _ = SupervisorState::sample_host_memory_pressure();
     }
 }

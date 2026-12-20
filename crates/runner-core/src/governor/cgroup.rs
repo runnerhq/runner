@@ -887,6 +887,114 @@ pub fn probe_hw_cache_qos_from(sysfs_root: &Path) -> CacheQos {
     }
 }
 
+/// Requested cache/memory-bandwidth QoS plan. `mpam_partid` is
+/// validated metadata only; this helper does not invent an MPAM
+/// sysfs ABI path.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CacheQosPlan {
+    pub l3_cbm_hex: Option<String>,
+    pub mba_pct: Option<u8>,
+    pub mpam_partid: Option<u16>,
+}
+
+fn validate_cache_qos_plan(plan: &CacheQosPlan) -> Result<(), String> {
+    if plan.l3_cbm_hex.is_none() && plan.mba_pct.is_none() && plan.mpam_partid.is_none() {
+        return Err("cache QoS plan is empty".to_string());
+    }
+    if let Some(mask) = plan.l3_cbm_hex.as_deref() {
+        if mask.is_empty() || mask.len() > 16 || !mask.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("l3_cbm_hex must be 1..=16 ASCII hex digits".to_string());
+        }
+        let bits = u64::from_str_radix(mask, 16)
+            .map_err(|_| "l3_cbm_hex must be 1..=16 ASCII hex digits".to_string())?;
+        if bits == 0 {
+            return Err("l3_cbm_hex must set at least one bit".to_string());
+        }
+    }
+    if let Some(pct) = plan.mba_pct {
+        if !(10..=100).contains(&pct) {
+            return Err("mba_pct must be in 10..=100".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Render resctrl `schemata` text for `domains` L3/MB domains.
+pub fn render_resctrl_schemata(plan: &CacheQosPlan, domains: usize) -> Result<String, String> {
+    validate_cache_qos_plan(plan)?;
+    if domains == 0 {
+        return Err("resctrl domains must be at least 1".to_string());
+    }
+    if plan.l3_cbm_hex.is_none() && plan.mba_pct.is_none() {
+        return Err("resctrl schemata requires l3_cbm_hex or mba_pct".to_string());
+    }
+    let mut lines = Vec::new();
+    if let Some(mask) = plan.l3_cbm_hex.as_deref() {
+        let parts: Vec<String> = (0..domains)
+            .map(|domain| format!("{domain}={mask}"))
+            .collect();
+        lines.push(format!("L3:{}", parts.join(";")));
+    }
+    if let Some(pct) = plan.mba_pct {
+        let parts: Vec<String> = (0..domains)
+            .map(|domain| format!("{domain}={pct}"))
+            .collect();
+        lines.push(format!("MB:{}", parts.join(";")));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn resctrl_apply_degrades(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ReadOnlyFilesystem
+    ) || {
+        #[cfg(unix)]
+        {
+            matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+/// Write rendered schemata into `resctrl_group/schemata`.
+///
+/// Invalid plans fail closed. Missing permissions or an absent
+/// resctrl mount degrade to `Ok(false)` so unprivileged hosts stay
+/// runnable. Unexpected errors propagate.
+pub fn apply_resctrl_schemata_at(
+    resctrl_group: &Path,
+    plan: &CacheQosPlan,
+    domains: usize,
+) -> io::Result<bool> {
+    let rendered = render_resctrl_schemata(plan, domains)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let schemata = resctrl_group.join("schemata");
+    match std::fs::symlink_metadata(&schemata) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resctrl schemata must be a regular file",
+            ));
+        }
+        Ok(_) | Err(_) => {}
+    }
+    match std::fs::write(&schemata, rendered.as_bytes()) {
+        Ok(()) => Ok(true),
+        Err(err) if resctrl_apply_degrades(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 // Linux `PR_SCHED_CORE` UAPI (stable kernel ABI; libc 0.2
 // only ships these for Android, so Linux defines them here).
 #[cfg(target_os = "linux")]
@@ -1364,6 +1472,75 @@ mod tests {
         .unwrap();
         let qos = probe_hw_cache_qos_from(amd.path());
         assert!(qos.amd_pqos && !qos.intel_rdt);
+    }
+
+    #[test]
+    fn resctrl_schemata_renders_and_rejects_invalid_plans() {
+        use super::{render_resctrl_schemata, CacheQosPlan};
+        let plan = CacheQosPlan {
+            l3_cbm_hex: Some("7ff".to_string()),
+            mba_pct: Some(50),
+            mpam_partid: Some(1),
+        };
+        let rendered = render_resctrl_schemata(&plan, 2).unwrap();
+        assert_eq!(rendered, "L3:0=7ff;1=7ff\nMB:0=50;1=50");
+        assert!(render_resctrl_schemata(
+            &CacheQosPlan {
+                mba_pct: Some(5),
+                ..CacheQosPlan::default()
+            },
+            1
+        )
+        .is_err());
+        assert!(render_resctrl_schemata(
+            &CacheQosPlan {
+                l3_cbm_hex: Some("0".to_string()),
+                ..CacheQosPlan::default()
+            },
+            1
+        )
+        .is_err());
+        assert!(render_resctrl_schemata(&plan, 0).is_err());
+        assert!(render_resctrl_schemata(
+            &CacheQosPlan {
+                l3_cbm_hex: Some("7ff\nMB:0=10".to_string()),
+                ..CacheQosPlan::default()
+            },
+            1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resctrl_apply_writes_degrades_and_refuses_symlink() {
+        use super::{apply_resctrl_schemata_at, CacheQosPlan};
+        let plan = CacheQosPlan {
+            l3_cbm_hex: Some("f".to_string()),
+            mba_pct: Some(20),
+            mpam_partid: None,
+        };
+        let dir = crate::test_support::TempDir::new("resctrl-apply").unwrap();
+        std::fs::write(dir.path().join("schemata"), b"").unwrap();
+        assert!(apply_resctrl_schemata_at(dir.path(), &plan, 1).unwrap());
+        let written = std::fs::read_to_string(dir.path().join("schemata")).unwrap();
+        assert_eq!(written, "L3:0=f\nMB:0=20");
+        let missing = dir.path().join("no-such-group");
+        assert!(!apply_resctrl_schemata_at(&missing, &plan, 1).unwrap());
+        #[cfg(unix)]
+        {
+            let link_dir = crate::test_support::TempDir::new("resctrl-link").unwrap();
+            let target = link_dir.path().join("real-schemata");
+            std::fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, link_dir.path().join("schemata")).unwrap();
+            let err = apply_resctrl_schemata_at(link_dir.path(), &plan, 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let bad = CacheQosPlan {
+            mba_pct: Some(5),
+            ..CacheQosPlan::default()
+        };
+        let err = apply_resctrl_schemata_at(dir.path(), &bad, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

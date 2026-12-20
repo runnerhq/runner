@@ -389,7 +389,27 @@ fn check_hardware_slicing() -> Check {
     let topo = runner_core::governor::topology::detect_extended_topology().ok();
     let qos = runner_core::governor::cgroup::probe_hw_cache_qos_from(std::path::Path::new("/sys"));
     let dmem = runner_core::governor::cgroup::CgroupSlice::system_default().dmem_available();
-    hardware_slicing_verdict(topo.as_ref(), qos, dmem)
+    let mut check = hardware_slicing_verdict(topo.as_ref(), qos, dmem);
+    check.detail.push_str(&hypervisor_detail());
+    check
+}
+
+fn hypervisor_detail() -> String {
+    let mut bits = Vec::new();
+    if runner_sandbox::microvm::probe_cloud_hypervisor() {
+        bits.push("cloud-hypervisor");
+    }
+    if runner_sandbox::microvm::probe_windows_hcs() {
+        bits.push("windows-hcs");
+    }
+    format!(
+        "; hypervisors: {}",
+        if bits.is_empty() {
+            "none".to_string()
+        } else {
+            bits.join("/")
+        }
+    )
 }
 
 /// Pure hardware-slicing verdict: topology, cache-QoS

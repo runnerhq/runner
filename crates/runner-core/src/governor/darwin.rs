@@ -380,6 +380,32 @@ pub fn read_mac_memory_pressure() -> MacMemoryPressure {
     classify_darwin_memory_pressure(ratio)
 }
 
+/// Combine the swap band with optional memorystatus notes.
+/// Notes never downgrade the swap band: `note_crit` forces
+/// Critical, and `note_warn` raises Normal to Warn.
+pub fn combine_darwin_memory_pressure(
+    swap_band: MacMemoryPressure,
+    note_warn: bool,
+    note_crit: bool,
+) -> MacMemoryPressure {
+    if note_crit || swap_band == MacMemoryPressure::Critical {
+        MacMemoryPressure::Critical
+    } else if note_warn || swap_band == MacMemoryPressure::Warn {
+        MacMemoryPressure::Warn
+    } else {
+        MacMemoryPressure::Normal
+    }
+}
+
+/// Map a Darwin memory band onto the shared governor pressure level.
+pub fn mac_pressure_level(band: MacMemoryPressure) -> crate::governor::psi::PressureLevel {
+    match band {
+        MacMemoryPressure::Normal => crate::governor::psi::PressureLevel::Normal,
+        MacMemoryPressure::Warn => crate::governor::psi::PressureLevel::Warning,
+        MacMemoryPressure::Critical => crate::governor::psi::PressureLevel::Critical,
+    }
+}
+
 /// Read the live `iogpu.wired_limit_mb` sysctl (macOS only).
 #[cfg(target_os = "macos")]
 pub fn read_iogpu_wired_limit_mb() -> Result<u64, String> {
@@ -396,9 +422,10 @@ pub fn read_iogpu_wired_limit_mb() -> Result<u64, String> {
 #[cfg(test)]
 mod pressure_tests {
     use super::{
-        classify_darwin_memory_pressure, parse_vm_swapusage, pressure_derated_headroom_mb,
-        MacMemoryPressure,
+        classify_darwin_memory_pressure, combine_darwin_memory_pressure, mac_pressure_level,
+        parse_vm_swapusage, pressure_derated_headroom_mb, MacMemoryPressure,
     };
+    use crate::governor::psi::PressureLevel;
 
     #[test]
     fn swapusage_parses_and_bands_hold() {
@@ -433,6 +460,38 @@ mod pressure_tests {
         assert_eq!(
             pressure_derated_headroom_mb(1000, MacMemoryPressure::Critical),
             250
+        );
+    }
+
+    #[test]
+    fn darwin_notes_never_downgrade_and_map_to_pressure_level() {
+        assert_eq!(
+            combine_darwin_memory_pressure(MacMemoryPressure::Normal, false, false),
+            MacMemoryPressure::Normal
+        );
+        assert_eq!(
+            combine_darwin_memory_pressure(MacMemoryPressure::Normal, true, false),
+            MacMemoryPressure::Warn
+        );
+        assert_eq!(
+            combine_darwin_memory_pressure(MacMemoryPressure::Warn, false, true),
+            MacMemoryPressure::Critical
+        );
+        assert_eq!(
+            combine_darwin_memory_pressure(MacMemoryPressure::Critical, false, false),
+            MacMemoryPressure::Critical
+        );
+        assert_eq!(
+            mac_pressure_level(MacMemoryPressure::Normal),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            mac_pressure_level(MacMemoryPressure::Warn),
+            PressureLevel::Warning
+        );
+        assert_eq!(
+            mac_pressure_level(MacMemoryPressure::Critical),
+            PressureLevel::Critical
         );
     }
 }

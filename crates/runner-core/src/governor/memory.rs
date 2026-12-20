@@ -170,6 +170,18 @@ pub fn commit_charge_parts(
     )
 }
 
+/// Classify Windows-style commit charge into a pressure band.
+/// `< 80` is normal, `80..=92` warns, `>= 93` is critical.
+pub fn classify_commit_pressure(commit_pct: u32) -> crate::governor::psi::PressureLevel {
+    if commit_pct >= 93 {
+        crate::governor::psi::PressureLevel::Critical
+    } else if commit_pct >= 80 {
+        crate::governor::psi::PressureLevel::Warning
+    } else {
+        crate::governor::psi::PressureLevel::Normal
+    }
+}
+
 /// Live host telemetry from `/proc`, `/sys`, and the SMBIOS table dir.
 pub fn detect_memory_telemetry() -> MemoryTelemetry {
     detect_memory_telemetry_from(
@@ -566,6 +578,18 @@ mod tests {
         assert_eq!(commit_charge_parts(0, 0), (0, 0, 0));
         // Overcommit (avail underflowed): saturates at 100%.
         assert_eq!(commit_charge_parts(mib, 0), (1, 1, 100));
+    }
+
+    #[test]
+    fn commit_pressure_bands_hold() {
+        use super::classify_commit_pressure;
+        use crate::governor::psi::PressureLevel;
+        assert_eq!(classify_commit_pressure(0), PressureLevel::Normal);
+        assert_eq!(classify_commit_pressure(79), PressureLevel::Normal);
+        assert_eq!(classify_commit_pressure(80), PressureLevel::Warning);
+        assert_eq!(classify_commit_pressure(92), PressureLevel::Warning);
+        assert_eq!(classify_commit_pressure(93), PressureLevel::Critical);
+        assert_eq!(classify_commit_pressure(100), PressureLevel::Critical);
     }
 
     #[test]

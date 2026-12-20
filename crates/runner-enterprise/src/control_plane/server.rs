@@ -1007,6 +1007,8 @@ fn vm_caps_hardware_leg() -> serde_json::Value {
         "ebpf": runner_sandbox::ebpf::probe_ebpf(),
         "seatbelt": cfg!(target_os = "macos"),
         "wfp": cfg!(windows),
+        "cloud_hypervisor": runner_sandbox::microvm::probe_cloud_hypervisor(),
+        "windows_hcs": runner_sandbox::microvm::probe_windows_hcs(),
     })
 }
 
@@ -4849,7 +4851,15 @@ mod tests {
         }
         assert!(summary["storage"].get("filesystem").is_some(), "{summary}");
         assert!(summary["storage"].get("cow_native").is_some(), "{summary}");
-        for key in ["kvm", "userfaultfd", "ebpf", "seatbelt", "wfp"] {
+        for key in [
+            "kvm",
+            "userfaultfd",
+            "ebpf",
+            "seatbelt",
+            "wfp",
+            "cloud_hypervisor",
+            "windows_hcs",
+        ] {
             assert!(summary["vm_caps"].get(key).is_some(), "{summary}");
         }
         let raw = serde_json::to_string(&summary).unwrap();
