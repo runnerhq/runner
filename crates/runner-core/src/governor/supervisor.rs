@@ -1072,6 +1072,16 @@ impl SupervisorState {
         self.flakes.snapshot(job_name, repo_slug)
     }
 
+    /// Clone the in-memory flake tracker. Does no I/O.
+    pub fn flake_tracker_snapshot(&self) -> FlakeTracker {
+        self.flakes.clone()
+    }
+
+    /// Replace the in-memory flake tracker. Does no I/O.
+    pub fn load_flakes(&mut self, tracker: FlakeTracker) {
+        self.flakes = tracker;
+    }
+
     /// Drop a finished job from the registry (caller's forge only).
     pub fn job_finished(&mut self, provider: &str, id: &str) {
         self.jobs.retain(|j| j.provider != provider || j.id != id);
@@ -3144,5 +3154,31 @@ mod tests {
         // Recent probe: no subprocess spawned, latch untouched.
         state.poll_afk();
         assert!(!state.afk.boosted());
+    }
+
+    #[test]
+    fn flake_tracker_snapshot_and_load_round_trip() {
+        let mut state = SupervisorState::new();
+        state.record_flake(crate::flake::FlakeInput::from_worker(
+            "unit",
+            "acme/app",
+            true,
+            crate::flake::WorkerOutcomeFields {
+                exit_code: Some(0),
+                killed: false,
+            },
+            Some("aaa".to_string()),
+            10,
+        ));
+        let snapshot = state.flake_tracker_snapshot();
+        let mut restored = SupervisorState::new();
+        restored.load_flakes(snapshot);
+        let view = restored
+            .flake_snapshot(Some("unit"), Some("acme/app"))
+            .pop()
+            .expect("restored series");
+        assert_eq!(view.sample_count, 1);
+        assert_eq!(view.timeline[0].revision.as_deref(), Some("aaa"));
+        assert!(state.flake_snapshot(Some("unit"), Some("acme/app")).len() == 1);
     }
 }

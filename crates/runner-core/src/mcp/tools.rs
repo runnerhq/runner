@@ -1234,6 +1234,12 @@ fn flake_bundle_json(
             "flake_score": job.flake_score,
             "last_good_revision": job.last_good_revision,
             "first_bad_revision": job.first_bad_revision,
+            "clean_sample_count": job.clean_sample_count,
+            "infra_filtered_count": job.infra_filtered_count,
+            "wilson_fail_low": job.wilson_fail_low,
+            "wilson_fail_high": job.wilson_fail_high,
+            "sprt_llr": job.sprt_llr,
+            "sprt_verdict": job.sprt_verdict,
             "timeline": job.timeline.iter().map(|sample| sample_json(sample, include_logs)).collect::<Vec<_>>(),
         }));
     }
@@ -1294,6 +1300,10 @@ fn sample_json(sample: &crate::flake::FlakeSample, include_logs: bool) -> serde_
         "ts_unix_ms": sample.ts_unix_ms,
         "sandbox_tier": sample.sandbox_tier,
         "egress": sample.egress,
+        "psi_cpu_some_avg10": sample.psi_cpu_some_pct_x100.map(|value| f64::from(value) / 100.0),
+        "psi_mem_some_avg10": sample.psi_mem_some_pct_x100.map(|value| f64::from(value) / 100.0),
+        "oom_killed": sample.oom_killed,
+        "infra_suspect": sample.infra_suspect,
     });
     if include_logs {
         value["logs"] = serde_json::json!(sample.logs);

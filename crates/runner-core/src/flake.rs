@@ -12,9 +12,11 @@
 //! `RingBuffer`: a re-recorded job moves to the back of the job FIFO,
 //! and each job keeps at most [`MAX_SAMPLES_PER_JOB`] samples.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Cap on distinct `(repo_slug, job_name)` series. Oldest drop first.
 pub const MAX_FLAKE_JOBS: usize = 128;
@@ -26,6 +28,61 @@ pub const MAX_LOG_EXCERPTS: usize = 8;
 const MAX_LOG_LINE_CHARS: usize = 512;
 /// Cap on a stored label (job, repo, revision, tier, egress).
 const MAX_LABEL_CHARS: usize = 256;
+/// On-disk flake store schema version.
+const FLAKE_STORE_VERSION: u32 = 1;
+/// Wilson 95% z-score.
+const WILSON_Z_95: f64 = 1.959_963_984_540_054;
+/// SPRT healthy fail-rate hypothesis.
+const SPRT_P0: f64 = 0.05;
+/// SPRT unhealthy fail-rate hypothesis.
+const SPRT_P1: f64 = 0.25;
+/// SPRT type-I error.
+const SPRT_ALPHA: f64 = 0.05;
+/// SPRT type-II error.
+const SPRT_BETA: f64 = 0.10;
+
+/// Failure-time infrastructure context copied before the supervisor lock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlakeInfraContext {
+    pub psi_cpu_some_pct_x100: Option<u32>,
+    pub psi_mem_some_pct_x100: Option<u32>,
+    pub oom_killed: bool,
+    pub infra_suspect: bool,
+}
+
+impl FlakeInfraContext {
+    /// Build context from optional PSI averages and OOM/pressure flags.
+    pub fn from_psi_and_oom(
+        cpu_avg10: Option<f64>,
+        mem_avg10: Option<f64>,
+        oom_killed: bool,
+        pressure_elevated: bool,
+    ) -> Self {
+        let psi_cpu_some_pct_x100 = clamp_psi_x100(cpu_avg10);
+        let psi_mem_some_pct_x100 = clamp_psi_x100(mem_avg10);
+        let psi_elevated = if cfg!(windows) {
+            false
+        } else {
+            cpu_avg10.is_some_and(|cpu| cpu.is_finite() && cpu >= crate::governor::psi::CPU_WARN)
+                || mem_avg10
+                    .is_some_and(|mem| mem.is_finite() && mem >= crate::governor::psi::MEM_WARN)
+        };
+        Self {
+            psi_cpu_some_pct_x100,
+            psi_mem_some_pct_x100,
+            oom_killed,
+            infra_suspect: oom_killed || pressure_elevated || psi_elevated,
+        }
+    }
+}
+
+fn clamp_psi_x100(value: Option<f64>) -> Option<u32> {
+    let value = value?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some((value.clamp(0.0, 100.0) * 100.0).round() as u32)
+}
 
 /// `exit_code` and `killed` copied from `runner_sandbox::WorkerOutcome`.
 ///
@@ -65,6 +122,7 @@ pub struct FlakeInput {
     pub tail: Option<String>,
     pub sandbox_tier: Option<String>,
     pub egress: Option<String>,
+    infra: FlakeInfraContext,
 }
 
 impl FlakeInput {
@@ -88,6 +146,7 @@ impl FlakeInput {
             tail: None,
             sandbox_tier: None,
             egress: None,
+            infra: FlakeInfraContext::default(),
         }
     }
 
@@ -105,10 +164,16 @@ impl FlakeInput {
         self.egress = egress;
         self
     }
+
+    /// Attach failure-time PSI/OOM context copied before the supervisor lock.
+    pub fn with_infra_context(mut self, ctx: FlakeInfraContext) -> Self {
+        self.infra = ctx;
+        self
+    }
 }
 
 /// One redacted log line retained on a sample.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlakeLogLine {
     pub ts_unix_ms: u64,
     pub level: String,
@@ -117,7 +182,7 @@ pub struct FlakeLogLine {
 }
 
 /// One stored outcome. Secrets in the text fields are already removed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlakeSample {
     pub job_name: String,
     pub repo_slug: String,
@@ -129,6 +194,23 @@ pub struct FlakeSample {
     pub logs: Vec<FlakeLogLine>,
     pub sandbox_tier: Option<String>,
     pub egress: Option<String>,
+    #[serde(default)]
+    pub psi_cpu_some_pct_x100: Option<u32>,
+    #[serde(default)]
+    pub psi_mem_some_pct_x100: Option<u32>,
+    #[serde(default)]
+    pub oom_killed: bool,
+    #[serde(default)]
+    pub infra_suspect: bool,
+}
+
+/// SPRT classification of the clean fail rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SprtVerdict {
+    Stable,
+    Unstable,
+    Inconclusive,
 }
 
 /// Computed view of one job's retained samples, oldest sample first.
@@ -150,6 +232,12 @@ pub struct FlakeJobView {
     /// Revision on the failing side of that same edge.
     pub first_bad_revision: Option<String>,
     pub timeline: Vec<FlakeSample>,
+    pub clean_sample_count: usize,
+    pub infra_filtered_count: usize,
+    pub wilson_fail_low: f64,
+    pub wilson_fail_high: f64,
+    pub sprt_llr: f64,
+    pub sprt_verdict: SprtVerdict,
 }
 
 /// FIFO of per-job sample rings.
@@ -199,6 +287,212 @@ impl FlakeTracker {
             .map(summarize)
             .collect()
     }
+
+    /// Load a tracker from `path` without taking [`crate::auth::store::StoreLock`].
+    pub fn load_from_path_unlocked(path: &Path) -> io::Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(err) => return Err(err),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "flake store must be a regular file",
+                ));
+            }
+            Ok(_) => {}
+        }
+        let text = std::fs::read_to_string(path)?;
+        let file: FlakeStoreFile = serde_json::from_str(&text).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("flake store: {err}"))
+        })?;
+        if file.version != FLAKE_STORE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("flake store version {} is unsupported", file.version),
+            ));
+        }
+        Ok(Self::from_store(file))
+    }
+
+    /// Load a tracker from `path`. Missing files yield an empty tracker.
+    pub fn load_from_path(path: &Path) -> io::Result<Self> {
+        Self::load_from_path_unlocked(path)
+    }
+
+    /// Persist this tracker under [`crate::auth::store::StoreLock`].
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        ensure_parent_dir(path)?;
+        let _guard = crate::auth::store::acquire_path_lock(path)?;
+        self.write_unlocked(path)
+    }
+
+    /// Merge this tracker with the on-disk store and persist the result.
+    /// The path lock is acquired once for the whole read-modify-write.
+    pub fn merge_and_save(&self, path: &Path) -> io::Result<Self> {
+        ensure_parent_dir(path)?;
+        let _guard = crate::auth::store::acquire_path_lock(path)?;
+        let disk = Self::load_from_path_unlocked(path)?;
+        let merged = disk.merged_with(self);
+        merged.write_unlocked(path)?;
+        Ok(merged)
+    }
+
+    fn from_store(file: FlakeStoreFile) -> Self {
+        let mut tracker = Self::new();
+        for entry in file.jobs.into_iter().take(MAX_FLAKE_JOBS) {
+            let key = (entry.repo_slug, entry.job_name);
+            if tracker.jobs.contains_key(&key) {
+                continue;
+            }
+            let mut samples: VecDeque<FlakeSample> = entry.samples.into();
+            while samples.len() > MAX_SAMPLES_PER_JOB {
+                samples.pop_front();
+            }
+            if samples.is_empty() {
+                continue;
+            }
+            tracker.order.push_back(key.clone());
+            tracker.jobs.insert(key, samples);
+        }
+        tracker
+    }
+
+    fn to_store(&self) -> FlakeStoreFile {
+        let jobs = self
+            .order
+            .iter()
+            .filter_map(|key| {
+                self.jobs.get(key).map(|samples| FlakeJobEntry {
+                    repo_slug: key.0.clone(),
+                    job_name: key.1.clone(),
+                    samples: samples.iter().cloned().collect(),
+                })
+            })
+            .collect();
+        FlakeStoreFile {
+            version: FLAKE_STORE_VERSION,
+            jobs,
+        }
+    }
+
+    fn write_unlocked(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.to_store()).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("flake store: {err}"))
+        })?;
+        crate::auth::store::atomic_private_write(path, &bytes)
+    }
+
+    fn merged_with(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        for key in &other.order {
+            let Some(incoming) = other.jobs.get(key) else {
+                continue;
+            };
+            if let Some(pos) = merged.order.iter().position(|existing| existing == key) {
+                merged.order.remove(pos);
+            }
+            merged.order.push_back(key.clone());
+            let bucket = merged.jobs.entry(key.clone()).or_default();
+            type SampleKey = (u64, bool, Option<i32>, bool, Option<String>);
+            let mut seen: HashSet<SampleKey> = bucket
+                .iter()
+                .map(|sample| {
+                    (
+                        sample.ts_unix_ms,
+                        sample.passed,
+                        sample.exit_code,
+                        sample.killed,
+                        sample.revision.clone(),
+                    )
+                })
+                .collect();
+            for sample in incoming {
+                let stamp = (
+                    sample.ts_unix_ms,
+                    sample.passed,
+                    sample.exit_code,
+                    sample.killed,
+                    sample.revision.clone(),
+                );
+                if seen.insert(stamp) {
+                    bucket.push_back(sample.clone());
+                }
+            }
+            let mut ordered: Vec<FlakeSample> = bucket.drain(..).collect();
+            ordered.sort_by_key(|sample| sample.ts_unix_ms);
+            if ordered.len() > MAX_SAMPLES_PER_JOB {
+                let drop = ordered.len() - MAX_SAMPLES_PER_JOB;
+                ordered.drain(0..drop);
+            }
+            *bucket = ordered.into();
+        }
+        while merged.order.len() > MAX_FLAKE_JOBS {
+            if let Some(old) = merged.order.pop_front() {
+                merged.jobs.remove(&old);
+            }
+        }
+        merged
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FlakeStoreFile {
+    version: u32,
+    jobs: Vec<FlakeJobEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FlakeJobEntry {
+    repo_slug: String,
+    job_name: String,
+    samples: Vec<FlakeSample>,
+}
+
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Wilson 95% interval for a binomial fail rate. `(0, 0)` when `total == 0`.
+pub fn wilson_interval_95(failures: u64, total: u64) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 0.0);
+    }
+    let n = total as f64;
+    let p = failures as f64 / n;
+    let z2 = WILSON_Z_95 * WILSON_Z_95;
+    let denom = 1.0 + z2 / n;
+    let centre = p + z2 / (2.0 * n);
+    let margin = WILSON_Z_95 * ((p * (1.0 - p) / n) + z2 / (4.0 * n * n)).sqrt();
+    (
+        ((centre - margin) / denom).clamp(0.0, 1.0),
+        ((centre + margin) / denom).clamp(0.0, 1.0),
+    )
+}
+
+/// Wald SPRT of H0: p = 0.05 versus H1: p = 0.25.
+pub fn wald_sprt(failures: u64, total: u64) -> (f64, SprtVerdict) {
+    let upper = ((1.0 - SPRT_BETA) / SPRT_ALPHA).ln();
+    let lower = (SPRT_BETA / (1.0 - SPRT_ALPHA)).ln();
+    if total == 0 {
+        return (0.0, SprtVerdict::Inconclusive);
+    }
+    let successes = total.saturating_sub(failures);
+    let llr = (failures as f64) * (SPRT_P1 / SPRT_P0).ln()
+        + (successes as f64) * ((1.0 - SPRT_P1) / (1.0 - SPRT_P0)).ln();
+    let verdict = if llr >= upper {
+        SprtVerdict::Unstable
+    } else if llr <= lower {
+        SprtVerdict::Stable
+    } else {
+        SprtVerdict::Inconclusive
+    };
+    (llr, verdict)
 }
 
 fn key_matches(key: &(String, String), job_name: Option<&str>, repo_slug: Option<&str>) -> bool {
@@ -230,6 +524,16 @@ fn summarize(samples: &VecDeque<FlakeSample>) -> FlakeJobView {
         .first()
         .map(|sample| (sample.job_name.clone(), sample.repo_slug.clone()))
         .unwrap_or_default();
+    let clean: Vec<&FlakeSample> = timeline
+        .iter()
+        .filter(|sample| !sample.infra_suspect)
+        .collect();
+    let clean_sample_count = clean.len();
+    let infra_filtered_count = sample_count.saturating_sub(clean_sample_count);
+    let clean_failures = clean.iter().filter(|sample| !sample.passed).count() as u64;
+    let (wilson_fail_low, wilson_fail_high) =
+        wilson_interval_95(clean_failures, clean_sample_count as u64);
+    let (sprt_llr, sprt_verdict) = wald_sprt(clean_failures, clean_sample_count as u64);
     FlakeJobView {
         job_name,
         repo_slug,
@@ -242,6 +546,12 @@ fn summarize(samples: &VecDeque<FlakeSample>) -> FlakeJobView {
         last_good_revision,
         first_bad_revision,
         timeline,
+        clean_sample_count,
+        infra_filtered_count,
+        wilson_fail_low,
+        wilson_fail_high,
+        sprt_llr,
+        sprt_verdict,
     }
 }
 
@@ -320,6 +630,10 @@ impl FlakeInput {
             logs,
             sandbox_tier: clean_optional(self.sandbox_tier),
             egress: clean_optional(self.egress),
+            psi_cpu_some_pct_x100: self.infra.psi_cpu_some_pct_x100,
+            psi_mem_some_pct_x100: self.infra.psi_mem_some_pct_x100,
+            oom_killed: self.infra.oom_killed,
+            infra_suspect: self.infra.infra_suspect,
         }
     }
 }
@@ -686,5 +1000,136 @@ RUNNER_AUDIT_SECRET=hunter2 tail";
         assert!(!debug.contains("leaked-token"));
         assert!(debug.contains("[redacted]"));
         assert!(state.flake_snapshot(Some("missing"), None).is_empty());
+    }
+
+    #[test]
+    fn infra_samples_stay_in_timeline_but_leave_clean_stats() {
+        let mut tracker = FlakeTracker::new();
+        tracker.record(sample(true, Some("ok"), 1, Some(0), false));
+        tracker.record(
+            sample(false, Some("oom"), 2, Some(137), true).with_infra_context(
+                FlakeInfraContext::from_psi_and_oom(Some(1.0), Some(1.0), true, false),
+            ),
+        );
+        tracker.record(
+            sample(false, Some("psi"), 3, Some(1), false).with_infra_context(
+                FlakeInfraContext::from_psi_and_oom(Some(25.0), Some(1.0), false, false),
+            ),
+        );
+        let view = &tracker.snapshot(Some("test"), Some("acme/app"))[0];
+        assert_eq!(view.sample_count, 3);
+        assert_eq!(view.timeline.len(), 3);
+        assert_eq!(view.clean_sample_count, 1);
+        assert_eq!(view.infra_filtered_count, 2);
+        assert_eq!(view.fail_count, 2);
+        assert!(view.timeline[1].oom_killed);
+        assert!(view.timeline[2].infra_suspect);
+        let (low, high) = wilson_interval_95(0, 1);
+        assert!((view.wilson_fail_low - low).abs() < 1e-12);
+        assert!((view.wilson_fail_high - high).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wilson_bounds_cover_empty_and_extreme_rates() {
+        assert_eq!(wilson_interval_95(0, 0), (0.0, 0.0));
+        let (low0, high0) = wilson_interval_95(0, 20);
+        assert!(low0 >= 0.0 && high0 < 0.2 && high0 > 0.0);
+        let (low5, high5) = wilson_interval_95(5, 20);
+        assert!(low5 < 0.25 && high5 > 0.25);
+        let (low20, high20) = wilson_interval_95(20, 20);
+        assert!(low20 > 0.8 && high20 <= 1.0);
+    }
+
+    #[test]
+    fn sprt_classifies_stable_unstable_and_inconclusive() {
+        let (_, stable) = wald_sprt(0, 80);
+        assert_eq!(stable, SprtVerdict::Stable);
+        let (_, unstable) = wald_sprt(20, 20);
+        assert_eq!(unstable, SprtVerdict::Unstable);
+        let (_, mid) = wald_sprt(1, 8);
+        assert_eq!(mid, SprtVerdict::Inconclusive);
+        let (_, empty) = wald_sprt(0, 0);
+        assert_eq!(empty, SprtVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn save_load_round_trip_preserves_fifo_and_caps() {
+        let dir = crate::test_support::TempDir::new("flake-store").unwrap();
+        let path = dir.path().join("flakes.json");
+        let mut tracker = FlakeTracker::new();
+        tracker.record(FlakeInput::from_worker(
+            "job-a",
+            "acme/app",
+            true,
+            outcome(Some(0), false),
+            Some("a".to_string()),
+            1,
+        ));
+        tracker.record(FlakeInput::from_worker(
+            "job-b",
+            "acme/app",
+            false,
+            outcome(Some(1), false),
+            Some("b".to_string()),
+            2,
+        ));
+        tracker.save_to_path(&path).unwrap();
+        let loaded = FlakeTracker::load_from_path(&path).unwrap();
+        let views = loaded.snapshot(None, Some("acme/app"));
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].job_name, "job-a");
+        assert_eq!(views[1].job_name, "job-b");
+        assert_eq!(views[1].timeline[0].revision.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn load_fails_closed_on_corrupt_json_and_bad_version() {
+        let dir = crate::test_support::TempDir::new("flake-bad").unwrap();
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, b"{not json").unwrap();
+        assert!(FlakeTracker::load_from_path(&corrupt).is_err());
+        let versioned = dir.path().join("v99.json");
+        std::fs::write(&versioned, br#"{"version":99,"jobs":[]}"#).unwrap();
+        let err = FlakeTracker::load_from_path(&versioned).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            FlakeTracker::load_from_path(&dir.path().join("missing.json"))
+                .unwrap()
+                .snapshot(None, None)
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_symlink_store() {
+        let dir = crate::test_support::TempDir::new("flake-link").unwrap();
+        let target = dir.path().join("real.json");
+        std::fs::write(&target, br#"{"version":1,"jobs":[]}"#).unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(FlakeTracker::load_from_path(&link).is_err());
+    }
+
+    #[test]
+    fn merge_and_save_dedups_identical_samples() {
+        let dir = crate::test_support::TempDir::new("flake-merge").unwrap();
+        let path = dir.path().join("flakes.json");
+        let mut first = FlakeTracker::new();
+        first.record(sample(true, Some("rev"), 10, Some(0), false));
+        first.save_to_path(&path).unwrap();
+        let mut second = FlakeTracker::new();
+        second.record(sample(true, Some("rev"), 10, Some(0), false));
+        second.record(sample(false, Some("bad"), 11, Some(1), false));
+        let merged = second.merge_and_save(&path).unwrap();
+        let view = &merged.snapshot(Some("test"), Some("acme/app"))[0];
+        assert_eq!(view.sample_count, 2);
+        assert_eq!(view.timeline[0].ts_unix_ms, 10);
+        assert_eq!(view.timeline[1].ts_unix_ms, 11);
+        let reloaded = FlakeTracker::load_from_path(&path).unwrap();
+        assert_eq!(
+            reloaded.snapshot(Some("test"), Some("acme/app"))[0].sample_count,
+            2
+        );
     }
 }

@@ -56,6 +56,17 @@ impl LatencyHistogram {
             }
         }
     }
+
+    /// Saturating merge of another histogram with the same bounds.
+    pub fn merge(&mut self, other: &Self) {
+        for (slot, value) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            *slot = slot.saturating_add(*value);
+        }
+        self.count = self.count.saturating_add(other.count);
+        if other.sum_secs.is_finite() && other.sum_secs >= 0.0 {
+            self.sum_secs += other.sum_secs;
+        }
+    }
 }
 
 impl Default for MetricsSnapshot {
@@ -256,5 +267,26 @@ mod tests {
         assert!(text.ends_with('\n'));
         assert!(text.contains("runner_jobs_failed{"));
         assert!(text.contains("} 1\n") || text.contains("runner_jobs_failed{service="));
+    }
+
+    #[test]
+    fn latency_merge_saturates_and_skips_bad_sums() {
+        let mut left = LatencyHistogram::default();
+        left.observe(0.02);
+        let mut right = LatencyHistogram::default();
+        right.observe(3.0);
+        left.merge(&right);
+        assert_eq!(left.count, 2);
+        assert_eq!(left.buckets[1], 1);
+        assert_eq!(left.buckets[5], 2);
+        let bad = LatencyHistogram {
+            sum_secs: f64::INFINITY,
+            count: 4,
+            ..LatencyHistogram::default()
+        };
+        let before = left.sum_secs;
+        left.merge(&bad);
+        assert_eq!(left.count, 6);
+        assert_eq!(left.sum_secs, before);
     }
 }
