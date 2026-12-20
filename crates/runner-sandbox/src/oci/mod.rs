@@ -1212,14 +1212,20 @@ impl OciBundleGuard {
         let Some(dir) = self.dir.take() else {
             return;
         };
-        let delete = tokio::process::Command::new(&self.runtime)
+        let mut delete = tokio::process::Command::new(&self.runtime);
+        delete
             .args(["delete", "--force", self.id.as_str()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .status();
-        let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, delete).await;
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
+            crate::worker::spawn_with_busy_retry(&mut delete)
+                .await?
+                .wait()
+                .await
+        })
+        .await;
         crate::mounts::scrub_workspace(&dir);
     }
 }
@@ -1287,14 +1293,19 @@ async fn escalate_timeout(child: &mut tokio::process::Child, runtime: &Path, id:
             {
                 return;
             }
-            let kill = tokio::process::Command::new(runtime)
-                .args(["kill", id, "KILL"])
+            let mut kill = tokio::process::Command::new(runtime);
+            kill.args(["kill", id, "KILL"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status();
-            let _ = tokio::time::timeout(TIMEOUT_GRACE, kill).await;
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(TIMEOUT_GRACE, async {
+                crate::worker::spawn_with_busy_retry(&mut kill)
+                    .await?
+                    .wait()
+                    .await
+            })
+            .await;
             let _ = nix::sys::signal::kill(group, nix::sys::signal::Signal::SIGKILL);
         }
     }
@@ -3750,7 +3761,7 @@ async fn launch_container(
     // whole tree (unix; no-op elsewhere).
     #[cfg(unix)]
     cmd.process_group(0);
-    let child = match cmd.spawn() {
+    let child = match crate::worker::spawn_with_busy_retry(&mut cmd).await {
         Ok(child) => child,
         Err(e) => {
             guard.teardown().await;
@@ -4028,8 +4039,8 @@ async fn run_runtime_control(argv: &[String], what: &str) -> Result<(), String> 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
-        .spawn()
+    let child = crate::worker::spawn_with_busy_retry(&mut cmd)
+        .await
         .map_err(|e| format!("failed to spawn OCI runtime for {what}: {e}"))?;
     let output = tokio::time::timeout(TEARDOWN_TIMEOUT, child.wait_with_output())
         .await
@@ -4056,8 +4067,8 @@ async fn run_runtime_query(argv: &[String], what: &str) -> Result<String, String
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
-        .spawn()
+    let child = crate::worker::spawn_with_busy_retry(&mut cmd)
+        .await
         .map_err(|e| format!("failed to spawn OCI runtime for {what}: {e}"))?;
     let output = tokio::time::timeout(TEARDOWN_TIMEOUT, child.wait_with_output())
         .await
@@ -4211,8 +4222,8 @@ pub async fn start_persistent_container(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
-        .spawn()
+    let child = crate::worker::spawn_with_busy_retry(&mut cmd)
+        .await
         .map_err(|e| format!("failed to spawn OCI runtime for start: {e}"))?;
     let output = tokio::time::timeout(PERSISTENT_START_TIMEOUT, child.wait_with_output())
         .await
@@ -4269,8 +4280,8 @@ pub async fn exec_in_persistent_container(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::worker::spawn_with_busy_retry(&mut cmd)
+        .await
         .map_err(|e| format!("failed to spawn OCI runtime for exec: {e}"))?;
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err("container exec stdio pipes unavailable".to_string());
@@ -4487,15 +4498,25 @@ mod tests {
     /// so guards may span awaits.
     static DISCOVERY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Fake runnable binary (executable bit where the platform has one).
-    fn fake_runtime(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    /// Write an executable test script, fsync it, then drop the writer
+    /// before setting the execute bit so spawn cannot hit ETXTBSY.
+    fn write_exec_script(path: &Path, contents: &[u8]) {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(contents).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    /// Fake runnable binary (executable bit where the platform has one).
+    fn fake_runtime(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        write_exec_script(&path, b"#!/bin/sh\nexit 0\n");
         path
     }
 
@@ -4824,11 +4845,7 @@ mod tests {
     async fn container_pid_query_parses_state_output() {
         let dir = runner_core::test_support::TempDir::new("oci-state").unwrap();
         let path = dir.path().join("runc");
-        std::fs::write(&path, b"#!/bin/sh\necho '{\"pid\": 4242}'\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_exec_script(&path, b"#!/bin/sh\necho '{\"pid\": 4242}'\n");
         assert_eq!(
             persistent_container_pid(&path, "runner-mach-web")
                 .await
@@ -5448,9 +5465,7 @@ mod tests {
     #[cfg(unix)]
     fn shim_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script(&path, format!("#!/bin/sh\n{body}\n").as_bytes());
         path
     }
 

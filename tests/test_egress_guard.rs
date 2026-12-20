@@ -48,6 +48,7 @@ fn fake_worker_package(tag: &str) -> (runner::test_support::TempDir, std::path::
     let mut file = std::fs::File::create(&script).unwrap();
     file.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
     file.sync_all().unwrap();
+    drop(file);
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     // TempDir must outlive the package path: return it alongside.

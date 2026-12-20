@@ -1327,24 +1327,41 @@ pub(crate) fn constrain_child_forks(pid: u32) -> Option<runner_core::governor::w
     }
 }
 
-/// Spawn the worker, attach it to the cgroup slice, and supervise it to
-/// Spawn with `ETXTBSY` tolerance: under parallel load the kernel may
-/// report the just-written worker script busy (errno 26). Back off 10ms
-/// and retry up to 5 times; every other error returns immediately so
-/// genuine spawn failures stay loud and fast.
-async fn spawn_with_busy_retry(cmd: &mut TokioCommand) -> io::Result<tokio::process::Child> {
-    const RETRIES: u32 = 5;
-    let mut attempt = 0;
+/// Backoff delays between `ExecutableFileBusy` spawn retries.
+/// Ten delays cover 11 attempts and cap total sleep at 630ms.
+const BUSY_RETRY_DELAYS_MS: [u64; 10] = [10, 20, 40, 80, 80, 80, 80, 80, 80, 80];
+
+/// Retry `op` only while it returns `ExecutableFileBusy`.
+/// Every other error returns on the first attempt with zero sleep.
+/// After the delay table is exhausted, the last busy error is returned.
+async fn retry_executable_file_busy<T, F>(mut op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let mut retries = 0;
     loop {
-        match cmd.spawn() {
-            Ok(child) => return Ok(child),
-            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < RETRIES => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && retries < BUSY_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(BUSY_RETRY_DELAYS_MS[retries])).await;
+                retries += 1;
             }
-            Err(e) => return Err(e),
+            Err(err) => return Err(err),
         }
     }
+}
+
+/// Spawn with `ETXTBSY` tolerance: under parallel load the kernel may
+/// report a just-written executable busy (errno 26). Retry only
+/// `ExecutableFileBusy` on the bounded delay table; every other error
+/// returns immediately so genuine spawn failures stay loud and fast.
+pub(crate) async fn spawn_with_busy_retry(
+    cmd: &mut TokioCommand,
+) -> io::Result<tokio::process::Child> {
+    retry_executable_file_busy(|| cmd.spawn()).await
 }
 
 /// Resolve the worker executable image for WFP app scoping. The
@@ -1747,6 +1764,49 @@ mod tests {
         let err = spawn_with_busy_retry(&mut cmd).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn busy_retry_succeeds_after_transient_etxtbsy() {
+        let mut attempts = 0u32;
+        let result = retry_executable_file_busy(|| {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(attempts)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, 4);
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test]
+    async fn busy_retry_exhausts_and_returns_busy() {
+        let mut attempts = 0u32;
+        let err = retry_executable_file_busy(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 11);
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+    }
+
+    #[tokio::test]
+    async fn busy_retry_fails_immediately_on_non_busy_error() {
+        let mut attempts = 0u32;
+        let err = retry_executable_file_busy(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
