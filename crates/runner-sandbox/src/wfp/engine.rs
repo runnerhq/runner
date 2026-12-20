@@ -192,6 +192,15 @@ mod imp {
             Ok(ids)
         }
 
+        /// Install an explicit portable ruleset (offline or allowlist).
+        pub fn install_egress_rules(&self, rules: &[WfpFilterRule]) -> io::Result<Vec<u64>> {
+            let mut ids = Vec::new();
+            for rule in rules {
+                ids.push(self.install_rule(rule, None, None)?);
+            }
+            Ok(ids)
+        }
+
         /// Install the 15 sandbox egress filters scoped to one
         /// application image; returns their filter IDs. The app id is
         /// resolved once and shared across the install. See
@@ -388,6 +397,8 @@ mod imp {
 mod imp {
     use std::io;
 
+    use crate::wfp::WfpFilterRule;
+
     /// Disabled stand-in: same method surface so downstream call sites
     /// compile unconditionally. Every method logs the WFP feature name
     /// and fails — never silently succeeds.
@@ -411,6 +422,18 @@ mod imp {
 
         /// Unreachable via `open`, but fails loudly all the same.
         pub fn install_sandbox_rules(&self) -> io::Result<Vec<u64>> {
+            eprintln!(
+                "wfp: engine sessions require Windows; \
+                 cannot install filters on this platform"
+            );
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WFP engine sessions require Windows",
+            ))
+        }
+
+        /// Unreachable via `open`, but fails loudly all the same.
+        pub fn install_egress_rules(&self, _rules: &[WfpFilterRule]) -> io::Result<Vec<u64>> {
             eprintln!(
                 "wfp: engine sessions require Windows; \
                  cannot install filters on this platform"

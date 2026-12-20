@@ -181,6 +181,116 @@ impl EgressGuard {
         })
     }
 
+    /// Acquire enforcement for an explicit [`crate::network::NetworkProfile`].
+    /// `None` disables filtering. `FilteredPublic` keeps the existing
+    /// [`Self::acquire_scoped`] path.
+    pub fn acquire_for_profile(
+        profile: Option<&crate::network::NetworkProfile>,
+        resolved_domain_ips: &[std::net::IpAddr],
+        app_path: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        match profile {
+            crate::network::NetworkProfile::FilteredPublic => Self::acquire_scoped(true, app_path),
+            crate::network::NetworkProfile::PrivateVnet => Ok(None),
+            crate::network::NetworkProfile::Offline
+            | crate::network::NetworkProfile::CidrAllowlist(_)
+            | crate::network::NetworkProfile::DomainAllowlist(_) => {
+                Self::acquire_restricted_profile(profile, resolved_domain_ips, app_path)
+            }
+        }
+    }
+
+    fn acquire_restricted_profile(
+        profile: &crate::network::NetworkProfile,
+        resolved_domain_ips: &[std::net::IpAddr],
+        app_path: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let _ = app_path
+            .map(|path| crate::wfp::WfpAppId::new(path.to_string()))
+            .transpose()?;
+        let ruleset = crate::network::nftables_ruleset_for_profile(profile, resolved_domain_ips)?;
+        #[cfg(windows)]
+        {
+            let _ = ruleset;
+            let session = crate::wfp::WfpEngineSession::open().map_err(|e| {
+                format!("network egress filtering: failed to open WFP engine session: {e}")
+            })?;
+            let rules = windows_rules_for_profile(profile, resolved_domain_ips)?;
+            session.install_egress_rules(&rules).map_err(|e| {
+                format!("network egress filtering: failed to install sandbox filters: {e}")
+            })?;
+            Ok(Some(EgressGuard {
+                _session: session,
+                scoped_app: None,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let program = if matches!(profile, crate::network::NetworkProfile::Offline) {
+                EgressFilterProgram::offline()
+            } else {
+                EgressFilterProgram::new()
+            };
+            let mut guard = Self::acquire_from(&program)?;
+            #[cfg(target_os = "linux")]
+            if crate::ebpf::nft::probe_nft_egress() {
+                guard._attachment = Some(
+                    crate::ebpf::nft::NftEgressAttachment::attach_ruleset(&ruleset).map_err(
+                        |e| format!("network egress filtering: nftables attach failed: {e}"),
+                    )?,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = ruleset;
+            }
+            Ok(Some(guard))
+        }
+    }
+
+    /// Resolve DomainAllowlist hosts when needed, acquire the matching
+    /// guard, and fail closed when live enforcement is required.
+    pub async fn acquire_for_launch(
+        filtering_enabled: bool,
+        profile: Option<&crate::network::NetworkProfile>,
+        app_path: Option<&str>,
+        strict: bool,
+        require_live_restricted: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some(profile) = profile else {
+            return if app_path.is_some() {
+                Self::acquire_scoped(filtering_enabled, app_path)
+            } else {
+                Self::acquire(filtering_enabled)
+            };
+        };
+        let resolved = match profile {
+            crate::network::NetworkProfile::DomainAllowlist(domains) => {
+                crate::network::resolve_domain_allowlist_ips(domains).await?
+            }
+            _ => Vec::new(),
+        };
+        let guard = Self::acquire_for_profile(Some(profile), &resolved, app_path)?;
+        let restricted = matches!(
+            profile,
+            crate::network::NetworkProfile::Offline
+                | crate::network::NetworkProfile::CidrAllowlist(_)
+                | crate::network::NetworkProfile::DomainAllowlist(_)
+        );
+        if restricted
+            && (strict || require_live_restricted)
+            && !guard.as_ref().is_some_and(|held| held.is_live())
+        {
+            return Err(
+                "network egress filtering: restricted profile needs live enforcement".to_string(),
+            );
+        }
+        Ok(guard)
+    }
+
     /// True when live kernel enforcement (not just a validated
     /// program) backs this guard: a WFP session on Windows, an
     /// attached nftables table on Linux, never in canary mode.
@@ -206,6 +316,47 @@ impl EgressGuard {
         {
             false
         }
+    }
+}
+
+#[cfg(windows)]
+fn windows_rules_for_profile(
+    profile: &crate::network::NetworkProfile,
+    resolved_domain_ips: &[std::net::IpAddr],
+) -> Result<Vec<crate::wfp::WfpFilterRule>, String> {
+    match profile {
+        crate::network::NetworkProfile::Offline => Ok(crate::wfp::offline_egress_rules()),
+        crate::network::NetworkProfile::CidrAllowlist(cidrs) => {
+            let validated = crate::network::validate_allowlist_cidrs(cidrs)?;
+            crate::wfp::types::allowlist_egress_rules(&validated)
+        }
+        crate::network::NetworkProfile::DomainAllowlist(domains) => {
+            crate::network::validate_allowlist_domains(domains)?;
+            let safe = crate::network::filter_resolved_allowlist_ips(resolved_domain_ips)?;
+            let cidrs = safe
+                .into_iter()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => crate::network::IpCidr::V4 {
+                        network: u32::from(v4),
+                        prefix: 32,
+                    },
+                    std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                        Some(mapped) => crate::network::IpCidr::V4 {
+                            network: u32::from(mapped),
+                            prefix: 32,
+                        },
+                        None => crate::network::IpCidr::V6 {
+                            network: u128::from(v6),
+                            prefix: 128,
+                        },
+                    },
+                })
+                .collect::<Vec<_>>();
+            crate::wfp::types::allowlist_egress_rules(&cidrs)
+        }
+        other => Err(format!(
+            "network egress filtering: {other:?} is not a restricted profile"
+        )),
     }
 }
 

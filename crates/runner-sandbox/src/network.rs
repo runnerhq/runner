@@ -96,9 +96,422 @@ pub enum NetworkProfile {
     FilteredPublic,
     /// Filtered base plus a validated domain allowlist.
     DomainAllowlist(Vec<String>),
+    /// Filtered base plus a validated public CIDR allowlist.
+    CidrAllowlist(Vec<String>),
     /// No L3 interface: vsock-mux transport only (the
     /// persistent-microVM default; no host bridge is implied).
     PrivateVnet,
+}
+
+/// Inclusive IPv4/IPv6 CIDR used by allowlist validation and matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 network with host bits masked.
+    V4 { network: u32, prefix: u8 },
+    /// IPv6 network with host bits masked.
+    V6 { network: u128, prefix: u8 },
+}
+
+impl IpCidr {
+    /// True when `ip` falls inside this network. IPv4-mapped IPv6
+    /// unwraps to its inner v4 address first, matching
+    /// [`is_blocked_egress`].
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, unwrap_mapped(ip)) {
+            (Self::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                let mask = v4_mask(*prefix);
+                (u32::from(v4) & mask) == *network
+            }
+            (Self::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                let mask = v6_mask(*prefix);
+                (u128::from(v6) & mask) == *network
+            }
+            _ => false,
+        }
+    }
+
+    /// Inclusive range overlap, including mapped-v6 against blocked v4.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.as_v4_range(), other.as_v4_range()) {
+            return ranges_overlap_u32(a, b);
+        }
+        if let (Some(a), Some(b)) = (self.as_v6_range(), other.as_v6_range()) {
+            return ranges_overlap_u128(a, b);
+        }
+        false
+    }
+
+    fn as_v4_range(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::V4 { network, prefix } => {
+                let mask = v4_mask(*prefix);
+                let start = *network;
+                let end = start | !mask;
+                Some((start, end))
+            }
+            Self::V6 { network, prefix } => mapped_v6_v4_range(*network, *prefix),
+        }
+    }
+
+    fn as_v6_range(&self) -> Option<(u128, u128)> {
+        match self {
+            Self::V6 { network, prefix } => {
+                let mask = v6_mask(*prefix);
+                let start = *network;
+                let end = start | !mask;
+                Some((start, end))
+            }
+            Self::V4 { .. } => None,
+        }
+    }
+
+    fn canonical_text(&self) -> String {
+        match self {
+            Self::V4 { network, prefix } => {
+                format!("{}/{}", Ipv4Addr::from(*network), prefix)
+            }
+            Self::V6 { network, prefix } => {
+                format!("{}/{}", Ipv6Addr::from(*network), prefix)
+            }
+        }
+    }
+}
+
+fn unwrap_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(mapped) => IpAddr::V4(mapped),
+            None => ip,
+        },
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn v6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+fn ranges_overlap_u32(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn ranges_overlap_u128(a: (u128, u128), b: (u128, u128)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn mapped_v6_v4_range(network: u128, prefix: u8) -> Option<(u32, u32)> {
+    if prefix < 96 {
+        return None;
+    }
+    if (network >> 32) != 0xffff {
+        return None;
+    }
+    let v4_prefix = prefix - 96;
+    let start = (network as u32) & v4_mask(v4_prefix);
+    let end = start | !v4_mask(v4_prefix);
+    Some((start, end))
+}
+
+/// Strict ASCII CIDR parse. Rejects whitespace, newlines, `/0`, and
+/// prefixes wider than the family. Host bits are masked.
+pub fn parse_cidr(raw: &str) -> Result<IpCidr, String> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == b'\n' || byte == b'\r')
+    {
+        return Err(format!("CIDR {raw:?} holds whitespace or is empty"));
+    }
+    if !raw.is_ascii() {
+        return Err(format!("CIDR {raw:?} must be ASCII"));
+    }
+    let (addr_text, prefix_text) = raw
+        .split_once('/')
+        .ok_or_else(|| format!("CIDR {raw:?} needs a prefix"))?;
+    if prefix_text.is_empty() || !prefix_text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("CIDR {raw:?} has an invalid prefix"));
+    }
+    let prefix: u8 = prefix_text
+        .parse()
+        .map_err(|_| format!("CIDR {raw:?} has an invalid prefix"))?;
+    if prefix == 0 {
+        return Err(format!("CIDR {raw:?} rejects /0"));
+    }
+    if let Ok(v4) = addr_text.parse::<Ipv4Addr>() {
+        if prefix > 32 {
+            return Err(format!("CIDR {raw:?} prefix exceeds 32"));
+        }
+        let network = u32::from(v4) & v4_mask(prefix);
+        return Ok(IpCidr::V4 { network, prefix });
+    }
+    if let Ok(v6) = addr_text.parse::<Ipv6Addr>() {
+        if prefix > 128 {
+            return Err(format!("CIDR {raw:?} prefix exceeds 128"));
+        }
+        let network = u128::from(v6) & v6_mask(prefix);
+        return Ok(IpCidr::V6 { network, prefix });
+    }
+    Err(format!("CIDR {raw:?} is not a valid address"))
+}
+
+fn blocked_allowlist_cidrs() -> Vec<IpCidr> {
+    [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "0.0.0.0/8",
+        "fc00::/7",
+        "::1/128",
+        "::/128",
+        "::ffff:a00:0/104",
+        "::ffff:ac10:0/108",
+        "::ffff:c0a8:0/112",
+        "::ffff:a9fe:0/112",
+        "::ffff:7f00:0/104",
+        "::ffff:0:0/104",
+    ]
+    .into_iter()
+    .map(|text| parse_cidr(text).expect("blocked CIDR literals parse"))
+    .collect()
+}
+
+/// Validate allowlist CIDRs fail-closed: non-empty, no `/0`, no
+/// overlap with blocked ranges. Returns sorted, deduped canonical CIDRs.
+pub fn validate_allowlist_cidrs(cidrs: &[String]) -> Result<Vec<IpCidr>, String> {
+    if cidrs.is_empty() {
+        return Err("CidrAllowlist needs at least one CIDR".to_string());
+    }
+    let blocked = blocked_allowlist_cidrs();
+    let mut parsed = Vec::with_capacity(cidrs.len());
+    for raw in cidrs {
+        let cidr = parse_cidr(raw.trim())?;
+        if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(format!("CIDR {raw:?} holds whitespace"));
+        }
+        if blocked.iter().any(|blocked| cidr.overlaps(blocked)) {
+            return Err(format!(
+                "CidrAllowlist rejects blocked or overlapping range {raw:?}"
+            ));
+        }
+        parsed.push(cidr);
+    }
+    parsed.sort_by_key(|cidr| cidr.canonical_text());
+    parsed.dedup();
+    Ok(parsed)
+}
+
+/// True when `ip` is public and contained in at least one allowlist CIDR.
+pub fn cidr_allowlist_permits(cidrs: &[IpCidr], ip: IpAddr) -> bool {
+    if is_blocked_egress(ip) {
+        return false;
+    }
+    cidrs.iter().any(|cidr| cidr.contains(ip))
+}
+
+/// Drop blocked resolved IPs, sort and dedup, fail closed when empty.
+pub fn filter_resolved_allowlist_ips(ips: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+    let mut safe: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| !is_blocked_egress(*ip))
+        .collect();
+    safe.sort();
+    safe.dedup();
+    if safe.is_empty() {
+        return Err("allowlist resolved to no safe public IPs".to_string());
+    }
+    Ok(safe)
+}
+
+/// Build a [`NetworkProfile`] from security flags. One explicit mode.
+pub fn build_profile_from_flags(
+    filtering_enabled: bool,
+    offline: bool,
+    allow_domains: &[String],
+    allow_cidrs: &[String],
+) -> Result<Option<NetworkProfile>, String> {
+    if !filtering_enabled {
+        if offline || !allow_domains.is_empty() || !allow_cidrs.is_empty() {
+            return Err(
+                "egress filtering disabled conflicts with offline or allowlist policy".to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    if offline {
+        if !allow_domains.is_empty() || !allow_cidrs.is_empty() {
+            return Err("offline egress conflicts with domain or CIDR allowlists".to_string());
+        }
+        return Ok(Some(NetworkProfile::Offline));
+    }
+    if !allow_domains.is_empty() && !allow_cidrs.is_empty() {
+        return Err("domain and CIDR allowlists cannot be combined".to_string());
+    }
+    if !allow_cidrs.is_empty() {
+        let validated = validate_allowlist_cidrs(allow_cidrs)?;
+        return Ok(Some(NetworkProfile::CidrAllowlist(
+            validated
+                .into_iter()
+                .map(|cidr| cidr.canonical_text())
+                .collect(),
+        )));
+    }
+    if !allow_domains.is_empty() {
+        return Ok(Some(NetworkProfile::DomainAllowlist(
+            validate_allowlist_domains(allow_domains)?,
+        )));
+    }
+    Ok(Some(NetworkProfile::FilteredPublic))
+}
+
+fn cidrs_from_ips(ips: &[IpAddr]) -> (Vec<IpCidr>, Vec<IpCidr>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for ip in ips {
+        match unwrap_mapped(*ip) {
+            IpAddr::V4(addr) => v4.push(IpCidr::V4 {
+                network: u32::from(addr),
+                prefix: 32,
+            }),
+            IpAddr::V6(addr) => v6.push(IpCidr::V6 {
+                network: u128::from(addr),
+                prefix: 128,
+            }),
+        }
+    }
+    v4.sort_by_key(|cidr| cidr.canonical_text());
+    v6.sort_by_key(|cidr| cidr.canonical_text());
+    v4.dedup();
+    v6.dedup();
+    (v4, v6)
+}
+
+fn split_cidrs(cidrs: &[IpCidr]) -> (Vec<IpCidr>, Vec<IpCidr>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for cidr in cidrs {
+        match cidr {
+            IpCidr::V4 { .. } => v4.push(*cidr),
+            IpCidr::V6 { network, prefix } => {
+                if mapped_v6_v4_range(*network, *prefix).is_some() {
+                    // Mapped-v6 allow entries are rewritten as their v4
+                    // equivalents so nftables ip daddr matches the wire.
+                    if let Some((start, _)) = mapped_v6_v4_range(*network, *prefix) {
+                        v4.push(IpCidr::V4 {
+                            network: start,
+                            prefix: prefix.saturating_sub(96),
+                        });
+                    }
+                } else {
+                    v6.push(*cidr);
+                }
+            }
+        }
+    }
+    (v4, v6)
+}
+
+/// Render an nftables allowlist chain. Blocked drops come first.
+pub fn nftables_allowlist_ruleset(v4: &[IpCidr], v6: &[IpCidr]) -> Result<String, String> {
+    if v4.is_empty() && v6.is_empty() {
+        return Err("allowlist ruleset needs at least one public CIDR".to_string());
+    }
+    let mut allow = String::new();
+    if !v4.is_empty() {
+        let list = v4
+            .iter()
+            .map(IpCidr::canonical_text)
+            .collect::<Vec<_>>()
+            .join(", ");
+        allow.push_str(&format!(
+            "  ip daddr {{ {list} }} tcp dport {https} accept\n",
+            https = ALLOW_HTTPS_PORT
+        ));
+    }
+    if !v6.is_empty() {
+        let list = v6
+            .iter()
+            .map(IpCidr::canonical_text)
+            .collect::<Vec<_>>()
+            .join(", ");
+        allow.push_str(&format!(
+            "  ip6 daddr {{ {list} }} tcp dport {https} accept\n",
+            https = ALLOW_HTTPS_PORT
+        ));
+    }
+    Ok(format!(
+        "chain runner_egress {{\n\
+         \x20 type filter hook output priority 0; policy accept;\n\
+         \x20 ip daddr {{ {rfc1918}, {link_local}, 127.0.0.0/8, 0.0.0.0/8 }} drop\n\
+         \x20 ip6 daddr {{ {ula}, ::1/128, ::/128, {mapped}, ::ffff:7f00:0/104, ::ffff:0:0/104 }} drop\n\
+         \x20 ct state established,related accept\n\
+         \x20 udp dport {dns} accept\n\
+         {allow}\
+         \x20 drop\n\
+         }}",
+        rfc1918 = RFC1918_CIDRS.join(", "),
+        link_local = LINK_LOCAL_CIDR,
+        ula = ULA_CIDR,
+        mapped = MAPPED_V6_CIDRS.join(", "),
+        dns = ALLOW_DNS_PORT,
+    ))
+}
+
+/// Render the nftables chain for one profile. Domain allowlists need
+/// previously resolved public IPs.
+pub fn nftables_ruleset_for_profile(
+    profile: &NetworkProfile,
+    resolved_domain_ips: &[IpAddr],
+) -> Result<String, String> {
+    match profile {
+        NetworkProfile::Offline => Ok(nftables_offline_ruleset()),
+        NetworkProfile::FilteredPublic => Ok(nftables_sandbox_ruleset()),
+        NetworkProfile::CidrAllowlist(cidrs) => {
+            let validated = validate_allowlist_cidrs(cidrs)?;
+            let (v4, v6) = split_cidrs(&validated);
+            nftables_allowlist_ruleset(&v4, &v6)
+        }
+        NetworkProfile::DomainAllowlist(domains) => {
+            validate_allowlist_domains(domains)?;
+            let safe = filter_resolved_allowlist_ips(resolved_domain_ips)?;
+            let (v4, v6) = cidrs_from_ips(&safe);
+            nftables_allowlist_ruleset(&v4, &v6)
+        }
+        NetworkProfile::PrivateVnet => {
+            Err("PrivateVnet has no nftables ruleset: vsock mux only".to_string())
+        }
+    }
+}
+
+/// Resolve DomainAllowlist hosts to socket IPs.
+pub async fn resolve_domain_allowlist_ips(domains: &[String]) -> Result<Vec<IpAddr>, String> {
+    let canonical = validate_allowlist_domains(domains)?;
+    let mut ips = Vec::new();
+    for domain in canonical {
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            ips.push(ip);
+            continue;
+        }
+        let looked_up = tokio::net::lookup_host((domain.as_str(), ALLOW_HTTPS_PORT))
+            .await
+            .map_err(|e| format!("allowlist DNS lookup failed for {domain}: {e}"))?;
+        ips.extend(looked_up.map(|addr| addr.ip()));
+    }
+    filter_resolved_allowlist_ips(&ips)
 }
 
 /// Selected enforcement backend for a resolved policy.
@@ -155,6 +568,10 @@ pub fn resolve_network_policy(
         NetworkProfile::DomainAllowlist(domains) => validate_allowlist_domains(domains)?,
         _ => Vec::new(),
     };
+    let cidrs = match profile {
+        NetworkProfile::CidrAllowlist(cidrs) => validate_allowlist_cidrs(cidrs)?,
+        _ => Vec::new(),
+    };
     if *profile == NetworkProfile::PrivateVnet {
         if strict && !caps.vsock_mux {
             return Err(
@@ -173,6 +590,10 @@ pub fn resolve_network_policy(
     let offline = *profile == NetworkProfile::Offline;
     let mut ruleset = match backend {
         NetworkBackend::Nftables if offline => nftables_offline_ruleset(),
+        NetworkBackend::Nftables if !cidrs.is_empty() => {
+            let (v4, v6) = split_cidrs(&cidrs);
+            nftables_allowlist_ruleset(&v4, &v6)?
+        }
         NetworkBackend::Nftables => nftables_sandbox_ruleset(),
         NetworkBackend::Ebpf => {
             let program = if offline {
@@ -197,6 +618,8 @@ pub fn resolve_network_policy(
         NetworkBackend::Wfp => {
             let rules = if offline {
                 crate::wfp::offline_egress_rules()
+            } else if !cidrs.is_empty() {
+                crate::wfp::types::allowlist_egress_rules(&cidrs)?
             } else {
                 crate::wfp::sandbox_egress_rules()
             };
@@ -215,10 +638,18 @@ pub fn resolve_network_policy(
             domains.join(", ")
         ));
     }
-    let enforced = !matches!(
-        backend,
-        NetworkBackend::Unenforced | NetworkBackend::VsockMux
+    let allowlist = matches!(
+        profile,
+        NetworkProfile::DomainAllowlist(_) | NetworkProfile::CidrAllowlist(_)
     );
+    let enforced = if allowlist && matches!(backend, NetworkBackend::Seatbelt) {
+        false
+    } else {
+        !matches!(
+            backend,
+            NetworkBackend::Unenforced | NetworkBackend::VsockMux
+        )
+    };
     if strict && !enforced {
         return Err(format!(
             "{profile:?} needs kernel enforcement, but this host has none \
@@ -495,6 +926,7 @@ mod tests {
             NetworkProfile::Offline,
             NetworkProfile::FilteredPublic,
             NetworkProfile::DomainAllowlist(vec!["example.com".to_string()]),
+            NetworkProfile::CidrAllowlist(vec!["1.1.1.1/32".to_string()]),
             NetworkProfile::PrivateVnet,
         ] {
             let json = serde_json::to_string(&profile).unwrap();
@@ -782,5 +1214,177 @@ mod tests {
             resolve_network_policy(&bad, &caps_with(true, true, true, true, true, true), false)
                 .unwrap_err();
         assert!(err.contains("wildcard"), "{err}");
+    }
+
+    #[test]
+    fn parse_cidr_masks_host_bits_and_rejects_bad_input() {
+        assert_eq!(
+            parse_cidr("10.1.2.3/8").unwrap(),
+            IpCidr::V4 {
+                network: u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                prefix: 8
+            }
+        );
+        assert_eq!(
+            parse_cidr("2001:db8::1/32").unwrap(),
+            IpCidr::V6 {
+                network: u128::from("2001:db8::".parse::<Ipv6Addr>().unwrap()),
+                prefix: 32
+            }
+        );
+        assert!(parse_cidr("1.1.1.1/0").unwrap_err().contains("/0"));
+        assert!(parse_cidr("1.1.1.1/33").is_err());
+        assert!(parse_cidr("2001:db8::/129").is_err());
+        assert!(parse_cidr("1.1.1.1/32\n").is_err());
+        assert!(parse_cidr("1.1.1.1 /32").is_err());
+        assert!(parse_cidr("1.1.1.1/32 ").is_err());
+    }
+
+    #[test]
+    fn validate_allowlist_cidrs_rejects_blocked_overlaps() {
+        for cidr in [
+            "10.0.0.0/7",
+            "172.16.0.0/16",
+            "192.168.1.0/24",
+            "169.254.169.254/32",
+            "127.0.0.0/24",
+            "0.0.0.0/24",
+            "fc00::/8",
+            "fd00::/8",
+            "::1/128",
+            "::ffff:a9fe:0/112",
+            "::ffff:10.0.0.1/128",
+        ] {
+            let err = validate_allowlist_cidrs(&[cidr.to_string()]).unwrap_err();
+            assert!(
+                err.contains("blocked") || err.contains("overlap") || err.contains("/0"),
+                "{cidr}: {err}"
+            );
+        }
+        let ok = validate_allowlist_cidrs(&["8.8.8.8/32".to_string(), "1.1.1.0/24".to_string()])
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn cidr_allowlist_permits_public_matches_only() {
+        let cidrs = validate_allowlist_cidrs(&["1.1.1.0/24".to_string()]).unwrap();
+        assert!(!cidr_allowlist_permits(
+            &cidrs,
+            IpAddr::from_str("10.0.0.1").unwrap()
+        ));
+        assert!(!cidr_allowlist_permits(
+            &cidrs,
+            IpAddr::from_str("169.254.169.254").unwrap()
+        ));
+        assert!(cidr_allowlist_permits(
+            &cidrs,
+            IpAddr::from_str("1.1.1.1").unwrap()
+        ));
+        assert!(!cidr_allowlist_permits(
+            &cidrs,
+            IpAddr::from_str("8.8.8.8").unwrap()
+        ));
+    }
+
+    #[test]
+    fn filter_resolved_allowlist_ips_strips_blocked_and_fails_closed() {
+        let mixed = [
+            IpAddr::from_str("1.1.1.1").unwrap(),
+            IpAddr::from_str("10.0.0.1").unwrap(),
+            IpAddr::from_str("169.254.169.254").unwrap(),
+            IpAddr::from_str("127.0.0.1").unwrap(),
+            IpAddr::from_str("::ffff:10.0.0.1").unwrap(),
+            IpAddr::from_str("8.8.8.8").unwrap(),
+        ];
+        let safe = filter_resolved_allowlist_ips(&mixed).unwrap();
+        assert_eq!(
+            safe,
+            vec![
+                IpAddr::from_str("1.1.1.1").unwrap(),
+                IpAddr::from_str("8.8.8.8").unwrap()
+            ]
+        );
+        let err = filter_resolved_allowlist_ips(&[
+            IpAddr::from_str("192.168.0.1").unwrap(),
+            IpAddr::from_str("::1").unwrap(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("no safe public IPs"), "{err}");
+    }
+
+    #[test]
+    fn nftables_allowlist_ruleset_drops_blocked_before_allows() {
+        let v4 = validate_allowlist_cidrs(&["1.1.1.0/24".to_string()]).unwrap();
+        let ruleset = nftables_allowlist_ruleset(&v4, &[]).unwrap();
+        let drop_rfc = ruleset.find("10.0.0.0/8").expect("rfc1918 drop");
+        let drop_meta = ruleset.find("169.254.0.0/16").expect("metadata drop");
+        let drop_loop = ruleset.find("127.0.0.0/8").expect("loopback drop");
+        let allow = ruleset
+            .find("ip daddr { 1.1.1.0/24 } tcp dport 443 accept")
+            .expect("allow");
+        let dns = ruleset.find("udp dport 53 accept").expect("dns");
+        let trailing = ruleset.rfind("drop").expect("trailing drop");
+        assert!(drop_rfc < allow && drop_meta < allow && drop_loop < allow);
+        assert!(dns < allow);
+        assert!(allow < trailing);
+        assert!(nftables_allowlist_ruleset(&[], &[]).is_err());
+    }
+
+    #[test]
+    fn resolve_allowlists_fail_closed_on_seatbelt_when_strict() {
+        let caps = caps_with(false, false, false, true, false, false);
+        for profile in [
+            NetworkProfile::DomainAllowlist(vec!["example.com".to_string()]),
+            NetworkProfile::CidrAllowlist(vec!["1.1.1.1/32".to_string()]),
+        ] {
+            let open = resolve_network_policy(&profile, &caps, false).unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(open.backend, NetworkBackend::Seatbelt);
+                assert!(!open.enforced);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Seatbelt is macOS-primary; this host must still refuse
+                // to claim enforcement for an allowlist it cannot attach.
+                assert!(!open.enforced);
+            }
+            let err = resolve_network_policy(&profile, &caps, true).unwrap_err();
+            assert!(err.contains("needs kernel enforcement"), "{err}");
+        }
+    }
+
+    #[test]
+    fn build_profile_from_flags_rejects_conflicts() {
+        assert!(build_profile_from_flags(false, true, &[], &[])
+            .unwrap_err()
+            .contains("conflicts"));
+        assert!(
+            build_profile_from_flags(false, false, &["example.com".to_string()], &[])
+                .unwrap_err()
+                .contains("conflicts")
+        );
+        assert!(
+            build_profile_from_flags(true, true, &["example.com".to_string()], &[])
+                .unwrap_err()
+                .contains("offline")
+        );
+        assert!(build_profile_from_flags(
+            true,
+            false,
+            &["example.com".to_string()],
+            &["1.1.1.1/32".to_string()]
+        )
+        .unwrap_err()
+        .contains("combined"));
+        assert_eq!(
+            build_profile_from_flags(true, false, &[], &[]).unwrap(),
+            Some(NetworkProfile::FilteredPublic)
+        );
+        assert_eq!(
+            build_profile_from_flags(false, false, &[], &[]).unwrap(),
+            None
+        );
     }
 }

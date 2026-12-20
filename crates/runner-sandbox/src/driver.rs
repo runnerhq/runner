@@ -74,6 +74,7 @@ pub struct SandboxEngine {
     tool_cache: Option<PathBuf>,
     strict: bool,
     network_egress_filtering: bool,
+    network_profile: Option<crate::network::NetworkProfile>,
     container: crate::oci::ContainerLaunch,
     cgroup: Option<runner_core::governor::cgroup::CgroupSlice>,
 }
@@ -89,6 +90,7 @@ impl SandboxEngine {
             tool_cache: None,
             strict: false,
             network_egress_filtering: false,
+            network_profile: None,
             container: crate::oci::ContainerLaunch::default(),
             cgroup: None,
         }
@@ -141,6 +143,13 @@ impl SandboxEngine {
         self
     }
 
+    /// Attach an optional per-sandbox egress profile. `None` keeps the
+    /// existing [`Self::with_network_egress_filtering`] path.
+    pub fn with_network_profile(mut self, profile: Option<crate::network::NetworkProfile>) -> Self {
+        self.network_profile = profile;
+        self
+    }
+
     /// Pin the cgroup slice process-tier children join (`None`
     /// resolves the system default at spawn; tests inject a fake
     /// root instead of mutating process-global env).
@@ -179,6 +188,7 @@ impl SandboxEngine {
                     Arc::new(runner_core::governor::darwin::DarwinQos),
                     self.strict,
                     self.network_egress_filtering,
+                    self.network_profile.clone(),
                     self.cgroup.as_ref(),
                     self.tool_cache.as_deref(),
                 )
@@ -200,6 +210,9 @@ impl SandboxEngine {
                 let mut launch = self.container.clone();
                 launch.command = command.to_vec();
                 launch.timeout = timeout;
+                if launch.network_profile.is_none() {
+                    launch.network_profile = self.network_profile.clone();
+                }
                 if let Some(dir) = &self.tool_cache {
                     let pair = crate::worker::tool_cache_pair(dir);
                     let entry = format!("{}={}", pair.0, pair.1);
@@ -387,12 +400,14 @@ async fn spawn_with_transient_retry(
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
 async fn execute_process(
     command: &[String],
     timeout: Duration,
     qos: Arc<dyn QosBackend>,
     strict: bool,
     network_egress_filtering: bool,
+    network_profile: Option<crate::network::NetworkProfile>,
     cgroup: Option<&runner_core::governor::cgroup::CgroupSlice>,
     tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
@@ -409,13 +424,25 @@ async fn execute_process(
             timeout,
             strict,
             network_egress_filtering,
+            network_profile,
             tool_cache,
         )
         .await;
     }
     // Egress boundary: acquire before any setup and hold across the
     // job; any failure aborts instead of running unfiltered.
-    let egress_guard = crate::egress::EgressGuard::acquire(network_egress_filtering)?;
+    let egress_guard = if network_profile.is_some() {
+        crate::egress::EgressGuard::acquire_for_launch(
+            network_egress_filtering,
+            network_profile.as_ref(),
+            None,
+            strict,
+            false,
+        )
+        .await?
+    } else {
+        crate::egress::EgressGuard::acquire(network_egress_filtering)?
+    };
     let egress_live = egress_guard.as_ref().is_some_and(|guard| guard.is_live());
     let _egress_guard = egress_guard;
     #[cfg(windows)]
@@ -516,6 +543,7 @@ async fn execute_process_confined(
     timeout: Duration,
     strict: bool,
     network_egress_filtering: bool,
+    network_profile: Option<crate::network::NetworkProfile>,
     tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
     let workspace = Workspace::create(&sanitize_job_id(&next_engine_job_id()))
@@ -542,9 +570,30 @@ async fn execute_process_confined(
         .map(crate::worker::tool_cache_pair)
         .into_iter()
         .collect::<Vec<_>>();
-    let confined =
-        crate::winbox::spawn_confined(command, &plan, &env, None, network_egress_filtering, strict)
-            .map_err(|err| format!("failed to spawn command: {err}"))?;
+    let _profile_guard = if network_profile.is_some() {
+        crate::egress::EgressGuard::acquire_for_launch(
+            network_egress_filtering,
+            network_profile.as_ref(),
+            None,
+            strict,
+            false,
+        )
+        .await?
+    } else {
+        None
+    };
+    let confined = crate::winbox::spawn_confined(
+        command,
+        &plan,
+        &env,
+        None,
+        crate::worker::spawn_confined_egress_flag(
+            network_egress_filtering,
+            _profile_guard.is_some(),
+        ),
+        strict,
+    )
+    .map_err(|err| format!("failed to spawn command: {err}"))?;
     let confinement = match confined.mode {
         crate::winbox::WindowsIsolationMode::AppContainer => {
             crate::egress::Confinement::AppContainer
@@ -553,12 +602,9 @@ async fn execute_process_confined(
             crate::egress::Confinement::RestrictedToken
         }
     };
-    crate::egress::log_isolation_attestation(
-        "process",
-        confinement,
-        strict,
-        confined.egress_live(),
-    );
+    let egress_live =
+        _profile_guard.as_ref().is_some_and(|guard| guard.is_live()) || confined.egress_live();
+    crate::egress::log_isolation_attestation("process", confinement, strict, egress_live);
     let _cap = crate::worker::constrain_child_forks(confined.id());
     if let Err(err) = runner_core::governor::windows::assign_to_system_job(confined.id()) {
         eprintln!("runner: windows job assign failed ({err})");
@@ -783,6 +829,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -801,6 +848,7 @@ mod tests {
             failing,
             false,
             false,
+            None,
             None,
             None,
         )

@@ -1327,6 +1327,9 @@ pub struct ContainerLaunch {
     pub timeout: std::time::Duration,
     pub volumes: Vec<OciVolume>,
     pub network_egress_filtering: bool,
+    /// Optional per-sandbox egress profile. `None` keeps the existing
+    /// [`Self::network_egress_filtering`] path.
+    pub network_profile: Option<crate::network::NetworkProfile>,
     /// Resolved image reference (flag over config default); empty
     /// fails closed at launch.
     pub image: String,
@@ -1367,6 +1370,7 @@ impl Default for ContainerLaunch {
             timeout: std::time::Duration::from_secs(60),
             volumes: Vec::new(),
             network_egress_filtering: false,
+            network_profile: None,
             image: String::new(),
             no_network: false,
             env: None,
@@ -3813,6 +3817,29 @@ where
     }
 }
 
+async fn acquire_container_egress(
+    launch: &ContainerLaunch,
+) -> Result<Option<crate::egress::EgressGuard>, String> {
+    if launch.network_profile.is_none() {
+        return acquire_egress_bounded(
+            launch.network_egress_filtering,
+            EGRESS_ACQUIRE_TIMEOUT,
+            || crate::egress::EgressGuard::acquire(true),
+        )
+        .await;
+    }
+    let profile = launch.network_profile.clone();
+    let guard = crate::egress::EgressGuard::acquire_for_launch(
+        launch.network_egress_filtering,
+        profile.as_ref(),
+        None,
+        false,
+        true,
+    )
+    .await?;
+    Ok(guard)
+}
+
 /// Execute one command in an ephemeral OCI container: guard, launch,
 /// supervise (live stdio), tear down. The egress guard runs before
 /// any setup so failures abort before touching disk or spawn — in
@@ -3830,12 +3857,7 @@ async fn execute_container_in(
 ) -> Result<i32, String> {
     // Egress boundary first (mirrors the process tier): held across
     // the whole lifecycle; acquisition failure aborts unfiltered-never.
-    let _egress_guard = acquire_egress_bounded(
-        launch.network_egress_filtering,
-        EGRESS_ACQUIRE_TIMEOUT,
-        || crate::egress::EgressGuard::acquire(true),
-    )
-    .await?;
+    let _egress_guard = acquire_container_egress(&launch).await?;
     let mut launched = launch_container(bundle_parent, &launch).await?;
     let outcome = supervise_container(
         &mut launched.child,
@@ -3861,12 +3883,7 @@ async fn execute_container_captured_in(
     bundle_parent: &Path,
     launch: ContainerLaunch,
 ) -> Result<ContainerOutput, String> {
-    let _egress_guard = acquire_egress_bounded(
-        launch.network_egress_filtering,
-        EGRESS_ACQUIRE_TIMEOUT,
-        || crate::egress::EgressGuard::acquire(true),
-    )
-    .await?;
+    let _egress_guard = acquire_container_egress(&launch).await?;
     let mut launched = launch_container(bundle_parent, &launch).await?;
     let outcome = supervise_container_captured(
         &mut launched.child,

@@ -626,6 +626,163 @@ pub fn offline_egress_rules() -> Vec<WfpFilterRule> {
     ]
 }
 
+fn v6_condition(network: u128, prefix: u8) -> WfpAddressCondition {
+    let addr = Ipv6Addr::from(network).octets();
+    let mask_bits = if prefix == 0 {
+        [0u8; 16]
+    } else {
+        Ipv6Addr::from(u128::MAX << (128 - prefix)).octets()
+    };
+    WfpAddressCondition::V6 {
+        addr,
+        mask: mask_bits,
+    }
+}
+
+fn extra_loopback_blocks() -> Vec<WfpFilterRule> {
+    vec![
+        WfpFilterRule {
+            name: "runner: block 127.0.0.0/8",
+            layer: WfpLayer::AleAuthConnectV4,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V4 {
+                addr: 0x7f00_0000,
+                mask: 0xff00_0000,
+            }),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: block 0.0.0.0/8",
+            layer: WfpLayer::AleAuthConnectV4,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(WfpAddressCondition::V4 {
+                addr: 0,
+                mask: 0xff00_0000,
+            }),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::1/128",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(v6_condition(u128::from(Ipv6Addr::LOCALHOST), 128)),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::/128",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(v6_condition(0, 128)),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::ffff:127.0.0.0/104",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(v6_condition(
+                u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0)),
+                104,
+            )),
+            port: None,
+            app: None,
+            package: None,
+        },
+        WfpFilterRule {
+            name: "runner: block ::ffff:0.0.0.0/104",
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Block,
+            weight: WEIGHT_BLOCK_PRIVATE,
+            address: Some(v6_condition(
+                u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0)),
+                104,
+            )),
+            port: None,
+            app: None,
+            package: None,
+        },
+    ]
+}
+
+/// Allowlist ruleset: existing private-range blocks, plus loopback
+/// and unspecified denies, DNS, and TCP 443 only to validated public
+/// CIDRs. [`sandbox_egress_rules`] stays unchanged.
+pub fn allowlist_egress_rules(cidrs: &[network::IpCidr]) -> Result<Vec<WfpFilterRule>, String> {
+    if cidrs.is_empty() {
+        return Err("allowlist WFP rules need at least one public CIDR".to_string());
+    }
+    let mut rules: Vec<WfpFilterRule> = sandbox_egress_rules()
+        .into_iter()
+        .filter(|rule| {
+            !(rule.action == WfpAction::Permit
+                && rule.port
+                    == Some(WfpPortCondition {
+                        protocol: WfpProtocol::Tcp,
+                        port: network::ALLOW_HTTPS_PORT,
+                    }))
+        })
+        .collect();
+    rules.extend(extra_loopback_blocks());
+    for cidr in cidrs {
+        match *cidr {
+            network::IpCidr::V4 {
+                network: addr,
+                prefix,
+            } => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                rules.push(WfpFilterRule {
+                    name: "runner: allowlist cidr https",
+                    layer: WfpLayer::AleAuthConnectV4,
+                    action: WfpAction::Permit,
+                    weight: WEIGHT_PERMIT_ALLOWLIST,
+                    address: Some(WfpAddressCondition::V4 { addr, mask }),
+                    port: Some(WfpPortCondition {
+                        protocol: WfpProtocol::Tcp,
+                        port: network::ALLOW_HTTPS_PORT,
+                    }),
+                    app: None,
+                    package: None,
+                });
+            }
+            network::IpCidr::V6 {
+                network: addr,
+                prefix,
+            } => {
+                rules.push(WfpFilterRule {
+                    name: "runner: allowlist cidr https",
+                    layer: WfpLayer::AleAuthConnectV6,
+                    action: WfpAction::Permit,
+                    weight: WEIGHT_PERMIT_ALLOWLIST,
+                    address: Some(v6_condition(addr, prefix)),
+                    port: Some(WfpPortCondition {
+                        protocol: WfpProtocol::Tcp,
+                        port: network::ALLOW_HTTPS_PORT,
+                    }),
+                    app: None,
+                    package: None,
+                });
+            }
+        }
+    }
+    Ok(rules)
+}
+
 /// Build the sandbox egress ruleset scoped to one application
 /// image: the same 15 rules, each carrying the app-identity
 /// condition. Connections from other images match nothing and fall
@@ -1132,5 +1289,44 @@ mod tests {
             ),
             WfpAction::Block
         );
+    }
+
+    #[test]
+    fn allowlist_egress_rules_keep_blocks_heavier_than_allows() {
+        let cidrs = network::validate_allowlist_cidrs(&["1.1.1.0/24".to_string()]).unwrap();
+        let rules = allowlist_egress_rules(&cidrs).unwrap();
+        let min_block = rules
+            .iter()
+            .filter(|rule| rule.action == WfpAction::Block && rule.address.is_some())
+            .map(|rule| rule.weight)
+            .min()
+            .unwrap();
+        let max_allow = rules
+            .iter()
+            .filter(|rule| {
+                rule.action == WfpAction::Permit
+                    && rule.port
+                        == Some(WfpPortCondition {
+                            protocol: WfpProtocol::Tcp,
+                            port: network::ALLOW_HTTPS_PORT,
+                        })
+            })
+            .map(|rule| rule.weight)
+            .max()
+            .unwrap();
+        assert!(min_block > max_allow);
+        assert!(allowlist_egress_rules(&[]).is_err());
+        assert_eq!(sandbox_egress_rules().len(), 15);
+        assert_eq!(offline_egress_rules().len(), 4);
+        for name in [
+            "runner: block ::ffff:127.0.0.0/104",
+            "runner: block ::ffff:0.0.0.0/104",
+        ] {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(rule.weight, WEIGHT_BLOCK_PRIVATE, "{name}");
+        }
     }
 }

@@ -84,6 +84,7 @@ impl CliAgentTools {
             timeout: Duration::from_secs(request.timeout_secs),
             volumes,
             network_egress_filtering: self.config.security.network_egress_filtering,
+            network_profile: None,
             image,
             no_network: request.no_network || self.config.sandbox.container.no_network,
             env,

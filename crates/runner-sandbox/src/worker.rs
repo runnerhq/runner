@@ -1208,6 +1208,9 @@ pub struct WorkerLaunch {
     /// session on Windows, validated filter program elsewhere). Guard
     /// failures abort the spawn — never run unfiltered.
     pub network_egress_filtering: bool,
+    /// Optional per-sandbox egress profile. `None` keeps the existing
+    /// [`Self::network_egress_filtering`] path.
+    pub network_profile: Option<crate::network::NetworkProfile>,
     /// Extra environment for the child (e.g. cache endpoint injection).
     pub env: Vec<(String, String)>,
     /// GPU identity sinks for VRAM hold attribution (`None`
@@ -1227,6 +1230,7 @@ impl WorkerLaunch {
             sandbox: None,
             strict: false,
             network_egress_filtering: false,
+            network_profile: None,
             env: Vec::new(),
             spawn_pids: None,
             sandbox_start_secs: None,
@@ -1410,6 +1414,15 @@ fn record_sandbox_start(launch: &WorkerLaunch, spawn_started: std::time::Instant
     }
 }
 
+/// WinBox must not install a second permissive WFP session when a
+/// profile guard is already holding restricted rules.
+pub(crate) fn spawn_confined_egress_flag(
+    filtering_enabled: bool,
+    profile_guard_active: bool,
+) -> bool {
+    filtering_enabled && !profile_guard_active
+}
+
 #[cfg(windows)]
 async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Result<WorkerOutcome> {
     let spawn_started = std::time::Instant::now();
@@ -1452,12 +1465,25 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         .collect();
     env.extend(launch.env.iter().cloned());
     let app_path = worker_app_path(&launch.work_dir);
+    let _profile_guard = if launch.network_profile.is_some() {
+        crate::egress::EgressGuard::acquire_for_launch(
+            launch.network_egress_filtering,
+            launch.network_profile.as_ref(),
+            app_path.as_deref(),
+            launch.strict,
+            false,
+        )
+        .await
+        .map_err(io::Error::other)?
+    } else {
+        None
+    };
     let confined = crate::winbox::spawn_confined(
         &command,
         &plan,
         &env,
         app_path.as_deref(),
-        launch.network_egress_filtering,
+        spawn_confined_egress_flag(launch.network_egress_filtering, _profile_guard.is_some()),
         launch.strict,
     )
     .map_err(io::Error::other)?;
@@ -1470,12 +1496,9 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
             crate::egress::Confinement::RestrictedToken
         }
     };
-    crate::egress::log_isolation_attestation(
-        "process",
-        confinement,
-        launch.strict,
-        confined.egress_live(),
-    );
+    let egress_live =
+        _profile_guard.as_ref().is_some_and(|guard| guard.is_live()) || confined.egress_live();
+    crate::egress::log_isolation_attestation("process", confinement, launch.strict, egress_live);
     if let Some(sinks) = launch.spawn_pids.as_ref() {
         sinks
             .pid
@@ -1524,6 +1547,11 @@ pub async fn run_supervised(
     qos: Arc<dyn QosBackend>,
 ) -> io::Result<WorkerOutcome> {
     let spawn_started = std::time::Instant::now();
+    // Keep the helper live on every OS; WinBox consumes it on Windows.
+    let _ = spawn_confined_egress_flag(
+        launch.network_egress_filtering,
+        launch.network_profile.is_some(),
+    );
     #[cfg(windows)]
     if launch.sandbox.is_some() {
         return supervise_confined(launch, timeout).await;
@@ -1558,11 +1586,23 @@ pub async fn run_supervised(
     // job; any failure aborts instead of running unfiltered. The
     // worker image scopes Windows filters when resolvable.
     let app_path = worker_app_path(&launch.work_dir);
-    let egress_guard = crate::egress::EgressGuard::acquire_scoped(
-        launch.network_egress_filtering,
-        app_path.as_deref(),
-    )
-    .map_err(io::Error::other)?;
+    let egress_guard = if launch.network_profile.is_some() {
+        crate::egress::EgressGuard::acquire_for_launch(
+            launch.network_egress_filtering,
+            launch.network_profile.as_ref(),
+            app_path.as_deref(),
+            launch.strict,
+            false,
+        )
+        .await
+        .map_err(io::Error::other)?
+    } else {
+        crate::egress::EgressGuard::acquire_scoped(
+            launch.network_egress_filtering,
+            app_path.as_deref(),
+        )
+        .map_err(io::Error::other)?
+    };
     let confined = if launch.sandbox.is_some() {
         #[cfg(windows)]
         {
@@ -1650,6 +1690,14 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use runner_core::governor::darwin::{DarwinQos, MockQos};
+
+    #[test]
+    fn spawn_confined_egress_flag_covers_all_combinations() {
+        assert!(!spawn_confined_egress_flag(true, true));
+        assert!(spawn_confined_egress_flag(true, false));
+        assert!(!spawn_confined_egress_flag(false, true));
+        assert!(!spawn_confined_egress_flag(false, false));
+    }
 
     fn tool_cache_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -3296,6 +3296,7 @@ async fn cmd_exec_container(
         timeout,
         volumes: parsed_volumes,
         network_egress_filtering: config.security.network_egress_filtering,
+        network_profile: None,
         image,
         no_network: no_network || config.sandbox.container.no_network,
         env: None,

@@ -731,6 +731,13 @@ pub mod nft {
             Self::attach_with_ruleset(&render_egress_table(&table), &table)
         }
 
+        /// Attach a rendered chain body inside a unique `inet` table.
+        pub(crate) fn attach_ruleset(ruleset_body: &str) -> std::io::Result<Self> {
+            let table = fresh_table_name();
+            let wrapped = format!("table inet {table} {{\n{ruleset_body}\n}}\n");
+            Self::attach_with_ruleset(&wrapped, &table)
+        }
+
         /// Attach an explicit ruleset text (the live test applies an
         /// empty table through this seam: mechanics without filtering).
         /// The text stages through a private directory (never a

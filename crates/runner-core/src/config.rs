@@ -647,6 +647,12 @@ pub struct SecurityProfile {
     pub air_gapped: Option<bool>,
     #[serde(default)]
     pub network_egress_filtering: Option<bool>,
+    #[serde(default)]
+    pub egress_offline: Option<bool>,
+    #[serde(default)]
+    pub egress_allow_domains: Option<Vec<String>>,
+    #[serde(default)]
+    pub egress_allow_cidrs: Option<Vec<String>>,
 }
 
 /// Intuitive `runner.toml` profile. Layering precedence (highest first):
@@ -816,6 +822,15 @@ impl RunnerProfile {
             }
             if let Some(filtering) = security.network_egress_filtering {
                 config.security.network_egress_filtering = filtering;
+            }
+            if let Some(offline) = security.egress_offline {
+                config.security.egress_offline = offline;
+            }
+            if let Some(domains) = &security.egress_allow_domains {
+                config.security.egress_allow_domains = domains.clone();
+            }
+            if let Some(cidrs) = &security.egress_allow_cidrs {
+                config.security.egress_allow_cidrs = cidrs.clone();
             }
         }
         if let Some(coordinator) = &self.coordinator {
@@ -1907,6 +1922,15 @@ pub struct SecurityConfig {
     /// Enforce outbound network boundary (block private/metadata, allow DNS/HTTPS).
     #[serde(default = "default_true")]
     pub network_egress_filtering: bool,
+    /// Drop all sandbox egress when true. Conflicts with allowlists.
+    #[serde(default)]
+    pub egress_offline: bool,
+    /// Per-sandbox domain allowlist. Empty keeps [`Self::network_egress_filtering`].
+    #[serde(default)]
+    pub egress_allow_domains: Vec<String>,
+    /// Per-sandbox CIDR allowlist. Empty keeps [`Self::network_egress_filtering`].
+    #[serde(default)]
+    pub egress_allow_cidrs: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -1916,6 +1940,9 @@ impl Default for SecurityConfig {
         Self {
             air_gapped: false,
             network_egress_filtering: true,
+            egress_offline: false,
+            egress_allow_domains: Vec::new(),
+            egress_allow_cidrs: Vec::new(),
         }
     }
 }
@@ -2883,6 +2910,20 @@ mod tests {
         let mut config = RunnerConfig::default();
         assert!(profile.apply_to(&mut config).is_empty());
         assert!(!config.security.network_egress_filtering);
+    }
+
+    #[test]
+    fn egress_policy_defaults_keep_filtered_public() {
+        let missing: SecurityConfig = toml::from_str("").unwrap();
+        assert!(missing.network_egress_filtering);
+        assert!(!missing.egress_offline);
+        assert!(missing.egress_allow_domains.is_empty());
+        assert!(missing.egress_allow_cidrs.is_empty());
+        let defaults = SecurityConfig::default();
+        assert!(defaults.network_egress_filtering);
+        assert!(!defaults.egress_offline);
+        assert!(defaults.egress_allow_domains.is_empty());
+        assert!(defaults.egress_allow_cidrs.is_empty());
     }
 
     #[test]
