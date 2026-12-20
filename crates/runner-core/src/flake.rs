@@ -1013,8 +1013,12 @@ RUNNER_AUDIT_SECRET=hunter2 tail";
         );
         tracker.record(
             sample(false, Some("psi"), 3, Some(1), false).with_infra_context(
-                FlakeInfraContext::from_psi_and_oom(Some(25.0), Some(1.0), false, false),
+                FlakeInfraContext::from_psi_and_oom(Some(25.0), Some(1.0), false, cfg!(windows)),
             ),
+        );
+        assert_eq!(
+            FlakeInfraContext::from_psi_and_oom(Some(25.0), Some(1.0), false, false).infra_suspect,
+            !cfg!(windows)
         );
         let view = &tracker.snapshot(Some("test"), Some("acme/app"))[0];
         assert_eq!(view.sample_count, 3);

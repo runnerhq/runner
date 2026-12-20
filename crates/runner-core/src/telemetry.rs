@@ -165,6 +165,19 @@ impl OtlpExporter {
         Self::spawn_worker()
     }
 
+    /// Channel-only exporter for deterministic overflow tests. No worker thread.
+    #[cfg(test)]
+    fn new_for_overflow_test() -> (Self, mpsc::Receiver<QueuedSpan>) {
+        let (tx, rx) = mpsc::channel(OTLP_QUEUE_CAP);
+        (
+            Self {
+                tx,
+                stats: Arc::new(OtlpStats::default()),
+            },
+            rx,
+        )
+    }
+
     fn try_enqueue(&self, span: QueuedSpan) {
         if self.tx.try_send(span).is_err() {
             self.stats.dropped_spans.fetch_add(1, Ordering::Relaxed);
@@ -462,31 +475,26 @@ mod tests {
         let _ = otlp_exported_spans();
     }
 
-    #[tokio::test]
-    async fn queue_overflow_drops_excess_spans_non_blocking() {
-        let exporter = OtlpExporter::new_for_test();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Hold the worker on the first POST so the queue can fill.
-        let _held = tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-        let endpoint = format!("http://{addr}/v1/traces");
+    #[test]
+    fn queue_overflow_drops_excess_spans_non_blocking() {
+        let (exporter, _rx) = OtlpExporter::new_for_overflow_test();
         let body = job_span_document("q", "aa", "bb", 1, 2, true);
-        for _ in 0..(OTLP_QUEUE_CAP + 8) {
+        for _ in 0..OTLP_QUEUE_CAP {
             exporter.try_enqueue(QueuedSpan {
-                endpoint: endpoint.clone(),
+                endpoint: "http://127.0.0.1:9/v1/traces".to_string(),
                 body: body.clone(),
                 air_gapped: false,
             });
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            exporter.dropped_spans() >= 1,
-            "dropped {}",
-            exporter.dropped_spans()
-        );
+        assert_eq!(exporter.dropped_spans(), 0);
+        for _ in 0..8 {
+            exporter.try_enqueue(QueuedSpan {
+                endpoint: "http://127.0.0.1:9/v1/traces".to_string(),
+                body: body.clone(),
+                air_gapped: false,
+            });
+        }
+        assert_eq!(exporter.dropped_spans(), 8);
     }
 
     #[tokio::test]
