@@ -1269,19 +1269,25 @@ impl WorkerLaunch {
             cmd.env(key, value);
         }
         for (key, value) in &self.env {
-            if self
-                .secret_bindings
-                .iter()
-                .any(|binding| binding.env_name == *key)
-                || key == "NO_PROXY"
-                || key == "no_proxy"
-            {
+            if skip_secret_proxy_env_key(key, &self.secret_bindings) {
                 continue;
             }
             cmd.env(key, value);
         }
         cmd
     }
+}
+
+/// Skip `NO_PROXY` and bound secret keys only when the proxy is opted in.
+fn skip_secret_proxy_env_key(
+    key: &str,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> bool {
+    !bindings.is_empty()
+        && (key.eq_ignore_ascii_case("NO_PROXY")
+            || bindings
+                .iter()
+                .any(|binding| binding.env_name.eq_ignore_ascii_case(key)))
 }
 
 /// Worker exit outcome.
@@ -1479,14 +1485,7 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         launch
             .env
             .iter()
-            .filter(|(key, _)| {
-                key != "NO_PROXY"
-                    && key != "no_proxy"
-                    && !launch
-                        .secret_bindings
-                        .iter()
-                        .any(|binding| binding.env_name == *key)
-            })
+            .filter(|(key, _)| !skip_secret_proxy_env_key(key, &launch.secret_bindings))
             .cloned(),
     );
     let proxy = start_worker_secret_proxy(launch).await?;
@@ -1625,13 +1624,7 @@ pub async fn run_supervised(
         cmd.env(key, value);
     }
     for (key, value) in &launch.env {
-        if launch
-            .secret_bindings
-            .iter()
-            .any(|binding| binding.env_name == *key)
-            || key == "NO_PROXY"
-            || key == "no_proxy"
-        {
+        if skip_secret_proxy_env_key(key, &launch.secret_bindings) {
             continue;
         }
         cmd.env(key, value);
@@ -1948,6 +1941,51 @@ mod tests {
         assert_eq!(launch.argv(), vec!["./run.sh", "--jitconfig", "BLOB"]);
         #[cfg(windows)]
         assert_eq!(launch.argv(), vec!["run.cmd", "--jitconfig", "BLOB"]);
+    }
+
+    fn command_env_value<'a>(
+        cmd: &'a std::process::Command,
+        name: &str,
+    ) -> Option<&'a std::ffi::OsStr> {
+        cmd.get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value)
+    }
+
+    #[test]
+    fn command_preserves_no_proxy_without_bindings_and_strips_case_variants() {
+        let mut launch = WorkerLaunch::new("/tmp/w".into(), "BLOB");
+        launch.env = vec![
+            ("NO_PROXY".to_string(), "localhost".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        let cmd = launch.command();
+        assert_eq!(
+            command_env_value(&cmd, "NO_PROXY"),
+            Some(std::ffi::OsStr::new("localhost"))
+        );
+        assert_eq!(
+            command_env_value(&cmd, "KEEP"),
+            Some(std::ffi::OsStr::new("1"))
+        );
+
+        launch.secret_bindings = vec![crate::secret_proxy::SecretBindingSpec {
+            env_name: "API_TOKEN".to_string(),
+            allowed_host: "api.example.com".to_string(),
+            secret: runner_core::auth::SecretString::new("raw-secret-value"),
+        }];
+        launch.env = vec![
+            ("No_Proxy".to_string(), "localhost".to_string()),
+            ("api_token".to_string(), "raw-secret-value".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        let cmd = launch.command();
+        assert!(command_env_value(&cmd, "No_Proxy").is_none());
+        assert!(command_env_value(&cmd, "api_token").is_none());
+        assert_eq!(
+            command_env_value(&cmd, "KEEP"),
+            Some(std::ffi::OsStr::new("1"))
+        );
     }
 
     #[test]

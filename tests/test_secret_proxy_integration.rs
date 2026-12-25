@@ -88,22 +88,8 @@ fn no_network_conflicts_with_egress_allowlists() {
 #[tokio::test]
 async fn process_tier_injects_placeholder_and_closes_proxy() {
     let dir = runner::test_support::TempDir::new("af3-proxy").unwrap();
-    let script = dir.path().join("show-env.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nprintf 'TOKEN=%s\\nHTTP_PROXY=%s\\nHTTPS_PROXY=%s\\nNO_PROXY=%s\\nno_proxy=%s\\n' \"$API_TOKEN\" \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$NO_PROXY\" \"$no_proxy\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     let engine = SandboxEngine::new(SandboxDriver::Process)
         .with_secret_bindings(vec![binding("api.example.com", "raw-secret-value")]);
-    // Capture by running the script through the engine is stdout-inherit.
-    // Use a wrapper that writes env to a file instead.
     let out = dir.path().join("env.txt");
     let writer = dir.path().join("write-env.sh");
     std::fs::write(

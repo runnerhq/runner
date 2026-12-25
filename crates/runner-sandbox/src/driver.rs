@@ -648,11 +648,10 @@ async fn execute_process_confined(
     let proxy = start_process_secret_proxy(network_profile.as_ref(), &secret_bindings).await?;
     if let Some(proxy) = proxy.as_ref() {
         env.retain(|(key, _)| {
-            key != "NO_PROXY"
-                && key != "no_proxy"
+            !key.eq_ignore_ascii_case("NO_PROXY")
                 && !secret_bindings
                     .iter()
-                    .any(|binding| binding.env_name == *key)
+                    .any(|binding| binding.env_name.eq_ignore_ascii_case(key))
         });
         env.extend(proxy.sandbox_env());
     }
