@@ -72,6 +72,14 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test -p runner-sandbox --lib seatbelt
 
+      - name: Secret proxy tests (macOS live)
+        if: runner.os == 'macOS'
+        run: cargo test -p runner-sandbox --lib secret_proxy
+
+      - name: Network policy tests (macOS live)
+        if: runner.os == 'macOS'
+        run: cargo test -p runner-sandbox --lib network
+
   wsl2-smoke:
     name: WSL2 smoke (windows-latest)
     runs-on: windows-latest

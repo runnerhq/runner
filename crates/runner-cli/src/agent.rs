@@ -14,6 +14,27 @@ use runner_core::mcp::tools::{AgentTools, ToolError};
 use crate::doctor::{render_json, run_all};
 use crate::provider::{test_provider, ProviderName};
 
+/// Resolve the AF1 network profile for a container launch.
+pub fn resolve_container_network_profile(
+    config: &RunnerConfig,
+    no_network: bool,
+) -> Result<Option<runner_sandbox::network::NetworkProfile>, String> {
+    if no_network
+        && (!config.security.egress_allow_domains.is_empty()
+            || !config.security.egress_allow_cidrs.is_empty())
+    {
+        return Err(
+            "no_network conflicts with egress_allow_domains or egress_allow_cidrs".to_string(),
+        );
+    }
+    runner_sandbox::network::build_profile_from_flags(
+        config.security.network_egress_filtering,
+        config.security.egress_offline,
+        &config.security.egress_allow_domains,
+        &config.security.egress_allow_cidrs,
+    )
+}
+
 /// Agent tools backed by the real doctor/provider/exec implementations.
 /// Daemon-backed tools go over IPC; [`with_sock_path`](Self::with_sock_path)
 /// redirects them at an isolated socket for tests.
@@ -76,15 +97,19 @@ impl CliAgentTools {
         volumes: Vec<runner_sandbox::oci::OciVolume>,
         image: String,
         env: Option<Vec<String>>,
-    ) -> runner_sandbox::oci::ContainerLaunch {
+    ) -> Result<runner_sandbox::oci::ContainerLaunch, ToolError> {
         use runner_sandbox::oci::ContainerLaunch;
-        ContainerLaunch {
+        Ok(ContainerLaunch {
             runtime_override: self.config.sandbox.container.runtime_path.clone(),
             command: request.command.clone(),
             timeout: Duration::from_secs(request.timeout_secs),
             volumes,
             network_egress_filtering: self.config.security.network_egress_filtering,
-            network_profile: None,
+            network_profile: resolve_container_network_profile(
+                &self.config,
+                request.no_network || self.config.sandbox.container.no_network,
+            )
+            .map_err(ToolError::invalid_params)?,
             image,
             no_network: request.no_network || self.config.sandbox.container.no_network,
             env,
@@ -98,7 +123,7 @@ impl CliAgentTools {
             kvm_path: None,
             strict_devices: runner_core::config::is_strict(request.strict_devices, &self.config),
             cdi_dirs: self.config.sandbox.container.cdi_dirs.clone(),
-        }
+        })
     }
 
     /// Container-tier exec: resolve image/volumes against config, run
@@ -139,7 +164,7 @@ impl CliAgentTools {
             volumes,
             image,
             Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
-        );
+        )?;
         let start = Instant::now();
         match execute_container_captured(launch).await {
             Ok(out) => Ok(serde_json::json!({
@@ -773,7 +798,9 @@ mod tests {
         request.gpus = vec!["nvidia.com/gpu=0".to_string(), "all".to_string()];
         request.kvm = true;
         request.strict_devices = true;
-        let launch = agent.container_launch(&request, Vec::new(), "img:test".to_string(), None);
+        let launch = agent
+            .container_launch(&request, Vec::new(), "img:test".to_string(), None)
+            .unwrap();
         assert_eq!(
             launch.gpus,
             vec!["nvidia.com/gpu=0".to_string(), "all".to_string()]
@@ -786,8 +813,9 @@ mod tests {
         let strict_agent = CliAgentTools::new(strict_config);
         let mut loose = container_request();
         loose.strict_devices = false;
-        let from_config =
-            strict_agent.container_launch(&loose, Vec::new(), "img:test".to_string(), None);
+        let from_config = strict_agent
+            .container_launch(&loose, Vec::new(), "img:test".to_string(), None)
+            .unwrap();
         assert!(from_config.strict_devices);
         assert_eq!(launch.kvm_path, None);
         assert_eq!(

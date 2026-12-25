@@ -75,6 +75,7 @@ pub struct SandboxEngine {
     strict: bool,
     network_egress_filtering: bool,
     network_profile: Option<crate::network::NetworkProfile>,
+    secret_bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
     container: crate::oci::ContainerLaunch,
     cgroup: Option<runner_core::governor::cgroup::CgroupSlice>,
 }
@@ -91,6 +92,7 @@ impl SandboxEngine {
             strict: false,
             network_egress_filtering: false,
             network_profile: None,
+            secret_bindings: Vec::new(),
             container: crate::oci::ContainerLaunch::default(),
             cgroup: None,
         }
@@ -150,6 +152,15 @@ impl SandboxEngine {
         self
     }
 
+    /// Attach optional secret bindings for the loopback placeholder proxy.
+    pub fn with_secret_bindings(
+        mut self,
+        bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
+    ) -> Self {
+        self.secret_bindings = bindings;
+        self
+    }
+
     /// Pin the cgroup slice process-tier children join (`None`
     /// resolves the system default at spawn; tests inject a fake
     /// root instead of mutating process-global env).
@@ -189,12 +200,19 @@ impl SandboxEngine {
                     self.strict,
                     self.network_egress_filtering,
                     self.network_profile.clone(),
+                    self.secret_bindings.clone(),
                     self.cgroup.as_ref(),
                     self.tool_cache.as_deref(),
                 )
                 .await
             }
             SandboxDriver::MicroVm => {
+                if !self.secret_bindings.is_empty() {
+                    return Err(
+                        "host-loopback placeholder proxying is not yet supported in isolated network namespaces"
+                            .to_string(),
+                    );
+                }
                 // Guest traffic does not traverse the host egress guard.
                 crate::egress::log_isolation_attestation(
                     "microvm",
@@ -205,6 +223,12 @@ impl SandboxEngine {
                 self.execute_microvm(command, timeout).await
             }
             SandboxDriver::Container => {
+                if !self.secret_bindings.is_empty() {
+                    return Err(
+                        "host-loopback placeholder proxying is not yet supported in isolated network namespaces"
+                            .to_string(),
+                    );
+                }
                 // The launch template is authoritative (egress flag
                 // included); only command/timeout fill in per call.
                 let mut launch = self.container.clone();
@@ -408,6 +432,7 @@ async fn execute_process(
     strict: bool,
     network_egress_filtering: bool,
     network_profile: Option<crate::network::NetworkProfile>,
+    secret_bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
     cgroup: Option<&runner_core::governor::cgroup::CgroupSlice>,
     tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
@@ -425,6 +450,7 @@ async fn execute_process(
             strict,
             network_egress_filtering,
             network_profile,
+            secret_bindings,
             tool_cache,
         )
         .await;
@@ -481,6 +507,10 @@ async fn execute_process(
         let (key, value) = crate::worker::tool_cache_pair(dir);
         cmd.env(key, value);
     }
+    let proxy = start_process_secret_proxy(network_profile.as_ref(), &secret_bindings).await?;
+    if let Some(proxy) = proxy.as_ref() {
+        apply_secret_proxy_env(&mut cmd, proxy, &secret_bindings);
+    }
     // QoS hook always installed (no-op off macOS); the sandbox setup
     // rides along when Tier-2 is available (userns on Linux, Seatbelt
     // on macOS). The job cwd is the workspace either way (child-side
@@ -502,9 +532,13 @@ async fn execute_process(
         spec.map(|spec| move || crate::mounts::sandbox_pre_exec(&spec, strict)),
     );
 
-    let mut child = spawn_with_transient_retry(&mut cmd)
-        .await
-        .map_err(|e| format!("failed to spawn command: {e}"))?;
+    let mut child = match spawn_with_transient_retry(&mut cmd).await {
+        Ok(child) => child,
+        Err(e) => {
+            shutdown_secret_proxy(proxy).await;
+            return Err(format!("failed to spawn command: {e}"));
+        }
+    };
     // Best-effort fork-bomb containment (same value as the worker
     // tier; idempotent, loud when undelegated, never fatal) plus
     // slice attachment, so process-tier children outside
@@ -528,13 +562,53 @@ async fn execute_process(
     let _per_job_cap = child.id().and_then(crate::worker::constrain_child_forks);
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
-        Ok(Err(e)) => return Err(format!("command wait failed: {e}")),
+        Ok(Err(e)) => {
+            shutdown_secret_proxy(proxy).await;
+            return Err(format!("command wait failed: {e}"));
+        }
         Err(_) => {
             child.kill().await.ok();
+            shutdown_secret_proxy(proxy).await;
             return Err(format!("command timed out after {}s", timeout.as_secs()));
         }
     };
+    shutdown_secret_proxy(proxy).await;
     Ok(status.code().unwrap_or(1))
+}
+
+async fn start_process_secret_proxy(
+    profile: Option<&crate::network::NetworkProfile>,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> Result<Option<crate::secret_proxy::SecretProxyHandle>, String> {
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let config =
+        crate::secret_proxy::SecretProxyConfig::from_network_profile(profile, bindings.to_vec())?;
+    Ok(Some(
+        crate::secret_proxy::SecretProxyHandle::start(config).await?,
+    ))
+}
+
+fn apply_secret_proxy_env(
+    cmd: &mut TokioCommand,
+    proxy: &crate::secret_proxy::SecretProxyHandle,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) {
+    for binding in bindings {
+        cmd.env_remove(&binding.env_name);
+    }
+    cmd.env_remove("NO_PROXY");
+    cmd.env_remove("no_proxy");
+    for (key, value) in proxy.sandbox_env() {
+        cmd.env(key, value);
+    }
+}
+
+async fn shutdown_secret_proxy(proxy: Option<crate::secret_proxy::SecretProxyHandle>) {
+    if let Some(proxy) = proxy {
+        proxy.shutdown().await;
+    }
 }
 
 #[cfg(windows)]
@@ -544,6 +618,7 @@ async fn execute_process_confined(
     strict: bool,
     network_egress_filtering: bool,
     network_profile: Option<crate::network::NetworkProfile>,
+    secret_bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
     tool_cache: Option<&Path>,
 ) -> Result<i32, String> {
     let workspace = Workspace::create(&sanitize_job_id(&next_engine_job_id()))
@@ -566,10 +641,21 @@ async fn execute_process_confined(
             internet_client: true,
         },
     )?;
-    let env = tool_cache
+    let mut env = tool_cache
         .map(crate::worker::tool_cache_pair)
         .into_iter()
         .collect::<Vec<_>>();
+    let proxy = start_process_secret_proxy(network_profile.as_ref(), &secret_bindings).await?;
+    if let Some(proxy) = proxy.as_ref() {
+        env.retain(|(key, _)| {
+            key != "NO_PROXY"
+                && key != "no_proxy"
+                && !secret_bindings
+                    .iter()
+                    .any(|binding| binding.env_name == *key)
+        });
+        env.extend(proxy.sandbox_env());
+    }
     let _profile_guard = if network_profile.is_some() {
         crate::egress::EgressGuard::acquire_for_launch(
             network_egress_filtering,
@@ -582,7 +668,7 @@ async fn execute_process_confined(
     } else {
         None
     };
-    let confined = crate::winbox::spawn_confined(
+    let confined = match crate::winbox::spawn_confined(
         command,
         &plan,
         &env,
@@ -592,8 +678,13 @@ async fn execute_process_confined(
             _profile_guard.is_some(),
         ),
         strict,
-    )
-    .map_err(|err| format!("failed to spawn command: {err}"))?;
+    ) {
+        Ok(confined) => confined,
+        Err(err) => {
+            shutdown_secret_proxy(proxy).await;
+            return Err(format!("failed to spawn command: {err}"));
+        }
+    };
     let confinement = match confined.mode {
         crate::winbox::WindowsIsolationMode::AppContainer => {
             crate::egress::Confinement::AppContainer
@@ -615,9 +706,13 @@ async fn execute_process_confined(
             .try_wait()
             .map_err(|err| format!("command wait failed: {err}"))?
         {
-            Some(code) => return Ok(code),
+            Some(code) => {
+                shutdown_secret_proxy(proxy).await;
+                return Ok(code);
+            }
             None if started.elapsed() >= timeout => {
                 confined.kill();
+                shutdown_secret_proxy(proxy).await;
                 return Err(format!("command timed out after {}s", timeout.as_secs()));
             }
             None => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -828,6 +923,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
             None,
             None,
         )
@@ -849,6 +945,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
             None,
             None,
         )

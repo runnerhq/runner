@@ -3290,15 +3290,24 @@ async fn cmd_exec_container(
             }
         }
     }
+    let no_network = no_network || config.sandbox.container.no_network;
+    let network_profile =
+        match runner_cli::agent::resolve_container_network_profile(config, no_network) {
+            Ok(profile) => profile,
+            Err(e) => {
+                eprintln!("runner exec failed: {e}");
+                std::process::exit(1);
+            }
+        };
     let launch = ContainerLaunch {
         runtime_override: config.sandbox.container.runtime_path.clone(),
         command: command.to_vec(),
         timeout,
         volumes: parsed_volumes,
         network_egress_filtering: config.security.network_egress_filtering,
-        network_profile: None,
+        network_profile,
         image,
-        no_network: no_network || config.sandbox.container.no_network,
+        no_network,
         env: None,
         auto_pull: config.sandbox.container.auto_pull,
         layer_cache_dir: config.sandbox.container.cache_dir.clone(),

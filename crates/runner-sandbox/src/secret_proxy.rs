@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
-use crate::network::{self, IpCidr};
+use crate::network::{self, IpCidr, NetworkProfile};
 
 /// Prefix for sandbox-visible placeholder tokens.
 pub const PLACEHOLDER_PREFIX: &str = "runner_ph_";
@@ -88,6 +88,8 @@ pub struct SecretProxyConfig {
     pub allowed_domains: Vec<String>,
     /// CONNECT ports permitted by the proxy. Empty means `[443]`.
     pub allow_connect_ports: Vec<u16>,
+    /// Forward-HTTP ports permitted by the proxy. Empty means `[80]`.
+    pub allow_http_ports: Vec<u16>,
     /// Test-only host → loopback override so domain matching works offline.
     #[cfg(test)]
     pub host_override: HashMap<String, SocketAddr>,
@@ -103,10 +105,52 @@ impl Default for SecretProxyConfig {
             allowed_cidrs: Vec::new(),
             allowed_domains: Vec::new(),
             allow_connect_ports: vec![443],
+            allow_http_ports: vec![80],
             #[cfg(test)]
             host_override: HashMap::new(),
             #[cfg(test)]
             allow_loopback_upstream_for_test: false,
+        }
+    }
+}
+
+impl SecretProxyConfig {
+    /// Build a proxy config from an AF1 network profile and secret bindings.
+    pub fn from_network_profile(
+        profile: Option<&NetworkProfile>,
+        bindings: Vec<SecretBindingSpec>,
+    ) -> Result<Self, String> {
+        let mut config = Self {
+            bindings,
+            ..Self::default()
+        };
+        match profile {
+            Some(NetworkProfile::Offline) if !config.bindings.is_empty() => {
+                Err("offline egress cannot carry secret bindings".to_string())
+            }
+            Some(NetworkProfile::DomainAllowlist(domains)) => {
+                let allowed = network::validate_allowlist_domains(domains)?;
+                for binding in &config.bindings {
+                    if !allowed
+                        .iter()
+                        .any(|domain| domain.eq_ignore_ascii_case(&binding.allowed_host))
+                    {
+                        return Err(
+                            "binding allowed_host is not in the domain allowlist".to_string()
+                        );
+                    }
+                }
+                config.allowed_domains = allowed;
+                Ok(config)
+            }
+            Some(NetworkProfile::CidrAllowlist(cidrs)) => {
+                config.allowed_cidrs = network::validate_allowlist_cidrs(cidrs)?;
+                Ok(config)
+            }
+            Some(NetworkProfile::PrivateVnet) => {
+                Err("PrivateVnet cannot host the loopback secret proxy".to_string())
+            }
+            _ => Ok(config),
         }
     }
 }
@@ -118,6 +162,7 @@ impl std::fmt::Debug for SecretProxyConfig {
             .field("allowed_cidrs", &self.allowed_cidrs)
             .field("allowed_domains", &self.allowed_domains)
             .field("allow_connect_ports", &self.allow_connect_ports)
+            .field("allow_http_ports", &self.allow_http_ports)
             .finish()
     }
 }
@@ -159,6 +204,11 @@ impl SecretProxyHandle {
             allowed_cidrs: config.allowed_cidrs.clone(),
             allowed_domains,
             allow_connect_ports,
+            allow_http_ports: if config.allow_http_ports.is_empty() {
+                vec![80]
+            } else {
+                config.allow_http_ports.clone()
+            },
             #[cfg(test)]
             host_override: config.host_override.clone(),
             #[cfg(test)]
@@ -186,6 +236,9 @@ impl SecretProxyHandle {
     }
 
     /// Sandbox environment: placeholders and proxy URL only.
+    ///
+    /// Callers must clear inherited `NO_PROXY`, `no_proxy`, and every
+    /// bound real secret env var key before spawning the child.
     pub fn sandbox_env(&self) -> Vec<(String, String)> {
         let url = self.proxy_url();
         let mut env: Vec<(String, String)> = self
@@ -223,6 +276,7 @@ struct ProxyState {
     allowed_cidrs: Vec<IpCidr>,
     allowed_domains: Vec<String>,
     allow_connect_ports: Vec<u16>,
+    allow_http_ports: Vec<u16>,
     #[cfg(test)]
     host_override: HashMap<String, SocketAddr>,
     #[cfg(test)]
@@ -594,6 +648,9 @@ fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, String> {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| "malformed".to_string())?;
+        if name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err("malformed".to_string());
+        }
         let name = name.trim();
         let value = value.trim();
         if name.eq_ignore_ascii_case("Host") {
@@ -601,10 +658,16 @@ fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, String> {
             host = Some(value.to_string());
         }
         if name.eq_ignore_ascii_case("Proxy-Authorization") {
+            if proxy_authorization.is_some() {
+                return Err("malformed".to_string());
+            }
             proxy_authorization = Some(value.to_string());
         }
         if name.eq_ignore_ascii_case("Content-Length") {
             content_length_count += 1;
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("malformed".to_string());
+            }
             content_length = Some(value.parse().map_err(|_| "malformed".to_string())?);
         }
         if name.eq_ignore_ascii_case("Transfer-Encoding") && !value.is_empty() {
@@ -631,6 +694,10 @@ async fn handle_connect(
     state: &ProxyState,
     parsed: &ParsedRequest,
 ) -> Result<(), String> {
+    if parsed.chunked || parsed.content_length.unwrap_or(0) != 0 {
+        write_status(&mut client, 400, "Bad Request").await;
+        return Ok(());
+    }
     let (host, port) = match parse_authority(&parsed.target, 443) {
         Ok(value) => value,
         Err(_) => {
@@ -641,7 +708,7 @@ async fn handle_connect(
     if let Some(host_header) = &parsed.host {
         let (header_host, header_port) = parse_authority(host_header, port).unwrap_or_default();
         if !header_host.eq_ignore_ascii_case(&host)
-            || (host_header.contains(':') && header_port != port)
+            || (host_specifies_port(host_header) && header_port != port)
         {
             write_status(&mut client, 400, "Bad Request").await;
             return Ok(());
@@ -719,6 +786,10 @@ async fn handle_forward(
         write_status(&mut client, 400, "Bad Request").await;
         return Ok(());
     }
+    if !state.allow_http_ports.contains(&port) {
+        write_status(&mut client, 403, "Forbidden").await;
+        return Ok(());
+    }
     let mut body = vec![0u8; parsed.content_length.unwrap_or(0)];
     if !body.is_empty() {
         client
@@ -794,7 +865,8 @@ async fn handle_forward(
     if !body.is_empty() {
         upstream.write_all(&body).await.map_err(|e| e.to_string())?;
     }
-    let response = match read_http_message(&mut upstream).await {
+    let skip_body = parsed.method.eq_ignore_ascii_case("HEAD");
+    let response = match read_http_message(&mut upstream, skip_body).await {
         Ok(response) => response,
         Err(_) => {
             write_status(&mut client, 502, "Bad Gateway").await;
@@ -863,7 +935,7 @@ fn check_ip_allowed(state: &ProxyState, ip: IpAddr) -> Result<(), String> {
     Ok(())
 }
 
-async fn read_http_message(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+async fn read_http_message(stream: &mut TcpStream, skip_body: bool) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -880,26 +952,45 @@ async fn read_http_message(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
         }
     }
     let header_text = std::str::from_utf8(&buf).map_err(|_| "upstream malformed".to_string())?;
+    let status = header_text
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let skip_body = skip_body || (100..200).contains(&status) || status == 204 || status == 304;
     let mut content_length = None;
+    let mut content_length_count = 0usize;
     for line in header_text.split("\r\n").skip(1) {
         if line.is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
+            if name.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err("upstream malformed".to_string());
+            }
             if name.trim().eq_ignore_ascii_case("Content-Length") {
+                content_length_count += 1;
+                let value = value.trim();
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("upstream malformed".to_string());
+                }
                 content_length = Some(
                     value
-                        .trim()
                         .parse::<usize>()
                         .map_err(|_| "upstream malformed".to_string())?,
                 );
             }
-            if name.trim().eq_ignore_ascii_case("Transfer-Encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                return Err("upstream chunked".to_string());
+            if name.trim().eq_ignore_ascii_case("Transfer-Encoding") && !value.trim().is_empty() {
+                return Err("upstream transfer-encoding refused".to_string());
             }
         }
+    }
+    if content_length_count > 1 {
+        return Err("upstream malformed".to_string());
+    }
+    if skip_body {
+        return Ok(buf);
     }
     if let Some(len) = content_length {
         if len > MAX_BODY_BYTES {
@@ -955,7 +1046,11 @@ fn redact_http_response(response: &[u8], bindings: &[StoredBinding]) -> Vec<u8> 
             }
             rebuilt.push_str(name);
             rebuilt.push(':');
-            rebuilt.push_str(&redact_secrets(value, bindings));
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                rebuilt.push_str(value);
+            } else {
+                rebuilt.push_str(&redact_secrets(value, bindings));
+            }
             rebuilt.push_str("\r\n");
         } else {
             rebuilt.push_str(line);
@@ -1482,5 +1577,128 @@ mod tests {
         let resp = proxy_exchange(handle.addr(), &bad_connect).await;
         assert!(resp.contains("400"), "{resp}");
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_polish_rejects_smuggling_and_skips_head_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let mut override_map = HashMap::new();
+        override_map.insert("api.example.com".to_string(), mock);
+        let handle = start_proxy(SecretProxyConfig {
+            host_override: override_map,
+            allow_loopback_upstream_for_test: true,
+            ..SecretProxyConfig::default()
+        })
+        .await;
+        let token = token_from_url(&handle.proxy_url());
+        let auth = basic_auth(&token);
+        let head = format!(
+            "HEAD http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        let started = std::time::Instant::now();
+        let resp = proxy_exchange(handle.addr(), &head).await;
+        assert!(resp.contains("200"), "{resp}");
+        assert!(started.elapsed() < Duration::from_secs(5), "HEAD stalled");
+        let spaced = format!(
+            "GET http://api.example.com/ HTTP/1.1\r\nHost : api.example.com\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        assert!(proxy_exchange(handle.addr(), &spaced).await.contains("400"));
+        let plus = format!(
+            "POST http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: +1\r\nProxy-Authorization: {auth}\r\n\r\nx"
+        );
+        assert!(proxy_exchange(handle.addr(), &plus).await.contains("400"));
+        let dup_auth = format!(
+            "GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nProxy-Authorization: {auth}\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        assert!(proxy_exchange(handle.addr(), &dup_auth)
+            .await
+            .contains("400"));
+        let connect_body = format!(
+            "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nContent-Length: 1\r\nProxy-Authorization: {auth}\r\n\r\nx"
+        );
+        assert!(proxy_exchange(handle.addr(), &connect_body)
+            .await
+            .contains("400"));
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn redact_skips_numeric_content_length_when_body_has_no_secret() {
+        let binding = StoredBinding {
+            env_name: "API_TOKEN".to_string(),
+            allowed_host: "api.example.com".to_string(),
+            placeholder: "runner_ph_placeholder".to_string(),
+            secret: SecretString::new("5"),
+        };
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let redacted = redact_http_response(response, &[binding]);
+        let text = String::from_utf8(redacted).unwrap();
+        assert!(text.contains("Content-Length: 5"), "{text}");
+        assert!(text.ends_with("hello"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn allow_http_ports_rejects_disallowed_forward_port() {
+        let handle = start_proxy(SecretProxyConfig {
+            allow_http_ports: vec![80],
+            ..SecretProxyConfig::default()
+        })
+        .await;
+        let token = token_from_url(&handle.proxy_url());
+        let auth = basic_auth(&token);
+        let req = format!(
+            "GET http://api.example.com:8080/ HTTP/1.1\r\nHost: api.example.com:8080\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        let resp = proxy_exchange(handle.addr(), &req).await;
+        assert!(resp.contains("403"), "{resp}");
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn from_network_profile_bridges_af1_allowlists() {
+        let binding = binding("api.example.com", "secret");
+        let offline = SecretProxyConfig::from_network_profile(
+            Some(&NetworkProfile::Offline),
+            vec![binding.clone()],
+        )
+        .unwrap_err();
+        assert!(offline.contains("offline"), "{offline}");
+        let denied = SecretProxyConfig::from_network_profile(
+            Some(&NetworkProfile::DomainAllowlist(vec![
+                "other.example.com".to_string()
+            ])),
+            vec![binding.clone()],
+        )
+        .unwrap_err();
+        assert!(denied.contains("allowlist"), "{denied}");
+        let domains = SecretProxyConfig::from_network_profile(
+            Some(&NetworkProfile::DomainAllowlist(vec![
+                "api.example.com".to_string()
+            ])),
+            vec![binding.clone()],
+        )
+        .unwrap();
+        assert_eq!(domains.allowed_domains, vec!["api.example.com".to_string()]);
+        let cidrs = SecretProxyConfig::from_network_profile(
+            Some(&NetworkProfile::CidrAllowlist(vec![
+                "1.1.1.0/24".to_string()
+            ])),
+            vec![binding],
+        )
+        .unwrap();
+        assert_eq!(cidrs.allowed_cidrs.len(), 1);
+        let open = SecretProxyConfig::from_network_profile(None, Vec::new()).unwrap();
+        assert!(open.allowed_domains.is_empty());
+        assert!(open.allowed_cidrs.is_empty());
     }
 }

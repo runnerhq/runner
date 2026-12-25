@@ -1211,6 +1211,8 @@ pub struct WorkerLaunch {
     /// Optional per-sandbox egress profile. `None` keeps the existing
     /// [`Self::network_egress_filtering`] path.
     pub network_profile: Option<crate::network::NetworkProfile>,
+    /// Optional secret bindings for the loopback placeholder proxy.
+    pub secret_bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
     /// Extra environment for the child (e.g. cache endpoint injection).
     pub env: Vec<(String, String)>,
     /// GPU identity sinks for VRAM hold attribution (`None`
@@ -1231,6 +1233,7 @@ impl WorkerLaunch {
             strict: false,
             network_egress_filtering: false,
             network_profile: None,
+            secret_bindings: Vec::new(),
             env: Vec::new(),
             spawn_pids: None,
             sandbox_start_secs: None,
@@ -1266,6 +1269,15 @@ impl WorkerLaunch {
             cmd.env(key, value);
         }
         for (key, value) in &self.env {
+            if self
+                .secret_bindings
+                .iter()
+                .any(|binding| binding.env_name == *key)
+                || key == "NO_PROXY"
+                || key == "no_proxy"
+            {
+                continue;
+            }
             cmd.env(key, value);
         }
         cmd
@@ -1463,7 +1475,32 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-    env.extend(launch.env.iter().cloned());
+    env.extend(
+        launch
+            .env
+            .iter()
+            .filter(|(key, _)| {
+                key != "NO_PROXY"
+                    && key != "no_proxy"
+                    && !launch
+                        .secret_bindings
+                        .iter()
+                        .any(|binding| binding.env_name == *key)
+            })
+            .cloned(),
+    );
+    let proxy = start_worker_secret_proxy(launch).await?;
+    if let Some(proxy) = proxy.as_ref() {
+        env.retain(|(key, _)| {
+            key != "NO_PROXY"
+                && key != "no_proxy"
+                && !launch
+                    .secret_bindings
+                    .iter()
+                    .any(|binding| binding.env_name == *key)
+        });
+        env.extend(proxy.sandbox_env());
+    }
     let app_path = worker_app_path(&launch.work_dir);
     let _profile_guard = if launch.network_profile.is_some() {
         crate::egress::EgressGuard::acquire_for_launch(
@@ -1521,6 +1558,9 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
     loop {
         match confined.try_wait()? {
             Some(code) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown().await;
+                }
                 return Ok(WorkerOutcome {
                     exit_code: Some(code),
                     killed: false,
@@ -1528,6 +1568,9 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
             }
             None if started.elapsed() >= timeout => {
                 confined.kill();
+                if let Some(proxy) = proxy {
+                    proxy.shutdown().await;
+                }
                 return Ok(WorkerOutcome {
                     exit_code: None,
                     killed: true,
@@ -1536,6 +1579,23 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
             None => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
+}
+
+async fn start_worker_secret_proxy(
+    launch: &WorkerLaunch,
+) -> io::Result<Option<crate::secret_proxy::SecretProxyHandle>> {
+    if launch.secret_bindings.is_empty() {
+        return Ok(None);
+    }
+    let config = crate::secret_proxy::SecretProxyConfig::from_network_profile(
+        launch.network_profile.as_ref(),
+        launch.secret_bindings.clone(),
+    )
+    .map_err(io::Error::other)?;
+    crate::secret_proxy::SecretProxyHandle::start(config)
+        .await
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// completion. Kills the child on timeout. Never freezes: a stuck worker
@@ -1565,7 +1625,27 @@ pub async fn run_supervised(
         cmd.env(key, value);
     }
     for (key, value) in &launch.env {
+        if launch
+            .secret_bindings
+            .iter()
+            .any(|binding| binding.env_name == *key)
+            || key == "NO_PROXY"
+            || key == "no_proxy"
+        {
+            continue;
+        }
         cmd.env(key, value);
+    }
+    let proxy = start_worker_secret_proxy(launch).await?;
+    if let Some(proxy) = proxy.as_ref() {
+        for binding in &launch.secret_bindings {
+            cmd.env_remove(&binding.env_name);
+        }
+        cmd.env_remove("NO_PROXY");
+        cmd.env_remove("no_proxy");
+        for (key, value) in proxy.sandbox_env() {
+            cmd.env(key, value);
+        }
     }
     // QoS hook always installed (no-op off macOS); sandbox setup rides
     // along only when the launch carries a spec. A strict pre-exec
@@ -1669,7 +1749,7 @@ pub async fn run_supervised(
             eprintln!("[runner] worker pid {pid} not governed: {e}");
         }
     }
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let outcome = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => Ok(WorkerOutcome {
             exit_code: status.code(),
             killed: false,
@@ -1682,7 +1762,11 @@ pub async fn run_supervised(
                 killed: true,
             })
         }
+    };
+    if let Some(proxy) = proxy {
+        proxy.shutdown().await;
     }
+    outcome
 }
 
 #[cfg(test)]
