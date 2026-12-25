@@ -18,6 +18,7 @@ pub mod pool;
 pub mod profiles;
 pub mod seatbelt;
 pub mod seccomp;
+pub mod secret_proxy;
 pub mod vsock;
 pub mod wfp;
 pub mod winbox;

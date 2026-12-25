@@ -108,7 +108,7 @@ impl Drop for SecretString {
     }
 }
 
-fn ct_eq_secret(left: &str, right: &str) -> bool {
+pub fn ct_eq_secret(left: &str, right: &str) -> bool {
     let a = left.as_bytes();
     let b = right.as_bytes();
     let mut diff = a.len() ^ b.len();
