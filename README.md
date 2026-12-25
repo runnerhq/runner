@@ -811,6 +811,27 @@ v2.8.0 the filters are scoped per-job to the worker image
 (`FWPM_CONDITION_ALE_APP_ID`), so one job's boundary never covers
 a sibling's traffic.
 
+### Declarative Egress Policies & Zero-Secret Proxy
+
+`config.security` accepts declarative egress policies: Offline,
+CidrAllowlist, and DomainAllowlist. CLI and agent launches resolve
+those flags into a per-sandbox profile and fail closed when
+`no_network` conflicts with an allowlist.
+
+The Process tier and `WorkerLaunch` can opt in to a loopback
+HTTP/CONNECT placeholder proxy. Sandboxes receive 256-bit
+`runner_ph_` tokens; the host substitutes a bound secret only for
+the exact destination host and returns 403 on cross-host use.
+Error responses use RFC 9112 lingering close. When bindings are
+enabled, launchers scrub real secret env vars and `NO_PROXY`
+case-insensitively before injecting placeholders. Container and
+MicroVm tiers fail closed because isolated network namespaces
+cannot yet host the loopback proxy.
+
+Custody stays local-first on operator hardware: your own
+workstations, LAN nodes, GPUs, and peer mesh, with no mandatory
+third-party cloud data retention.
+
 ### Firecracker MicroVM Execution (Tier-1)
 
 `crates/runner-sandbox/src/microvm.rs` drives Firecracker's REST socket API: boot source,

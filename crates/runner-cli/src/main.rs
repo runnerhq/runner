@@ -168,7 +168,7 @@ enum Commands {
         /// Keep sampling until this many seconds have elapsed (0 disables)
         #[arg(long, default_value_t = 0)]
         soak_secs: u64,
-        /// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`
+        /// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`, `proxy`
         #[arg(long, default_value = "all")]
         suite: String,
         /// `text`, `json`, or `markdown`
@@ -1857,6 +1857,9 @@ async fn cmd_bench(
             BenchSuite::Cas => bench_cas(options).map_err(anyhow::Error::msg)?,
             BenchSuite::Flake => bench_flake(options).map_err(anyhow::Error::msg)?,
             BenchSuite::Ha => bench_ha(options).await?,
+            BenchSuite::Proxy => runner_sandbox::secret_proxy::bench_proxy_refusal(options)
+                .await
+                .map_err(anyhow::Error::msg)?,
         };
         results.push(result);
     }

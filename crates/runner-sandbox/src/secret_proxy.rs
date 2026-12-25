@@ -1194,6 +1194,89 @@ async fn lingering_close(stream: &mut TcpStream) {
     .await;
 }
 
+/// Time loopback cross-host placeholder refusals against a live proxy.
+pub async fn bench_proxy_refusal(
+    options: runner_core::bench::BenchOptions,
+) -> Result<runner_core::bench::BenchResult, String> {
+    let handle = SecretProxyHandle::start(SecretProxyConfig {
+        bindings: vec![SecretBindingSpec {
+            env_name: "API_TOKEN".to_string(),
+            allowed_host: "api.example.com".to_string(),
+            secret: SecretString::new("bench-dummy-secret"),
+        }],
+        ..SecretProxyConfig::default()
+    })
+    .await?;
+    let result = sample_proxy_refusal(&handle, options).await;
+    handle.shutdown().await;
+    result
+}
+
+async fn sample_proxy_refusal(
+    handle: &SecretProxyHandle,
+    options: runner_core::bench::BenchOptions,
+) -> Result<runner_core::bench::BenchResult, String> {
+    let placeholder = handle
+        .sandbox_env()
+        .into_iter()
+        .find(|(key, _)| key == "API_TOKEN")
+        .map(|(_, value)| value)
+        .ok_or_else(|| "proxy bench missing API_TOKEN placeholder".to_string())?;
+    let token = handle
+        .proxy_url()
+        .split('@')
+        .next()
+        .and_then(|auth| auth.rsplit(':').next())
+        .ok_or_else(|| "proxy bench missing auth token".to_string())?
+        .to_string();
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{PROXY_AUTH_USER}:{token}"));
+    let request = format!(
+        "GET http://evil.example.com/v1 HTTP/1.1\r\nHost: evil.example.com\r\nAuthorization: Bearer {placeholder}\r\nProxy-Authorization: Basic {encoded}\r\nConnection: close\r\n\r\n"
+    );
+    for _ in 0..options.warmup {
+        proxy_refusal_once(handle.addr(), &request).await?;
+    }
+    let mut samples = Vec::new();
+    let soak_started = std::time::Instant::now();
+    loop {
+        let enough = samples.len() as u32 >= options.iterations.max(1);
+        let soaked = options.soak_secs == 0
+            || soak_started.elapsed() >= Duration::from_secs(options.soak_secs);
+        if enough && soaked {
+            break;
+        }
+        let started = std::time::Instant::now();
+        proxy_refusal_once(handle.addr(), &request).await?;
+        samples.push(started.elapsed());
+    }
+    Ok(runner_core::bench::summarize("proxy", &samples, 0))
+}
+
+async fn proxy_refusal_once(addr: SocketAddr, request: &str) -> Result<(), String> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("proxy bench connect failed: {e}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("proxy bench write failed: {e}"))?;
+    stream
+        .shutdown()
+        .await
+        .map_err(|e| format!("proxy bench shutdown failed: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("proxy bench read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&buf);
+    if !text.contains("403") {
+        return Err(format!("proxy bench expected 403, got {text}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1722,5 +1805,18 @@ mod tests {
         let open = SecretProxyConfig::from_network_profile(None, Vec::new()).unwrap();
         assert!(open.allowed_domains.is_empty());
         assert!(open.allowed_cidrs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bench_proxy_refusal_completes_two_iterations() {
+        let result = bench_proxy_refusal(runner_core::bench::BenchOptions {
+            iterations: 2,
+            warmup: 0,
+            soak_secs: 0,
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.name, "proxy");
+        assert_eq!(result.iterations, 2);
     }
 }

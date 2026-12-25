@@ -67,6 +67,7 @@ pub enum BenchSuite {
     Cas,
     Flake,
     Ha,
+    Proxy,
 }
 
 impl BenchSuite {
@@ -76,6 +77,7 @@ impl BenchSuite {
             Self::Cas => "cas",
             Self::Flake => "flake",
             Self::Ha => "ha",
+            Self::Proxy => "proxy",
         }
     }
 }
@@ -121,7 +123,7 @@ pub fn detect_wsl2() -> bool {
     }
 }
 
-/// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`.
+/// `all`, or a comma-separated list of `cow`, `cas`, `flake`, `ha`, `proxy`.
 pub fn parse_suites(text: &str) -> Result<Vec<BenchSuite>, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -133,6 +135,7 @@ pub fn parse_suites(text: &str) -> Result<Vec<BenchSuite>, String> {
             BenchSuite::Cas,
             BenchSuite::Flake,
             BenchSuite::Ha,
+            BenchSuite::Proxy,
         ]);
     }
     let mut suites = Vec::new();
@@ -143,9 +146,10 @@ pub fn parse_suites(text: &str) -> Result<Vec<BenchSuite>, String> {
             "cas" => BenchSuite::Cas,
             "flake" => BenchSuite::Flake,
             "ha" => BenchSuite::Ha,
+            "proxy" => BenchSuite::Proxy,
             other => {
                 return Err(format!(
-                    "unknown suite '{other}' (want all, cow, cas, flake, ha)"
+                    "unknown suite '{other}' (want all, cow, cas, flake, ha, proxy)"
                 ))
             }
         };
@@ -953,7 +957,8 @@ mod tests {
         let text = format_text(&report);
         assert!(text.contains("p99_us"));
         assert!(text.contains("cow iterations 2"));
-        assert!(parse_suites("all").unwrap().len() == 4);
+        assert!(parse_suites("all").unwrap().len() == 5);
+        assert_eq!(parse_suites("proxy").unwrap(), vec![BenchSuite::Proxy]);
         assert!(parse_suites("cow, flake").unwrap().len() == 2);
         assert!(parse_suites("nope").is_err());
     }
