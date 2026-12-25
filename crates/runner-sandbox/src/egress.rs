@@ -234,6 +234,7 @@ impl EgressGuard {
             } else {
                 EgressFilterProgram::new()
             };
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut guard = Self::acquire_from(&program)?;
             #[cfg(target_os = "linux")]
             if crate::ebpf::nft::probe_nft_egress() {

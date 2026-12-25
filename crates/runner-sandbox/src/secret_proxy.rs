@@ -1165,11 +1165,33 @@ async fn write_status(stream: &mut TcpStream, code: u16, reason: &str) {
     );
     let _ = stream.write_all(msg.as_bytes()).await;
     let _ = stream.write_all(body).await;
+    lingering_close(stream).await;
 }
 
 async fn write_proxy_auth_required(stream: &mut TcpStream) {
     let msg = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"runner\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(msg.as_bytes()).await;
+    lingering_close(stream).await;
+}
+
+/// RFC 9112 lingering close: finish the write half, then drain unread
+/// request bytes so a close does not reset the peer.
+async fn lingering_close(stream: &mut TcpStream) {
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        while total < 65536 {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]

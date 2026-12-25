@@ -732,6 +732,7 @@ pub mod nft {
         }
 
         /// Attach a rendered chain body inside a unique `inet` table.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         pub(crate) fn attach_ruleset(ruleset_body: &str) -> std::io::Result<Self> {
             let table = fresh_table_name();
             let wrapped = format!("table inet {table} {{\n{ruleset_body}\n}}\n");
