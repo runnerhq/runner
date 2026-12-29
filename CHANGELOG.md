@@ -8,6 +8,60 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.31.0] - 2026-12-29
+
+Candidates Z through AI1, plus the cross-OS proxy and Windows
+guard fixes that landed after v2.30.0.
+
+- **Candidate Z (`Z1`–`Z3`)**: Landlock LSM, default-deny
+  seccomp-bpf, `MS_PRIVATE` and `close_range`, sparse
+  `SEEK_HOLE` reclaim, overlayfs/idmap/erofs helpers, doctor
+  9p/ReFS facts, and OS-locked `DaemonLock` mutual exclusion.
+- **Candidate AA (`AA1`–`AA3`)**: FastCDC chunker, deduplicated
+  chunk CAS, streaming recipe reassembly, S3-FIFO eviction,
+  CRC32 append-ahead WAL with index/dir fsync, and fork-trust
+  `Scope` isolation with a non-redirect peer probe.
+- **Candidate AB (`AB1`–`AB3`)**: hashed CSP security headers,
+  pure-DOM dashboard reconciliation, air-gapped Fetch-SSE web
+  PTY console over `MuxSession`, virtual-display PNG tiles, RFB
+  guard, accessibility, and arbitration lock.
+- **Candidate AC (`AC1`–`AC3`)**: `StunCandidateFilter` SSRF
+  guard, staggered `race_candidates` dialer, DPLPMTUD, zero-drop
+  tunnel roaming, relay continuity, hardened inhibitors,
+  sub-50ms AFK restore, and Windows/macOS power and thermal
+  guards.
+- **Candidate AD (`AD1`–`AD3`)**: asymmetric `EnvelopeVerifier`,
+  short-lived X.509 leaf check, Merkle proofs, volatile-wiped
+  `SecretString`, MCP phased concurrency, and Retry-After pacing
+  with Completion > Claim > Trace > Poll lanes.
+- **Candidate AE (`AE1`–`AE3`)**: bounded `ExecutableFileBusy`
+  spawn retry, `ExponentialHistogram`, bounded OTLP queue,
+  persistent statistical flakes, resctrl QoS helpers, memory
+  pressure parity, hypervisor probes, and cross-OS flake PSI /
+  OTLP overflow unit tests.
+- **Candidate AF (`AF1`–`AF4`)**: declarative per-sandbox egress
+  policies and CIDR/domain enforcement, zero-secret loopback
+  HTTP/CONNECT placeholder proxy, egress and proxy wiring with
+  macOS parity, `NO_PROXY` and secret-env scrubbing, lingering
+  close, and a loopback proxy benchmark suite.
+- **Candidate AG (`AG1`–`AG3`)**: buffered 4 KiB header reads,
+  interim 1xx handling, CONNECT idle/lifetime/byte caps,
+  shutdown cancellation, integer-only `ProxyStatsSnapshot`, UDS
+  and `<uds>_5001` vsock seam, non-decrypting TLS ClientHello
+  SNI guard, and a measured 7.3x proxy throughput gain from
+  2,693 to 19,744 ops/sec.
+- **Candidate AH (`AH1`–`AH2`)**: pure-std in-guest
+  `proxy_bridge`, MicroVm driver wiring to `serve_vsock_proxy`,
+  and redacted integer-only teardown stats. Container-tier
+  secret bindings and Windows MicroVm proxying still fail
+  closed. End-to-end MicroVm proxying is verified via hermetic
+  UDS seam tests without live KVM execution in CI.
+- **Candidate AI (`AI1`)**: sixth deterministic fuzz driver
+  `secret_proxy_and_tls_sni` and curated corpus replay.
+- **Cross-OS follow-ups**: Windows cfg cleanup, macOS `SUN_LEN`
+  socket paths, Windows MicroVm proxy-guard Clippy, and profile
+  validation before the Windows platform refusal.
+
 ## [2.30.0] - 2026-12-16
 
 Candidate X (Parts 1–3, `X1`–`X5`), Candidate L + Y, and 19

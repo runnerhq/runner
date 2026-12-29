@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through X shipped through v2.30.0):
+Milestone progression (Candidates L through AI1 shipped through v2.31.0):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -27,6 +27,7 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.26.0 (Candidate T) -> v2.27.0 (Candidate U) -> v2.28.0 (Candidate V)
   -> v2.29.0 (Candidate W)
   -> v2.30.0 (Candidate X)
+  -> v2.31.0 (Candidates Z–AI1)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -370,10 +371,22 @@ stages (`S` through `Y2`, `33b11cb..558d562`).
   machine/bench persistence and systemd unit guards (`X`), and
   symlink-safe image prune/`init`/browser URL guards (`Y2`).
 
+## Shipped in v2.31.0: Candidates Z–AI1
+
+Shipped after v2.30.0: Candidates Z–AE, declarative egress and
+the loopback placeholder proxy (`AF1`–`AF4`), secret-proxy
+hardening and the `<uds>_5001` vsock seam (`AG1`–`AG3`), the
+in-guest `proxy_bridge` and MicroVm driver wiring (`AH1`–`AH2`),
+and the sixth fuzz driver (`AI1`). Container-tier secret
+bindings and Windows MicroVm proxying still fail closed.
+End-to-end MicroVm proxying is verified via hermetic UDS seam
+tests without live KVM execution in CI.
+
 ## Planned Horizon (Post-v2.30.0): Candidates Z–AJ
 
-Unshipped in-process pure-Rust designs. They stay inside the
-zero-dependency single static binary and add no runtime daemon.
+Candidates Z–AI1 shipped in v2.31.0. Candidate AJ remains
+planned. The bullets below preserve the original post-v2.30.0
+horizon text.
 
 - **Candidate Z — Unprivileged Linux LSM, Seccomp-BPF, Storage CoW
   L2 & `DaemonLock`**: pure-Rust Landlock LSM (ABI v1–v6 without
