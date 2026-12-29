@@ -667,7 +667,7 @@ fn validate_microvm_secret_proxy(
     #[cfg(windows)]
     {
         let _ = profile;
-        return Err("vsock secret proxy is unsupported on this platform".to_string());
+        Err("vsock secret proxy is unsupported on this platform".to_string())
     }
     #[cfg(not(windows))]
     {
