@@ -824,9 +824,20 @@ HTTP/CONNECT placeholder proxy. Sandboxes receive 256-bit
 the exact destination host and returns 403 on cross-host use.
 Error responses use RFC 9112 lingering close. When bindings are
 enabled, launchers scrub real secret env vars and `NO_PROXY`
-case-insensitively before injecting placeholders. Container and
-MicroVm tiers fail closed because isolated network namespaces
-cannot yet host the loopback proxy.
+case-insensitively before injecting placeholders.
+
+The proxy reads request heads in 4 KiB chunks, skips interim 1xx
+responses, and bounds CONNECT tunnels by idle time, lifetime, and
+relayed bytes. Shutdown cancels active tunnels. `ProxyStatsSnapshot`
+exposes integer-only counters.
+
+A Unix-domain endpoint is available through `UdsSecretProxyHandle`,
+and a host-side guest-dial seam listens at `<uds>_5001`. MicroVm and
+Container launches still fail closed until that bridge is attached.
+
+When a domain allowlist is set, CONNECT inspects the TLS ClientHello
+without decrypting it and requires any presented SNI to match the
+CONNECT host and `allowed_domains`.
 
 Custody stays local-first on operator hardware: your own
 workstations, LAN nodes, GPUs, and peer mesh, with no mandatory

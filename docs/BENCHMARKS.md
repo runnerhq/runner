@@ -58,3 +58,30 @@ host: linux x86_64 cores 4 wsl2 false profile release fs ext cow_native false
 | proxy | 200 | 67 | 127 | 1312 | 2631 | 4632 | 2693.348267410807 | 0 | 260.93975 | 50.375 |
 ```
 
+## Post-AG3 buffered-read proxy baseline
+
+Command:
+
+```bash
+/data/tmp/rust-z1/release/runner bench --suite proxy --warmup 3 --iterations 200 --format markdown
+```
+
+Host:
+
+- CPU: AMD EPYC, 4 cores
+- OS: Linux 6.18.60 x86_64 GNU/Linux
+- Kernel: 6.18.60 SMP PREEMPT_DYNAMIC
+- Filesystem: ext4 on `/dev/vdb`, mounted at `/data`
+
+This table is one run on that machine after the buffered-read proxy path. It is a single-host baseline, not a cross-hardware comparison.
+
+```text
+# runner bench
+
+host: linux x86_64 cores 4 wsl2 false profile release fs ext cow_native false
+
+| suite | iterations | min_us | p50_us | p95_us | p99_us | max_us | ops_per_sec | mb_per_sec | iqr_us | mad_us |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| proxy | 200 | 44 | 47 | 56 | 94 | 165 | 19744.445665309337 | 0 | 4.60125 | 1.5325 |
+```
+

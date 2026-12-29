@@ -414,6 +414,7 @@ impl std::fmt::Debug for UdsSecretProxyHandle {
 impl UdsSecretProxyHandle {
     #[cfg(unix)]
     async fn start(config: SecretProxyConfig) -> Result<Self, String> {
+        validate_config(&config)?;
         let dir = create_private_uds_dir()?;
         let socket_path = dir.join("proxy.sock");
         match bind_unix_listener(&socket_path) {
@@ -503,6 +504,7 @@ pub async fn serve_vsock_proxy(
     uds_base_path: &Path,
     config: SecretProxyConfig,
 ) -> Result<UdsSecretProxyHandle, String> {
+    validate_config(&config)?;
     let socket_path = vsock_proxy_listen_path(uds_base_path);
     let listener = bind_unix_listener(&socket_path)?;
     UdsSecretProxyHandle::serve(listener, socket_path, None, config)
@@ -1200,7 +1202,265 @@ where
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    if !state.allowed_domains.is_empty() {
+        match guard_connect_sni(&mut client, state, &host, &mut shutdown).await {
+            Ok(Some(initial)) => {
+                if !initial.is_empty() {
+                    upstream
+                        .write_all(&initial)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    state
+                        .stats
+                        .bytes_relayed
+                        .fetch_add(initial.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                state.stats.domain_refused.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+    }
     relay_tunnel(&mut client, &mut upstream, state, &mut shutdown).await
+}
+
+const MAX_TLS_RECORD_BYTES: usize = 16384;
+const MAX_TLS_INSPECT_BYTES: usize = MAX_TLS_RECORD_BYTES + 5;
+
+/// Parse a single TLS ClientHello record and return the SNI host when present.
+pub fn parse_tls_client_hello_sni(buf: &[u8]) -> Result<Option<String>, String> {
+    if buf.len() < 5 {
+        return Err("truncated tls record".to_string());
+    }
+    if buf[0] != 0x16 || buf[1] != 0x03 {
+        return Err("malformed tls record".to_string());
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if record_len > MAX_TLS_RECORD_BYTES {
+        return Err("tls record too large".to_string());
+    }
+    if buf.len() < 5 + record_len {
+        return Err("truncated tls record".to_string());
+    }
+    let handshake = &buf[5..5 + record_len];
+    if handshake.len() < 4 || handshake[0] != 0x01 {
+        return Err("malformed tls client hello".to_string());
+    }
+    let hello_len =
+        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
+    if hello_len > handshake.len().saturating_sub(4) {
+        return Err("truncated tls client hello".to_string());
+    }
+    let hello = &handshake[4..4 + hello_len];
+    parse_client_hello_sni(hello)
+}
+
+fn parse_client_hello_sni(hello: &[u8]) -> Result<Option<String>, String> {
+    let mut offset = 0usize;
+    offset = skip_bytes(hello, offset, 2 + 32)?;
+    let session_len = read_u8(hello, &mut offset)? as usize;
+    offset = skip_bytes(hello, offset, session_len)?;
+    let cipher_len = read_u16(hello, &mut offset)? as usize;
+    offset = skip_bytes(hello, offset, cipher_len)?;
+    let compression_len = read_u8(hello, &mut offset)? as usize;
+    offset = skip_bytes(hello, offset, compression_len)?;
+    if offset == hello.len() {
+        return Ok(None);
+    }
+    let extensions_len = read_u16(hello, &mut offset)? as usize;
+    let extensions_end = offset
+        .checked_add(extensions_len)
+        .ok_or_else(|| "malformed tls extensions".to_string())?;
+    if extensions_end > hello.len() {
+        return Err("truncated tls extensions".to_string());
+    }
+    while offset < extensions_end {
+        let ext_type = read_u16(hello, &mut offset)?;
+        let ext_len = read_u16(hello, &mut offset)? as usize;
+        let ext_end = offset
+            .checked_add(ext_len)
+            .ok_or_else(|| "malformed tls extension".to_string())?;
+        if ext_end > extensions_end {
+            return Err("truncated tls extension".to_string());
+        }
+        if ext_type == 0x0000 {
+            return parse_server_name_extension(&hello[offset..ext_end]);
+        }
+        offset = ext_end;
+    }
+    Ok(None)
+}
+
+fn parse_server_name_extension(data: &[u8]) -> Result<Option<String>, String> {
+    if data.len() < 2 {
+        return Err("malformed sni extension".to_string());
+    }
+    let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if list_len + 2 > data.len() {
+        return Err("truncated sni extension".to_string());
+    }
+    let mut offset = 2usize;
+    let list_end = 2 + list_len;
+    while offset < list_end {
+        if offset + 3 > list_end {
+            return Err("truncated sni name".to_string());
+        }
+        let name_type = data[offset];
+        let name_len = u16::from_be_bytes([data[offset + 1], data[offset + 2]]) as usize;
+        offset += 3;
+        let name_end = offset
+            .checked_add(name_len)
+            .ok_or_else(|| "malformed sni name".to_string())?;
+        if name_end > list_end {
+            return Err("truncated sni name".to_string());
+        }
+        if name_type == 0x00 {
+            let name = std::str::from_utf8(&data[offset..name_end])
+                .map_err(|_| "malformed sni name".to_string())?;
+            if name.is_empty() {
+                return Err("malformed sni name".to_string());
+            }
+            return Ok(Some(name.to_string()));
+        }
+        offset = name_end;
+    }
+    Ok(None)
+}
+
+fn read_u8(buf: &[u8], offset: &mut usize) -> Result<u8, String> {
+    let value = *buf
+        .get(*offset)
+        .ok_or_else(|| "truncated tls client hello".to_string())?;
+    *offset += 1;
+    Ok(value)
+}
+
+fn read_u16(buf: &[u8], offset: &mut usize) -> Result<u16, String> {
+    if *offset + 2 > buf.len() {
+        return Err("truncated tls client hello".to_string());
+    }
+    let value = u16::from_be_bytes([buf[*offset], buf[*offset + 1]]);
+    *offset += 2;
+    Ok(value)
+}
+
+fn skip_bytes(buf: &[u8], offset: usize, count: usize) -> Result<usize, String> {
+    let next = offset
+        .checked_add(count)
+        .ok_or_else(|| "malformed tls client hello".to_string())?;
+    if next > buf.len() {
+        return Err("truncated tls client hello".to_string());
+    }
+    Ok(next)
+}
+
+/// Enforce CONNECT SNI against the tunnel host and optional domain allowlist.
+pub fn check_connect_sni(
+    sni: Option<&str>,
+    connect_host: &str,
+    allowed_domains: &[String],
+) -> Result<(), String> {
+    let Some(sni) = sni else {
+        return Ok(());
+    };
+    if !sni.eq_ignore_ascii_case(connect_host) {
+        return Err("domain refused".to_string());
+    }
+    if !allowed_domains.is_empty()
+        && !allowed_domains
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(sni))
+    {
+        return Err("domain refused".to_string());
+    }
+    Ok(())
+}
+
+async fn guard_connect_sni<S>(
+    client: &mut BufferedStream<S>,
+    state: &ProxyState,
+    connect_host: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<Vec<u8>>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
+    let first = read_connect_byte(client, state, started, &mut last_activity, shutdown).await?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    if first != 0x16 {
+        client.pending.insert(0, first);
+        return Ok(None);
+    }
+    let mut record = vec![first];
+    while record.len() < 5 {
+        let Some(byte) =
+            read_connect_byte(client, state, started, &mut last_activity, shutdown).await?
+        else {
+            return Err("domain refused".to_string());
+        };
+        record.push(byte);
+    }
+    let record_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    let need = 5usize
+        .checked_add(record_len)
+        .ok_or_else(|| "domain refused".to_string())?;
+    if need > MAX_TLS_INSPECT_BYTES {
+        return Err("domain refused".to_string());
+    }
+    while record.len() < need {
+        let Some(byte) =
+            read_connect_byte(client, state, started, &mut last_activity, shutdown).await?
+        else {
+            return Err("domain refused".to_string());
+        };
+        record.push(byte);
+    }
+    let sni = parse_tls_client_hello_sni(&record).map_err(|_| "domain refused".to_string())?;
+    check_connect_sni(sni.as_deref(), connect_host, &state.allowed_domains)?;
+    Ok(Some(record))
+}
+
+async fn read_connect_byte<S>(
+    client: &mut BufferedStream<S>,
+    state: &ProxyState,
+    started: Instant,
+    last_activity: &mut Instant,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<u8>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if !client.pending.is_empty() {
+        *last_activity = Instant::now();
+        return Ok(Some(client.pending.remove(0)));
+    }
+    let lifetime_left = state.tunnel_max_lifetime.saturating_sub(started.elapsed());
+    let idle_left = state
+        .tunnel_idle_timeout
+        .saturating_sub(last_activity.elapsed());
+    if lifetime_left.is_zero() || idle_left.is_zero() {
+        return Ok(None);
+    }
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        _ = wait_for_shutdown(shutdown) => Ok(None),
+        _ = tokio::time::sleep(idle_left.min(lifetime_left)) => Ok(None),
+        read = client.stream.read(&mut byte) => {
+            match read {
+                Ok(0) | Err(_) => Ok(None),
+                Ok(_) => {
+                    *last_activity = Instant::now();
+                    Ok(Some(byte[0]))
+                }
+            }
+        }
+    }
 }
 
 async fn relay_tunnel<S>(
@@ -2969,5 +3229,225 @@ mod tests {
 
         handle.shutdown().await;
         assert!(!socket.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_vsock_proxy_invalid_config_leaves_no_socket() {
+        let dir = runner_core::test_support::TempDir::new("ag3-vsock-clean").unwrap();
+        let base = dir.path().join("vsock");
+        let socket = vsock_proxy_listen_path(&base);
+        let err = serve_vsock_proxy(
+            &base,
+            SecretProxyConfig {
+                tunnel_max_bytes: 0,
+                ..SecretProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("tunnel limits"), "{err}");
+        assert!(!socket.exists());
+
+        let err = serve_vsock_proxy(
+            &base,
+            SecretProxyConfig {
+                bindings: vec![SecretBindingSpec {
+                    env_name: "API_TOKEN".to_string(),
+                    allowed_host: "not a host".to_string(),
+                    secret: SecretString::new("secret"),
+                }],
+                ..SecretProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid allowed_host"), "{err}");
+        assert!(!socket.exists());
+    }
+
+    fn client_hello_with_sni(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut list = vec![0x00];
+        list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        list.extend_from_slice(name);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&list);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&ext);
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&[0x03, 0x03]);
+        hello.extend_from_slice(&[0u8; 32]);
+        hello.push(0);
+        hello.extend_from_slice(&2u16.to_be_bytes());
+        hello.extend_from_slice(&[0x00, 0x2f]);
+        hello.push(1);
+        hello.push(0);
+        hello.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&exts);
+        let mut handshake = vec![0x01];
+        let hello_len = hello.len();
+        handshake.push(((hello_len >> 16) & 0xff) as u8);
+        handshake.push(((hello_len >> 8) & 0xff) as u8);
+        handshake.push((hello_len & 0xff) as u8);
+        handshake.extend_from_slice(&hello);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    async fn spawn_capture_server() -> (SocketAddr, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, captured)
+    }
+
+    fn sni_connect_config(mock: SocketAddr) -> SecretProxyConfig {
+        let mut config = connect_config(mock);
+        config.allowed_domains = vec!["api.example.com".to_string()];
+        config
+    }
+
+    #[test]
+    fn parse_tls_client_hello_sni_extracts_host_and_rejects_truncation() {
+        let hello = client_hello_with_sni("api.example.com");
+        assert_eq!(
+            parse_tls_client_hello_sni(&hello).unwrap().as_deref(),
+            Some("api.example.com")
+        );
+        assert!(parse_tls_client_hello_sni(&hello[..hello.len() - 1]).is_err());
+        assert!(parse_tls_client_hello_sni(&[0x16, 0x03, 0x01, 0x00]).is_err());
+        assert!(check_connect_sni(
+            Some("API.EXAMPLE.COM"),
+            "api.example.com",
+            &["api.example.com".to_string()]
+        )
+        .is_ok());
+        assert_eq!(
+            check_connect_sni(Some("evil.example.com"), "api.example.com", &[]).unwrap_err(),
+            "domain refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_sni_guard_forwards_match_and_refuses_mismatch() {
+        let (mock, captured) = spawn_capture_server().await;
+        let handle = start_proxy(sni_connect_config(mock)).await;
+        let hello = client_hello_with_sni("api.example.com");
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream.write_all(&hello).await.unwrap();
+        let mut echoed = vec![0u8; hello.len()];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, hello);
+        assert_eq!(&*captured.lock().unwrap(), &hello);
+        handle.shutdown().await;
+
+        let (mock, captured) = spawn_capture_server().await;
+        let handle = start_proxy(sni_connect_config(mock)).await;
+        let hello = client_hello_with_sni("evil.example.com");
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream.write_all(&hello).await.unwrap();
+        let mut buf = [0u8; 8];
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(handle.stats().domain_refused >= 1);
+        handle.shutdown().await;
+
+        let (mock, captured) = spawn_capture_server().await;
+        let mut config = sni_connect_config(mock);
+        config.allowed_domains = vec![
+            "api.example.com".to_string(),
+            "other.example.com".to_string(),
+        ];
+        let handle = start_proxy(config).await;
+        let hello = client_hello_with_sni("other.example.com");
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream.write_all(&hello).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut [0u8; 8])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(handle.stats().domain_refused >= 1);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connect_sni_guard_rejects_malformed_and_accepts_fragments_and_plain_echo() {
+        let (mock, captured) = spawn_capture_server().await;
+        let mut config = sni_connect_config(mock);
+        config.tunnel_idle_timeout = Duration::from_millis(200);
+        let handle = start_proxy(config).await;
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00])
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut [0u8; 8])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(handle.stats().domain_refused >= 1);
+        handle.shutdown().await;
+
+        let (mock, captured) = spawn_capture_server().await;
+        let handle = start_proxy(sni_connect_config(mock)).await;
+        let hello = client_hello_with_sni("api.example.com");
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        let mid = hello.len() / 2;
+        stream.write_all(&hello[..mid]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stream.write_all(&hello[mid..]).await.unwrap();
+        let mut echoed = vec![0u8; hello.len()];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, hello);
+        assert_eq!(&*captured.lock().unwrap(), &hello);
+        handle.shutdown().await;
+
+        let (mock, captured) = spawn_capture_server().await;
+        let handle = start_proxy(sni_connect_config(mock)).await;
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed, b"ping");
+        assert_eq!(&*captured.lock().unwrap(), b"ping");
+        handle.shutdown().await;
     }
 }
