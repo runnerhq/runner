@@ -245,9 +245,19 @@ impl FleetRegistry {
         }
     }
 
+    /// True when `runner_id` still has an unexpired heartbeat.
+    pub async fn is_live(&self, runner_id: &str) -> bool {
+        let guard = self.runners.read().await;
+        let Some(record) = guard.get(runner_id) else {
+            return false;
+        };
+        Instant::now().duration_since(record.last_heartbeat) < self.ttl
+    }
+
     /// Register under the optional `max_nodes` cap.
     ///
-    /// Expired rows are dropped first. Re-registering a live id is allowed.
+    /// Expired rows are dropped first. Re-registering a live id is allowed
+    /// only after the HTTP layer has checked the current node bearer.
     /// A new id at the cap returns an error (the HTTP layer maps it to 403).
     pub async fn try_register(&self, registration: RunnerRegistration) -> Result<String, String> {
         let mut guard = self.runners.write().await;

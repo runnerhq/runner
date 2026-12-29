@@ -30,13 +30,14 @@ and `launchctl unload`. Intel Macs are refused by the installer.
 Windows, no admin:
 
 ```powershell
-irm https://raw.githubusercontent.com/runnerhq/runner/main/install.ps1 | iex
-# or pin a release:
-.\install.ps1 -Version v2.30.0
+.\install.ps1 -Version v2.31.0
 ```
 
-`-Version` accepts `vX.Y.Z` or `X.Y.Z`. The script checks the published
-`.sha256` sidecar before it updates the user `PATH`.
+`-Version` accepts `vX.Y.Z` or `X.Y.Z`. An empty value installs the
+pinned `v2.31.0` release. The script checks the published `.sha256`
+sidecar on a staged download before it replaces `runner.exe` and
+updates the user `PATH`. Confirm the GitHub attestation with
+`gh attestation verify` when `gh` is available.
 
 Upgrade order on a mesh:
 
@@ -130,8 +131,10 @@ lease or the current holder steps down. `validate_fence` fails closed
 for every other combination of holder, term, role, and expiry, which
 is what stops a split brain after a second promote. Runners that are
 not in the restored checkpoint re-register with
-`POST /api/v1/runners/register` and keep liveness with
-`POST /api/v1/runners/heartbeat`.
+`POST /api/v1/runners/register` (Operator bearer, or the live
+node token when refreshing an existing id) and keep liveness with
+`POST /api/v1/runners/heartbeat`. `GET /api/v1/fleet` requires a
+Viewer session or the console bearer.
 
 ## Backup inventory
 

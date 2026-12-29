@@ -5,8 +5,8 @@ product: a job must not read the operator's home directory, reach
 RFC 1918 hosts, or freeze the desktop. This page is the reporting
 path and the record of Candidate L (Fortress Runner).
 
-The installable release is **2.30.0**. The remediations below
-shipped in that release.
+The installable release is **2.31.0**. Candidate L remediations
+below shipped in 2.30.0; later releases keep those boundaries.
 
 ## Reporting a vulnerability
 
@@ -28,8 +28,14 @@ in the report. A synthetic job and a loopback reproduction are enough.
 | Tier-2 Seatbelt | macOS | Seatbelt profile around the worker; no Firecracker |
 | Tier-3 Process | All hosts | Process-group / Job Object limits. Windows egress uses WFP. This tier is not a substitute for Tier-1 or Tier-2 |
 
-Egress filtering (eBPF, nftables, WFP) blocks RFC 1918 and link-local
-targets, including IPv4-mapped IPv6. The HTTP mesh relay is a
+Egress filtering blocks RFC 1918 and link-local targets, including
+IPv4-mapped IPv6, only when kernel enforcement is live: nftables on
+privileged Linux, WFP on Windows, and Seatbelt network verbs on
+macOS. Unprivileged Linux installs cannot attach nftables; those
+hosts hold a canary-checked filter program and do not drop packets
+in the kernel. Strict and untrusted jobs refuse to start unless
+live enforcement is present. Local non-strict `runner exec` may
+still run in canary mode. The HTTP mesh relay is a
 coordinator-authenticated datagram forwarder. It does not decrypt
 Noise and it does not widen the sandbox.
 
@@ -61,9 +67,10 @@ Noise and it does not widen the sandbox.
     over 32 MiB with 413 before any byte is streamed.
   - Stable verification is `tests/test_fuzz_corpus.rs`: it replays
     `fuzz/corpus/` and runs 2_000 deterministic SplitMix64
-    mutations through the same five drivers the libFuzzer targets
-    call. `fuzz/` is its own Cargo workspace (`libfuzzer-sys` is
-    not in the root lockfile) and is ready for nightly runs.
+    mutations through the same six drivers the libFuzzer targets
+    call, including `secret_proxy_and_tls_sni`. `fuzz/` is its own
+    Cargo workspace (`libfuzzer-sys` is not in the root lockfile)
+    and is ready for nightly runs.
 
 ## Running the nightly fuzz targets
 
@@ -80,9 +87,25 @@ cargo +nightly fuzz run git_credential -- -max_total_time=15
 cargo +nightly fuzz run mcp_jsonrpc -- -max_total_time=15
 cargo +nightly fuzz run registry_and_http_framing -- -max_total_time=15
 cargo +nightly fuzz run mesh_stun_cdi_wire -- -max_total_time=15
+cargo +nightly fuzz run secret_proxy_and_tls_sni -- -max_total_time=15
 ```
 
 Point `-artifact_prefix` outside `fuzz/corpus/` so a crash dump does
 not become a curated seed. The stable suite does not require
 nightly. `cargo test --workspace --all-features` already runs
 `tests/test_fuzz_corpus.rs`.
+
+## Release verification
+
+Release archives ship a `.sha256` sidecar and a GitHub build
+provenance attestation. The checksum detects corruption. Verify
+the attestation before trusting a download:
+
+```bash
+gh attestation verify runner-v2.31.0-x86_64-unknown-linux-gnu.tar.gz \
+  --repo runnerhq/runner
+```
+
+`install.sh` pins `VERSION` and checks the sidecar. `install.ps1`
+pins `v2.31.0` unless `-Version` is set, and it replaces
+`runner.exe` only after the sidecar matches.

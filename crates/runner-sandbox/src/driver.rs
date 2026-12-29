@@ -20,7 +20,12 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
+
+/// Cap for [`SandboxEngine::execute_captured`] stdout. A noisy child
+/// must not grow the host buffer without bound.
+const MAX_CAPTURED_STDOUT_BYTES: usize = 1024 * 1024;
 
 use crate::microvm::{probe_kvm, MicroVmConfig, MicroVmSupervisor};
 #[cfg(not(target_os = "macos"))]
@@ -182,6 +187,31 @@ impl SandboxEngine {
     /// tears the VM down. Container tier: probes the OCI runtime,
     /// assembles an ephemeral bundle, streams stdio with timeout
     /// escalation, and tears everything down.
+    /// Process-tier execute that returns the child's stdout. Other
+    /// tiers keep the streaming [`Self::execute`] path.
+    pub async fn execute_captured(
+        &self,
+        command: &[String],
+        timeout: Duration,
+    ) -> Result<(i32, String), String> {
+        if self.driver != SandboxDriver::Process {
+            return Err("captured execute is process-tier only".to_string());
+        }
+        execute_process(
+            command,
+            timeout,
+            Arc::new(runner_core::governor::darwin::DarwinQos),
+            self.strict,
+            self.network_egress_filtering,
+            self.network_profile.clone(),
+            self.secret_bindings.clone(),
+            self.cgroup.as_ref(),
+            self.tool_cache.as_deref(),
+            true,
+        )
+        .await
+    }
+
     pub async fn execute(&self, command: &[String], timeout: Duration) -> Result<i32, String> {
         match self.driver {
             SandboxDriver::Process => {
@@ -203,8 +233,10 @@ impl SandboxEngine {
                     self.secret_bindings.clone(),
                     self.cgroup.as_ref(),
                     self.tool_cache.as_deref(),
+                    false,
                 )
                 .await
+                .map(|(code, _)| code)
             }
             SandboxDriver::MicroVm => {
                 validate_microvm_secret_proxy(
@@ -479,7 +511,8 @@ async fn execute_process(
     secret_bindings: Vec<crate::secret_proxy::SecretBindingSpec>,
     cgroup: Option<&runner_core::governor::cgroup::CgroupSlice>,
     tool_cache: Option<&Path>,
-) -> Result<i32, String> {
+    capture_stdout: bool,
+) -> Result<(i32, String), String> {
     if command.is_empty() {
         return Err("no command to execute".to_string());
     }
@@ -497,7 +530,8 @@ async fn execute_process(
             secret_bindings,
             tool_cache,
         )
-        .await;
+        .await
+        .map(|code| (code, String::new()));
     }
     // Egress boundary: acquire before any setup and hold across the
     // job; any failure aborts instead of running unfiltered.
@@ -534,6 +568,13 @@ async fn execute_process(
     if strict && !sandboxed {
         return Err("sandbox unavailable: --strict refuses unsandboxed execution".to_string());
     }
+    if strict {
+        crate::egress::EgressGuard::require_live_enforcement(
+            _egress_guard.as_ref(),
+            network_egress_filtering || network_profile.is_some(),
+            sandboxed,
+        )?;
+    }
     crate::egress::log_isolation_attestation(
         "process",
         crate::egress::host_confinement(sandboxed),
@@ -544,7 +585,11 @@ async fn execute_process(
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..])
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     if let Some(dir) = tool_cache {
@@ -569,6 +614,10 @@ async fn execute_process(
     // verbs on macOS; inert elsewhere).
     if let Some(spec) = spec.as_mut() {
         spec.network_egress_filtering = network_egress_filtering;
+        let tmp = crate::mounts::job_tmp_path(&spec.workspace);
+        cmd.env("TMPDIR", &tmp);
+        cmd.env("TMP", &tmp);
+        cmd.env("TEMP", &tmp);
     }
     runner_core::governor::darwin::install_child_hook(
         &mut cmd,
@@ -604,20 +653,72 @@ async fn execute_process(
     }
     #[cfg(windows)]
     let _per_job_cap = child.id().and_then(crate::worker::constrain_child_forks);
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            shutdown_secret_proxy(proxy).await;
-            return Err(format!("command wait failed: {e}"));
+    let mut stdout_buf = Vec::new();
+    let status = if capture_stdout {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "captured stdout pipe missing".to_string())?;
+        // Read at most one byte past the cap so overflow is visible.
+        // Stop reading at the cap: a child that keeps writing would
+        // otherwise block on a full pipe and hide the overflow as a
+        // timeout. Kill and fail closed instead of returning a
+        // truncated capture. The read and the wait share one deadline.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut limited = stdout.take(MAX_CAPTURED_STDOUT_BYTES as u64 + 1);
+        let read = limited.read_to_end(&mut stdout_buf);
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                child.kill().await.ok();
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command stdout failed: {e}"));
+            }
+            Err(_) => {
+                child.kill().await.ok();
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command timed out after {}s", timeout.as_secs()));
+            }
         }
-        Err(_) => {
+        if stdout_buf.len() > MAX_CAPTURED_STDOUT_BYTES {
             child.kill().await.ok();
+            let _ = child.wait().await;
             shutdown_secret_proxy(proxy).await;
-            return Err(format!("command timed out after {}s", timeout.as_secs()));
+            return Err(format!(
+                "command stdout exceeded {MAX_CAPTURED_STDOUT_BYTES} byte capture cap"
+            ));
+        }
+        match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => {
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command wait failed: {e}"));
+            }
+            Err(_) => {
+                child.kill().await.ok();
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command timed out after {}s", timeout.as_secs()));
+            }
+        }
+    } else {
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => {
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command wait failed: {e}"));
+            }
+            Err(_) => {
+                child.kill().await.ok();
+                shutdown_secret_proxy(proxy).await;
+                return Err(format!("command timed out after {}s", timeout.as_secs()));
+            }
         }
     };
     shutdown_secret_proxy(proxy).await;
-    Ok(status.code().unwrap_or(1))
+    Ok((
+        status.code().unwrap_or(1),
+        String::from_utf8_lossy(&stdout_buf).into_owned(),
+    ))
 }
 
 async fn start_process_secret_proxy(
@@ -1102,10 +1203,11 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .await
         .unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(code.0, 0);
         // The QoS log is written by the pre_exec child hook, which has
         // no Windows counterpart (no fork); spawns proceed unhooked.
         if cfg!(unix) {
@@ -1124,10 +1226,11 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .await
         .unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(code.0, 0);
     }
 
     #[tokio::test]

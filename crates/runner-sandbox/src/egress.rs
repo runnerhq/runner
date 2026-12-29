@@ -292,6 +292,29 @@ impl EgressGuard {
         Ok(guard)
     }
 
+    /// Fail closed when filtering is requested and this host cannot
+    /// enforce it. Linux needs an attached nftables table, Windows
+    /// needs the WFP session, and macOS accepts a Seatbelt child
+    /// profile because that is the platform network boundary.
+    pub fn require_live_enforcement(
+        guard: Option<&Self>,
+        filtering: bool,
+        seatbelt_child: bool,
+    ) -> Result<(), String> {
+        if !filtering {
+            return Ok(());
+        }
+        if guard.is_some_and(|held| held.is_live()) {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if seatbelt_child && crate::seatbelt::probe_seatbelt() {
+            return Ok(());
+        }
+        let _ = seatbelt_child;
+        Err("network egress filtering: live enforcement required".to_string())
+    }
+
     /// True when live kernel enforcement (not just a validated
     /// program) backs this guard: a WFP session on Windows, an
     /// attached nftables table on Linux, never in canary mode.

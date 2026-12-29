@@ -78,7 +78,7 @@ async fn spawn_app_entitled(
         FleetRegistry::new(),
         SessionStore::new(Duration::from_secs(60)),
         oidc,
-        None,
+        Some("test-fleet-operator".to_string()),
         None,
         None,
     )
@@ -127,8 +127,23 @@ async fn http_health_fleet_register_heartbeat() {
     assert!(health.get("cloud_spend_usd").is_some());
     assert!(health["cloud_spend_usd"].is_number() || health["cloud_spend_usd"].is_null());
 
+    let unauth_register = http
+        .post(format!("{base}/api/v1/runners/register"))
+        .json(&registration("r9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_register.status(), 401);
+    let unauth_fleet = http
+        .get(format!("{base}/api/v1/fleet"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_fleet.status(), 401);
+
     let registered: serde_json::Value = http
         .post(format!("{base}/api/v1/runners/register"))
+        .bearer_auth("test-fleet-operator")
         .json(&registration("r9"))
         .send()
         .await
@@ -158,6 +173,7 @@ async fn http_health_fleet_register_heartbeat() {
 
     let fleet: serde_json::Value = http
         .get(format!("{base}/api/v1/fleet"))
+        .bearer_auth("test-fleet-operator")
         .send()
         .await
         .unwrap()
@@ -165,6 +181,23 @@ async fn http_health_fleet_register_heartbeat() {
         .await
         .unwrap();
     assert_eq!(fleet["runners"].as_array().unwrap().len(), 1);
+
+    let takeover = http
+        .post(format!("{base}/api/v1/runners/register"))
+        .bearer_auth("test-fleet-operator")
+        .json(&registration("r9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(takeover.status(), 401);
+    let refresh = http
+        .post(format!("{base}/api/v1/runners/register"))
+        .bearer_auth(&token)
+        .json(&registration("r9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), 200);
 
     let ghost = http
         .post(format!("{base}/api/v1/runners/heartbeat"))

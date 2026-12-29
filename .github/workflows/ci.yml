@@ -43,7 +43,7 @@ jobs:
       - name: Supply chain audit
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo install --locked cargo-deny
+          cargo install --locked --version 0.19.9 cargo-deny
           cargo deny check
 
       - name: Run automated test suite
@@ -120,7 +120,7 @@ jobs:
         shell: pwsh
         run: |
           wsl -d Ubuntu -u root bash -c "apt-get update -qq && apt-get install -y -qq curl ca-certificates build-essential cmake"
-          wsl -d Ubuntu -u root bash -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal"
+          wsl -d Ubuntu -u root bash -c "curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init && echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c && chmod +x /tmp/rustup-init && /tmp/rustup-init -y --default-toolchain 1.100.1 --profile minimal"
 
       - name: Install inside the distro
         shell: pwsh

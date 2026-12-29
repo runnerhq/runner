@@ -106,8 +106,8 @@ fn windows_installer_pins_runnerhq_repo() {
         "install.ps1 repo pin drifted"
     );
     assert!(
-        ps1.contains("https://raw.githubusercontent.com/runnerhq/runner/main/install.ps1"),
-        "install.ps1 bootstrap URL drifted"
+        !ps1.contains("releases/latest"),
+        "install.ps1 must not resolve a mutable latest release"
     );
 }
 
@@ -229,16 +229,25 @@ fn manifest_versions_agree() {
 fn windows_installer_accepts_a_semver_override() {
     let script = read("install.ps1");
     assert!(
-        script.contains("param([string]$Version = \"\")"),
-        "install.ps1 must accept -Version"
+        script.contains("param([string]$Version = \"2.31.0\")"),
+        "install.ps1 must accept -Version and pin the release"
     );
     assert!(
         script.contains("^v?[0-9]+\\.[0-9]+\\.[0-9]+$"),
         "install.ps1 must validate semver"
     );
     assert!(
-        script.contains("releases/latest"),
-        "empty -Version uses releases/latest"
+        !script.contains("releases/latest"),
+        "install.ps1 must not resolve a mutable latest release"
+    );
+    let download = script.find("runner.exe.download").expect("staged download");
+    let verify = script.find("SHA-256 mismatch").expect("checksum gate");
+    let install = script
+        .find("Move-Item -Force $stage $exe")
+        .expect("install after verify");
+    assert!(
+        download < verify && verify < install,
+        "checksum must verify the staged download before it replaces runner.exe"
     );
 }
 

@@ -371,12 +371,14 @@ impl AgentTools for CliAgentTools {
             .map_err(ToolError::invalid_params)?;
             env = merge_placed_env(&env, placed);
         }
-        // Sandbox when the kernel allows it, governed-direct otherwise —
-        // the same default as `runner exec`.
-        match runner_providers::providers::local::execute_captured(
+        // Agents are untrusted: default to strict confinement and
+        // require live egress enforcement instead of the local-exec
+        // canary path.
+        let strict = runner_core::config::is_untrusted_strict(false, &self.config);
+        match runner_providers::providers::local::execute_captured_for_agent(
             &request.command,
             &env,
-            false,
+            strict,
             Duration::from_secs(request.timeout_secs),
         )
         .await

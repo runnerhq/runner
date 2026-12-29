@@ -155,9 +155,32 @@ pub fn workspace_access(abi: i32) -> u64 {
     )
 }
 
-/// `/tmp` and `TMPDIR`: same write set as the workspace.
+/// Private job tmp: same write set as the workspace.
 pub fn tmp_access(abi: i32) -> u64 {
     workspace_access(abi)
+}
+
+/// True when `path` is a private temp directory inside `workspace`.
+/// Host `/tmp`, `/var/tmp`, and any path outside the workspace stay
+/// denied so sibling jobs cannot share a writable temp tree.
+pub fn private_job_tmp(workspace: &Path, path: &Path) -> bool {
+    let workspace = path_key(workspace);
+    let path = path_key(path);
+    if path.as_os_str().is_empty() || path == workspace {
+        return false;
+    }
+    if path == Path::new("/tmp")
+        || path == Path::new("/var/tmp")
+        || path == Path::new("/private/tmp")
+        || path == Path::new("/private/var/tmp")
+    {
+        return false;
+    }
+    path.starts_with(&workspace)
+}
+
+fn path_key(path: &Path) -> std::path::PathBuf {
+    path.components().collect()
 }
 
 /// Character devices the runtime already has (`null`, `zero`, `urandom`, tty).
@@ -201,9 +224,10 @@ pub fn abi() -> i32 {
 
 /// Restrict the calling thread. Soft-skips an absent LSM unless `strict`.
 ///
-/// `workspace` is required when it still exists. Toolchain paths and
-/// `/tmp` that are absent are skipped. Call after `close_range` so the
-/// `O_PATH` fds opened here are the ones closed before return.
+/// `workspace` is required when it still exists. Toolchain paths that
+/// are absent are skipped. Host `/tmp` is never granted. Call after
+/// `close_range` so the `O_PATH` fds opened here are the ones closed
+/// before return.
 pub fn install(workspace: &Path, filter_tcp: bool, strict: bool) -> io::Result<()> {
     #[cfg(not(all(
         target_os = "linux",
@@ -280,16 +304,15 @@ fn install_linux(workspace: &Path, filter_tcp: bool, strict: bool) -> io::Result
 ))]
 fn apply_rules(ruleset: i32, workspace: &Path, abi: i32) -> io::Result<()> {
     add_path(ruleset, workspace, workspace_access(abi), true)?;
-    let ws = normalize(workspace);
+    let private_tmp = workspace.join("tmp");
+    if private_job_tmp(workspace, &private_tmp) {
+        add_path(ruleset, &private_tmp, tmp_access(abi), false)?;
+    }
     if let Some(tmp) = std::env::var_os("TMPDIR") {
         let tmp = PathBuf::from(tmp);
-        if normalize(&tmp) != ws && normalize(&tmp) != Path::new("/tmp") {
+        if private_job_tmp(workspace, &tmp) && normalize(&tmp) != normalize(&private_tmp) {
             add_path(ruleset, &tmp, tmp_access(abi), false)?;
         }
-    }
-    let tmp = Path::new("/tmp");
-    if normalize(tmp) != ws {
-        add_path(ruleset, tmp, tmp_access(abi), false)?;
     }
     add_path(ruleset, Path::new("/dev"), dev_access(abi), false)?;
     for path in TOOLCHAIN {
@@ -427,6 +450,23 @@ mod tests {
         assert!(TOOLCHAIN.contains(&"/lib64"));
     }
 
+    #[test]
+    fn private_tmp_stays_inside_the_workspace() {
+        let workspace = Path::new("/tmp/runner-jobs/job-a");
+        assert!(private_job_tmp(workspace, &workspace.join("tmp")));
+        assert!(private_job_tmp(
+            workspace,
+            Path::new("/tmp/runner-jobs/job-a/cache")
+        ));
+        assert!(!private_job_tmp(workspace, Path::new("/tmp")));
+        assert!(!private_job_tmp(workspace, Path::new("/var/tmp")));
+        assert!(!private_job_tmp(
+            workspace,
+            Path::new("/tmp/runner-jobs/job-b")
+        ));
+        assert!(!private_job_tmp(workspace, workspace));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn live_domain_runs_without_userns() {
@@ -445,5 +485,47 @@ mod tests {
         let status = cmd.status().expect("spawn true");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(status.success(), "{status:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_domain_denies_sibling_tmp_files() {
+        if abi() == 0 {
+            return;
+        }
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("runner-landlock-ws-{pid}"));
+        let sibling = std::env::temp_dir().join(format!("runner-landlock-sib-{pid}"));
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        std::fs::write(&sibling, b"secret").unwrap();
+        let ws = dir.clone();
+        let script = format!(
+            "echo ok > '{dir}/tmp/probe' && ! cat '{sib}' >/dev/null 2>&1 && ! echo leak > '{sib}'",
+            dir = dir.display(),
+            sib = sibling.display()
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script).env("TMPDIR", dir.join("tmp"));
+        // SAFETY: pre_exec runs in the child only. Landlock
+        // `restrict_self` requires `no_new_privs`, matching
+        // `sandbox_pre_exec`.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                let rc = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                install(&ws, false, true)
+            });
+        }
+        let status = cmd.status().expect("spawn confined sh");
+        let probe = std::fs::read_to_string(dir.join("tmp/probe")).unwrap_or_default();
+        let leaked = std::fs::read_to_string(&sibling).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&sibling);
+        assert!(status.success(), "{status:?}");
+        assert_eq!(probe, "ok\n");
+        assert_eq!(leaked, "secret");
     }
 }

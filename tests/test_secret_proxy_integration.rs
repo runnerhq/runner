@@ -132,33 +132,20 @@ fn no_network_conflicts_with_egress_allowlists() {
 #[cfg(unix)]
 #[tokio::test]
 async fn process_tier_injects_placeholder_and_closes_proxy() {
-    let dir = runner::test_support::TempDir::new("af3-proxy").unwrap();
     let engine = SandboxEngine::new(SandboxDriver::Process)
         .with_secret_bindings(vec![binding("api.example.com", "raw-secret-value")]);
-    let out = dir.path().join("env.txt");
-    let writer = dir.path().join("write-env.sh");
-    std::fs::write(
-        &writer,
-        format!(
-            "#!/bin/sh\nprintf 'TOKEN=%s\\nHTTP_PROXY=%s\\nHTTPS_PROXY=%s\\nNO_PROXY=%s\\nno_proxy=%s\\n' \"$API_TOKEN\" \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$NO_PROXY\" \"$no_proxy\" > '{}'\n",
-            out.display()
-        ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let code = engine
-        .execute(
-            &[writer.to_string_lossy().into_owned()],
+    let (code, text) = engine
+        .execute_captured(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf 'TOKEN=%s\\nHTTP_PROXY=%s\\nHTTPS_PROXY=%s\\nNO_PROXY=%s\\nno_proxy=%s\\n' \"$API_TOKEN\" \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$NO_PROXY\" \"$no_proxy\"".to_string(),
+            ],
             Duration::from_secs(15),
         )
         .await
         .unwrap();
     assert_eq!(code, 0);
-    let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("TOKEN=runner_ph_"), "{text}");
     assert!(!text.contains("raw-secret-value"), "{text}");
     let proxy = text

@@ -89,8 +89,8 @@ enum Commands {
     },
     /// Start the enterprise web control plane (fleet API + OIDC SSO)
     Server {
-        /// Listen address, e.g. 0.0.0.0:8080
-        #[arg(long, default_value = "0.0.0.0:8080")]
+        /// Listen address, e.g. 127.0.0.1:8080
+        #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
         /// OIDC issuer base URL (enables SSO with client id/secret)
         #[arg(long)]
@@ -101,6 +101,9 @@ enum Commands {
         /// OIDC client secret
         #[arg(long)]
         client_secret: Option<String>,
+        /// Pre-shared fleet API bearer (generated when absent)
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Serve the local web console and open it in a browser
     #[command(alias = "ui")]
@@ -3792,10 +3795,11 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             oidc_issuer,
             client_id,
             client_secret,
+            token,
         } => {
             Box::pin(async {
                 use runner_enterprise::control_plane::auth::{
-                    OidcConfig, OidcManager, SessionStore,
+                    random_hex, OidcConfig, OidcManager, SessionStore,
                 };
                 use runner_enterprise::control_plane::fleet::FleetRegistry;
                 use runner_enterprise::control_plane::server::{serve_on, AppState};
@@ -3828,13 +3832,18 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     runner_enterprise::ha::validate_ha_strict(&config.ha)
                         .map_err(anyhow::Error::msg)?;
                 }
+                let token = resolve_console_token(
+                    token,
+                    std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
+                    random_hex(16),
+                );
                 let state = AppState::new(
                     FleetRegistry::new()
                         .with_max_nodes(runner_enterprise::license::license_max_nodes())
                         .with_token_secret(runner_core::config::ha_fleet_token_secret(&config.ha)),
                     SessionStore::new(std::time::Duration::from_secs(3600)),
                     oidc,
-                    None,
+                    Some(token.clone()),
                     config.sandbox.container.cache_dir.clone(),
                     None,
                 )
@@ -3867,6 +3876,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 }
                 let listener = tokio::net::TcpListener::bind(&listen).await?;
                 eprintln!("runner: control plane listening on {listen}");
+                eprintln!("runner: fleet API bearer token: {token}");
                 serve_on(listener, state).await?;
                 Ok::<(), anyhow::Error>(())
             })

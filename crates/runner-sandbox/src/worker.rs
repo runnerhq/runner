@@ -1274,6 +1274,12 @@ impl WorkerLaunch {
             }
             cmd.env(key, value);
         }
+        if let Some(spec) = &self.sandbox {
+            let tmp = crate::mounts::job_tmp_path(&spec.workspace);
+            cmd.env("TMPDIR", &tmp);
+            cmd.env("TMP", &tmp);
+            cmd.env("TEMP", &tmp);
+        }
         cmd
     }
 }
@@ -1500,6 +1506,18 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         });
         env.extend(proxy.sandbox_env());
     }
+    if launch.sandbox.is_some() {
+        let tmp = crate::mounts::job_tmp_path(&spec.workspace);
+        env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("TMPDIR")
+                && !key.eq_ignore_ascii_case("TMP")
+                && !key.eq_ignore_ascii_case("TEMP")
+        });
+        let tmp = tmp.to_string_lossy().into_owned();
+        env.push(("TMPDIR".to_string(), tmp.clone()));
+        env.push(("TMP".to_string(), tmp.clone()));
+        env.push(("TEMP".to_string(), tmp));
+    }
     let app_path = worker_app_path(&launch.work_dir);
     let _profile_guard = if launch.network_profile.is_some() {
         crate::egress::EgressGuard::acquire_for_launch(
@@ -1511,9 +1529,20 @@ async fn supervise_confined(launch: &WorkerLaunch, timeout: Duration) -> io::Res
         )
         .await
         .map_err(io::Error::other)?
+    } else if launch.network_egress_filtering {
+        crate::egress::EgressGuard::acquire_scoped(true, app_path.as_deref())
+            .map_err(io::Error::other)?
     } else {
         None
     };
+    if launch.strict {
+        crate::egress::EgressGuard::require_live_enforcement(
+            _profile_guard.as_ref(),
+            launch.network_egress_filtering || launch.network_profile.is_some(),
+            false,
+        )
+        .map_err(io::Error::other)?;
+    }
     let confined = crate::winbox::spawn_confined(
         &command,
         &plan,
@@ -1629,6 +1658,12 @@ pub async fn run_supervised(
         }
         cmd.env(key, value);
     }
+    if let Some(spec) = launch.sandbox.as_ref() {
+        let tmp = crate::mounts::job_tmp_path(&spec.workspace);
+        cmd.env("TMPDIR", &tmp);
+        cmd.env("TMP", &tmp);
+        cmd.env("TEMP", &tmp);
+    }
     let proxy = start_worker_secret_proxy(launch).await?;
     if let Some(proxy) = proxy.as_ref() {
         for binding in &launch.secret_bindings {
@@ -1676,6 +1711,14 @@ pub async fn run_supervised(
         )
         .map_err(io::Error::other)?
     };
+    if launch.strict {
+        crate::egress::EgressGuard::require_live_enforcement(
+            egress_guard.as_ref(),
+            launch.network_egress_filtering || launch.network_profile.is_some(),
+            launch.sandbox.is_some(),
+        )
+        .map_err(io::Error::other)?;
+    }
     let confined = if launch.sandbox.is_some() {
         #[cfg(windows)]
         {

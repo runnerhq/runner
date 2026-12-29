@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 /// Root for ephemeral per-job workspaces (wiped on completion).
 pub const JOB_ROOT: &str = "/tmp/runner-jobs";
+/// Private temp directory created inside each job workspace.
+pub const JOB_TMP_LEAF: &str = "tmp";
 /// In-sandbox workspace mount point.
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 /// Env override for the job root (tests).
@@ -38,6 +40,33 @@ pub fn job_root() -> PathBuf {
 /// Workspace directory for one job id.
 pub fn job_workspace(job_id: &str) -> PathBuf {
     job_root().join(job_id)
+}
+
+/// Private temp directory for one workspace. Never the host `/tmp`.
+pub fn job_tmp_path(workspace: &Path) -> PathBuf {
+    workspace.join(JOB_TMP_LEAF)
+}
+
+/// Owner-only mode for job roots, workspaces, and private tmp dirs.
+pub fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Create the job-private tmp dir and restrict it to the owner.
+pub fn prepare_job_tmp(workspace: &Path) -> io::Result<PathBuf> {
+    let tmp = job_tmp_path(workspace);
+    std::fs::create_dir_all(&tmp)?;
+    tighten_private_dir(&tmp)?;
+    Ok(tmp)
 }
 
 /// Namespace flags for the unprivileged sandbox (Linux-only; other
@@ -797,12 +826,14 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
 
         validate_no_sensitive_mount(&[&spec.workspace])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        // Capture the host ids before unshare: afterwards the task is
+        // the overflow uid and a 1:1 map of 65534 is refused.
+        let uid = Uid::current();
+        let gid = Gid::current();
         unshare(unshare_flags())?;
 
         // 1:1 UID/GID mapping (unprivileged single-map write).
         std::fs::write("/proc/self/setgroups", "deny").ok();
-        let uid = Uid::current();
-        let gid = Gid::current();
         std::fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
         std::fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
 
@@ -816,6 +847,10 @@ pub fn sandbox_pre_exec(spec: &SandboxSpec, strict: bool) -> io::Result<()> {
                 Some("size=80%,mode=755"),
             )?;
         }
+        // Recreate after the optional tmpfs overmount so the child
+        // always has a private TMPDIR inside the workspace.
+        tighten_private_dir(&spec.workspace)?;
+        prepare_job_tmp(&spec.workspace)?;
         std::env::set_current_dir(&spec.workspace)?;
 
         // (b) Private propagation so later mounts cannot leak back
@@ -1283,7 +1318,10 @@ impl Workspace {
         validate_no_sensitive_mount(&[&path])
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         create_owned_dir(&path)?;
+        tighten_private_dir(root)?;
+        tighten_private_dir(&path)?;
         write_workspace_owner(&path)?;
+        prepare_job_tmp(&path)?;
         Ok(Self {
             path,
             scrubbed_files: 0,
@@ -1364,6 +1402,8 @@ impl Workspace {
             ));
         }
         write_workspace_owner(&path)?;
+        tighten_private_dir(&path)?;
+        prepare_job_tmp(&path)?;
         Ok(Self {
             path,
             scrubbed_files: 0,
@@ -1790,6 +1830,24 @@ mod tests {
             secret
         };
         assert!(!secret.exists());
+    }
+
+    #[test]
+    fn workspace_creates_private_tmp_and_owner_only_mode() {
+        let dir = runner_core::test_support::TempDir::new("ws-tmp").unwrap();
+        let ws = Workspace::create_in(dir.path(), "job-tmp").unwrap();
+        let tmp = job_tmp_path(ws.path());
+        assert!(tmp.is_dir(), "{}", tmp.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+            let ws_mode = std::fs::metadata(ws.path()).unwrap().permissions().mode() & 0o777;
+            let tmp_mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(root_mode, 0o700);
+            assert_eq!(ws_mode, 0o700);
+            assert_eq!(tmp_mode, 0o700);
+        }
     }
 
     #[test]

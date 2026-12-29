@@ -76,13 +76,29 @@ async fn test_provider_local_ok_and_unknown_rejected() {
 #[tokio::test]
 async fn exec_command_captures_output_and_enforces_timeout() {
     let server = server();
-    let body = call_body(
-        &server,
-        4,
-        "exec_command",
-        serde_json::json!({ "command": ["echo", "hi"], "env": { "A": "b" } }),
-    )
-    .await;
+    let res = server
+        .handle_value(call(
+            4,
+            "tools/call",
+            serde_json::json!({
+                "name": "exec_command",
+                "arguments": { "command": ["echo", "hi"], "env": { "A": "b" } }
+            }),
+        ))
+        .await
+        .expect("response");
+    if let Some(error) = res.get("error") {
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("live enforcement required")
+                || message.contains("strict remote execution refused")
+                || message.contains("sandbox unavailable"),
+            "MCP exec must run or fail closed without live egress: {res}"
+        );
+        return;
+    }
+    let text = res["result"]["content"][0]["text"].as_str().unwrap();
+    let body: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(body["code"], 0);
     assert_eq!(body["stdout"], "hi\n");
     assert_eq!(body["timeout"], false);

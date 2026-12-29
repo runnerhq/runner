@@ -367,8 +367,14 @@ async fn security_headers_layer(
     response
 }
 
-async fn fleet_inventory(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({ "runners": state.fleet.active_runners().await }))
+async fn fleet_inventory(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
+    Json(serde_json::json!({ "runners": state.fleet.active_runners().await })).into_response()
 }
 
 /// Paid-endpoint license guard: 403 + upgrade hint when the
@@ -410,9 +416,33 @@ fn require_ha_active(state: &AppState) -> Result<(), Box<axum::response::Respons
 
 async fn register_runner(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(registration): Json<RunnerRegistration>,
 ) -> axum::response::Response {
     if let Err(response) = require_ha_active(&state) {
+        return *response;
+    }
+    // A live id may be refreshed only by the node that already holds
+    // its bearer. A new id needs an Operator (or the local console
+    // token). Unauthenticated callers never receive a fleet token.
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if state.fleet.is_live(&registration.runner_id).await {
+        if !state
+            .fleet
+            .authenticate(&registration.runner_id, presented)
+            .await
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "bad or missing bearer token" })),
+            )
+                .into_response();
+        }
+    } else if let Err(response) = authorize(&headers, &state, Role::Operator).await {
         return *response;
     }
     if registration.runner_id.trim().is_empty() {
@@ -5048,7 +5078,7 @@ mod tests {
             FleetRegistry::new().with_max_nodes(Some(0)),
             super::super::auth::SessionStore::new(std::time::Duration::from_secs(3600)),
             None,
-            None,
+            Some("ha-register-token".to_string()),
             None,
             Some(dir.path().join("audit.log")),
         )
@@ -5056,6 +5086,7 @@ mod tests {
         let (status, _) = response_json(
             super::register_runner(
                 axum::extract::State(state),
+                bearer("ha-register-token"),
                 axum::Json(RunnerRegistration {
                     runner_id: "r1".to_string(),
                     hostname: "h".to_string(),

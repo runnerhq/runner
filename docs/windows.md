@@ -139,7 +139,7 @@ in the governor path can fail a healthy job.
 Install (no admin rights required):
 
 ```powershell
-irm https://raw.githubusercontent.com/runnerhq/runner/main/install.ps1 | iex
+.\install.ps1 -Version v2.31.0
 ```
 
 Then restart the terminal and run `runner doctor`. Expected output

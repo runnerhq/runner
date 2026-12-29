@@ -22,6 +22,33 @@ use runner_sandbox::mounts::{can_sandbox, sanitize_job_id, Workspace};
 /// Refuse commands carrying a literal blocked egress IP in any argument.
 /// (Full packet-level enforcement is the nftables ruleset in
 /// `src/sandbox/network.rs`, applied by privileged hosts.)
+fn egress_filtering_enabled() -> bool {
+    runner_core::config::RunnerConfig::load_or_default()
+        .security
+        .network_egress_filtering
+}
+
+/// Hold the host egress guard for one local exec. Strict and MCP
+/// callers pass `require_live` so canary mode cannot stand in for
+/// kernel enforcement.
+async fn acquire_exec_egress(
+    require_live: bool,
+    sandboxed: bool,
+) -> Result<Option<runner_sandbox::egress::EgressGuard>> {
+    let filtering = egress_filtering_enabled();
+    let guard =
+        runner_sandbox::egress::EgressGuard::acquire(filtering).map_err(|e| anyhow::anyhow!(e))?;
+    if require_live {
+        runner_sandbox::egress::EgressGuard::require_live_enforcement(
+            guard.as_ref(),
+            filtering,
+            sandboxed,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    Ok(guard)
+}
+
 fn reject_blocked_ip_literals(command: &[String]) -> Result<()> {
     for arg in command {
         if let Ok(ip) = IpAddr::from_str(arg) {
@@ -151,11 +178,13 @@ pub async fn execute_local_sandboxed_with_env(
         );
         anyhow::bail!("sandbox unavailable or disabled: --strict refuses unsandboxed execution");
     }
+    let _egress_guard = acquire_exec_egress(strict, sandboxed).await?;
+    let egress_live = _egress_guard.as_ref().is_some_and(|guard| guard.is_live());
     runner_sandbox::egress::log_isolation_attestation(
         "process",
         runner_sandbox::egress::host_confinement(sandboxed),
         strict,
-        false,
+        egress_live,
     );
     if !sandboxed && !strict {
         eprintln!("runner: UNSANDBOXED: local exec is not confined");
@@ -175,8 +204,15 @@ pub async fn execute_local_sandboxed_with_env(
     // Sandboxed runs chdir into the scratch workspace via pre_exec;
     // governed-direct runs inherit the caller's cwd so repo-relative
     // commands (`cargo test`, pre-commit hooks) resolve correctly.
+    let filtering = egress_filtering_enabled();
     let spec = if sandboxed {
-        Some(workspace.sandbox_spec().map_err(|e| anyhow::anyhow!(e))?)
+        let mut spec = workspace.sandbox_spec().map_err(|e| anyhow::anyhow!(e))?;
+        spec.network_egress_filtering = filtering;
+        let tmp = runner_sandbox::mounts::job_tmp_path(workspace.path());
+        cmd.env("TMPDIR", &tmp);
+        cmd.env("TMP", &tmp);
+        cmd.env("TEMP", &tmp);
+        Some(spec)
     } else {
         None
     };
@@ -231,6 +267,17 @@ pub async fn execute_captured(
     execute_captured_with_strict(command, env, no_sandbox, false, timeout).await
 }
 
+/// MCP process exec: honor [`runner_core::config::is_strict`] and
+/// refuse the command unless egress enforcement is live.
+pub async fn execute_captured_for_agent(
+    command: &[String],
+    env: &[(String, String)],
+    strict: bool,
+    timeout: Duration,
+) -> Result<ExecOutput> {
+    execute_captured_with_policy(command, env, false, strict, true, timeout).await
+}
+
 /// [`execute_captured`] that refuses to spawn when `strict` is set and
 /// the host cannot confine the process.
 pub async fn execute_captured_with_strict(
@@ -238,6 +285,17 @@ pub async fn execute_captured_with_strict(
     env: &[(String, String)],
     no_sandbox: bool,
     strict: bool,
+    timeout: Duration,
+) -> Result<ExecOutput> {
+    execute_captured_with_policy(command, env, no_sandbox, strict, strict, timeout).await
+}
+
+async fn execute_captured_with_policy(
+    command: &[String],
+    env: &[(String, String)],
+    no_sandbox: bool,
+    strict: bool,
+    require_live: bool,
     timeout: Duration,
 ) -> Result<ExecOutput> {
     if command.is_empty() {
@@ -256,11 +314,13 @@ pub async fn execute_captured_with_strict(
             "UNSANDBOXED: strict remote execution refused (sandbox unavailable or disabled)"
         );
     }
+    let _egress_guard = acquire_exec_egress(require_live, sandboxed).await?;
+    let egress_live = _egress_guard.as_ref().is_some_and(|guard| guard.is_live());
     runner_sandbox::egress::log_isolation_attestation(
         "process",
         runner_sandbox::egress::host_confinement(sandboxed),
         strict,
-        false,
+        egress_live,
     );
 
     let workspace =
@@ -273,8 +333,15 @@ pub async fn execute_captured_with_strict(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let filtering = egress_filtering_enabled();
     let spec = if sandboxed {
-        Some(workspace.sandbox_spec().map_err(|e| anyhow::anyhow!(e))?)
+        let mut spec = workspace.sandbox_spec().map_err(|e| anyhow::anyhow!(e))?;
+        spec.network_egress_filtering = filtering;
+        let tmp = runner_sandbox::mounts::job_tmp_path(workspace.path());
+        cmd.env("TMPDIR", &tmp);
+        cmd.env("TMP", &tmp);
+        cmd.env("TEMP", &tmp);
+        Some(spec)
     } else {
         cmd.current_dir(workspace.path());
         None
@@ -282,8 +349,7 @@ pub async fn execute_captured_with_strict(
     runner_core::governor::darwin::install_child_hook(
         &mut cmd,
         std::sync::Arc::new(runner_core::governor::darwin::DarwinQos),
-        // Captured execution stays soft-fail (no strict tier here).
-        spec.map(|spec| move || runner_sandbox::mounts::sandbox_pre_exec(&spec, false)),
+        spec.map(|spec| move || runner_sandbox::mounts::sandbox_pre_exec(&spec, strict)),
     );
 
     let slice = CgroupSlice::system_default();

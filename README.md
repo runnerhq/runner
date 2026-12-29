@@ -3,7 +3,7 @@
 [![CI](https://github.com/runnerhq/runner/actions/workflows/ci.yml/badge.svg)](https://github.com/runnerhq/runner/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/runnerhq/runner?color=blue&label=release)](https://github.com/runnerhq/runner/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/runnerhq/runner#platform-support)
-[![Tests](https://img.shields.io/badge/tests-2255%20passed-success.svg)](https://github.com/runnerhq/runner/actions)
+[![Tests](https://img.shields.io/badge/tests-workspace%20CI-success.svg)](https://github.com/runnerhq/runner/actions)
 [![License: Runner Commercial Source-Available v1.0](https://img.shields.io/badge/License-Runner%20Commercial%20Source--Available%20v1.0-yellow.svg)](https://github.com/runnerhq/runner/blob/main/LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/runtime-single%20static%20binary-brightgreen.svg)](#)
@@ -238,8 +238,13 @@ Prerequisites: Linux kernel ≥ 5.8 with cgroups v2 (`/sys/fs/cgroup/cgroup.cont
 Zero-dependency install (downloads the prebuilt v2.31.0 binary with SHA-256 verification — no Rust toolchain needed):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/runnerhq/runner/main/install.sh | sh
+# From a verified checkout of the v2.31.0 tag:
+./install.sh
 ```
+
+Verify a downloaded archive with the release sidecar and the GitHub
+attestation (`gh attestation verify <archive> --repo runnerhq/runner`)
+before running it.
 
 Or build from source:
 
@@ -392,8 +397,9 @@ restored by `runner hook uninstall`.
 ### Web control plane dashboard
 
 ```bash
-runner server --listen 0.0.0.0:8080
+runner server --listen 127.0.0.1:8080
 # then open http://localhost:8080/dashboard
+# fleet routes require the bearer printed at startup
 ```
 
 ```bash
@@ -569,13 +575,15 @@ Key behaviors:
   ahead of suspend, flushes the cache index, and reports clock skew on
   resume.
 - **Network boundary**: with `[security] network_egress_filtering = true`
-  (the default), every job runs under the egress boundary — private
-  ranges and cloud metadata drop, only DNS and public HTTPS pass.
-  Native Windows gets live per-job WFP kernel enforcement;
-  privileged Linux attaches live nftables rules (unprivileged runs
-  hold a self-verified filter program); macOS Tier-2 confines
-  egress through Seatbelt network verbs. Guard failures abort the
-  job instead of running unfiltered; set `false` to opt out.
+  (the default), jobs request the egress boundary — private ranges
+  and cloud metadata drop, only DNS and public HTTPS pass — when
+  kernel enforcement is live. Native Windows gets live per-job WFP
+  enforcement; privileged Linux attaches live nftables rules;
+  unprivileged Linux holds a self-verified canary program and does
+  not drop packets in the kernel. macOS Tier-2 confines egress
+  through Seatbelt network verbs. Strict and untrusted jobs refuse
+  to start without live enforcement. Guard failures abort the job
+  instead of running unfiltered; set `false` to opt out.
 - **Headroom**: the governor reserves `max(2, 25%)` cores and
   `max(4 GiB, 20%)` RAM for interactive apps; AFK Boost collapses headroom
   when the desktop is idle and restores it on first input. Idle state is
@@ -866,7 +874,9 @@ rootfs-baking recipe, and the vsock assumptions.
 
 ### Centralized Control Plane with OIDC SSO
 
-`runner server --listen 0.0.0.0:8080` starts the embedded Axum plane:
+`runner server --listen 127.0.0.1:8080` starts the embedded Axum plane.
+Fleet list and registration require the startup bearer or an Operator session.
+A live runner id can be re-registered only with that node's current token.
 
 - `GET /health` — liveness + version.
 - `GET /api/v1/fleet` — active runners, capacities, PSI telemetry.

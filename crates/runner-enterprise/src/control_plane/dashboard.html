@@ -1324,7 +1324,10 @@ function renderEvent(evt) {
 }
 async function refresh() {
   try {
-    var res = await Promise.all([fetch("/health"), fetch("/api/v1/fleet")]);
+    var fleetHeaders = {};
+    var fleetToken = streamState.token || loadToken();
+    if (fleetToken) fleetHeaders["Authorization"] = "Bearer " + fleetToken;
+    var res = await Promise.all([fetch("/health"), fetch("/api/v1/fleet", { headers: fleetHeaders })]);
     var health = await res[0].json(), fleet = await res[1].json();
     pollDown = false;
     paintBanner();
