@@ -5,7 +5,7 @@ product: a job must not read the operator's home directory, reach
 RFC 1918 hosts, or freeze the desktop. This page is the reporting
 path and the record of Candidate L (Fortress Runner).
 
-The installable release is **2.31.0**. Candidate L remediations
+The installable release is **2.32.0**. Candidate L remediations
 below shipped in 2.30.0; later releases keep those boundaries.
 
 ## Reporting a vulnerability
@@ -102,10 +102,10 @@ provenance attestation. The checksum detects corruption. Verify
 the attestation before trusting a download:
 
 ```bash
-gh attestation verify runner-v2.31.0-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify runner-v2.32.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo runnerhq/runner
 ```
 
 `install.sh` pins `VERSION` and checks the sidecar. `install.ps1`
-pins `v2.31.0` unless `-Version` is set, and it replaces
+pins `v2.32.0` unless `-Version` is set, and it replaces
 `runner.exe` only after the sidecar matches.

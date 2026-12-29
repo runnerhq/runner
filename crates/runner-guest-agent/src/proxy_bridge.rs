@@ -520,16 +520,21 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "bridge shutdown hung with an open client"
         );
+        // Prove the bridge closed the live relay. Do not reconnect to
+        // the freed ephemeral port: a parallel test can reuse it.
+        let mut tail = [0u8; 1];
+        match client.read(&mut tail) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("bridge left the client open after shutdown: {other:?}"),
+        }
         drop(client);
         set_uds_base_path(None);
         let _ = echo.join();
-        let err = TcpStream::connect(("127.0.0.1", port)).unwrap_err();
-        assert!(
-            err.kind() == std::io::ErrorKind::ConnectionRefused
-                || err.kind() == std::io::ErrorKind::TimedOut
-                || err.kind() == std::io::ErrorKind::AddrNotAvailable,
-            "{err}"
-        );
         let _ = std::fs::remove_file(&socket);
         drop(dir);
     }

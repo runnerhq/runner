@@ -8,6 +8,44 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.32.0] - 2026-12-29
+
+Control-plane authentication, child-scoped egress enforcement,
+private sandbox temp directories, secret-proxy byte limits, and
+supply-chain pins that landed after v2.31.0.
+
+- **Control plane**: `POST /api/v1/runners/register` and
+  `GET /api/v1/fleet` require a bearer. A live runner refresh
+  checks liveness and the node bearer under one write lock, so an
+  Operator token cannot take the id over. Token comparison is
+  constant-time. `runner server` defaults to `127.0.0.1:8080` and
+  prints a fleet bearer.
+- **Egress**: `EgressGuard::require_live_enforcement` makes strict
+  runs and MCP `exec_command` refuse canary mode. A strict
+  `NetworkProfile` counts as filtering. `resolve_exec_app_path`
+  scopes Windows WFP rules to the child executable and never
+  returns a `\\?\` path, so coordinator loopback callbacks stay
+  reachable.
+- **Sandbox isolation**: Landlock grants the workspace plus a
+  private `tmp` directory (`0700`) and denies host `/tmp` and
+  `/var/tmp`. Job roots and workspaces use mode `0700`. Host
+  UID/GID are captured before `unshare` so the 1:1 mapping
+  succeeds and Landlock applies. Captured stdout is bounded at
+  1 MiB+1, with kill and reap on overflow. `TMPDIR`, `TMP`, and
+  `TEMP` are scrubbed case-insensitively.
+- **Secret proxy**: `guard_connect_sni` reads the ClientHello in
+  bounded chunks, leaves trailing bytes for the tunnel relay, and
+  enforces `tunnel_max_bytes` before forwarding the hello upstream.
+- **Supply chain and docs**: CI pins the dependency auditor at
+  0.19.9 and the checksum-verified toolchain bootstrap at 1.28.2.
+  `install.ps1` pins the default release and verifies the staged
+  SHA-256 before the atomic replace. Install and security docs
+  name the 2.32.0 release.
+- **Test reliability**: vsock and machine-runtime tests connect
+  with a deadline retry instead of `.exists()` then `connect()`.
+  The proxy-bridge shutdown test reads EOF or a reset on the open
+  client instead of reconnecting to a freed ephemeral port.
+
 ## [2.31.0] - 2026-12-29
 
 Candidates Z through AI1, plus the cross-OS proxy and Windows

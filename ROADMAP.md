@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through AI1 shipped through v2.31.0):
+Milestone progression (Candidates L through AI1 shipped through v2.31.0; v2.32.0 hardening follows):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -28,6 +28,7 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.29.0 (Candidate W)
   -> v2.30.0 (Candidate X)
   -> v2.31.0 (Candidates Z–AI1)
+  -> v2.32.0 (control plane auth, child-scoped egress, private tmp)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -371,6 +372,16 @@ stages (`S` through `Y2`, `33b11cb..558d562`).
   machine/bench persistence and systemd unit guards (`X`), and
   symlink-safe image prune/`init`/browser URL guards (`Y2`).
 
+## Shipped in v2.32.0
+
+Shipped after v2.31.0: bearer-authenticated fleet registration
+with atomic live-runner refresh, live egress enforcement and
+child-scoped Windows WFP rules, Landlock workspace plus private
+`tmp` (`0700`), bounded secret-proxy ClientHello inspection, and
+pinned installer and CI supply-chain checks. The vsock,
+machine-runtime, and proxy-bridge test races from that range are
+closed.
+
 ## Shipped in v2.31.0: Candidates Z–AI1
 
 Shipped after v2.30.0: Candidates Z–AE, declarative egress and
@@ -384,9 +395,9 @@ tests without live KVM execution in CI.
 
 ## Planned Horizon (Post-v2.30.0): Candidates Z–AJ
 
-Candidates Z–AI1 shipped in v2.31.0. Candidate AJ remains
-planned. The bullets below preserve the original post-v2.30.0
-horizon text.
+Candidates Z–AI1 shipped in v2.31.0. The v2.32.0 hardening
+release shipped after that. Candidate AJ remains planned. The
+bullets below preserve the original post-v2.30.0 horizon text.
 
 - **Candidate Z — Unprivileged Linux LSM, Seccomp-BPF, Storage CoW
   L2 & `DaemonLock`**: pure-Rust Landlock LSM (ABI v1–v6 without
