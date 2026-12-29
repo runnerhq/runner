@@ -109,23 +109,40 @@ async fn http_health_fleet_register_heartbeat() {
         .unwrap();
     assert_eq!(health["status"], "healthy");
     assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert!(health.get("psi").is_none());
+    assert!(health.get("governor").is_none());
+    let unauth_summary = http
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_summary.status(), 401);
+    let summary: serde_json::Value = http
+        .get(format!("{base}/api/v1/health"))
+        .bearer_auth("test-fleet-operator")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     // PSI enrichment: live numbers on Linux, nulls where unreadable.
-    assert!(health.get("psi").is_some());
-    if health["psi"].is_object() {
+    assert!(summary.get("psi").is_some());
+    if summary["psi"].is_object() {
         for key in ["cpu", "memory", "io"] {
-            assert!(health["psi"][key].is_number(), "{key}");
+            assert!(summary["psi"][key].is_number(), "{key}");
         }
-        assert!(health["governor"].is_string());
+        assert!(summary["governor"].is_string());
     } else {
-        assert!(health["psi"].is_null());
+        assert!(summary["psi"].is_null());
     }
     // Cloud count: a live number when the test host runs a daemon,
     // null otherwise (test must pass in both environments).
-    assert!(health.get("cloud_nodes_active").is_some());
-    assert!(health["cloud_nodes_active"].is_u64() || health["cloud_nodes_active"].is_null());
+    assert!(summary.get("cloud_nodes_active").is_some());
+    assert!(summary["cloud_nodes_active"].is_u64() || summary["cloud_nodes_active"].is_null());
     // Same duality for ledgered spend.
-    assert!(health.get("cloud_spend_usd").is_some());
-    assert!(health["cloud_spend_usd"].is_number() || health["cloud_spend_usd"].is_null());
+    assert!(summary.get("cloud_spend_usd").is_some());
+    assert!(summary["cloud_spend_usd"].is_number() || summary["cloud_spend_usd"].is_null());
 
     let unauth_register = http
         .post(format!("{base}/api/v1/runners/register"))
@@ -434,7 +451,7 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
         ha: true,
         sso: false,
     };
-    let (base, viewer, operator, _admin) =
+    let (base, viewer, operator, admin) =
         spawn_app_ha_entitled(runner::ha::HaCoordinator::disabled(), licensed).await;
     let http = reqwest::Client::new();
     let endpoint = format!("{base}/api/v1/ha/lease");
@@ -459,6 +476,16 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
             .status(),
         403
     );
+    assert_eq!(
+        http.post(&endpoint)
+            .bearer_auth(&operator)
+            .json(&serde_json::json!({ "expected_term": 0, "now_ms": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     // Fresh store reads term 0 with an empty holder.
     let pair: serde_json::Value = http
         .get(&endpoint)
@@ -474,7 +501,7 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
     let now_ms = runner::ha::unix_ms();
     let committed: serde_json::Value = http
         .post(&endpoint)
-        .bearer_auth(&operator)
+        .bearer_auth(&admin)
         .json(&serde_json::json!({
             "expected_term": 0,
             "lease": { "term": 1, "holder_id": "node-a", "role": "active",
@@ -491,7 +518,7 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
     // Stale basis → 409 with the machine-readable legs.
     let stale = http
         .post(&endpoint)
-        .bearer_auth(&operator)
+        .bearer_auth(&admin)
         .json(&serde_json::json!({
             "expected_term": 0,
             "lease": { "term": 1, "holder_id": "node-b", "role": "active",
@@ -509,7 +536,7 @@ async fn lease_endpoints_gate_rbac_and_cas_conflict() {
     // Live foreign holder at the current term → 409.
     let foreign = http
         .post(&endpoint)
-        .bearer_auth(&operator)
+        .bearer_auth(&admin)
         .json(&serde_json::json!({
             "expected_term": 1,
             "lease": { "term": 2, "holder_id": "node-b", "role": "active",
@@ -641,7 +668,7 @@ async fn mutation_endpoints_gate_rbac_then_ha_then_daemon() {
 
 #[tokio::test]
 async fn health_exposes_summaries_but_never_fleet_detail() {
-    let (base, _, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
+    let (base, viewer, _, _) = spawn_app_ha(runner::ha::HaCoordinator::disabled()).await;
     let raw = reqwest::get(format!("{base}/health"))
         .await
         .unwrap()
@@ -649,8 +676,27 @@ async fn health_exposes_summaries_but_never_fleet_detail() {
         .await
         .unwrap();
     let health: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    // Summary keys survive.
+    // Unauthenticated /health stays minimal.
     assert_eq!(health["status"], "healthy");
+    assert!(health.get("version").is_some());
+    for key in [
+        "psi",
+        "governor",
+        "cloud_nodes_active",
+        "cloud_spend_usd",
+        "cache",
+    ] {
+        assert!(health.get(key).is_none(), "unexpected {key}");
+    }
+    let summary: serde_json::Value = reqwest::Client::new()
+        .get(format!("{base}/api/v1/health"))
+        .bearer_auth(&viewer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     for key in [
         "version",
         "psi",
@@ -659,7 +705,7 @@ async fn health_exposes_summaries_but_never_fleet_detail() {
         "cloud_spend_usd",
         "cache",
     ] {
-        assert!(health.get(key).is_some(), "missing {key}");
+        assert!(summary.get(key).is_some(), "missing {key}");
     }
     // Unauthenticated endpoint: fleet detail must never appear,
     // neither as keys nor nested inside any value. (`cloud` is

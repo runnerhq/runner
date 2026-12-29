@@ -40,6 +40,9 @@ pub struct AppState {
     pub entitlements: ControlPlaneEntitlements,
     /// Pre-shared local-console bearer (grants Admin when matched).
     pub local_token: Option<String>,
+    /// HA replication bearer. Accepted only on replicate and lease
+    /// routes; never grants general Admin or non-HA access.
+    pub ha_token: Option<String>,
     /// OCI cache root override (custom container cache dirs);
     /// `None` reads the default location.
     pub cache_dir: Option<PathBuf>,
@@ -90,6 +93,7 @@ impl AppState {
             oidc: oidc.map(Arc::new),
             entitlements: ControlPlaneEntitlements::default(),
             local_token,
+            ha_token: None,
             cache_dir,
             audit_log,
             oci_memo: Arc::new(Mutex::new(None)),
@@ -131,6 +135,11 @@ impl AppState {
         self
     }
 
+    pub fn with_ha_token(mut self, token: Option<String>) -> Self {
+        self.ha_token = token.filter(|value| !value.trim().is_empty());
+        self
+    }
+
     pub fn with_entitlements(mut self, entitlements: ControlPlaneEntitlements) -> Self {
         self.entitlements = entitlements;
         self
@@ -148,6 +157,19 @@ impl AppState {
 }
 
 async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "healthy",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn health_summary(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = authorize(&headers, &state, Role::Viewer).await {
+        return *response;
+    }
     // PSI is best-effort: containers without /proc/pressure still
     // report healthy with null gauges.
     let snapshot = runner_core::governor::psi::read_snapshot().ok();
@@ -167,9 +189,6 @@ async fn health() -> impl IntoResponse {
     // this server may run on a host without one (nulls, still healthy).
     let (cloud_nodes_active, cloud_spend_usd) = cloud_stats().await;
     let cache = cache_stats().await;
-    // Unauthenticated by design: summary scalars only. Fleet
-    // detail (peers, drains, GPUs, policy, cloud nodes) rides
-    // the authenticated event stream, never this endpoint.
     Json(serde_json::json!({
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION"),
@@ -179,6 +198,7 @@ async fn health() -> impl IntoResponse {
         "cloud_spend_usd": cloud_spend_usd,
         "cache": cache,
     }))
+    .into_response()
 }
 
 /// Daemon LAN-cache stats over IPC (`None` when the daemon or the
@@ -667,8 +687,7 @@ async fn authorize(
     // Empty local tokens never match, so an absent bearer can
     // never equal an absent secret.
     if let Some(local) = &state.local_token {
-        if !local.is_empty() && super::tenants::constant_time_eq(token.as_bytes(), local.as_bytes())
-        {
+        if !local.is_empty() && super::tenants::constant_time_token_eq(token, local) {
             return Ok(Grant {
                 role: Role::Admin,
                 actor: None,
@@ -712,6 +731,40 @@ async fn authorize(
         actor: session.actor(),
         expires_at: Some(session.expires_at),
     })
+}
+
+/// HA replication bearer: accepted only by replicate and lease
+/// handlers. A match never satisfies [`authorize`] on other routes.
+fn ha_token_grant(headers: &axum::http::HeaderMap, state: &AppState) -> Option<Grant> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let expected = state
+        .ha_token
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    if super::tenants::constant_time_token_eq(token, expected) {
+        Some(Grant {
+            role: Role::Admin,
+            actor: None,
+            expires_at: None,
+        })
+    } else {
+        None
+    }
+}
+
+async fn authorize_ha_route(
+    headers: &axum::http::HeaderMap,
+    state: &AppState,
+    min: Role,
+) -> Result<Grant, Box<axum::response::Response>> {
+    if let Some(grant) = ha_token_grant(headers, state) {
+        return Ok(grant);
+    }
+    authorize(headers, state, min).await
 }
 
 /// Caller identity for audit messages (`None` email and the
@@ -1903,8 +1956,9 @@ impl HaLeaseStore {
         expected_term: u64,
         lease: Option<crate::ha::HaLease>,
         snapshot: Option<crate::ha::CoordinatorSnapshot>,
-        now_ms: u64,
+        expected_holder: Option<&str>,
     ) -> Result<HaLeasePair, crate::ha::HaReject> {
+        let now_ms = crate::ha::unix_ms();
         let mut guard = lock_mutex(&self.inner);
         if expected_term != guard.lease.term {
             return Err(crate::ha::HaReject::StaleTerm {
@@ -1916,9 +1970,15 @@ impl HaLeaseStore {
             let live = guard.lease.role == crate::ha::HaRole::Active
                 && !guard.lease.holder_id.is_empty()
                 && now_ms < guard.lease.leased_until_ms;
-            // An empty incoming holder clears (step-down, already
-            // holder-checked client-side); a different non-empty
-            // holder against a live lease is a split-brain attempt.
+            // An empty incoming holder clears a live lease only when
+            // expected_holder names the active holder. A different
+            // non-empty holder against a live lease is split-brain.
+            if live && next.holder_id.is_empty() {
+                let presented = expected_holder.unwrap_or("").trim();
+                if presented.is_empty() || presented != guard.lease.holder_id {
+                    return Err(crate::ha::HaReject::NotHolder);
+                }
+            }
             if live && !next.holder_id.is_empty() && guard.lease.holder_id != next.holder_id {
                 return Err(crate::ha::HaReject::ForeignHolder {
                     holder: guard.lease.holder_id.clone(),
@@ -1965,7 +2025,7 @@ async fn ha_replicate(
     headers: axum::http::HeaderMap,
     Json(snapshot): Json<crate::ha::CoordinatorSnapshot>,
 ) -> axum::response::Response {
-    let grant = match authorize(&headers, &state, Role::Operator).await {
+    let grant = match authorize_ha_route(&headers, &state, Role::Operator).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
@@ -2172,7 +2232,7 @@ async fn ha_lease_get(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    if let Err(response) = authorize(&headers, &state, Role::Operator).await {
+    if let Err(response) = authorize_ha_route(&headers, &state, Role::Operator).await {
         return *response;
     }
     if let Err(response) = require_entitlement("ha lease", state.entitlements.ha) {
@@ -2195,6 +2255,9 @@ struct HaLeaseCommit {
     snapshot: Option<crate::ha::CoordinatorSnapshot>,
     #[serde(default)]
     now_ms: u64,
+    /// Required when clearing a live lease: must match the active holder.
+    #[serde(default)]
+    expected_holder: Option<String>,
 }
 
 async fn ha_lease_post(
@@ -2202,7 +2265,7 @@ async fn ha_lease_post(
     headers: axum::http::HeaderMap,
     Json(request): Json<HaLeaseCommit>,
 ) -> axum::response::Response {
-    let grant = match authorize(&headers, &state, Role::Operator).await {
+    let grant = match authorize_ha_route(&headers, &state, Role::Admin).await {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
@@ -2210,11 +2273,12 @@ async fn ha_lease_post(
         return *response;
     }
     let who = actor_display(&grant);
+    let _ = request.now_ms;
     match state.ha_leases.commit(
         request.expected_term,
         request.lease,
         request.snapshot,
-        request.now_ms,
+        request.expected_holder.as_deref(),
     ) {
         Ok(pair) => {
             audit_mutation(
@@ -3728,6 +3792,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/", get(dashboard))
         .route("/dashboard", get(dashboard))
         .route("/health", get(health))
+        .route("/api/v1/health", get(health_summary))
         .route("/api/v1/stream", get(metrics_stream))
         .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/hardware", get(hardware))
@@ -4752,7 +4817,10 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys.len(), 7, "{keys:?}");
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert_eq!(body["status"], "healthy");
+        assert!(body.get("version").is_some(), "{body}");
+        assert!(body.get("psi").is_none(), "{body}");
         let wire = body.to_string().to_ascii_lowercase();
         assert!(!wire.contains("tenant"), "{wire}");
         assert!(!wire.contains("machine"), "{wire}");
@@ -4822,6 +4890,7 @@ mod tests {
             "/metrics",
             "/auth/login",
             "/health",
+            "/api/v1/health",
             "/nope",
         ] {
             assert_eq!(super::content_security_policy(path), api, "{path}");

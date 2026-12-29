@@ -56,6 +56,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Constant-time bearer compare that does not leak token length.
+/// Both inputs are hashed to SHA-256 digests, then compared.
+pub fn constant_time_token_eq(presented: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let left = Sha256::digest(presented.as_bytes());
+    let right = Sha256::digest(expected.as_bytes());
+    constant_time_eq(&left, &right)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes)
@@ -500,6 +509,14 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn constant_time_token_eq_hides_length() {
+        assert!(constant_time_token_eq("secret-token", "secret-token"));
+        assert!(!constant_time_token_eq("secret-token", "secret-token-x"));
+        assert!(!constant_time_token_eq("short", "much-longer-token"));
+        assert!(!constant_time_token_eq("", "secret-token"));
     }
 
     #[test]

@@ -104,6 +104,9 @@ enum Commands {
         /// Pre-shared fleet API bearer (generated when absent)
         #[arg(long)]
         token: Option<String>,
+        /// Allow a non-loopback plain-HTTP bind
+        #[arg(long, default_value_t = false)]
+        allow_insecure_remote: bool,
     },
     /// Serve the local web console and open it in a browser
     #[command(alias = "ui")]
@@ -120,6 +123,9 @@ enum Commands {
         /// Pre-shared console bearer token (generated when absent)
         #[arg(long)]
         token: Option<String>,
+        /// Allow a non-loopback plain-HTTP bind
+        #[arg(long, default_value_t = false)]
+        allow_insecure_remote: bool,
     },
     /// Federated mesh controls
     Mesh {
@@ -3352,6 +3358,30 @@ fn resolve_dashboard_addr(listen: &str, port: Option<u16>) -> Result<std::net::S
     Ok(addr)
 }
 
+/// Plain HTTP control-plane and dashboard binds stay on loopback
+/// unless the operator passes `--allow-insecure-remote`.
+fn require_loopback_listen(
+    addr: std::net::SocketAddr,
+    allow_insecure_remote: bool,
+) -> Result<std::net::SocketAddr> {
+    if addr.ip().is_loopback() || allow_insecure_remote {
+        return Ok(addr);
+    }
+    anyhow::bail!(
+        "refusing non-loopback --listen {addr} on plain HTTP; pass --allow-insecure-remote to override"
+    )
+}
+
+fn resolve_server_listen(
+    listen: &str,
+    allow_insecure_remote: bool,
+) -> Result<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--listen must be IP:port, got {listen:?}"))?;
+    require_loopback_listen(addr, allow_insecure_remote)
+}
+
 /// Resolve the console bearer: explicit `--token` wins, then
 /// `RUNNER_DASHBOARD_TOKEN` (keeps secrets out of world-readable
 /// `/proc/<pid>/cmdline`), else a fresh per-run token. Blanks
@@ -3796,6 +3826,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             client_id,
             client_secret,
             token,
+            allow_insecure_remote,
         } => {
             Box::pin(async {
                 use runner_enterprise::control_plane::auth::{
@@ -3837,6 +3868,11 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
                     random_hex(16),
                 );
+                let ha_token = if config.ha.enabled {
+                    runner_core::config::ha_replication_token(&config.ha)
+                } else {
+                    None
+                };
                 let state = AppState::new(
                     FleetRegistry::new()
                         .with_max_nodes(runner_enterprise::license::license_max_nodes())
@@ -3849,6 +3885,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 )
                 .with_prometheus(config.telemetry.prometheus_enabled)
                 .with_entitlements(entitlements)
+                .with_ha_token(ha_token)
                 .with_ha(
                     runner_enterprise::ha::coordinator_from_config(&config)
                         .map_err(anyhow::Error::msg)?,
@@ -3874,8 +3911,9 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                         );
                     }
                 }
-                let listener = tokio::net::TcpListener::bind(&listen).await?;
-                eprintln!("runner: control plane listening on {listen}");
+                let addr = resolve_server_listen(&listen, allow_insecure_remote)?;
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                eprintln!("runner: control plane listening on {addr}");
                 eprintln!("runner: fleet API bearer token: {token}");
                 serve_on(listener, state).await?;
                 Ok::<(), anyhow::Error>(())
@@ -3887,13 +3925,17 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             port,
             no_open,
             token,
+            allow_insecure_remote,
         } => {
             Box::pin(async {
                 use runner_cli::commands::auth::open_browser;
                 use runner_enterprise::control_plane::auth::{random_hex, SessionStore};
                 use runner_enterprise::control_plane::fleet::FleetRegistry;
                 use runner_enterprise::control_plane::server::{serve_on, AppState};
-                let addr = resolve_dashboard_addr(&listen, port)?;
+                let addr = require_loopback_listen(
+                    resolve_dashboard_addr(&listen, port)?,
+                    allow_insecure_remote,
+                )?;
                 // Single-user local console: no OIDC. The bearer is
                 // caller-supplied or fresh per run (never empty).
                 let token = resolve_console_token(
@@ -3906,6 +3948,11 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                         .map_err(anyhow::Error::msg)?;
                 }
                 let entitlements = snapshot_entitlements();
+                let ha_token = if config.ha.enabled {
+                    runner_core::config::ha_replication_token(&config.ha)
+                } else {
+                    None
+                };
                 let state = AppState::new(
                     FleetRegistry::new()
                         .with_max_nodes(runner_enterprise::license::license_max_nodes())
@@ -3918,6 +3965,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 )
                 .with_prometheus(config.telemetry.prometheus_enabled)
                 .with_entitlements(entitlements)
+                .with_ha_token(ha_token)
                 .with_ha(
                     runner_enterprise::ha::coordinator_from_config(&config)
                         .map_err(anyhow::Error::msg)?,
@@ -4857,11 +4905,13 @@ mod tests {
                     port,
                     no_open,
                     token,
+                    allow_insecure_remote,
                 } => {
                     assert_eq!(listen, "127.0.0.1:8080");
                     assert_eq!(port, None);
                     assert!(!no_open);
                     assert_eq!(token, None);
+                    assert!(!allow_insecure_remote);
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
@@ -4884,11 +4934,13 @@ mod tests {
                 port,
                 no_open,
                 token,
+                allow_insecure_remote,
             } => {
                 assert_eq!(listen, "127.0.0.1:9000");
                 assert_eq!(port, Some(9001));
                 assert!(no_open);
                 assert_eq!(token.as_deref(), Some("secret"));
+                assert!(!allow_insecure_remote);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -5177,5 +5229,31 @@ mod tests {
         assert_eq!(addr.to_string(), "127.0.0.1:9001");
         assert!(resolve_dashboard_addr("localhost:8080", None).is_err());
         assert!(resolve_dashboard_addr("not-an-addr", Some(1)).is_err());
+    }
+
+    #[test]
+    fn loopback_listen_allows_local_and_refuses_remote() {
+        let local = resolve_server_listen("127.0.0.1:8080", false).unwrap();
+        assert!(local.ip().is_loopback());
+        let v6 = resolve_server_listen("[::1]:8080", false).unwrap();
+        assert!(v6.ip().is_loopback());
+        let dash = require_loopback_listen(
+            resolve_dashboard_addr("127.0.0.1:8080", None).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(dash.ip().is_loopback());
+        let err = resolve_server_listen("0.0.0.0:8080", false).unwrap_err();
+        assert!(err.to_string().contains("non-loopback"), "{err}");
+        let remote = require_loopback_listen("0.0.0.0:8080".parse().unwrap(), false).unwrap_err();
+        assert!(
+            remote.to_string().contains("--allow-insecure-remote"),
+            "{remote}"
+        );
+        let allowed = resolve_server_listen("0.0.0.0:8080", true).unwrap();
+        assert_eq!(allowed.to_string(), "0.0.0.0:8080");
+        let dash_remote =
+            require_loopback_listen("192.168.1.10:8080".parse().unwrap(), true).unwrap();
+        assert_eq!(dash_remote.to_string(), "192.168.1.10:8080");
     }
 }

@@ -279,7 +279,7 @@ impl FleetRegistry {
     /// Compare a presented bearer with the stored node token in
     /// constant time, then accept a live cluster HMAC when configured.
     fn bearer_matches(&self, record: &RunnerRecord, runner_id: &str, token: &str) -> bool {
-        if super::tenants::constant_time_eq(record.token.as_bytes(), token.as_bytes()) {
+        if super::tenants::constant_time_token_eq(token, &record.token) {
             return true;
         }
         match self.token_secret.as_deref() {
@@ -413,6 +413,9 @@ impl FleetRegistry {
         let Some(record) = guard.get(runner_id) else {
             return false;
         };
+        if Instant::now().duration_since(record.last_heartbeat) >= self.ttl {
+            return false;
+        }
         self.bearer_matches(record, runner_id, token)
     }
 
@@ -422,6 +425,9 @@ impl FleetRegistry {
     pub async fn heartbeat(&self, payload: &HeartbeatPayload) -> Result<(), String> {
         let mut guard = self.runners.write().await;
         match guard.get_mut(&payload.runner_id) {
+            Some(record) if Instant::now().duration_since(record.last_heartbeat) >= self.ttl => {
+                Err(format!("expired runner_id: {}", payload.runner_id))
+            }
             Some(record) => {
                 record.last_heartbeat = Instant::now();
                 record.cpu_usage = payload.cpu_usage;
@@ -591,6 +597,19 @@ mod tests {
             .is_err());
         assert_eq!(fleet.active_runners().await.len(), 1);
         tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(!fleet.authenticate("r1", &token).await);
+        let expired = fleet
+            .heartbeat(&HeartbeatPayload {
+                runner_id: "r1".to_string(),
+                cpu_usage: 0.9,
+                psi_pressure: 1.0,
+                active_jobs: 0,
+                compute_units: None,
+                gpu_slice_count: None,
+            })
+            .await;
+        assert!(expired.is_err(), "{expired:?}");
+        assert!(!fleet.authenticate("r1", &token).await);
         assert_eq!(fleet.evict_stale().await, 1);
         assert!(fleet.active_runners().await.is_empty());
     }

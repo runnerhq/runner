@@ -35,11 +35,19 @@ impl ShortTmpDir {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos() as u64;
-        let path = std::path::PathBuf::from(format!("/tmp/{:08x}", mix as u32));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self { path }
+        for attempt in 0..32u64 {
+            let path = std::path::PathBuf::from(format!("/tmp/{:08x}", (mix ^ attempt) as u32));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    return Self { path };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("short tmp dir: {err}"),
+            }
+        }
+        panic!("short tmp dir retries exhausted");
     }
 
     fn path(&self) -> &std::path::Path {

@@ -398,8 +398,9 @@ enum HaHttpOp {
     Store {
         expected_term: u64,
         lease: Option<HaLease>,
-        snapshot: Option<CoordinatorSnapshot>,
+        snapshot: Option<Box<CoordinatorSnapshot>>,
         now_ms: u64,
+        expected_holder: Option<String>,
     },
 }
 
@@ -438,6 +439,9 @@ struct HttpInner {
     /// CAS basis every store presents, so a concurrent foreign
     /// commit fails the store instead of silently winning.
     base_term: u64,
+    /// Holder the last successful round trip observed. An empty
+    /// holder clear sends this as `expected_holder`.
+    base_holder: String,
     pending_conflict: Option<HaReject>,
 }
 
@@ -478,6 +482,7 @@ impl HttpHaBackend {
             inner: Mutex::new(HttpInner {
                 tx,
                 base_term: 0,
+                base_holder: String::new(),
                 pending_conflict: None,
             }),
         }
@@ -509,6 +514,7 @@ impl HttpHaBackend {
         match out {
             Ok(pair) => {
                 inner.base_term = pair.lease.term;
+                inner.base_holder = pair.lease.holder_id.clone();
                 Ok(pair)
             }
             Err(HaHttpFail::Conflict(reject)) => {
@@ -524,16 +530,26 @@ impl HttpHaBackend {
         lease: Option<&HaLease>,
         snapshot: Option<&CoordinatorSnapshot>,
     ) -> Result<(), String> {
-        let expected_term = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .base_term;
+        let (expected_term, base_holder) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (inner.base_term, inner.base_holder.clone())
+        };
+        let expected_holder = lease.and_then(|next| {
+            if next.holder_id.is_empty() && !base_holder.is_empty() {
+                Some(base_holder)
+            } else {
+                None
+            }
+        });
         self.round_trip(HaHttpOp::Store {
             expected_term,
             lease: lease.cloned(),
-            snapshot: snapshot.cloned(),
+            snapshot: snapshot.cloned().map(Box::new),
             now_ms: unix_ms(),
+            expected_holder,
         })?;
         Ok(())
     }
@@ -620,12 +636,14 @@ async fn ha_http_round_trip(
             lease,
             snapshot,
             now_ms,
+            expected_holder,
         } => {
             let body = serde_json::json!({
                 "expected_term": expected_term,
                 "lease": lease,
-                "snapshot": snapshot,
+                "snapshot": snapshot.as_deref(),
                 "now_ms": now_ms,
+                "expected_holder": expected_holder,
             });
             let mut request = client.post(&endpoint).json(&body);
             if let Some(token) = token.filter(|token| !token.is_empty()) {
@@ -2456,10 +2474,11 @@ mod tests {
             FleetRegistry::new(),
             SessionStore::new(Duration::from_secs(60)),
             None,
-            Some("ha-http-token".to_string()),
+            Some("console-http-token".to_string()),
             Some(dir.join("cache")),
             Some(dir.join("audit.jsonl")),
         )
+        .with_ha_token(Some("ha-http-token".to_string()))
         .with_entitlements(ControlPlaneEntitlements {
             ha: true,
             sso: false,
@@ -2627,6 +2646,117 @@ mod tests {
             ),
             "foreign holder maps typed"
         );
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ha_token_opens_lease_routes_and_not_admin_routes() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let http = reqwest::Client::new();
+        let lease = http
+            .get(format!("{base}/api/v1/ha/lease"))
+            .bearer_auth("ha-http-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lease.status(), reqwest::StatusCode::OK);
+        let console_lease = http
+            .get(format!("{base}/api/v1/ha/lease"))
+            .bearer_auth("console-http-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(console_lease.status(), reqwest::StatusCode::OK);
+        let promote = http
+            .post(format!("{base}/api/v1/ha/promote"))
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({ "candidate_id": "node-a" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            promote.status() == reqwest::StatusCode::UNAUTHORIZED
+                || promote.status() == reqwest::StatusCode::FORBIDDEN,
+            "{}",
+            promote.status()
+        );
+        let tenants = http
+            .get(format!("{base}/api/v1/tenants"))
+            .bearer_auth("ha-http-token")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            tenants.status() == reqwest::StatusCode::UNAUTHORIZED
+                || tenants.status() == reqwest::StatusCode::FORBIDDEN,
+            "{}",
+            tenants.status()
+        );
+        serve.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_lease_clear_requires_matching_expected_holder() {
+        let (base, serve, dir) = spawn_lease_server().await;
+        let http = reqwest::Client::new();
+        let endpoint = format!("{base}/api/v1/ha/lease");
+        let acquired: serde_json::Value = http
+            .post(&endpoint)
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({
+                "expected_term": 0,
+                "lease": {
+                    "term": 1,
+                    "holder_id": "node-a",
+                    "role": "active",
+                    "leased_until_ms": unix_ms() + 60_000
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acquired["lease"]["holder_id"], "node-a");
+        let refused = http
+            .post(&endpoint)
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({
+                "expected_term": 1,
+                "lease": {
+                    "term": 2,
+                    "holder_id": "",
+                    "role": "standby",
+                    "leased_until_ms": 0
+                },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+        let cleared: serde_json::Value = http
+            .post(&endpoint)
+            .bearer_auth("ha-http-token")
+            .json(&serde_json::json!({
+                "expected_term": 1,
+                "expected_holder": "node-a",
+                "lease": {
+                    "term": 2,
+                    "holder_id": "",
+                    "role": "standby",
+                    "leased_until_ms": 0
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cleared["lease"]["holder_id"], "");
         serve.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

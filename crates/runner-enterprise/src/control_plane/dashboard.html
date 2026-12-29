@@ -1327,8 +1327,12 @@ async function refresh() {
     var fleetHeaders = {};
     var fleetToken = streamState.token || loadToken();
     if (fleetToken) fleetHeaders["Authorization"] = "Bearer " + fleetToken;
-    var res = await Promise.all([fetch("/health"), fetch("/api/v1/fleet", { headers: fleetHeaders })]);
-    var health = await res[0].json(), fleet = await res[1].json();
+    var res = await Promise.all([
+      fetch("/health"),
+      fetch("/api/v1/health", { headers: fleetHeaders }),
+      fetch("/api/v1/fleet", { headers: fleetHeaders })
+    ]);
+    var health = await res[0].json(), summary = await res[1].json(), fleet = await res[2].json();
     pollDown = false;
     paintBanner();
     document.getElementById("version").textContent = "v" + health.version;
@@ -1336,15 +1340,15 @@ async function refresh() {
     h.textContent = health.status;
     h.className = "badge " + (health.status === "healthy" ? "ok" : "bad");
     document.getElementById("cloud").textContent =
-      "cloud " + (health.cloud_nodes_active == null ? "n/a" : health.cloud_nodes_active);
-    document.getElementById("k-gov").textContent = health.governor || "–";
+      "cloud " + (summary.cloud_nodes_active == null ? "n/a" : summary.cloud_nodes_active);
+    document.getElementById("k-gov").textContent = summary.governor || "–";
     var runners = fleet.runners || [];
     document.getElementById("k-nodes").textContent = runners.length;
     document.getElementById("k-slots").textContent =
       runners.reduce(function (a, r) { return a + (r.registration.capacity || 0); }, 0);
     document.getElementById("k-jobs").textContent =
       runners.reduce(function (a, r) { return a + (r.active_jobs || 0); }, 0);
-    var cache = health.cache || null;
+    var cache = summary.cache || null;
     document.getElementById("k-cache-hit").textContent =
       (cache && typeof cache.hit_ratio === "number")
         ? (cache.hit_ratio * 100).toFixed(1) + "%" : "–";
