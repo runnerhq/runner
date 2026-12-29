@@ -1,0 +1,5 @@
+GET http://api.example.com/ HTTP/1.1
+Host: api.example.com
+X-Inject: foo
+X-Evil: bar
+

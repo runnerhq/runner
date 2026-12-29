@@ -25,7 +25,12 @@ use crate::oci::registry::{
     OciManifest, OciReference,
 };
 use crate::oci::unpack::{unpack_layers_with_limits, UnpackLimits};
+use crate::secret_proxy::{
+    check_connect_sni, fuzz_exercise_dummy_binding, fuzz_parse_request_head, parse_authority,
+    parse_tls_client_hello_sni, verify_proxy_auth,
+};
 use crate::worker::preflight_zip_bytes;
+use runner_guest_agent::{ExecRequest, SecretProxySpec};
 
 const UNPACK_LIMITS: UnpackLimits = UnpackLimits {
     max_bytes: 256 * 1024,
@@ -237,6 +242,55 @@ pub fn mesh_stun_cdi_wire(data: &[u8]) {
         "nvidia.com/gpu=0",
         "profile",
     );
+}
+
+/// Secret-proxy framing, TLS SNI, and guest `secret_proxy` decoding.
+pub fn secret_proxy_and_tls_sni(data: &[u8]) {
+    const MAX_FUZZ_BYTES: usize = 16 * 1024 + 5;
+    let data = if data.len() > MAX_FUZZ_BYTES {
+        &data[..MAX_FUZZ_BYTES]
+    } else {
+        data
+    };
+    match parse_tls_client_hello_sni(data) {
+        Ok(Some(sni)) => {
+            assert!(!sni.is_empty(), "accepted empty SNI");
+            assert!(
+                std::str::from_utf8(sni.as_bytes()).is_ok(),
+                "accepted non-UTF-8 SNI"
+            );
+            let _ = check_connect_sni(
+                Some(&sni),
+                "api.example.com",
+                &["api.example.com".to_string()],
+            );
+        }
+        Ok(None) | Err(_) => {
+            let _ = check_connect_sni(None, "api.example.com", &["api.example.com".to_string()]);
+        }
+    }
+    fuzz_parse_request_head(data);
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = parse_authority(text, 443);
+        let _ = verify_proxy_auth(Some(text), "fuzz-proxy-token");
+        fuzz_exercise_dummy_binding(text);
+        if let Ok(request) = decode_line::<ExecRequest>(text) {
+            if let Some(spec) = request.secret_proxy.as_ref() {
+                let _ = spec.validate();
+            }
+        }
+        let token: String = text.chars().take(64).collect();
+        let spec = SecretProxySpec {
+            vsock_port: data.first().copied().unwrap_or(0) as u32,
+            proxy_auth_token: token,
+            secret_env_names: text
+                .split([',', '\n'])
+                .take(8)
+                .map(str::to_string)
+                .collect(),
+        };
+        let _ = spec.validate();
+    }
 }
 
 fn assert_cdi_fails_closed(path: &Path, bytes: &[u8], request: &str, label: &str) {

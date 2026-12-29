@@ -2182,6 +2182,31 @@ async fn proxy_refusal_once(addr: SocketAddr, request: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Dummy secret used only by the fuzz driver. Production redaction is unchanged.
+pub(crate) const FUZZ_DUMMY_SECRET: &str = "fuzz-dummy-secret-value";
+
+/// Exercise the private request-head parser without widening the public API.
+pub(crate) fn fuzz_parse_request_head(head: &[u8]) {
+    let _ = parse_request_head(head);
+}
+
+/// Run substitution and redaction against one fixed dummy binding.
+pub(crate) fn fuzz_exercise_dummy_binding(text: &str) {
+    let bindings = [StoredBinding {
+        env_name: "API_TOKEN".to_string(),
+        allowed_host: "api.example.com".to_string(),
+        placeholder: "runner_ph_fuzzdummy01".to_string(),
+        secret: SecretString::new(FUZZ_DUMMY_SECRET),
+    }];
+    let _ = apply_substitutions(text, "api.example.com", &bindings);
+    let _ = apply_substitutions(text, "evil.example.com", &bindings);
+    let redacted = redact_secrets(text, &bindings);
+    assert!(
+        !redacted.contains(FUZZ_DUMMY_SECRET),
+        "redact_secrets left the dummy secret in the output"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

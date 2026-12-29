@@ -2,3 +2,6 @@
 # a Windows checkout converts text files to CRLF, which breaks shell-fixture
 # tests and stdout assertions that expect `\n` (v1.8.1 native windows CI).
 * text=auto eol=lf
+# HTTP request-head fuzz seeds must keep CRLF; the default eol=lf rule
+# would otherwise rewrite them and hide smuggling/injection cases.
+fuzz/corpus/secret_proxy_and_tls_sni/*.bin binary

@@ -53,3 +53,10 @@ path = "fuzz_targets/mesh_stun_cdi_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "secret_proxy_and_tls_sni"
+path = "fuzz_targets/secret_proxy_and_tls_sni.rs"
+test = false
+doc = false
+bench = false
