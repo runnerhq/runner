@@ -6,6 +6,7 @@
 //! live PSI weight control, and real-time output streaming.
 
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::time::Duration;
@@ -28,16 +29,84 @@ fn egress_filtering_enabled() -> bool {
         .network_egress_filtering
 }
 
+/// Absolute path of an existing file, without a Windows `\\?\` prefix.
+/// `FwpmGetAppIdFromFileName0` expects a normal Win32 path, so this
+/// never calls `std::fs::canonicalize`.
+fn absolute_existing_file(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
+    };
+    let text = absolute.to_str()?;
+    if text.starts_with(r"\\?\") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+#[cfg(windows)]
+fn windows_path_extensions() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    raw.split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect()
+}
+
+/// Resolve `program` to an existing executable path for WFP app-id
+/// scoping. Returns `None` when the command cannot be found; never
+/// fabricates a path.
+fn resolve_exec_app_path(program: &str) -> Option<String> {
+    if program.is_empty() {
+        return None;
+    }
+    if let Some(path) = absolute_existing_file(Path::new(program)) {
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let extensions = windows_path_extensions();
+    for dir in std::env::split_paths(&path_var) {
+        let bare: PathBuf = dir.join(program);
+        if let Some(path) = absolute_existing_file(&bare) {
+            return Some(path);
+        }
+        #[cfg(windows)]
+        for ext in &extensions {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if let Some(path) = absolute_existing_file(&candidate) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Hold the host egress guard for one local exec. Strict and MCP
 /// callers pass `require_live` so canary mode cannot stand in for
-/// kernel enforcement.
+/// kernel enforcement. The guard is scoped to `program` when that
+/// executable can be resolved, so Windows WFP rules do not block the
+/// coordinator's own loopback callbacks.
 async fn acquire_exec_egress(
+    program: &str,
     require_live: bool,
     sandboxed: bool,
 ) -> Result<Option<runner_sandbox::egress::EgressGuard>> {
     let filtering = egress_filtering_enabled();
-    let guard =
-        runner_sandbox::egress::EgressGuard::acquire(filtering).map_err(|e| anyhow::anyhow!(e))?;
+    let app_path = resolve_exec_app_path(program);
+    let guard = runner_sandbox::egress::EgressGuard::acquire_scoped(filtering, app_path.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
     if require_live {
         runner_sandbox::egress::EgressGuard::require_live_enforcement(
             guard.as_ref(),
@@ -178,7 +247,7 @@ pub async fn execute_local_sandboxed_with_env(
         );
         anyhow::bail!("sandbox unavailable or disabled: --strict refuses unsandboxed execution");
     }
-    let _egress_guard = acquire_exec_egress(strict, sandboxed).await?;
+    let _egress_guard = acquire_exec_egress(&command[0], strict, sandboxed).await?;
     let egress_live = _egress_guard.as_ref().is_some_and(|guard| guard.is_live());
     runner_sandbox::egress::log_isolation_attestation(
         "process",
@@ -314,7 +383,7 @@ async fn execute_captured_with_policy(
             "UNSANDBOXED: strict remote execution refused (sandbox unavailable or disabled)"
         );
     }
-    let _egress_guard = acquire_exec_egress(require_live, sandboxed).await?;
+    let _egress_guard = acquire_exec_egress(&command[0], require_live, sandboxed).await?;
     let egress_live = _egress_guard.as_ref().is_some_and(|guard| guard.is_live());
     runner_sandbox::egress::log_isolation_attestation(
         "process",
@@ -503,5 +572,35 @@ mod tests {
             "https://example.com".to_string()
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn resolve_exec_app_path_rejects_empty_and_missing() {
+        assert_eq!(resolve_exec_app_path(""), None);
+        assert_eq!(resolve_exec_app_path("runner-no-such-exec-xyz"), None);
+    }
+
+    #[test]
+    fn resolve_exec_app_path_finds_platform_shell() {
+        #[cfg(unix)]
+        let name = "sh";
+        #[cfg(windows)]
+        let name = "cmd";
+        let resolved = resolve_exec_app_path(name).expect("platform executable");
+        assert!(Path::new(&resolved).is_file(), "{resolved}");
+        assert!(Path::new(&resolved).is_absolute(), "{resolved}");
+        assert!(!resolved.starts_with(r"\\?\"), "{resolved}");
+    }
+
+    #[test]
+    fn resolve_exec_app_path_accepts_explicit_temp_file() {
+        let dir = runner_core::test_support::TempDir::new("exec-app").unwrap();
+        let file = dir.path().join("tool.bin");
+        std::fs::write(&file, b"tool").unwrap();
+        let resolved =
+            resolve_exec_app_path(file.to_str().expect("utf-8 temp path")).expect("temp file");
+        assert!(Path::new(&resolved).is_file(), "{resolved}");
+        assert!(Path::new(&resolved).is_absolute(), "{resolved}");
+        assert!(!resolved.starts_with(r"\\?\"), "{resolved}");
     }
 }
