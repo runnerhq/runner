@@ -2197,12 +2197,54 @@ mod tests {
         }
     }
 
+    /// Connect once the listener is accepting. `bind` publishes the
+    /// socket path before `listen`, so `path.exists()` can be true
+    /// while `connect` still returns `NotFound` or `ConnectionRefused`.
     #[cfg(unix)]
-    async fn wait_for_listen(path: &Path) {
+    fn connect_unix_retry(path: &Path) -> std::os::unix::net::UnixStream {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !path.exists() {
-            assert!(std::time::Instant::now() < deadline, "listener never bound");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "connect {} timed out: {err}",
+                        path.display()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("connect {}: {err}", path.display()),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn connect_unix_retry_async(path: &Path) -> tokio::net::UnixStream {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::net::UnixStream::connect(path).await {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "connect {} timed out: {err}",
+                        path.display()
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("connect {}: {err}", path.display()),
+            }
         }
     }
 
@@ -2219,10 +2261,9 @@ mod tests {
         let send = tokio::spawn(async move {
             send_post_resume(&send_path, &sample_resume(), Duration::from_secs(10)).await
         });
-        wait_for_listen(&listen_path).await;
         let dial_path = listen_path.clone();
         let guest = std::thread::spawn(move || {
-            let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            let stream = connect_unix_retry(&dial_path);
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -2265,10 +2306,9 @@ mod tests {
             let send = tokio::spawn(async move {
                 send_post_resume(&send_path, &sample_resume(), Duration::from_secs(10)).await
             });
-            wait_for_listen(&listen_path).await;
             let dial_path = listen_path.clone();
             let guest = std::thread::spawn(move || {
-                let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+                let stream = connect_unix_retry(&dial_path);
                 (&stream).write_all(first_line.as_bytes()).unwrap();
                 std::thread::sleep(Duration::from_millis(200));
             });
@@ -2311,10 +2351,9 @@ mod tests {
         let dialed = tokio::spawn(async move {
             VsockSession::connect(&connect_path, Duration::from_secs(10)).await
         });
-        wait_for_listen(&listen_path).await;
         let dial_path = listen_path.clone();
         let guest = std::thread::spawn(move || {
-            let mut stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            let mut stream = connect_unix_retry(&dial_path);
             let mut word = [0u8; 4];
             std::io::Read::read_exact(&mut stream, &mut word).unwrap();
             assert_eq!(&word, b"ping");
@@ -2353,13 +2392,10 @@ mod tests {
             tokio::spawn(
                 async move { VsockSession::connect(&path, Duration::from_secs(10)).await },
             );
-        // Wait for the listener before the fake guest dials.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !listen_path.exists() {
-            assert!(std::time::Instant::now() < deadline, "listener never bound");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let guest = tokio::net::UnixStream::connect(&dial_path).await.unwrap();
+        // Dial until the listener is accepting. The socket path can
+        // appear before `listen`, so a single connect after `exists`
+        // can still see `ConnectionRefused`.
+        let guest = connect_unix_retry_async(&dial_path).await;
         let (guest_reader, mut guest_writer) = guest.into_split();
         let mut guest_lines = tokio::io::BufReader::new(guest_reader).lines();
         let mut session = dialed.await.unwrap().unwrap();
@@ -2462,13 +2498,8 @@ mod tests {
         let dialed = tokio::spawn(async move {
             VsockSession::connect(&connect_path, Duration::from_secs(10)).await
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !listen_path.exists() {
-            assert!(std::time::Instant::now() < deadline, "listener never bound");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let guest = std::thread::spawn(move || {
-            let stream = std::os::unix::net::UnixStream::connect(&dial_path).unwrap();
+            let stream = connect_unix_retry(&dial_path);
             guest_entry(stream)
         });
         let session = dialed.await.unwrap().unwrap();
@@ -2768,15 +2799,7 @@ mod tests {
     #[cfg(unix)]
     fn spawn_guest_dialer(listen_path: PathBuf) -> std::thread::JoinHandle<Result<(), String>> {
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !listen_path.exists() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "mux listener never bound"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let stream = std::os::unix::net::UnixStream::connect(&listen_path).unwrap();
+            let stream = connect_unix_retry(&listen_path);
             runner_guest_agent::run_persistent_agent_loop(stream)
         })
     }
