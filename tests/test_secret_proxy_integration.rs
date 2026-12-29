@@ -18,6 +18,42 @@ fn binding(host: &str, secret: &str) -> SecretBindingSpec {
     }
 }
 
+#[cfg(unix)]
+struct ShortTmpDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortTmpDir {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mix = (std::process::id() as u64)
+            ^ COUNTER.fetch_add(1, Ordering::SeqCst)
+            ^ std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
+        let path = std::path::PathBuf::from(format!("/tmp/{:08x}", mix as u32));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortTmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[test]
 fn from_network_profile_fail_closed_and_populates_allowlists() {
     let err = SecretProxyConfig::from_network_profile(
@@ -161,8 +197,12 @@ async fn guest_bridge_reaches_vsock_proxy_and_hides_secrets() {
     use runner::sandbox::secret_proxy::serve_vsock_proxy;
     use std::io::{Read, Write};
 
-    let dir = runner::test_support::TempDir::new("ah1-bridge").unwrap();
+    let dir = ShortTmpDir::new();
     let base = dir.path().join("vsock");
+    assert!(
+        format!("{}_5001", base.display()).len() < 40,
+        "vsock socket path must stay under 40 bytes"
+    );
     let handle = serve_vsock_proxy(
         &base,
         SecretProxyConfig {

@@ -865,6 +865,42 @@ async fn execute_process_confined(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct ShortTmpDir {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ShortTmpDir {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let mix = (std::process::id() as u64)
+                ^ COUNTER.fetch_add(1, Ordering::SeqCst)
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64;
+            let path = PathBuf::from(format!("/tmp/{:08x}", mix as u32));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ShortTmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn driver_names_parse_and_round_trip() {
         assert_eq!(
@@ -1256,8 +1292,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn microvm_vsock_proxy_socket_cleans_up_without_kvm() {
-        let dir = runner_core::test_support::TempDir::new("ah2-vsock-proxy").unwrap();
+        let dir = ShortTmpDir::new();
         let base = dir.path().join("vsock");
+        assert!(
+            format!("{}_5001", base.display()).len() < 40,
+            "vsock socket path must stay under 40 bytes"
+        );
         let bindings = vec![sample_binding("raw-secret-value")];
         let handle = start_microvm_secret_proxy(&base, None, &bindings)
             .await

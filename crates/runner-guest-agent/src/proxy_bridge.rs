@@ -4,16 +4,23 @@
 //! connection to the host proxy listener. Tokens never appear in
 //! error strings.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::thread;
+use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::time::Duration;
 
 use crate::SecretProxySpec;
 
+#[cfg(unix)]
 const MAX_CONNECTIONS: usize = 64;
 const PROXY_AUTH_USER: &str = "runner";
 
@@ -27,6 +34,7 @@ pub fn set_uds_base_path(path: Option<String>) {
     }
 }
 
+#[cfg(unix)]
 fn uds_base_path() -> Option<String> {
     UDS_BASE_PATH.lock().ok().and_then(|slot| slot.clone())
 }
@@ -56,6 +64,7 @@ impl ProxyBridge {
     /// Stop accepting, close live sockets, and join relay threads.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
         let _ = TcpStream::connect(("127.0.0.1", self.local_port));
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
@@ -433,22 +442,52 @@ fn copy_stream(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Resu
 mod tests {
     use super::*;
     use crate::SECRET_PROXY_VSOCK_PORT;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::time::Instant;
+
+    struct ShortTmpDir {
+        path: PathBuf,
+    }
+
+    impl ShortTmpDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let mix = (std::process::id() as u64)
+                ^ COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64;
+            let path = PathBuf::from(format!("/tmp/{:08x}", mix as u32));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ShortTmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn bridge_relays_bytes_over_uds_and_stops_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "runner-ah1-bridge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let base = dir.join("vsock");
+        let dir = ShortTmpDir::new();
+        let base = dir.path().join("vsock");
         let socket = format!("{}_{}", base.display(), SECRET_PROXY_VSOCK_PORT);
+        assert!(
+            socket.len() < 40,
+            "vsock socket path must stay under 40 bytes: {socket}"
+        );
         let listener = UnixListener::bind(&socket).unwrap();
         let echo = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -492,6 +531,6 @@ mod tests {
             "{err}"
         );
         let _ = std::fs::remove_file(&socket);
-        let _ = std::fs::remove_dir(&dir);
+        drop(dir);
     }
 }

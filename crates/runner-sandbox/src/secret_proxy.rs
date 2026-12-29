@@ -416,7 +416,7 @@ impl UdsSecretProxyHandle {
     async fn start(config: SecretProxyConfig) -> Result<Self, String> {
         validate_config(&config)?;
         let dir = create_private_uds_dir()?;
-        let socket_path = dir.join("proxy.sock");
+        let socket_path = dir.join("p.sock");
         match bind_unix_listener(&socket_path) {
             Ok(listener) => Self::serve(listener, socket_path, Some(dir), config),
             Err(err) => {
@@ -527,13 +527,41 @@ fn vsock_proxy_listen_path(uds_base_path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+const UDS_SOCKET_PATH_LIMIT: usize = 100;
+
+#[cfg(unix)]
+fn short_uds_nonce() -> String {
+    let mut bytes = [0u8; 9];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(unix)]
+fn private_uds_dir_name(pid: u32, nonce: &str) -> String {
+    format!("rp-{pid}-{nonce}")
+}
+
+#[cfg(unix)]
+fn private_uds_socket_path(root: &Path, dir_name: &str) -> PathBuf {
+    root.join(dir_name).join("p.sock")
+}
+
+#[cfg(unix)]
+fn choose_private_uds_root(temp_root: &Path, dir_name: &str) -> PathBuf {
+    let candidate = private_uds_socket_path(temp_root, dir_name);
+    if candidate.as_os_str().len() >= UDS_SOCKET_PATH_LIMIT {
+        PathBuf::from("/tmp")
+    } else {
+        temp_root.to_path_buf()
+    }
+}
+
+#[cfg(unix)]
 fn create_private_uds_dir() -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
-        "runner-secret-proxy-{}-{}",
-        std::process::id(),
-        generate_token()
-    ));
+    let dir_name = private_uds_dir_name(std::process::id(), &short_uds_nonce());
+    let root = choose_private_uds_root(&std::env::temp_dir(), &dir_name);
+    let dir = root.join(&dir_name);
     std::fs::create_dir(&dir).map_err(|e| format!("secret proxy temp dir failed: {e}"))?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("secret proxy temp dir chmod failed: {e}"))?;
@@ -2161,6 +2189,42 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[cfg(unix)]
+    struct ShortTmpDir {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ShortTmpDir {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let mix = (std::process::id() as u64)
+                ^ COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64;
+            let path = PathBuf::from(format!("/tmp/{:08x}", mix as u32));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ShortTmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     fn basic_auth(token: &str) -> String {
         let raw = format!("{PROXY_AUTH_USER}:{token}");
         format!(
@@ -3074,6 +3138,11 @@ mod tests {
         .await
         .unwrap();
         let socket = handle.socket_path().unwrap().to_path_buf();
+        assert!(
+            socket.as_os_str().len() < 100,
+            "start_uds socket path must stay under 100 bytes: {}",
+            socket.display()
+        );
         let dir = socket.parent().unwrap().to_path_buf();
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -3142,10 +3211,56 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn private_uds_paths_stay_under_sun_len() {
+        let nonce = "abcdefghijkl";
+        let dir_name = private_uds_dir_name(5132, nonce);
+        assert_eq!(dir_name, "rp-5132-abcdefghijkl");
+
+        let macos_prefix = PathBuf::from(format!("/{}", "m".repeat(59)));
+        assert_eq!(macos_prefix.as_os_str().len(), 60);
+        let macos_root = choose_private_uds_root(&macos_prefix, &dir_name);
+        let macos_socket = private_uds_socket_path(&macos_root, &dir_name);
+        assert!(
+            macos_socket.as_os_str().len() < 100,
+            "simulated macOS temp prefix produced {}",
+            macos_socket.display()
+        );
+
+        let long_prefix = PathBuf::from(format!("/{}", "n".repeat(89)));
+        assert_eq!(long_prefix.as_os_str().len(), 90);
+        let fallback_root = choose_private_uds_root(&long_prefix, &dir_name);
+        assert_eq!(fallback_root, PathBuf::from("/tmp"));
+        let fallback_socket = private_uds_socket_path(&fallback_root, &dir_name);
+        assert!(fallback_socket.as_os_str().len() < 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_uds_socket_path_stays_under_100_bytes() {
+        let handle = SecretProxyHandle::start_uds(SecretProxyConfig::default())
+            .await
+            .unwrap();
+        let socket = handle.socket_path().unwrap().to_path_buf();
+        assert!(
+            socket.as_os_str().len() < 100,
+            "start_uds socket path must stay under 100 bytes: {}",
+            socket.display()
+        );
+        assert_eq!(socket.file_name().unwrap(), "p.sock");
+        handle.shutdown().await;
+        assert!(!socket.exists());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn vsock_proxy_seam_serves_forward_connect_and_cleans_up() {
-        let dir = runner_core::test_support::TempDir::new("ag2-vsock").unwrap();
+        let dir = ShortTmpDir::new();
         let base = dir.path().join("vsock");
+        assert!(
+            vsock_proxy_listen_path(&base).as_os_str().len() < 40,
+            "vsock socket path must stay under 40 bytes"
+        );
         let hits = Arc::new(AtomicUsize::new(0));
         let (http_mock, _http) = spawn_http_mock(Arc::clone(&hits)).await;
         let echo = spawn_echo_server().await;
@@ -3195,7 +3310,7 @@ mod tests {
         let mut override_map = HashMap::new();
         override_map.insert("api.example.com".to_string(), echo);
         let connect_handle = serve_vsock_proxy(
-            &dir.path().join("vsock-connect"),
+            &dir.path().join("vc"),
             SecretProxyConfig {
                 host_override: override_map,
                 allow_loopback_upstream_for_test: true,
@@ -3234,9 +3349,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn serve_vsock_proxy_invalid_config_leaves_no_socket() {
-        let dir = runner_core::test_support::TempDir::new("ag3-vsock-clean").unwrap();
+        let dir = ShortTmpDir::new();
         let base = dir.path().join("vsock");
         let socket = vsock_proxy_listen_path(&base);
+        assert!(
+            socket.as_os_str().len() < 40,
+            "vsock socket path must stay under 40 bytes: {}",
+            socket.display()
+        );
         let err = serve_vsock_proxy(
             &base,
             SecretProxyConfig {
