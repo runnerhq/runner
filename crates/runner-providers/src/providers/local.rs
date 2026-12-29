@@ -323,6 +323,38 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
 }
 
+/// Minimal host keys a captured child may inherit after `env_clear`.
+/// Caller env and the job private temp dir are applied afterwards.
+fn captured_host_env_keys() -> &'static [&'static str] {
+    #[cfg(unix)]
+    {
+        &["PATH", "HOME", "USER", "LANG"]
+    }
+    #[cfg(windows)]
+    {
+        &[
+            "SystemRoot",
+            "WINDIR",
+            "ComSpec",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+        ]
+    }
+}
+
+fn apply_captured_env(cmd: &mut TokioCommand, env: &[(String, String)]) {
+    cmd.env_clear();
+    for key in captured_host_env_keys() {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+}
+
 /// Execute with piped stdio + extra env, capturing output (used by
 /// provider adapters that stream logs back, e.g. GitLab trace upload).
 /// Same sandboxing, governance, and timeout-kill contract as
@@ -396,8 +428,8 @@ async fn execute_captured_with_policy(
         Workspace::create(&sanitize_job_id(&next_job_id())).context("workspace setup failed")?;
 
     let mut cmd = TokioCommand::new(&command[0]);
+    apply_captured_env(&mut cmd, env);
     cmd.args(&command[1..])
-        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -548,6 +580,51 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("blocked egress"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn captured_exec_keeps_path_and_drops_parent_secrets() {
+        #[cfg(unix)]
+        let command = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf 'PATH=%s\\nSECRET=%s\\nCALLER=%s\\n' \"$PATH\" \"${CARGO_PKG_NAME-}\" \"${BATCH_A_CALLER-}\"".to_string(),
+        ];
+        #[cfg(windows)]
+        let command = [
+            "cmd".to_string(),
+            "/C".to_string(),
+            "echo PATH=%PATH%& if defined CARGO_PKG_NAME (echo SECRET=leak) else (echo SECRET=)& if defined BATCH_A_CALLER (echo CALLER=%BATCH_A_CALLER%) else (echo CALLER=)".to_string(),
+        ];
+        let out = execute_captured(
+            &command,
+            &[("BATCH_A_CALLER".to_string(), "yes".to_string())],
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("captured exec");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.code,
+            0,
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("PATH=") && line.len() > 5),
+            "{text}"
+        );
+        assert!(
+            text.contains("SECRET=\n") || text.contains("SECRET=\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("CALLER=yes"), "{text}");
+        assert!(
+            !text.contains("SECRET=leak") && !text.contains("runner-providers"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

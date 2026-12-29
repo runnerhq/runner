@@ -157,11 +157,10 @@ fn egress_parity_across_engines_and_contract() {
         ("8.8.8.8", true),
         ("1.1.1.1", true),
         ("140.82.112.4", true),
-        // Public IPv6 (fe80::/10 is link-local, not ULA: the contract
-        // treats it as public in all three engines consistently).
+        // Public IPv6. Link-local fe80::/10 is classifier-blocked
+        // (like loopback) and stays out of this engine matrix.
         ("2001:db8::1", true),
         ("2606:4700:4700::1111", true),
-        ("fe80::1", true),
     ];
     // Allowed ports pass on public IPs; everything else drops. The
     // cross-protocol pairs (TCP 53, UDP 443) pin proto+port matching.
@@ -195,7 +194,10 @@ fn egress_parity_across_engines_and_contract() {
             agreed += 1;
         }
     }
-    assert_eq!((agreed, total), (297, 297));
+    assert_eq!((agreed, total), (288, 288));
+    assert!(network::is_blocked_egress(
+        IpAddr::from_str("fe80::1").unwrap()
+    ));
 }
 
 #[test]

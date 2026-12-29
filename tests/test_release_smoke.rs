@@ -240,6 +240,15 @@ fn windows_installer_accepts_a_semver_override() {
         !script.contains("releases/latest"),
         "install.ps1 must not resolve a mutable latest release"
     );
+    assert!(
+        script.contains("[string]::IsNullOrEmpty($path)"),
+        "install.ps1 must set PATH to the install dir when User PATH is empty"
+    );
+    assert!(
+        !script.contains("\"$path;$dir\"")
+            || script.contains("SetEnvironmentVariable('PATH', $dir, 'User')"),
+        "install.ps1 must not write a leading semicolon when User PATH is empty"
+    );
     let download = script.find("runner.exe.download").expect("staged download");
     let verify = script.find("SHA-256 mismatch").expect("checksum gate");
     let install = script

@@ -15,6 +15,11 @@ fn auth_token_store_round_trip_in_isolation() {
 
     // Pre-existing content (comments, other vars) survives rotation.
     std::fs::write(store.path(), "# secrets\nOTHER=1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let path = store.set_token(ProviderSlot::Github, "ghp_first").unwrap();
     assert!(store.has_token(ProviderSlot::Github));
     store.set_token(ProviderSlot::Github, "ghp_second").unwrap();

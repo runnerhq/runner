@@ -37,7 +37,9 @@ if ($got -ne $want.ToLower()) {
 }
 Move-Item -Force $stage $exe
 $path = [Environment]::GetEnvironmentVariable('PATH', 'User')
-if ($path -notlike "*$dir*") {
+if ([string]::IsNullOrEmpty($path)) {
+  [Environment]::SetEnvironmentVariable('PATH', $dir, 'User')
+} elseif ($path -notlike "*$dir*") {
   [Environment]::SetEnvironmentVariable('PATH', "$path;$dir", 'User')
 }
 Write-Output 'runner installed. Please restart your terminal.'

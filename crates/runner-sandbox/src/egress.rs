@@ -194,7 +194,9 @@ impl EgressGuard {
         };
         match profile {
             crate::network::NetworkProfile::FilteredPublic => Self::acquire_scoped(true, app_path),
-            crate::network::NetworkProfile::PrivateVnet => Ok(None),
+            crate::network::NetworkProfile::PrivateVnet => {
+                Err("PrivateVnet cannot be acquired outside the MicroVM transport".to_string())
+            }
             crate::network::NetworkProfile::Offline
             | crate::network::NetworkProfile::CidrAllowlist(_)
             | crate::network::NetworkProfile::DomainAllowlist(_) => {
@@ -644,6 +646,17 @@ mod tests {
                 vsock_mux: false,
             }
         );
+    }
+
+    #[test]
+    fn acquire_for_profile_refuses_private_vnet() {
+        let err = EgressGuard::acquire_for_profile(
+            Some(&crate::network::NetworkProfile::PrivateVnet),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("PrivateVnet"), "{err}");
     }
 
     #[test]

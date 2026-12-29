@@ -278,6 +278,20 @@ fn read_regular_private_file(
             format!("{context} is not a regular file: {}", path.display()),
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{context} is group- or world-accessible: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
     use std::io::Read as _;
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
@@ -316,10 +330,19 @@ impl TokenStore {
 
     /// Write or update a provider token through the shared atomic
     /// private writer: the whole read-modify-write holds the
-    /// cross-process lock (concurrent writers serialize), the file
-    /// is private from creation, and a pre-existing lax file is
-    /// replaced (tightened) rather than patched. Returns the path.
+    /// cross-process lock (concurrent writers serialize), and the
+    /// file is private from creation. A pre-existing group- or
+    /// world-readable file is refused rather than rewritten.
+    /// Tokens with CR, LF, or NUL are rejected so a value cannot
+    /// inject extra `KEY=value` lines. Returns the path.
     pub fn set_token(&self, slot: ProviderSlot, token: &str) -> std::io::Result<PathBuf> {
+        let token = token.trim();
+        if token.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "token must not contain CR, LF, or NUL",
+            ));
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -336,7 +359,7 @@ impl TokenStore {
             };
         let write = atomic_private_write(
             &self.path,
-            upsert_env_var(&current, slot.env_var(), token.trim()).as_bytes(),
+            upsert_env_var(&current, slot.env_var(), token).as_bytes(),
         );
         wipe_string(&mut current);
         write?;
@@ -923,8 +946,38 @@ mod tests {
         }
     }
 
+    fn write_private_fixture(path: &Path, bytes: impl AsRef<[u8]>) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
-    fn set_token_tightens_preexisting_lax_file() {
+    fn set_token_rejects_embedded_line_breaks() {
+        let dir = crate::test_support::TempDir::new("auth-inject").unwrap();
+        let store = TokenStore::new(dir.path().join("env"));
+        store.set_token(ProviderSlot::Github, "ghp_ok").unwrap();
+        for token in [
+            "ghp_ok\nRUNNER_GITLAB_TOKEN=injected",
+            "ghp_ok\rRUNNER_GITLAB_TOKEN=injected",
+            "ghp_ok\0injected",
+        ] {
+            let err = store
+                .set_token(ProviderSlot::Github, token)
+                .expect_err("injected token must refuse");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        }
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("ghp_ok"), "{text}");
+        assert!(!text.contains("injected"), "{text}");
+        assert!(!text.contains("RUNNER_GITLAB_TOKEN="), "{text}");
+    }
+
+    #[test]
+    fn set_token_refuses_preexisting_lax_file() {
         let dir = crate::test_support::TempDir::new("auth-tighten").unwrap();
         let path = dir.path().join("env");
         std::fs::write(&path, "RUNNER_GITHUB_TOKEN=ghp_old\n").unwrap();
@@ -932,20 +985,25 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        let store = TokenStore::new(path.clone());
-        store.set_token(ProviderSlot::Gitlab, "glpat_new").unwrap();
-        // Old slot preserved, new slot added, file private.
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ghp_old"), "{text}");
-        assert!(text.contains("glpat_new"), "{text}");
-        #[cfg(unix)]
-        {
+            let store = TokenStore::new(path.clone());
+            let err = store
+                .set_token(ProviderSlot::Gitlab, "glpat_new")
+                .expect_err("lax credential file must refuse");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+            assert!(store.masked_token(ProviderSlot::Github).is_none());
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("ghp_old"), "{text}");
+            assert!(!text.contains("glpat_new"), "{text}");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+            assert_eq!(mode, 0o644);
         }
         #[cfg(windows)]
         {
+            let store = TokenStore::new(path.clone());
+            store.set_token(ProviderSlot::Gitlab, "glpat_new").unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("ghp_old"), "{text}");
+            assert!(text.contains("glpat_new"), "{text}");
             use crate::winacl::{read_dacl_sids, DaclTarget};
             assert_eq!(read_dacl_sids(DaclTarget::File(&path)).unwrap().len(), 2);
         }
@@ -1107,7 +1165,7 @@ mod tests {
         let dir = crate::test_support::TempDir::new("auth-corrupt").unwrap();
         let path = dir.path().join("auth.json");
         std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(&path, "{not json").unwrap();
+        write_private_fixture(&path, "{not json");
         let store = AuthStore::new(path);
         assert_eq!(store.load_forge("github.com"), None);
         assert!(store.load_all().is_empty());
@@ -1196,7 +1254,7 @@ mod tests {
     fn auth_store_save_onto_corrupt_fails_without_wiping() {
         let dir = crate::test_support::TempDir::new("auth-corrupt-save").unwrap();
         let path = dir.path().join("auth.json");
-        std::fs::write(&path, "{not json").unwrap();
+        write_private_fixture(&path, "{not json");
         let store = AuthStore::new(path.clone());
         let err = store.save(&credential()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -1208,7 +1266,7 @@ mod tests {
     fn clear_forge_on_corrupt_errors_and_preserves() {
         let dir = crate::test_support::TempDir::new("auth-clear-corrupt").unwrap();
         let path = dir.path().join("auth.json");
-        std::fs::write(&path, "{junk").unwrap();
+        write_private_fixture(&path, "{junk");
         let store = AuthStore::new(path.clone());
         // A targeted logout never wipes what it cannot decode.
         let err = store.clear_forge("github.com").unwrap_err();
@@ -1249,7 +1307,7 @@ mod tests {
         let dir = crate::test_support::TempDir::new("auth-migrate").unwrap();
         let path = dir.path().join("auth.json");
         // Phase 1 shape: one bare credential, no host field.
-        std::fs::write(
+        write_private_fixture(
             &path,
             serde_json::json!({
                 "forge": "github",
@@ -1258,8 +1316,7 @@ mod tests {
                 "access_token": "[REDACTED]",
             })
             .to_string(),
-        )
-        .unwrap();
+        );
         let store = AuthStore::new(path.clone());
         let migrated = store.load_forge("github.com").unwrap();
         assert_eq!(migrated.username, "octocat");

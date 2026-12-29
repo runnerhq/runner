@@ -229,15 +229,20 @@ fn safe_container_host_env() -> std::collections::HashMap<String, String> {
 }
 
 /// Reject dangerous explicit env keys fail-closed: dynamic-linker
-/// and shell-startup hooks must never reach a spawned container.
+/// and shell-startup hooks must never reach a spawned process or
+/// container.
 fn validate_agent_env(env: &[(String, String)]) -> Result<(), ToolError> {
     for (key, _) in env {
         if matches!(
             key.as_str(),
-            "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES" | "BASH_ENV"
+            "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+                | "DYLD_LIBRARY_PATH"
+                | "BASH_ENV"
         ) {
             return Err(ToolError::invalid_params(format!(
-                "rejected container env key: {key}"
+                "rejected env key: {key}"
             )));
         }
     }
@@ -352,6 +357,7 @@ impl AgentTools for CliAgentTools {
         if request.driver == "container" {
             return self.exec_container(request).await;
         }
+        validate_agent_env(&request.env)?;
         let start = Instant::now();
         // Device overrides resolve to placement env; explicit agent
         // env wins key-by-key (stated intent beats selection).
@@ -899,11 +905,40 @@ mod tests {
 
     #[test]
     fn container_env_rejects_linker_and_shell_hooks() {
-        for key in ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV"] {
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "BASH_ENV",
+        ] {
             let err = validate_agent_env(&[(key.to_string(), "/tmp/x".to_string())]).unwrap_err();
             assert_eq!(err.code, -32602, "{key}");
         }
         assert!(validate_agent_env(&[("PATH".to_string(), "/bin".to_string())]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn exec_process_rejects_injection_env_without_spawn() {
+        let agent = CliAgentTools::new(RunnerConfig::default());
+        let request = ExecRequest {
+            command: vec!["true".to_string()],
+            timeout_secs: 5,
+            env: vec![("LD_LIBRARY_PATH".to_string(), "/tmp/evil".to_string())],
+            driver: "process".to_string(),
+            image: None,
+            no_network: false,
+            volumes: vec![],
+            gpus: vec![],
+            kvm: false,
+            strict_devices: false,
+            selection_policy: None,
+            gpu_sku: None,
+            gpu_count: None,
+        };
+        let err = agent.exec(request).await.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("LD_LIBRARY_PATH"), "{}", err.message);
     }
 
     #[tokio::test]

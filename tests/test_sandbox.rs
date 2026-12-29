@@ -80,6 +80,10 @@ fn sandbox_ruleset_drops_private_allows_dns_https() {
         "192.168.0.0/16",
         "169.254.0.0/16",
         "fc00::/7",
+        "127.0.0.0/8",
+        "0.0.0.0/8",
+        "::1/128",
+        "fe80::/10",
     ] {
         assert!(rules.contains(cidr), "{cidr}");
     }

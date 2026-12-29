@@ -903,9 +903,14 @@ where
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else { continue };
                 state.stats.accepted.fetch_add(1, Ordering::Relaxed);
+                let Ok(permit) = state.semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 let shutdown = shutdown.clone();
                 clients.spawn(async move {
+                    let _permit = permit;
                     let _ = handle_client(stream, state, shutdown).await;
                 });
             }
@@ -926,13 +931,6 @@ where
     if *shutdown.borrow() {
         return Ok(());
     }
-    let permit = state
-        .semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "proxy busy".to_string())?;
-    let _permit = permit;
     let mut client = BufferedStream::new(stream);
     let head = match timeout_or_shutdown(IO_TIMEOUT, client.read_head(), &mut shutdown).await {
         Ok(Ok(head)) => head,
@@ -1207,13 +1205,20 @@ where
         write_status(&mut client, 403, "Forbidden").await;
         return Ok(());
     }
-    let dest = match resolve_destination(state, &host, port).await {
-        Ok(dest) => dest,
-        Err(err) => {
+    let dest = match timeout_or_shutdown(
+        IO_TIMEOUT,
+        resolve_destination(state, &host, port),
+        &mut shutdown,
+    )
+    .await
+    {
+        Ok(Ok(dest)) => dest,
+        Ok(Err(err)) => {
             note_resolve_refusal(state, &err);
             write_status(&mut client, 403, "Forbidden").await;
             return Ok(());
         }
+        Err(_) => return Ok(()),
     };
     let mut upstream =
         match timeout_or_shutdown(IO_TIMEOUT, TcpStream::connect(dest), &mut shutdown).await {
@@ -1230,6 +1235,7 @@ where
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    let mut initial_relayed = 0u64;
     if !state.allowed_domains.is_empty() {
         match guard_connect_sni(&mut client, state, &host, &mut shutdown).await {
             Ok(Some(initial)) => {
@@ -1245,10 +1251,11 @@ where
                         .write_all(&initial)
                         .await
                         .map_err(|e| e.to_string())?;
+                    initial_relayed = initial.len() as u64;
                     state
                         .stats
                         .bytes_relayed
-                        .fetch_add(initial.len() as u64, Ordering::Relaxed);
+                        .fetch_add(initial_relayed, Ordering::Relaxed);
                 }
             }
             Ok(None) => {}
@@ -1258,7 +1265,14 @@ where
             }
         }
     }
-    relay_tunnel(&mut client, &mut upstream, state, &mut shutdown).await
+    relay_tunnel(
+        &mut client,
+        &mut upstream,
+        state,
+        &mut shutdown,
+        initial_relayed,
+    )
+    .await
 }
 
 const MAX_TLS_RECORD_BYTES: usize = 16384;
@@ -1495,14 +1509,15 @@ async fn relay_tunnel<S>(
     upstream: &mut TcpStream,
     state: &ProxyState,
     shutdown: &mut watch::Receiver<bool>,
+    initial_relayed: u64,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let leftover = client.take_pending();
-    let mut relayed = 0u64;
+    let mut relayed = initial_relayed;
     if !leftover.is_empty() {
-        if leftover.len() as u64 > state.tunnel_max_bytes {
+        if relayed.saturating_add(leftover.len() as u64) > state.tunnel_max_bytes {
             state
                 .stats
                 .tunnel_byte_limit_hits
@@ -1513,11 +1528,11 @@ where
             .write_all(&leftover)
             .await
             .map_err(|e| e.to_string())?;
-        relayed = leftover.len() as u64;
+        relayed = relayed.saturating_add(leftover.len() as u64);
         state
             .stats
             .bytes_relayed
-            .fetch_add(relayed, Ordering::Relaxed);
+            .fetch_add(leftover.len() as u64, Ordering::Relaxed);
     }
     let started = Instant::now();
     let mut last_activity = Instant::now();
@@ -1916,11 +1931,11 @@ where
 
 fn redact_http_response(response: &[u8], bindings: &[StoredBinding]) -> Vec<u8> {
     let Some(split) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return response.to_vec();
+        return redact_secret_bytes(response, bindings);
     };
     let (head, body) = response.split_at(split + 4);
     let Ok(head_text) = std::str::from_utf8(head) else {
-        return response.to_vec();
+        return redact_secret_bytes(response, bindings);
     };
     let mut had_content_length = false;
     let mut rebuilt = String::new();
@@ -2539,6 +2554,14 @@ mod tests {
         )
         .await;
         assert!(loopback.contains("403"), "{loopback}");
+        let link_local = proxy_exchange(
+            handle.addr(),
+            &format!(
+                "CONNECT [fe80::1]:443 HTTP/1.1\r\nHost: [fe80::1]:443\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(link_local.contains("403"), "{link_local}");
         handle.shutdown().await;
 
         let mut override_map = HashMap::new();
@@ -2606,6 +2629,35 @@ mod tests {
         let binary = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let untouched = redact_http_response(binary, &[]);
         assert_eq!(untouched, binary);
+    }
+
+    #[test]
+    fn redact_http_response_scrubs_non_utf8_and_unterminated_heads() {
+        let binding = StoredBinding {
+            env_name: "API_TOKEN".to_string(),
+            allowed_host: "api.example.com".to_string(),
+            placeholder: "runner_ph_placeholder".to_string(),
+            secret: SecretString::new("s3cret"),
+        };
+        let mut non_utf8 = b"HTTP/1.1 200 OK\r\nX-Echo: ".to_vec();
+        non_utf8.push(0xff);
+        non_utf8.extend_from_slice(b"\r\n\r\ns3cret");
+        let redacted = redact_http_response(&non_utf8, std::slice::from_ref(&binding));
+        assert!(
+            !contains_bytes(&redacted, b"s3cret"),
+            "{}",
+            String::from_utf8_lossy(&redacted)
+        );
+        assert!(contains_bytes(&redacted, b"runner_ph_placeholder"));
+
+        let unterminated = b"HTTP/1.1 200 OK\r\nX-Echo: s3cret";
+        let redacted = redact_http_response(unterminated, &[binding]);
+        assert!(
+            !contains_bytes(&redacted, b"s3cret"),
+            "{}",
+            String::from_utf8_lossy(&redacted)
+        );
+        assert!(contains_bytes(&redacted, b"runner_ph_placeholder"));
     }
 
     #[tokio::test]

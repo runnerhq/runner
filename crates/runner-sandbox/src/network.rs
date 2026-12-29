@@ -68,9 +68,27 @@ pub fn is_blocked_egress(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_blocked_v4(v4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(mapped) => is_blocked_v4(mapped),
-            None => is_ula(v6) || v6.is_loopback() || v6.is_unspecified(),
+            None => is_blocked_v6(v6),
         },
     }
+}
+
+/// IPv6 destinations that must never leave a job sandbox: ULA,
+/// loopback, unspecified, link-local `fe80::/10`, site-local
+/// `fec0::/10`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, Teredo
+/// `2001::/32`, and 6to4 `2002::/16`.
+fn is_blocked_v6(v6: Ipv6Addr) -> bool {
+    let s = v6.segments();
+    is_ula(v6)
+        || v6.is_loopback()
+        || v6.is_unspecified()
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x0064
+            && s[1] == 0xff9b
+            && (s[2] == 1 || (s[2] == 0 && s[3] == 0 && s[4] == 0)))
+        || (s[0] == 0x2001 && s[1] == 0)
+        || s[0] == 0x2002
 }
 
 /// The v4 verdict shared by plain and mapped-unwrapped addresses.
@@ -801,8 +819,8 @@ pub fn nftables_sandbox_ruleset() -> String {
     format!(
         "chain runner_egress {{\n\
          \x20 type filter hook output priority 0; policy accept;\n\
-         \x20 ip daddr {{ {rfc1918}, {link_local} }} drop\n\
-         \x20 ip6 daddr {{ {ula}, {mapped} }} drop\n\
+         \x20 ip daddr {{ {rfc1918}, {link_local}, 127.0.0.0/8, 0.0.0.0/8 }} drop\n\
+         \x20 ip6 daddr {{ {ula}, {mapped}, ::1/128, ::/128, fe80::/10 }} drop\n\
          \x20 ct state established,related accept\n\
          \x20 udp dport {dns} accept\n\
          \x20 tcp dport {https} accept\n\
@@ -852,10 +870,20 @@ mod tests {
         assert!(is_blocked_egress(IpAddr::from_str("fd00::1").unwrap()));
         assert!(is_blocked_egress(IpAddr::from_str("127.0.0.1").unwrap()));
         assert!(is_blocked_egress(IpAddr::from_str("::1").unwrap()));
+        assert!(is_blocked_egress(IpAddr::from_str("fe80::1").unwrap()));
+        assert!(is_blocked_egress(IpAddr::from_str("fec0::1").unwrap()));
+        assert!(is_blocked_egress(
+            IpAddr::from_str("64:ff9b::192.0.2.1").unwrap()
+        ));
+        assert!(is_blocked_egress(IpAddr::from_str("2001::1").unwrap()));
+        assert!(is_blocked_egress(IpAddr::from_str("2002::1").unwrap()));
         assert!(!is_blocked_egress(
             IpAddr::from_str("140.82.112.4").unwrap()
         ));
         assert!(!is_blocked_egress(IpAddr::from_str("8.8.8.8").unwrap()));
+        assert!(!is_blocked_egress(
+            IpAddr::from_str("2606:4700:4700::1111").unwrap()
+        ));
     }
 
     #[test]
@@ -867,6 +895,16 @@ mod tests {
         for mapped in MAPPED_V6_CIDRS {
             assert!(rules.contains(mapped), "{mapped}");
         }
+        for cidr in ["127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128", "fe80::/10"] {
+            assert!(rules.contains(cidr), "{cidr}");
+        }
+        let drop_loop = rules.find("127.0.0.0/8").expect("loopback drop");
+        let drop_unspec = rules.find("0.0.0.0/8").expect("unspecified drop");
+        let drop_ll = rules.find("fe80::/10").expect("link-local drop");
+        let dns = rules.find("udp dport 53 accept").expect("dns");
+        let https = rules.find("tcp dport 443 accept").expect("https");
+        assert!(drop_loop < dns && drop_unspec < dns && drop_ll < dns);
+        assert!(drop_loop < https && drop_unspec < https && drop_ll < https);
         // CGNAT stays out: the unscoped host hook must not break
         // Tailscale/MagicDNS (see the module docs).
         assert!(!rules.contains("100.64"), "{rules}");

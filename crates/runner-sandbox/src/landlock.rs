@@ -99,14 +99,11 @@ pub fn handled_fs(abi: i32) -> u64 {
     mask
 }
 
-/// Network rights. Empty unless TCP filtering was requested and the
-/// kernel is ABI v4 or newer, so ordinary sockets stay unhandled.
+/// Network rights. Always empty: Landlock TCP handling is default-deny
+/// without port rules, so packet egress stays with nftables and WFP.
 pub fn handled_net(abi: i32, filter_tcp: bool) -> u64 {
-    if filter_tcp && abi >= 4 {
-        NET_BIND_TCP | NET_CONNECT_TCP
-    } else {
-        0
-    }
+    let _ = (abi, filter_tcp);
+    0
 }
 
 /// IPC scope bits. Empty before ABI v6.
@@ -120,12 +117,11 @@ pub fn scoped(abi: i32) -> u64 {
 
 /// Prefix of `landlock_ruleset_attr` the probed kernel will read.
 pub fn attr_size(abi: i32, filter_tcp: bool) -> usize {
+    let _ = filter_tcp;
     if abi <= 0 {
         0
     } else if abi >= 6 {
         24
-    } else if abi >= 4 && filter_tcp {
-        16
     } else {
         8
     }
@@ -432,14 +428,20 @@ mod tests {
     fn tcp_and_scope_follow_the_abi() {
         assert_eq!(handled_net(3, true), 0);
         assert_eq!(handled_net(4, false), 0);
-        assert_eq!(handled_net(4, true), NET_BIND_TCP | NET_CONNECT_TCP);
+        // Landlock must not handle TCP: without port rules that would
+        // deny public TCP 443 by default on ABI 4+ kernels.
+        assert_eq!(handled_net(4, true), 0);
         assert_eq!(attr_size(4, false), 8);
-        assert_eq!(attr_size(4, true), 16);
+        assert_eq!(attr_size(4, true), 8);
         assert_eq!(scoped(5), 0);
         assert_eq!(scoped(6), SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL);
         assert_eq!(attr_size(6, false), 24);
+        assert_eq!(attr_size(6, true), 24);
         assert_eq!(handled_net(6, false), 0);
-        assert_ne!(handled_net(6, true), 0);
+        assert_eq!(handled_net(6, true), 0);
+        // With no handled TCP rights, Landlock cannot deny public
+        // TCP 443 when the ruleset has no port rules.
+        assert_eq!(handled_net(7, true) & NET_CONNECT_TCP, 0);
     }
 
     #[test]
