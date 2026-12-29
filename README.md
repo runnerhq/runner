@@ -10,7 +10,7 @@
 
 ### High-Performance, Zero-Freeze, AI-Agent-Native Local & Federated GitHub Actions Runner Mesh
 
-> **Status**: Installable release v2.32.0 (`./install.sh`, `runner start`) with Candidate X Parts 1–3 (`X1`–`X5`: host memory topology/NUMA/PSI/cgroup caps, sleep-proof `mux/v1` PTY broker, OCI hardlink-preserving CoW, pinned registry, resumable pulls, `PinLease`, fencing HA, and `userfaultfd` lazy snapshots with `NetworkProfile` zero-trust egress), Candidate L + Y (commercial 5-PC cap, `has_feature()` gates, Win/WSL2 `host_id` dedup, locked escrow, audit and bench hardening), and 19 security and infrastructure hardening releases (`S` through `Y2`), plus Candidate W Phases 1–4 (hardware placement, live MicroVM attach & enterprise hardware telemetry: extended CPU topology + GPU slice inventory, lockstep `PtyStream`, cgroup placement, streaming attach, doctor hardware report, and fleet hardware telemetry). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), Candidate R Waves 1–3 (fail-closed config, HA fencing, Prometheus histograms, CAS integrity, and MicroVM entropy), Candidate S Phases 1–4 (NVML GPU SKU sensing + universal best-fit routing, `gpu-<sku>` / `policy-*` / `node-<id>` overrides, atomic `gpu-count-N` pinning + audited CDI hooks, and opt-in cloud GPU bursting), Candidate T Phases 1–4 (GitLab/Bitbucket GPU parity, opt-in cloud-init bootstrap, HTTP HA with audited console, and live status arrays + lease-aware failover), Candidate U Phases 1–5 (persistent machine slots + live microVM forking, `runner machine` CLI + frozen MCP tools, multi-tenant control plane, and universal PCI/DRM GPU discovery), and Candidate V Phases 1–4 (multi-backend persistent machines: guest PTY + container lifecycle, `machine` CLI + MCP runtime parity, and enterprise command execution), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
+> **Status**: Installable release v2.33.0 (`./install.sh`, `runner start`) with Candidate X Parts 1–3 (`X1`–`X5`: host memory topology/NUMA/PSI/cgroup caps, sleep-proof `mux/v1` PTY broker, OCI hardlink-preserving CoW, pinned registry, resumable pulls, `PinLease`, fencing HA, and `userfaultfd` lazy snapshots with `NetworkProfile` zero-trust egress), Candidate L + Y (commercial 5-PC cap, `has_feature()` gates, Win/WSL2 `host_id` dedup, locked escrow, audit and bench hardening), and 19 security and infrastructure hardening releases (`S` through `Y2`), plus Candidate W Phases 1–4 (hardware placement, live MicroVM attach & enterprise hardware telemetry: extended CPU topology + GPU slice inventory, lockstep `PtyStream`, cgroup placement, streaming attach, doctor hardware report, and fleet hardware telemetry). `main` also contains Candidate L Phases 1–5, Candidate J Phases 1–3, Candidate M Phases 1–3 (Firecracker snapshot restore, predictive git mirrors, and the pre-warmed CoW workspace pool), Candidate N Phases 1–2 (Windows AppContainer confinement, `RUNNER_TOOL_CACHE`, and seven-provider burst), Candidate O Phases 1–3 (zero-dependency OTLP traces and Prometheus `/metrics`, HMAC-SHA256 provenance with `/cas/:sha256`, and bounded flake intelligence with `get_flake_bisect`), Candidate P Phases 1–3 (fenced Active/Standby HA, org quotas and chargeback, and `runner bench`), Candidate Q Phases 1–2 (offline EdDSA licenses and `doctor --enterprise`), Candidate R Waves 1–3 (fail-closed config, HA fencing, Prometheus histograms, CAS integrity, and MicroVM entropy), Candidate S Phases 1–4 (NVML GPU SKU sensing + universal best-fit routing, `gpu-<sku>` / `policy-*` / `node-<id>` overrides, atomic `gpu-count-N` pinning + audited CDI hooks, and opt-in cloud GPU bursting), Candidate T Phases 1–4 (GitLab/Bitbucket GPU parity, opt-in cloud-init bootstrap, HTTP HA with audited console, and live status arrays + lease-aware failover), Candidate U Phases 1–5 (persistent machine slots + live microVM forking, `runner machine` CLI + frozen MCP tools, multi-tenant control plane, and universal PCI/DRM GPU discovery), and Candidate V Phases 1–4 (multi-backend persistent machines: guest PTY + container lifecycle, `machine` CLI + MCP runtime parity, and enterprise command execution), including the stable fuzz gate in `tests/test_fuzz_corpus.rs` (`fuzz/` is ready for nightly libFuzzer; see `SECURITY.md`).  
 > **Target Audience**: Autonomous AI Coding Agents (Codex CLI, Antigravity, Muse CLI, Claude Code), Solo Developers, and Teams with Workstations, Spare PCs, Connected Peers, and Cloud Credits.
 
 ---
@@ -235,10 +235,10 @@ Existing self-hosted runners fail at this because:
 
 Prerequisites: Linux kernel ≥ 5.8 with cgroups v2 (`/sys/fs/cgroup/cgroup.controllers`), Apple Silicon macOS (see [`docs/macos.md`](docs/macos.md)), or Windows via WSL2 (see [`docs/windows.md`](docs/windows.md)).
 
-Zero-dependency install (downloads the prebuilt v2.32.0 binary with SHA-256 verification — no Rust toolchain needed):
+Zero-dependency install (downloads the prebuilt v2.33.0 binary with SHA-256 verification — no Rust toolchain needed):
 
 ```bash
-# From a verified checkout of the v2.32.0 tag:
+# From a verified checkout of the v2.33.0 tag:
 ./install.sh
 ```
 
@@ -277,7 +277,7 @@ runner top
 ```
 
 ```text
-runner top v2.32.0  (q quit, live cadence)
+runner top v2.33.0  (q quit, live cadence)
 CPU  [##----------------------]   7.4% some avg10
 MEM  [#-----------------------]   2.4% some avg10
 IO   [#-----------------------]   6.2% full avg10
@@ -407,13 +407,19 @@ curl -s localhost:8080/health | python3 -m json.tool
 ```
 
 ```json
-{"status": "healthy", "version": "2.32.0", "governor": "normal",
- "psi": {"cpu": 5.3, "memory": 0.6, "io": 6.9}, "cloud_nodes_active": 0}
+{"status": "healthy", "version": "2.33.0"}
 ```
+
+Unauthenticated `GET /health` returns only status and version.
+Viewer `GET /api/v1/health` carries PSI, governor, cloud, and
+cache summaries. `runner server` and `runner dashboard` bind
+plain HTTP on loopback by default; a non-loopback `--listen`
+requires `--allow-insecure-remote`.
 
 Single-file embedded dashboard (zero external assets): host PSI
 gauges, KPI cards, live fleet table, and a cloud-node badge,
-auto-refreshing every 2.5 seconds from `/health` and `/api/v1/fleet`.
+auto-refreshing every 2.5 seconds from `/health`,
+`/api/v1/health`, and `/api/v1/fleet`.
 
 ### AI-agent native MCP server
 
@@ -495,7 +501,7 @@ max_monthly_spend = 0     # USD ceiling; 0 disables cloud bursting
 # enabled = false              # true = render cloud-init user-data on every provision
 # coordinator_url = "coord.example:8443"  # join-announce endpoint (host:port)
 # coordinator_pubkey = "..."   # coordinator WireGuard public key (base64)
-# # release_version = "2.32.0" # pinned release (unset = this version)
+# # release_version = "2.33.0" # pinned release (unset = this version)
 # # idle_shutdown_mins = 5     # idle minutes before the worker exits
 # # extra_labels = []          # extra node labels (validated, recorded)
 
@@ -875,10 +881,15 @@ rootfs-baking recipe, and the vsock assumptions.
 ### Centralized Control Plane with OIDC SSO
 
 `runner server --listen 127.0.0.1:8080` starts the embedded Axum plane.
+A non-loopback plain-HTTP bind requires `--allow-insecure-remote`.
 Fleet list and registration require the startup bearer or an Operator session.
 A live runner id can be re-registered only with that node's current token.
+The HA replication token is accepted only on `/api/v1/ha/replicate`
+and `/api/v1/ha/lease`. Credential files with group or world read
+bits are refused.
 
 - `GET /health` — liveness + version.
+- `GET /api/v1/health` — Viewer PSI, governor, cloud, and cache summaries.
 - `GET /api/v1/fleet` — active runners, capacities, PSI telemetry.
 - `POST /api/v1/runners/register` — enroll a node, receive a bearer token.
 - `POST /api/v1/runners/heartbeat` — Bearer-authenticated telemetry.

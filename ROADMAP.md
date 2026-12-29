@@ -18,7 +18,7 @@ work must not require new runtime services or heavyweight frameworks.
 | 4 | Autonomous AI-Agent & Swarm Runtime | MCP stdio, dynamic resource reservations, intra-swarm preemption, spend ledgers |
 | 5 | Enterprise Trust & Scale | Scoped SLSA provenance (Tier-1 MicroVM L3), OTLP/Prometheus telemetry, REAPI-free HTTP/WebDAV CAS route. v2.23.0 shipped the `HaBackend` trait, atomic file checkpoints, manual `/api/v1/ha/*` routes, and 1,024-node hydration. v2.24.0 shipped Candidate R: automated lease renewal, standby replication, serving-path fencing, live Prometheus histograms, CAS integrity, and MicroVM entropy reseeding |
 
-Milestone progression (Candidates L through AI1 shipped through v2.31.0; v2.32.0 hardening follows):
+Milestone progression (Candidates L through AI1 shipped through v2.31.0; v2.32.0 and v2.33.0 hardening follow):
 
 ```text
 v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
@@ -29,6 +29,7 @@ v2.17.0 (Candidate L) -> v2.18.0 (Candidate J) -> v2.19.0 (Candidate M)
   -> v2.30.0 (Candidate X)
   -> v2.31.0 (Candidates Z–AI1)
   -> v2.32.0 (control plane auth, child-scoped egress, private tmp)
+  -> v2.33.0 (credential, egress, HA, health, and listen hardening)
 ```
 
 ## Shipped (v2.16.1 and prior)
@@ -372,6 +373,19 @@ stages (`S` through `Y2`, `33b11cb..558d562`).
   machine/bench persistence and systemd unit guards (`X`), and
   symlink-safe image prune/`init`/browser URL guards (`Y2`).
 
+## Shipped in v2.33.0
+
+Shipped after v2.32.0: credential files refuse group or world
+read bits, the secret proxy fails closed on malformed responses,
+IPv6 and nftables egress drop loopback, link-local, and related
+ranges, Landlock no longer handles TCP, captured exec starts from
+a cleared environment, HA lease writes require Admin and a
+holder-checked clear, the HA replication token is scoped to
+replicate and lease routes, expired fleet nodes cannot heartbeat
+themselves back to life, unauthenticated `/health` is status and
+version only, and plain-HTTP server and dashboard binds stay on
+loopback unless `--allow-insecure-remote` is set.
+
 ## Shipped in v2.32.0
 
 Shipped after v2.31.0: bearer-authenticated fleet registration
@@ -395,9 +409,10 @@ tests without live KVM execution in CI.
 
 ## Planned Horizon (Post-v2.30.0): Candidates Z–AJ
 
-Candidates Z–AI1 shipped in v2.31.0. The v2.32.0 hardening
-release shipped after that. Candidate AJ remains planned. The
-bullets below preserve the original post-v2.30.0 horizon text.
+Candidates Z–AI1 shipped in v2.31.0. The v2.32.0 and v2.33.0
+hardening releases shipped after that. Candidate AJ remains
+planned. The bullets below preserve the original post-v2.30.0
+horizon text.
 
 - **Candidate Z — Unprivileged Linux LSM, Seccomp-BPF, Storage CoW
   L2 & `DaemonLock`**: pure-Rust Landlock LSM (ABI v1–v6 without

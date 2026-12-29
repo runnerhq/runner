@@ -5,8 +5,24 @@ product: a job must not read the operator's home directory, reach
 RFC 1918 hosts, or freeze the desktop. This page is the reporting
 path and the record of Candidate L (Fortress Runner).
 
-The installable release is **2.32.0**. Candidate L remediations
+The installable release is **2.33.0**. Candidate L remediations
 below shipped in 2.30.0; later releases keep those boundaries.
+
+v2.33.0 refuses group- or world-readable credential files, scopes
+the HA replication token to replicate and lease routes, and keeps
+unauthenticated `/health` to status and version. Plain-HTTP
+`runner server` and `runner dashboard` binds stay on loopback
+unless `--allow-insecure-remote` is set.
+
+These limits remain after v2.33.0:
+
+- Windows WFP package-SID scoping across restricted profiles and
+  child executables is not complete.
+- Linux nftables egress is still host-wide, and containers still
+  share the default network namespace.
+- macOS Seatbelt does not enforce RFC 1918 egress.
+- Installers check the SHA-256 sidecar. They do not enforce the
+  GitHub attestation.
 
 ## Reporting a vulnerability
 
@@ -102,10 +118,10 @@ provenance attestation. The checksum detects corruption. Verify
 the attestation before trusting a download:
 
 ```bash
-gh attestation verify runner-v2.32.0-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify runner-v2.33.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo runnerhq/runner
 ```
 
 `install.sh` pins `VERSION` and checks the sidecar. `install.ps1`
-pins `v2.32.0` unless `-Version` is set, and it replaces
+pins `v2.33.0` unless `-Version` is set, and it replaces
 `runner.exe` only after the sidecar matches.

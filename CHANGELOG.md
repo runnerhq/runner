@@ -8,6 +8,50 @@ All notable releases of `runner`. Dates are release-tag dates (UTC).
 
 ## Unreleased
 
+## [2.33.0] - 2026-12-29
+
+Credential, egress, HA, fleet, health, and listen hardening that
+landed after v2.32.0.
+
+- **Credentials**: `set_token` rejects CR, LF, and NUL so a token
+  cannot inject extra `KEY=value` lines. Unix credential reads
+  refuse a file whose mode has any group or world bit set.
+- **Secret proxy and egress**: response redaction no longer returns
+  the original bytes when headers are non-UTF-8 or lack a
+  `\r\n\r\n` boundary. The IPv6 classifier denies link-local,
+  site-local, NAT64, Teredo, 6to4, ULA, loopback, and unspecified
+  addresses, including `CONNECT [fe80::1]:443`. The nftables
+  sandbox ruleset drops `127.0.0.0/8`, `0.0.0.0/8`, `::1/128`,
+  `::/128`, and `fe80::/10` before DNS and HTTPS accepts. The
+  proxy takes a concurrency permit before spawning a connection,
+  times out CONNECT resolution, and counts ClientHello bytes
+  against the tunnel cap.
+- **Sandbox**: Landlock no longer handles TCP, so public HTTPS is
+  not denied by default when no port rules exist. Packet filtering
+  stays with nftables and WFP. `PrivateVnet` is refused outside
+  the MicroVM path. Short Unix-socket temp directories are created
+  with a unique-name retry instead of deleting an existing path.
+- **Process exec**: captured local exec clears the child
+  environment and restores only a platform allowlist, caller env,
+  and the job temp dir. Process-tier agent exec rejects
+  `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`,
+  `DYLD_LIBRARY_PATH`, and `BASH_ENV`.
+- **Control plane**: `POST /api/v1/ha/lease` requires Admin, uses
+  the server clock, and clears a live lease only when
+  `expected_holder` matches the active holder. The HA replication
+  token is accepted only on replicate and lease routes. Expired
+  fleet nodes cannot authenticate or refresh themselves by
+  heartbeat. Bearer checks hash both tokens before the
+  constant-time compare. Unauthenticated `GET /health` returns
+  only `status` and `version`; Viewer `GET /api/v1/health` carries
+  PSI, governor, cloud, and cache summaries. `runner server` and
+  `runner dashboard` refuse a non-loopback plain-HTTP bind unless
+  `--allow-insecure-remote` is set.
+- **Installer and CI**: `install.ps1` sets User PATH to the install
+  directory alone when PATH is empty. CI defaults to
+  `contents: read`, pins the windows-cross toolchain, and smokes
+  the locally built `runner.exe`.
+
 ## [2.32.0] - 2026-12-29
 
 Control-plane authentication, child-scoped egress enforcement,

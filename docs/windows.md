@@ -139,7 +139,7 @@ in the governor path can fail a healthy job.
 Install (no admin rights required):
 
 ```powershell
-.\install.ps1 -Version v2.32.0
+.\install.ps1 -Version v2.33.0
 ```
 
 Then restart the terminal and run `runner doctor`. Expected output

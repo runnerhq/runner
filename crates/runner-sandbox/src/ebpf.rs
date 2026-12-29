@@ -958,8 +958,8 @@ pub mod nft {
             let expected = "table inet runner_egress_1_2 {\n\
                              chain runner_egress {\n\
                              \x20 type filter hook output priority 0; policy accept;\n\
-                             \x20 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n\
-                             \x20 ip6 daddr { fc00::/7, ::ffff:a00:0/104, ::ffff:ac10:0/108, ::ffff:c0a8:0/112, ::ffff:a9fe:0/112 } drop\n\
+                             \x20 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8 } drop\n\
+                             \x20 ip6 daddr { fc00::/7, ::ffff:a00:0/104, ::ffff:ac10:0/108, ::ffff:c0a8:0/112, ::ffff:a9fe:0/112, ::1/128, ::/128, fe80::/10 } drop\n\
                              \x20 ct state established,related accept\n\
                              \x20 udp dport 53 accept\n\
                              \x20 tcp dport 443 accept\n\

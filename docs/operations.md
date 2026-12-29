@@ -30,11 +30,11 @@ and `launchctl unload`. Intel Macs are refused by the installer.
 Windows, no admin:
 
 ```powershell
-.\install.ps1 -Version v2.32.0
+.\install.ps1 -Version v2.33.0
 ```
 
 `-Version` accepts `vX.Y.Z` or `X.Y.Z`. An empty value installs the
-pinned `v2.32.0` release. The script checks the published `.sha256`
+pinned `v2.33.0` release. The script checks the published `.sha256`
 sidecar on a staged download before it replaces `runner.exe` and
 updates the user `PATH`. Confirm the GitHub attestation with
 `gh attestation verify` when `gh` is available.
