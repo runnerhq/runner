@@ -664,14 +664,13 @@ fn validate_microvm_secret_proxy(
     if bindings.is_empty() {
         return Ok(());
     }
+    crate::secret_proxy::SecretProxyConfig::from_network_profile(profile, bindings.to_vec())?;
     #[cfg(windows)]
     {
-        let _ = profile;
         Err("vsock secret proxy is unsupported on this platform".to_string())
     }
     #[cfg(not(windows))]
     {
-        crate::secret_proxy::SecretProxyConfig::from_network_profile(profile, bindings.to_vec())?;
         Ok(())
     }
 }
