@@ -32,6 +32,7 @@ fn request() -> ExecRequest {
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
+        secret_proxy: None,
     }
 }
 
@@ -215,6 +216,7 @@ fn run_agent_against(argv: Vec<String>, timeout_secs: u64) -> (Vec<u8>, Vec<u8>,
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
+        secret_proxy: None,
     };
     writer
         .write_all(encode_line(&req).unwrap().as_bytes())

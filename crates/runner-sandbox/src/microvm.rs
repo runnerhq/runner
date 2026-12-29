@@ -2837,6 +2837,7 @@ async fn capture_into(
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
+        secret_proxy: None,
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

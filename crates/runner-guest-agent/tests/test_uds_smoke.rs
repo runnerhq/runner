@@ -49,6 +49,7 @@ fn guest_binary_serves_one_uds_session() {
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
+        secret_proxy: None,
         pty: None,
         stdin_b64: None,
     };

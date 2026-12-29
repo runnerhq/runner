@@ -143,3 +143,112 @@ async fn process_tier_injects_placeholder_and_closes_proxy() {
         "{err}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_bridge_reaches_vsock_proxy_and_hides_secrets() {
+    use runner::guest_agent::proxy_bridge::{apply_proxy_env, set_uds_base_path, ProxyBridge};
+    use runner::guest_agent::{SecretProxySpec, SECRET_PROXY_VSOCK_PORT};
+    use runner::sandbox::secret_proxy::serve_vsock_proxy;
+    use std::io::{Read, Write};
+
+    let dir = runner::test_support::TempDir::new("ah1-bridge").unwrap();
+    let base = dir.path().join("vsock");
+    let handle = serve_vsock_proxy(
+        &base,
+        SecretProxyConfig {
+            bindings: vec![binding("api.example.com", "bridge-secret-value")],
+            ..SecretProxyConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    set_uds_base_path(Some(base.to_string_lossy().into_owned()));
+    let spec = SecretProxySpec {
+        vsock_port: SECRET_PROXY_VSOCK_PORT,
+        proxy_auth_token: handle.auth_token().to_string(),
+        secret_env_names: vec!["API_TOKEN".to_string()],
+    };
+    let bridge = ProxyBridge::start(&spec).unwrap();
+    let mut env = vec![
+        ("NO_PROXY".to_string(), "localhost".to_string()),
+        ("API_TOKEN".to_string(), "bridge-secret-value".to_string()),
+    ];
+    apply_proxy_env(&mut env, &spec, bridge.local_port());
+    assert!(env.iter().all(|(key, value)| {
+        !key.eq_ignore_ascii_case("NO_PROXY")
+            && !key.eq_ignore_ascii_case("API_TOKEN")
+            && !value.contains("bridge-secret-value")
+    }));
+    let mut child = std::process::Command::new("env");
+    child.env("API_TOKEN", "bridge-secret-value");
+    child.env("NO_PROXY", "localhost");
+    child.env("No_Proxy", "localhost");
+    runner::guest_agent::proxy_bridge::scrub_command_env(&mut child, &spec);
+    for (key, value) in &env {
+        child.env(key, value);
+    }
+    let dumped = child.output().unwrap();
+    let dumped = String::from_utf8_lossy(&dumped.stdout);
+    assert!(!dumped.contains("bridge-secret-value"), "{dumped}");
+    assert!(!dumped.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.eq_ignore_ascii_case("NO_PROXY"))
+    }));
+    assert!(
+        dumped.contains(&format!(
+            "HTTP_PROXY=http://runner:{}@127.0.0.1:{}",
+            handle.auth_token(),
+            bridge.local_port()
+        )),
+        "{dumped}"
+    );
+
+    let proxy_exchange = |request: String| {
+        let port = bridge.local_port();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+
+    let missing = proxy_exchange(
+        "GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(missing.contains("407"), "{missing}");
+    assert!(!missing.contains("bridge-secret-value"), "{missing}");
+
+    let auth = {
+        use base64::Engine;
+        let raw = format!("runner:{}", handle.auth_token());
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    };
+    let ssrf = proxy_exchange(format!(
+        "GET http://169.254.169.254/ HTTP/1.1\r\nHost: 169.254.169.254\r\nProxy-Authorization: {auth}\r\n\r\n"
+    ))
+    .await
+    .unwrap();
+    assert!(ssrf.contains("403"), "{ssrf}");
+    assert!(!ssrf.contains("bridge-secret-value"), "{ssrf}");
+
+    drop(bridge);
+    set_uds_base_path(None);
+    handle.shutdown().await;
+    let socket = base.with_file_name("vsock_5001");
+    assert!(!socket.exists());
+}

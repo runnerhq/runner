@@ -525,6 +525,7 @@ impl VsockSession {
             keep_alive: Some(true),
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         };
         let mut payload = Vec::new();
         let mut discarded = Vec::new();
@@ -2163,6 +2164,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         }
     }
 
@@ -2498,6 +2500,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         }
     }
 

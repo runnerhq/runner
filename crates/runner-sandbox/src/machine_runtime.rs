@@ -616,6 +616,7 @@ impl MachineRuntime {
             keep_alive: None,
             services,
             stream_stdin: None,
+            secret_proxy: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -691,6 +692,7 @@ impl MachineRuntime {
             keep_alive: None,
             services,
             stream_stdin: None,
+            secret_proxy: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -773,6 +775,7 @@ impl MachineRuntime {
                 keep_alive: None,
                 services,
                 stream_stdin: Some(true),
+                secret_proxy: None,
             },
         ))
     }

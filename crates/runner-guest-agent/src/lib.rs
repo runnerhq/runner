@@ -10,6 +10,7 @@
 //! tiny. vsock connect uses raw libc syscalls instead of a vsock crate.
 
 pub mod mux;
+pub mod proxy_bridge;
 pub mod vt;
 
 use std::fs::File;
@@ -221,6 +222,61 @@ pub struct ExecRequest {
     /// unless set, so default frames stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_stdin: Option<bool>,
+    /// Optional in-guest localhost forwarder to the host secret proxy.
+    /// Absent on the wire so default frames stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_proxy: Option<SecretProxySpec>,
+}
+
+/// Guest-side secret-proxy dial spec. The auth token is never logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretProxySpec {
+    pub vsock_port: u32,
+    pub proxy_auth_token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_names: Vec<String>,
+}
+
+impl std::fmt::Debug for SecretProxySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretProxySpec")
+            .field("vsock_port", &self.vsock_port)
+            .field("proxy_auth_token", &"<redacted>")
+            .field("secret_env_names", &self.secret_env_names)
+            .finish()
+    }
+}
+
+impl SecretProxySpec {
+    /// Reject unusable ports, tokens, and env names before any dial.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vsock_port == 0 {
+            return Err("secret proxy vsock_port must be nonzero".to_string());
+        }
+        if self.proxy_auth_token.is_empty() {
+            return Err("secret proxy auth token is empty".to_string());
+        }
+        if self.proxy_auth_token.bytes().any(|byte| {
+            !byte.is_ascii_graphic()
+                || byte == b'@'
+                || byte == b':'
+                || byte == b'\r'
+                || byte == b'\n'
+        }) {
+            return Err("secret proxy auth token is invalid".to_string());
+        }
+        for name in &self.secret_env_names {
+            if name.is_empty()
+                || name.bytes().any(|byte| {
+                    byte == b'=' || byte == 0 || byte.is_ascii_whitespace() || !byte.is_ascii()
+                })
+            {
+                return Err("secret proxy env name is invalid".to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Pseudo-terminal dimensions (columns × rows) for PTY execution.
@@ -455,6 +511,25 @@ pub fn connect_host(_cid: u32, _port: u32) -> std::io::Result<File> {
         std::io::ErrorKind::Unsupported,
         "unsupported on Windows: guest-agent (vsock)",
     ))
+}
+
+fn start_request_proxy(
+    request: &ExecRequest,
+    env: &mut Vec<(String, String)>,
+) -> Result<Option<proxy_bridge::ProxyBridge>, String> {
+    let Some(spec) = request.secret_proxy.as_ref() else {
+        return Ok(None);
+    };
+    spec.validate()?;
+    let bridge = proxy_bridge::ProxyBridge::start(spec)?;
+    proxy_bridge::apply_proxy_env(env, spec, bridge.local_port());
+    Ok(Some(bridge))
+}
+
+fn stop_proxy_bridge(bridge: &mut Option<proxy_bridge::ProxyBridge>) {
+    if let Some(bridge) = bridge.as_mut() {
+        bridge.shutdown();
+    }
 }
 
 fn pump_pipe<R: Read, W: Write>(
@@ -721,6 +796,7 @@ mod pty {
         cwd: &str,
         env: &[(String, String)],
         spec: &super::PtySpec,
+        proxy: Option<&super::SecretProxySpec>,
     ) -> Result<PtyChild, String> {
         super::validate_pty_spec(spec)?;
         // SAFETY: `posix_openpt` returns a fresh fd or -1.
@@ -763,6 +839,9 @@ mod pty {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(proxy) = proxy {
+            super::proxy_bridge::scrub_command_env(&mut command, proxy);
+        }
         for (key, value) in env {
             command.env(key, value);
         }
@@ -1027,10 +1106,15 @@ fn serve_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
                 .map_err(|e| format!("decode stdin_b64: {e}"))
         })
         .transpose()?;
-    let mut child = Command::new(&request.argv[0])
-        .args(&request.argv[1..])
-        .current_dir(&request.cwd)
-        .envs(request.env.iter().map(|(k, v)| (k, v)))
+    let mut child_env = request.env.clone();
+    let mut proxy_bridge = start_request_proxy(&request, &mut child_env)?;
+    let mut command = Command::new(&request.argv[0]);
+    command.args(&request.argv[1..]).current_dir(&request.cwd);
+    if let Some(spec) = request.secret_proxy.as_ref() {
+        proxy_bridge::scrub_command_env(&mut command, spec);
+    }
+    let mut child = match command
+        .envs(child_env.iter().map(|(k, v)| (k, v)))
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
         } else {
@@ -1039,7 +1123,13 @@ fn serve_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn {}: {e}", request.argv[0]))?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            stop_proxy_bridge(&mut proxy_bridge);
+            return Err(format!("spawn {}: {e}", request.argv[0]));
+        }
+    };
 
     let stdout = child.stdout.take().ok_or("stdout was not piped")?;
     let stderr = child.stderr.take().ok_or("stderr was not piped")?;
@@ -1077,6 +1167,7 @@ fn serve_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
             .map_err(|_| "stderr pump panicked".to_string())??;
         Ok(exit_code)
     })?;
+    stop_proxy_bridge(&mut proxy_bridge);
 
     {
         let mut guard = writer
@@ -1126,7 +1217,21 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
                 .map_err(|e| format!("decode stdin_b64: {e}"))
         })
         .transpose()?;
-    let mut pty_child = pty::spawn_pty(&request.argv, &request.cwd, &request.env, spec)?;
+    let mut child_env = request.env.clone();
+    let mut proxy_bridge = start_request_proxy(&request, &mut child_env)?;
+    let mut pty_child = match pty::spawn_pty(
+        &request.argv,
+        &request.cwd,
+        &child_env,
+        spec,
+        request.secret_proxy.as_ref(),
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            stop_proxy_bridge(&mut proxy_bridge);
+            return Err(err);
+        }
+    };
     // Interactive payload goes to the master; the master stays
     // open (closing it would SIGHUP the child).
     if let Some(payload) = stdin_payload {
@@ -1214,6 +1319,7 @@ fn serve_pty_request<S: Read + Write + ShutdownWrite + CloneStream + Send>(
         }
         Ok(())
     })?;
+    stop_proxy_bridge(&mut proxy_bridge);
     if shutdown_at_end {
         stream
             .shutdown_write()
@@ -1720,6 +1826,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         }
     }
 
@@ -1815,6 +1922,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         };
         let mut host_write = host.try_clone().unwrap();
         std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
@@ -1875,6 +1983,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&warmup).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();
@@ -1895,6 +2004,7 @@ mod tests {
             keep_alive: None,
             services: Vec::new(),
             stream_stdin: None,
+            secret_proxy: None,
         };
         std::io::Write::write_all(&mut host, encode_line(&request).unwrap().as_bytes()).unwrap();
         let mut lines = std::io::BufReader::new(host).lines();
@@ -2126,6 +2236,7 @@ mod tests {
                 keep_alive: Some(keep),
                 services: Vec::new(),
                 stream_stdin: None,
+                secret_proxy: None,
             };
             std::io::Write::write_all(&mut host_write, encode_line(&request).unwrap().as_bytes())
                 .unwrap();
@@ -2510,6 +2621,7 @@ mod tests {
             argv: vec!["/bin/sh".to_string()],
             timeout_secs: 10,
             stream_stdin: Some(true),
+            secret_proxy: None,
             ..sample_request()
         };
         let mut host_write = host.try_clone().unwrap();
@@ -2590,6 +2702,7 @@ mod tests {
         let agent = std::thread::spawn(move || run_agent(guest));
         let request = ExecRequest {
             stream_stdin: Some(true),
+            secret_proxy: None,
             ..sample_request()
         };
         assert!(request.pty.is_none());
@@ -3082,5 +3195,69 @@ mod tests {
             Some("REST".to_string())
         );
         assert_eq!(read_raw_line(&mut reader).unwrap(), None);
+    }
+
+    fn sample_proxy_spec() -> SecretProxySpec {
+        SecretProxySpec {
+            vsock_port: SECRET_PROXY_VSOCK_PORT,
+            proxy_auth_token: "tok_abc".to_string(),
+            secret_env_names: vec!["API_TOKEN".to_string()],
+        }
+    }
+
+    #[test]
+    fn secret_proxy_none_omits_field_on_the_wire() {
+        let line = encode_line(&sample_request()).unwrap();
+        assert!(!line.contains("secret_proxy"), "{line}");
+        let legacy = "{\"argv\":[\"sh\"],\"cwd\":\"/\",\"env\":[],\"timeout_secs\":1}\n";
+        let decoded = decode_line::<ExecRequest>(legacy).unwrap();
+        assert!(decoded.secret_proxy.is_none());
+    }
+
+    #[test]
+    fn secret_proxy_debug_redacts_token_and_validate_rejects_bad_specs() {
+        let spec = sample_proxy_spec();
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("tok_abc"), "{debug}");
+        assert!(spec.validate().is_ok());
+
+        let mut bad = spec.clone();
+        bad.vsock_port = 0;
+        assert!(bad.validate().is_err());
+        for token in ["", "has space", "tok@x", "tok:x", "tok\nx", "tok\rx"] {
+            let mut bad = spec.clone();
+            bad.proxy_auth_token = token.to_string();
+            assert!(bad.validate().is_err(), "{token:?}");
+        }
+        for name in ["", "BAD=NAME", "BAD NAME", "BAD\0NAME"] {
+            let mut bad = spec.clone();
+            bad.secret_env_names = vec![name.to_string()];
+            assert!(bad.validate().is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn secret_proxy_env_scrub_is_case_insensitive() {
+        let spec = sample_proxy_spec();
+        let mut env = vec![
+            ("NO_PROXY".to_string(), "localhost".to_string()),
+            ("No_Proxy".to_string(), "localhost".to_string()),
+            ("api_token".to_string(), "real-secret".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        crate::proxy_bridge::apply_proxy_env(&mut env, &spec, 34567);
+        assert!(env.iter().all(|(key, _)| {
+            !key.eq_ignore_ascii_case("NO_PROXY") && !key.eq_ignore_ascii_case("API_TOKEN")
+        }));
+        assert!(env.iter().any(|(key, value)| key == "KEEP" && value == "1"));
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            let value = env
+                .iter()
+                .find(|(existing, _)| existing == key)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            assert_eq!(value, "http://runner:tok_abc@127.0.0.1:34567");
+        }
     }
 }

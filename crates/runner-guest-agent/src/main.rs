@@ -85,6 +85,7 @@ fn run_inner() -> Result<(), String> {
     // Manual arg parsing keeps clap out of the guest binary.
     let env_persistent = std::env::var("RUNNER_GUEST_PERSISTENT").as_deref() == Ok("1");
     let parsed = parse_guest_args(std::env::args().skip(1), env_persistent)?;
+    runner_guest_agent::proxy_bridge::set_uds_base_path(parsed.uds_path.clone());
     if !parsed.persistent {
         // Single-shot behavior, unchanged when the flag is absent.
         if let Some(path) = parsed.uds_path {

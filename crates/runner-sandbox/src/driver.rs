@@ -338,6 +338,7 @@ async fn dispatch_command(
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
+        secret_proxy: None,
     };
     crate::vsock::dispatch(
         vsock,
