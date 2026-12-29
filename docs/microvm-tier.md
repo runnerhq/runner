@@ -42,6 +42,22 @@ conventional exit code `124` for overruns it kills itself).
 vsock assumptions: the agent dials host CID `2`, port `5000`
 (`HOST_CID` / `GUEST_VSOCK_PORT`).
 
+## Secret proxy seam
+
+When a MicroVm launch carries secret bindings, the host listens at
+`<uds>_5001` (`SECRET_PROXY_VSOCK_PORT`) and the guest
+`proxy_bridge` forwards `127.0.0.1` proxy traffic to that port. The
+guest environment receives placeholder values only; real secrets stay
+on the host proxy and are substituted solely for the bound destination
+host. Auth tokens travel in `SecretProxySpec` and are redacted from
+`Debug` output. Teardown logs an integer-only `ProxyStatsSnapshot`
+summary with no secret values, placeholders, tokens, or URLs.
+
+Windows MicroVm launches with secret bindings fail closed because the
+vsock proxy seam is Unix-only. Live KVM boots remain manual-only; CI
+covers this path with hermetic UDS seam tests and does not claim live
+guest execution.
+
 > **Firecracker UDS direction contract (verified live on v1.18.0):**
 > for host-initiated connections Firecracker itself binds/listens on
 > `uds_path` (host connects); guest-initiated dials surface at
@@ -88,3 +104,6 @@ gates are the loopback seams, which run everywhere:
   `runner-guest-agent` binary over `--uds`.
 - `microvm_tier_fails_closed_without_kvm_or_config` — no-KVM and
   no-image paths stay clean errors with zero host execution.
+- `tests/test_secret_proxy_integration.rs` and `driver::` unit tests —
+  host `<uds>_5001` listener plus in-guest `proxy_bridge` over the UDS
+  seam, without `/dev/kvm`.

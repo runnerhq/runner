@@ -832,8 +832,15 @@ relayed bytes. Shutdown cancels active tunnels. `ProxyStatsSnapshot`
 exposes integer-only counters.
 
 A Unix-domain endpoint is available through `UdsSecretProxyHandle`,
-and a host-side guest-dial seam listens at `<uds>_5001`. MicroVm and
-Container launches still fail closed until that bridge is attached.
+and a host-side guest-dial seam listens at `<uds>_5001`. Process tier,
+`WorkerLaunch`, and MicroVm (Unix, via the host `<uds>_5001` listener
+plus in-guest `proxy_bridge` forwarding) support opt-in placeholder
+proxying with redacted integer-only `ProxyStatsSnapshot` teardown
+summaries. Container launches still fail closed because namespace
+bridge attachment is not yet wired. Windows MicroVm proxying stays
+fail-closed: the vsock proxy seam is Unix-only. End-to-end MicroVm
+proxying is verified via hermetic UDS seam tests without live KVM
+execution in CI.
 
 When a domain allowlist is set, CONNECT inspects the TLS ClientHello
 without decrypting it and requires any presented SNI to match the

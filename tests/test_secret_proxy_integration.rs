@@ -65,10 +65,19 @@ async fn container_and_microvm_reject_secret_bindings() {
         .execute(&["true".to_string()], Duration::from_secs(5))
         .await
         .unwrap_err();
-    assert!(
-        err.contains("host-loopback placeholder proxying is not yet supported"),
-        "{err}"
-    );
+    if cfg!(windows) {
+        assert!(err.contains("unsupported on this platform"), "{err}");
+    } else {
+        assert!(
+            !err.contains("not yet supported in isolated network namespaces"),
+            "{err}"
+        );
+        assert!(
+            err.contains("KVM") || err.contains("kernel/rootfs"),
+            "{err}"
+        );
+    }
+    assert!(!err.contains("raw-secret-value"), "{err}");
 }
 
 #[test]

@@ -207,12 +207,10 @@ impl SandboxEngine {
                 .await
             }
             SandboxDriver::MicroVm => {
-                if !self.secret_bindings.is_empty() {
-                    return Err(
-                        "host-loopback placeholder proxying is not yet supported in isolated network namespaces"
-                            .to_string(),
-                    );
-                }
+                validate_microvm_secret_proxy(
+                    self.network_profile.as_ref(),
+                    &self.secret_bindings,
+                )?;
                 // Guest traffic does not traverse the host egress guard.
                 crate::egress::log_isolation_attestation(
                     "microvm",
@@ -276,7 +274,14 @@ impl SandboxEngine {
         }
         let mut supervisor = MicroVmSupervisor::new(config.clone());
         supervisor.launch(&self.firecracker_bin).await?;
-        let code = dispatch_command(&config.vsock_path, command, timeout, true).await;
+        let code = dispatch_microvm_session(
+            &config.vsock_path,
+            command,
+            timeout,
+            self.network_profile.as_ref(),
+            &self.secret_bindings,
+        )
+        .await;
         supervisor.shutdown().await;
         code
     }
@@ -309,10 +314,44 @@ impl SandboxEngine {
         }
         let (mut supervisor, vsock) =
             open_restored_vm(&cache, &key, &config.kernel_path, &self.firecracker_bin).await?;
-        let code = dispatch_command(&vsock, command, timeout, true).await;
+        let code = dispatch_microvm_session(
+            &vsock,
+            command,
+            timeout,
+            self.network_profile.as_ref(),
+            &self.secret_bindings,
+        )
+        .await;
         supervisor.shutdown().await;
         code
     }
+}
+
+async fn dispatch_microvm_session(
+    vsock: &std::path::Path,
+    command: &[String],
+    timeout: Duration,
+    profile: Option<&crate::network::NetworkProfile>,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> Result<i32, String> {
+    let proxy = start_microvm_secret_proxy(vsock, profile, bindings).await?;
+    let (env, secret_proxy) = match proxy.as_ref() {
+        Some(handle) => (
+            Some(build_microvm_exec_env(
+                std::env::vars(),
+                bindings,
+                handle.sandbox_env(),
+            )),
+            Some(build_microvm_secret_proxy_spec(
+                handle.auth_token(),
+                bindings,
+            )),
+        ),
+        None => (None, None),
+    };
+    let result = dispatch_command(vsock, command, timeout, true, env, secret_proxy).await;
+    teardown_microvm_secret_proxy(proxy).await;
+    result
 }
 
 async fn dispatch_command(
@@ -320,6 +359,8 @@ async fn dispatch_command(
     command: &[String],
     timeout: Duration,
     inherit_env: bool,
+    env_override: Option<Vec<(String, String)>>,
+    secret_proxy: Option<runner_guest_agent::SecretProxySpec>,
 ) -> Result<i32, String> {
     let (entropy_seed_b64, instance_hostname) = fresh_vm_identity();
     let request = runner_guest_agent::ExecRequest {
@@ -327,18 +368,20 @@ async fn dispatch_command(
         stdin_b64: None,
         argv: command.to_vec(),
         cwd: "/".to_string(),
-        env: if inherit_env {
-            std::env::vars().collect()
-        } else {
-            Vec::new()
-        },
+        env: env_override.unwrap_or_else(|| {
+            if inherit_env {
+                std::env::vars().collect()
+            } else {
+                Vec::new()
+            }
+        }),
         timeout_secs: timeout.as_secs().max(1),
         entropy_seed_b64,
         instance_hostname,
         keep_alive: None,
         services: Vec::new(),
         stream_stdin: None,
-        secret_proxy: None,
+        secret_proxy,
     };
     crate::vsock::dispatch(
         vsock,
@@ -608,8 +651,106 @@ fn apply_secret_proxy_env(
 
 async fn shutdown_secret_proxy(proxy: Option<crate::secret_proxy::SecretProxyHandle>) {
     if let Some(proxy) = proxy {
+        let summary = format_proxy_stats_summary(&proxy.stats());
         proxy.shutdown().await;
+        eprintln!("{summary}");
     }
+}
+
+fn validate_microvm_secret_proxy(
+    profile: Option<&crate::network::NetworkProfile>,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> Result<(), String> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let _ = profile;
+        return Err("vsock secret proxy is unsupported on this platform".to_string());
+    }
+    #[cfg(not(windows))]
+    {
+        crate::secret_proxy::SecretProxyConfig::from_network_profile(profile, bindings.to_vec())?;
+        Ok(())
+    }
+}
+
+async fn start_microvm_secret_proxy(
+    vsock: &Path,
+    profile: Option<&crate::network::NetworkProfile>,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> Result<Option<crate::secret_proxy::UdsSecretProxyHandle>, String> {
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let config =
+        crate::secret_proxy::SecretProxyConfig::from_network_profile(profile, bindings.to_vec())?;
+    Ok(Some(
+        crate::secret_proxy::serve_vsock_proxy(vsock, config).await?,
+    ))
+}
+
+async fn teardown_microvm_secret_proxy(proxy: Option<crate::secret_proxy::UdsSecretProxyHandle>) {
+    if let Some(proxy) = proxy {
+        let summary = format_proxy_stats_summary(&proxy.stats());
+        proxy.shutdown().await;
+        eprintln!("{summary}");
+    }
+}
+
+fn microvm_scrub_env_key(key: &str, bindings: &[crate::secret_proxy::SecretBindingSpec]) -> bool {
+    key.eq_ignore_ascii_case("NO_PROXY")
+        || key.eq_ignore_ascii_case("HTTP_PROXY")
+        || key.eq_ignore_ascii_case("HTTPS_PROXY")
+        || bindings
+            .iter()
+            .any(|binding| binding.env_name.eq_ignore_ascii_case(key))
+}
+
+fn build_microvm_exec_env(
+    inherited: impl IntoIterator<Item = (String, String)>,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+    placeholders: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = inherited
+        .into_iter()
+        .filter(|(key, _)| !microvm_scrub_env_key(key, bindings))
+        .collect();
+    env.extend(placeholders);
+    env
+}
+
+fn build_microvm_secret_proxy_spec(
+    auth_token: &str,
+    bindings: &[crate::secret_proxy::SecretBindingSpec],
+) -> runner_guest_agent::SecretProxySpec {
+    runner_guest_agent::SecretProxySpec {
+        vsock_port: runner_guest_agent::SECRET_PROXY_VSOCK_PORT,
+        proxy_auth_token: auth_token.to_string(),
+        secret_env_names: bindings
+            .iter()
+            .map(|binding| binding.env_name.clone())
+            .collect(),
+    }
+}
+
+fn format_proxy_stats_summary(stats: &crate::secret_proxy::ProxyStatsSnapshot) -> String {
+    format!(
+        "[runner] secret-proxy stats: accepted={} auth_failed={} cross_host_refused={} ssrf_refused={} domain_refused={} port_refused={} substitutions={} redactions={} tunnel_idle_timeouts={} tunnel_byte_limit_hits={} upstream_errors={} bytes_relayed={}",
+        stats.accepted,
+        stats.auth_failed,
+        stats.cross_host_refused,
+        stats.ssrf_refused,
+        stats.domain_refused,
+        stats.port_refused,
+        stats.substitutions,
+        stats.redactions,
+        stats.tunnel_idle_timeouts,
+        stats.tunnel_byte_limit_hits,
+        stats.upstream_errors,
+        stats.bytes_relayed
+    )
 }
 
 #[cfg(windows)]
@@ -968,5 +1109,187 @@ mod tests {
             err.contains("KVM") || err.contains("kernel/rootfs"),
             "unexpected error: {err}"
         );
+    }
+
+    fn sample_binding(secret: &str) -> crate::secret_proxy::SecretBindingSpec {
+        crate::secret_proxy::SecretBindingSpec {
+            env_name: "API_TOKEN".to_string(),
+            allowed_host: "api.example.com".to_string(),
+            secret: runner_core::auth::SecretString::new(secret),
+        }
+    }
+
+    #[test]
+    fn microvm_env_builder_scrubs_secrets_and_injects_placeholders() {
+        let bindings = vec![sample_binding("raw-secret-value")];
+        let inherited = vec![
+            ("NO_PROXY".to_string(), "localhost".to_string()),
+            ("No_Proxy".to_string(), "localhost".to_string()),
+            ("HTTP_PROXY".to_string(), "http://evil.example".to_string()),
+            ("HTTPS_PROXY".to_string(), "http://evil.example".to_string()),
+            ("http_proxy".to_string(), "http://evil.example".to_string()),
+            ("https_proxy".to_string(), "http://evil.example".to_string()),
+            ("API_TOKEN".to_string(), "raw-secret-value".to_string()),
+            ("api_token".to_string(), "raw-secret-value".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        let env = build_microvm_exec_env(
+            inherited,
+            &bindings,
+            vec![("API_TOKEN".to_string(), "runner_ph_placeholder".to_string())],
+        );
+        assert!(env.iter().all(|(key, value)| {
+            !key.eq_ignore_ascii_case("NO_PROXY")
+                && !key.eq_ignore_ascii_case("HTTP_PROXY")
+                && !key.eq_ignore_ascii_case("HTTPS_PROXY")
+                && !value.contains("raw-secret-value")
+        }));
+        assert!(env.iter().any(|(key, value)| key == "KEEP" && value == "1"));
+        assert!(env
+            .iter()
+            .any(|(key, value)| { key == "API_TOKEN" && value == "runner_ph_placeholder" }));
+    }
+
+    #[test]
+    fn microvm_secret_proxy_spec_redacts_token_in_debug() {
+        let bindings = vec![sample_binding("raw-secret-value")];
+        let spec = build_microvm_secret_proxy_spec("tok_live_secret", &bindings);
+        assert_eq!(spec.vsock_port, runner_guest_agent::SECRET_PROXY_VSOCK_PORT);
+        assert_eq!(spec.vsock_port, 5001);
+        assert_eq!(spec.proxy_auth_token, "tok_live_secret");
+        assert_eq!(spec.secret_env_names, vec!["API_TOKEN".to_string()]);
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("tok_live_secret"), "{debug}");
+        assert!(!debug.contains("raw-secret-value"), "{debug}");
+    }
+
+    #[test]
+    fn proxy_stats_summary_prints_integers_only() {
+        let stats = crate::secret_proxy::ProxyStatsSnapshot {
+            accepted: 3,
+            auth_failed: 1,
+            cross_host_refused: 2,
+            ssrf_refused: 4,
+            domain_refused: 5,
+            port_refused: 6,
+            substitutions: 7,
+            redactions: 8,
+            tunnel_idle_timeouts: 9,
+            tunnel_byte_limit_hits: 10,
+            upstream_errors: 11,
+            bytes_relayed: 12,
+        };
+        let line = format_proxy_stats_summary(&stats);
+        assert_eq!(
+            line,
+            "[runner] secret-proxy stats: accepted=3 auth_failed=1 cross_host_refused=2 ssrf_refused=4 domain_refused=5 port_refused=6 substitutions=7 redactions=8 tunnel_idle_timeouts=9 tunnel_byte_limit_hits=10 upstream_errors=11 bytes_relayed=12"
+        );
+        assert!(!line.contains("raw-secret-value"));
+        assert!(!line.contains("runner_ph_"));
+        assert!(!line.contains("tok_"));
+        assert!(!line.contains("http://"));
+    }
+
+    #[tokio::test]
+    async fn microvm_offline_and_private_vnet_bindings_fail_closed_before_launch() {
+        let bindings = vec![sample_binding("raw-secret-value")];
+        let offline = SandboxEngine::new(SandboxDriver::MicroVm)
+            .with_network_profile(Some(crate::network::NetworkProfile::Offline))
+            .with_secret_bindings(bindings.clone());
+        let err = offline
+            .execute(&["true".to_string()], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        assert!(!err.contains("raw-secret-value"), "{err}");
+
+        let private = SandboxEngine::new(SandboxDriver::MicroVm)
+            .with_network_profile(Some(crate::network::NetworkProfile::PrivateVnet))
+            .with_secret_bindings(bindings);
+        let err = private
+            .execute(&["true".to_string()], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("PrivateVnet"), "{err}");
+        assert!(!err.contains("raw-secret-value"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn container_tier_secret_bindings_fail_closed() {
+        let engine = SandboxEngine::new(SandboxDriver::Container)
+            .with_secret_bindings(vec![sample_binding("raw-secret-value")]);
+        let err = engine
+            .execute(&["true".to_string()], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("host-loopback placeholder proxying is not yet supported"),
+            "{err}"
+        );
+        assert!(!err.contains("raw-secret-value"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn microvm_secret_bindings_no_longer_use_namespace_refusal() {
+        let engine = SandboxEngine::new(SandboxDriver::MicroVm)
+            .with_secret_bindings(vec![sample_binding("raw-secret-value")]);
+        let err = engine
+            .execute(&["true".to_string()], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        if cfg!(windows) {
+            assert!(err.contains("unsupported on this platform"), "{err}");
+        } else {
+            assert!(
+                !err.contains("not yet supported in isolated network namespaces"),
+                "{err}"
+            );
+            assert!(
+                err.contains("KVM") || err.contains("kernel/rootfs"),
+                "{err}"
+            );
+        }
+        assert!(!err.contains("raw-secret-value"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn microvm_vsock_proxy_socket_cleans_up_without_kvm() {
+        let dir = runner_core::test_support::TempDir::new("ah2-vsock-proxy").unwrap();
+        let base = dir.path().join("vsock");
+        let bindings = vec![sample_binding("raw-secret-value")];
+        let handle = start_microvm_secret_proxy(&base, None, &bindings)
+            .await
+            .unwrap()
+            .expect("proxy handle");
+        let socket = handle
+            .socket_path()
+            .expect("vsock proxy socket")
+            .to_path_buf();
+        assert!(socket.exists(), "{}", socket.display());
+        let spec = build_microvm_secret_proxy_spec(handle.auth_token(), &bindings);
+        assert_eq!(spec.vsock_port, 5001);
+        assert_eq!(spec.proxy_auth_token, handle.auth_token());
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(handle.auth_token()), "{debug}");
+        let env = build_microvm_exec_env(
+            vec![
+                ("API_TOKEN".to_string(), "raw-secret-value".to_string()),
+                ("NO_PROXY".to_string(), "localhost".to_string()),
+            ],
+            &bindings,
+            handle.sandbox_env(),
+        );
+        assert!(env
+            .iter()
+            .all(|(_, value)| !value.contains("raw-secret-value")));
+        assert!(env
+            .iter()
+            .any(|(key, value)| { key == "API_TOKEN" && value.starts_with("runner_ph_") }));
+        // Simulated dispatch error still tears the listener down.
+        teardown_microvm_secret_proxy(Some(handle)).await;
+        assert!(!socket.exists(), "{}", socket.display());
     }
 }
