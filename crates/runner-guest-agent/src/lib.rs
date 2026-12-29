@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 /// forwards guest connections to the host listener; the port is a
 /// convention both sides agree on.
 pub const GUEST_VSOCK_PORT: u32 = 5000;
+/// Host listener port for the guest-dial secret proxy seam.
+pub const SECRET_PROXY_VSOCK_PORT: u32 = 5001;
 /// Host context id (always 2 in vsock).
 pub const HOST_CID: u32 = 2;
 /// Exit code reported after killing an overrunning command.

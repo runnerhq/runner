@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,8 +16,10 @@ use base64::Engine;
 use rand::RngCore;
 use runner_core::auth::{ct_eq_secret, SecretString};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
@@ -276,27 +279,13 @@ impl SecretProxyHandle {
             .map_err(|e| format!("secret proxy local addr failed: {e}"))?;
         let token = generate_token();
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let state = Arc::new(ProxyState {
-            token: token.clone(),
-            bindings: bindings.clone(),
-            allowed_cidrs: config.allowed_cidrs.clone(),
+        let state = build_proxy_state(
+            &config,
+            token.clone(),
+            bindings.clone(),
             allowed_domains,
             allow_connect_ports,
-            allow_http_ports: if config.allow_http_ports.is_empty() {
-                vec![80]
-            } else {
-                config.allow_http_ports.clone()
-            },
-            tunnel_idle_timeout: config.tunnel_idle_timeout,
-            tunnel_max_lifetime: config.tunnel_max_lifetime,
-            tunnel_max_bytes: config.tunnel_max_bytes,
-            #[cfg(test)]
-            host_override: config.host_override.clone(),
-            #[cfg(test)]
-            allow_loopback_upstream_for_test: config.allow_loopback_upstream_for_test,
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
-            stats: ProxyStats::default(),
-        });
+        );
         let task = tokio::spawn(accept_loop(listener, Arc::clone(&state), shutdown_rx));
         Ok(Self {
             addr,
@@ -306,6 +295,18 @@ impl SecretProxyHandle {
             task: Some(task),
             state,
         })
+    }
+
+    /// Bind a private Unix-domain proxy endpoint.
+    #[cfg(unix)]
+    pub async fn start_uds(config: SecretProxyConfig) -> Result<UdsSecretProxyHandle, String> {
+        UdsSecretProxyHandle::start(config).await
+    }
+
+    /// Fail closed: Unix-domain proxy endpoints are unavailable here.
+    #[cfg(windows)]
+    pub async fn start_uds(_config: SecretProxyConfig) -> Result<UdsSecretProxyHandle, String> {
+        Err("unix-domain secret proxy is unsupported on this platform".to_string())
     }
 
     /// Atomic counter snapshot. Contains no secrets, tokens, or URLs.
@@ -355,6 +356,223 @@ impl Drop for SecretProxyHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+fn build_proxy_state(
+    config: &SecretProxyConfig,
+    token: String,
+    bindings: Vec<StoredBinding>,
+    allowed_domains: Vec<String>,
+    allow_connect_ports: Vec<u16>,
+) -> Arc<ProxyState> {
+    Arc::new(ProxyState {
+        token,
+        bindings,
+        allowed_cidrs: config.allowed_cidrs.clone(),
+        allowed_domains,
+        allow_connect_ports,
+        allow_http_ports: if config.allow_http_ports.is_empty() {
+            vec![80]
+        } else {
+            config.allow_http_ports.clone()
+        },
+        tunnel_idle_timeout: config.tunnel_idle_timeout,
+        tunnel_max_lifetime: config.tunnel_max_lifetime,
+        tunnel_max_bytes: config.tunnel_max_bytes,
+        #[cfg(test)]
+        host_override: config.host_override.clone(),
+        #[cfg(test)]
+        allow_loopback_upstream_for_test: config.allow_loopback_upstream_for_test,
+        semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
+        stats: ProxyStats::default(),
+    })
+}
+
+/// Unix-domain secret proxy. Drop or [`Self::shutdown`] removes the socket.
+#[cfg_attr(windows, allow(dead_code))]
+pub struct UdsSecretProxyHandle {
+    socket_path: PathBuf,
+    dir_path: Option<PathBuf>,
+    token: String,
+    bindings: Vec<StoredBinding>,
+    shutdown: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    state: Arc<ProxyState>,
+}
+
+impl std::fmt::Debug for UdsSecretProxyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdsSecretProxyHandle")
+            .field("socket_path", &self.socket_path)
+            .field("token", &"<redacted>")
+            .field("bindings", &self.bindings)
+            .finish()
+    }
+}
+
+impl UdsSecretProxyHandle {
+    #[cfg(unix)]
+    async fn start(config: SecretProxyConfig) -> Result<Self, String> {
+        let dir = create_private_uds_dir()?;
+        let socket_path = dir.join("proxy.sock");
+        match bind_unix_listener(&socket_path) {
+            Ok(listener) => Self::serve(listener, socket_path, Some(dir), config),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn serve(
+        listener: UnixListener,
+        socket_path: PathBuf,
+        dir_path: Option<PathBuf>,
+        config: SecretProxyConfig,
+    ) -> Result<Self, String> {
+        let (bindings, allowed_domains, allow_connect_ports) = validate_config(&config)?;
+        let token = generate_token();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let state = build_proxy_state(
+            &config,
+            token.clone(),
+            bindings.clone(),
+            allowed_domains,
+            allow_connect_ports,
+        );
+        let task = tokio::spawn(accept_loop(listener, Arc::clone(&state), shutdown_rx));
+        Ok(Self {
+            socket_path,
+            dir_path,
+            token,
+            bindings,
+            shutdown,
+            task: Some(task),
+            state,
+        })
+    }
+
+    /// Bound Unix socket path, when this handle owns one.
+    pub fn socket_path(&self) -> Option<&Path> {
+        Some(self.socket_path.as_path())
+    }
+
+    /// Loopback auth token for `Proxy-Authorization`.
+    pub fn auth_token(&self) -> &str {
+        &self.token
+    }
+
+    /// Atomic counter snapshot. Contains no secrets, tokens, or URLs.
+    pub fn stats(&self) -> ProxyStatsSnapshot {
+        self.state.stats.snapshot()
+    }
+
+    /// Sandbox environment: placeholders only. Callers inject the socket path.
+    pub fn sandbox_env(&self) -> Vec<(String, String)> {
+        self.bindings
+            .iter()
+            .map(|binding| (binding.env_name.clone(), binding.placeholder.clone()))
+            .collect()
+    }
+
+    /// Stop the accept loop, drain clients, and remove the socket.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        cleanup_uds_endpoint(&self.socket_path, self.dir_path.as_deref());
+    }
+}
+
+impl Drop for UdsSecretProxyHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        cleanup_uds_endpoint(&self.socket_path, self.dir_path.as_deref());
+    }
+}
+
+/// Bind the guest-dial secret-proxy listener at `<uds_base_path>_5001`.
+#[cfg(unix)]
+pub async fn serve_vsock_proxy(
+    uds_base_path: &Path,
+    config: SecretProxyConfig,
+) -> Result<UdsSecretProxyHandle, String> {
+    let socket_path = vsock_proxy_listen_path(uds_base_path);
+    let listener = bind_unix_listener(&socket_path)?;
+    UdsSecretProxyHandle::serve(listener, socket_path, None, config)
+}
+
+/// Fail closed: the vsock proxy seam is unavailable here.
+#[cfg(windows)]
+pub async fn serve_vsock_proxy(
+    _uds_base_path: &Path,
+    _config: SecretProxyConfig,
+) -> Result<UdsSecretProxyHandle, String> {
+    Err("vsock secret proxy is unsupported on this platform".to_string())
+}
+
+#[cfg(unix)]
+fn vsock_proxy_listen_path(uds_base_path: &Path) -> PathBuf {
+    let mut listen = uds_base_path.as_os_str().to_owned();
+    listen.push(format!("_{}", runner_guest_agent::SECRET_PROXY_VSOCK_PORT));
+    PathBuf::from(listen)
+}
+
+#[cfg(unix)]
+fn create_private_uds_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "runner-secret-proxy-{}-{}",
+        std::process::id(),
+        generate_token()
+    ));
+    std::fs::create_dir(&dir).map_err(|e| format!("secret proxy temp dir failed: {e}"))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("secret proxy temp dir chmod failed: {e}"))?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(socket_path: &Path) -> Result<UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlink secret proxy socket: {}",
+                socket_path.display()
+            ));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "secret proxy socket already exists: {}",
+                socket_path.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "stat secret proxy socket {}: {err}",
+                socket_path.display()
+            ));
+        }
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| format!("bind secret proxy socket {}: {e}", socket_path.display()))?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod secret proxy socket {}: {e}", socket_path.display()))?;
+    Ok(listener)
+}
+
+fn cleanup_uds_endpoint(socket_path: &Path, dir_path: Option<&Path>) {
+    let _ = std::fs::remove_file(socket_path);
+    if let Some(dir) = dir_path {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -620,11 +838,30 @@ fn validate_allowed_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    state: Arc<ProxyState>,
-    mut shutdown: watch::Receiver<bool>,
-) {
+trait ProxyAccept: Send + Sync {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    async fn accept(&self) -> std::io::Result<Self::Stream>;
+}
+
+impl ProxyAccept for TcpListener {
+    type Stream = TcpStream;
+    async fn accept(&self) -> std::io::Result<Self::Stream> {
+        TcpListener::accept(self).await.map(|(stream, _)| stream)
+    }
+}
+
+#[cfg(unix)]
+impl ProxyAccept for UnixListener {
+    type Stream = UnixStream;
+    async fn accept(&self) -> std::io::Result<Self::Stream> {
+        UnixListener::accept(self).await.map(|(stream, _)| stream)
+    }
+}
+
+async fn accept_loop<L>(listener: L, state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>)
+where
+    L: ProxyAccept,
+{
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -634,7 +871,7 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok(stream) = accepted else { continue };
                 state.stats.accepted.fetch_add(1, Ordering::Relaxed);
                 let state = Arc::clone(&state);
                 let shutdown = shutdown.clone();
@@ -648,11 +885,14 @@ async fn accept_loop(
     while clients.join_next().await.is_some() {}
 }
 
-async fn handle_client(
-    stream: TcpStream,
+async fn handle_client<S>(
+    stream: S,
     state: Arc<ProxyState>,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     if *shutdown.borrow() {
         return Ok(());
     }
@@ -668,6 +908,9 @@ async fn handle_client(
         Ok(Ok(head)) => head,
         Ok(Err(HeadError::TooLarge)) => {
             write_status(&mut client, 431, "Request Header Fields Too Large").await;
+            return Ok(());
+        }
+        Err(_) if *shutdown.borrow() => {
             return Ok(());
         }
         Ok(Err(HeadError::Malformed)) | Err(_) => {
@@ -741,13 +984,16 @@ struct ParsedRequest {
     chunked: bool,
 }
 
-struct BufferedStream {
-    stream: TcpStream,
+struct BufferedStream<S> {
+    stream: S,
     pending: Vec<u8>,
 }
 
-impl BufferedStream {
-    fn new(stream: TcpStream) -> Self {
+impl<S> BufferedStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn new(stream: S) -> Self {
         Self {
             stream,
             pending: Vec::new(),
@@ -897,12 +1143,15 @@ fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, String> {
     })
 }
 
-async fn handle_connect(
-    mut client: BufferedStream,
+async fn handle_connect<S>(
+    mut client: BufferedStream<S>,
     state: &ProxyState,
     parsed: &ParsedRequest,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     if parsed.chunked || parsed.content_length.unwrap_or(0) != 0 {
         write_status(&mut client, 400, "Bad Request").await;
         return Ok(());
@@ -954,12 +1203,15 @@ async fn handle_connect(
     relay_tunnel(&mut client, &mut upstream, state, &mut shutdown).await
 }
 
-async fn relay_tunnel(
-    client: &mut BufferedStream,
+async fn relay_tunnel<S>(
+    client: &mut BufferedStream<S>,
     upstream: &mut TcpStream,
     state: &ProxyState,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let leftover = client.take_pending();
     let mut relayed = 0u64;
     if !leftover.is_empty() {
@@ -994,6 +1246,10 @@ async fn relay_tunnel(
         let idle_left = state
             .tunnel_idle_timeout
             .saturating_sub(last_activity.elapsed());
+        let lifetime_left = state.tunnel_max_lifetime.saturating_sub(started.elapsed());
+        if lifetime_left.is_zero() {
+            break;
+        }
         if idle_left.is_zero() {
             state
                 .stats
@@ -1001,10 +1257,13 @@ async fn relay_tunnel(
                 .fetch_add(1, Ordering::Relaxed);
             break;
         }
+        let sleep_for = idle_left.min(lifetime_left);
         tokio::select! {
             _ = wait_for_shutdown(shutdown) => break,
-            _ = tokio::time::sleep(idle_left) => {
-                state.stats.tunnel_idle_timeouts.fetch_add(1, Ordering::Relaxed);
+            _ = tokio::time::sleep(sleep_for) => {
+                if idle_left <= lifetime_left {
+                    state.stats.tunnel_idle_timeouts.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             }
             read = client.stream.read(&mut client_buf) => {
@@ -1080,11 +1339,14 @@ fn substitute_counted(text: &str, dest_host: &str, state: &ProxyState) -> Result
     }
 }
 
-async fn handle_forward(
-    mut client: BufferedStream,
+async fn handle_forward<S>(
+    mut client: BufferedStream<S>,
     state: &ProxyState,
     parsed: &ParsedRequest,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     if parsed.chunked {
         write_status(&mut client, 501, "Not Implemented").await;
         return Ok(());
@@ -1284,10 +1546,13 @@ fn check_ip_allowed(state: &ProxyState, ip: IpAddr) -> Result<(), String> {
     Ok(())
 }
 
-async fn read_http_message(
-    stream: &mut BufferedStream,
+async fn read_http_message<S>(
+    stream: &mut BufferedStream<S>,
     skip_body: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut interim = 0usize;
     loop {
         let mut buf = stream.read_head().await.map_err(|err| match err {
@@ -1339,11 +1604,8 @@ async fn read_http_message(
             if interim > MAX_INTERIM_RESPONSES {
                 return Err("upstream malformed".to_string());
             }
-            if let Some(len) = content_length {
-                if len > MAX_BODY_BYTES {
-                    return Err("upstream body too large".to_string());
-                }
-                let _ = stream.read_exact_pending(len).await?;
+            if content_length.unwrap_or(0) != 0 {
+                return Err("upstream malformed".to_string());
             }
             continue;
         }
@@ -1502,7 +1764,10 @@ fn host_specifies_port(host: &str) -> bool {
     }
 }
 
-async fn write_status(client: &mut BufferedStream, code: u16, reason: &str) {
+async fn write_status<S>(client: &mut BufferedStream<S>, code: u16, reason: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let body = reason.as_bytes();
     let msg = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1513,7 +1778,10 @@ async fn write_status(client: &mut BufferedStream, code: u16, reason: &str) {
     lingering_close(client).await;
 }
 
-async fn write_proxy_auth_required(client: &mut BufferedStream) {
+async fn write_proxy_auth_required<S>(client: &mut BufferedStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let msg = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"runner\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = client.stream.write_all(msg.as_bytes()).await;
     lingering_close(client).await;
@@ -1521,7 +1789,10 @@ async fn write_proxy_auth_required(client: &mut BufferedStream) {
 
 /// RFC 9112 lingering close: finish the write half, then drain unread
 /// request bytes so a close does not reset the peer.
-async fn lingering_close(client: &mut BufferedStream) {
+async fn lingering_close<S>(client: &mut BufferedStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut total = client.pending.len().min(65536);
     client.pending.clear();
     let _ = client.stream.flush().await;
@@ -2469,5 +2740,234 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("tunnel limits"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tunnel_lifetime_shorter_than_idle_closes_without_idle_count() {
+        let mock = spawn_echo_server().await;
+        let mut config = connect_config(mock);
+        config.tunnel_idle_timeout = Duration::from_secs(2);
+        config.tunnel_max_lifetime = Duration::from_millis(150);
+        let handle = start_proxy(config).await;
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        let started = Instant::now();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(handle.stats().tunnel_idle_timeouts, 0);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn interim_continue_with_nonzero_content_length_fails_closed() {
+        let (mut client, server) = connected_pair().await;
+        client
+            .write_all(b"HTTP/1.1 100 Continue\r\nContent-Length: 1\r\n\r\nxHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut buffered = BufferedStream::new(server);
+        let err = read_http_message(&mut buffered, false).await.unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_pending_read_head_emits_no_bad_request() {
+        let handle = start_proxy(SecretProxyConfig::default()).await;
+        let mut stream = TcpStream::connect(handle.addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let shutdown = tokio::spawn(handle.shutdown());
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut buf)).await;
+        shutdown.await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(!text.contains("400"), "{text}");
+    }
+
+    #[cfg(unix)]
+    async fn uds_exchange(path: &std::path::Path, request: &str) -> String {
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_proxy_enforces_auth_substitution_stats_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (mock, _task) = spawn_http_mock(Arc::clone(&hits)).await;
+        let mut override_map = HashMap::new();
+        override_map.insert("api.example.com".to_string(), mock);
+        override_map.insert("evil.example.com".to_string(), mock);
+        let handle = SecretProxyHandle::start_uds(SecretProxyConfig {
+            bindings: vec![binding("api.example.com", "uds-secret-value")],
+            host_override: override_map,
+            allow_loopback_upstream_for_test: true,
+            ..SecretProxyConfig::default()
+        })
+        .await
+        .unwrap();
+        let socket = handle.socket_path().unwrap().to_path_buf();
+        let dir = socket.parent().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let placeholder = handle
+            .sandbox_env()
+            .into_iter()
+            .find(|(key, _)| key == "API_TOKEN")
+            .unwrap()
+            .1;
+        let auth = basic_auth(handle.auth_token());
+
+        let missing = uds_exchange(
+            &socket,
+            "GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        )
+        .await;
+        assert!(missing.contains("407"), "{missing}");
+        let bad = uds_exchange(
+            &socket,
+            "GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nProxy-Authorization: Basic nope\r\n\r\n",
+        )
+        .await;
+        assert!(bad.contains("407"), "{bad}");
+
+        let ok = uds_exchange(
+            &socket,
+            &format!(
+                "GET http://api.example.com/v1 HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {placeholder}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(ok.contains("200"), "{ok}");
+        assert!(!ok.contains("uds-secret-value"), "{ok}");
+
+        let cross = uds_exchange(
+            &socket,
+            &format!(
+                "GET http://evil.example.com/v1 HTTP/1.1\r\nHost: evil.example.com\r\nAuthorization: Bearer {placeholder}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(cross.contains("403"), "{cross}");
+
+        let stats = handle.stats();
+        assert!(stats.auth_failed >= 2, "{stats:?}");
+        assert!(stats.substitutions >= 1, "{stats:?}");
+        assert!(stats.cross_host_refused >= 1, "{stats:?}");
+        handle.shutdown().await;
+        assert!(!socket.exists());
+        assert!(!dir.exists());
+
+        let handle = SecretProxyHandle::start_uds(SecretProxyConfig::default())
+            .await
+            .unwrap();
+        let socket = handle.socket_path().unwrap().to_path_buf();
+        let dir = socket.parent().unwrap().to_path_buf();
+        drop(handle);
+        assert!(!socket.exists());
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vsock_proxy_seam_serves_forward_connect_and_cleans_up() {
+        let dir = runner_core::test_support::TempDir::new("ag2-vsock").unwrap();
+        let base = dir.path().join("vsock");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (http_mock, _http) = spawn_http_mock(Arc::clone(&hits)).await;
+        let echo = spawn_echo_server().await;
+        let mut override_map = HashMap::new();
+        override_map.insert("api.example.com".to_string(), http_mock);
+        override_map.insert("evil.example.com".to_string(), http_mock);
+        let handle = serve_vsock_proxy(
+            &base,
+            SecretProxyConfig {
+                bindings: vec![binding("api.example.com", "vsock-secret-value")],
+                host_override: override_map,
+                allow_loopback_upstream_for_test: true,
+                allow_connect_ports: vec![echo.port(), 443],
+                ..SecretProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let socket = handle.socket_path().unwrap().to_path_buf();
+        assert_eq!(socket.file_name().unwrap().to_string_lossy(), "vsock_5001");
+        assert!(socket.exists());
+        let placeholder = handle
+            .sandbox_env()
+            .into_iter()
+            .find(|(key, _)| key == "API_TOKEN")
+            .unwrap()
+            .1;
+        let auth = basic_auth(handle.auth_token());
+        let ok = uds_exchange(
+            &socket,
+            &format!(
+                "GET http://api.example.com/v1 HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {placeholder}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(ok.contains("200"), "{ok}");
+        assert!(!ok.contains("vsock-secret-value"), "{ok}");
+        let cross = uds_exchange(
+            &socket,
+            &format!(
+                "GET http://evil.example.com/v1 HTTP/1.1\r\nHost: evil.example.com\r\nAuthorization: Bearer {placeholder}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(cross.contains("403"), "{cross}");
+
+        let mut override_map = HashMap::new();
+        override_map.insert("api.example.com".to_string(), echo);
+        let connect_handle = serve_vsock_proxy(
+            &dir.path().join("vsock-connect"),
+            SecretProxyConfig {
+                host_override: override_map,
+                allow_loopback_upstream_for_test: true,
+                allow_connect_ports: vec![echo.port(), 443],
+                ..SecretProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let connect_socket = connect_handle.socket_path().unwrap().to_path_buf();
+        let mut stream = UnixStream::connect(&connect_socket).await.unwrap();
+        let req = format!(
+            "CONNECT api.example.com:{} HTTP/1.1\r\nHost: api.example.com:{}\r\nProxy-Authorization: {}\r\n\r\n",
+            echo.port(),
+            echo.port(),
+            basic_auth(connect_handle.auth_token())
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut head = vec![0u8; 128];
+        let n = stream.read(&mut head).await.unwrap();
+        let text = String::from_utf8_lossy(&head[..n]);
+        assert!(text.contains("200"), "{text}");
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        let started = Instant::now();
+        connect_handle.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!connect_socket.exists());
+
+        handle.shutdown().await;
+        assert!(!socket.exists());
     }
 }
