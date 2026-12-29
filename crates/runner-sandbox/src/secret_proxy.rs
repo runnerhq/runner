@@ -1234,6 +1234,13 @@ where
         match guard_connect_sni(&mut client, state, &host, &mut shutdown).await {
             Ok(Some(initial)) => {
                 if !initial.is_empty() {
+                    if initial.len() as u64 > state.tunnel_max_bytes {
+                        state
+                            .stats
+                            .tunnel_byte_limit_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     upstream
                         .write_all(&initial)
                         .await
@@ -1417,78 +1424,70 @@ where
 {
     let started = Instant::now();
     let mut last_activity = Instant::now();
-    let first = read_connect_byte(client, state, started, &mut last_activity, shutdown).await?;
-    let Some(first) = first else {
-        return Ok(None);
-    };
-    if first != 0x16 {
-        client.pending.insert(0, first);
+    if !fill_connect_pending(client, state, started, &mut last_activity, shutdown, 1).await? {
         return Ok(None);
     }
-    let mut record = vec![first];
-    while record.len() < 5 {
-        let Some(byte) =
-            read_connect_byte(client, state, started, &mut last_activity, shutdown).await?
-        else {
-            return Err("domain refused".to_string());
-        };
-        record.push(byte);
+    if client.pending[0] != 0x16 {
+        return Ok(None);
     }
-    let record_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    if !fill_connect_pending(client, state, started, &mut last_activity, shutdown, 5).await? {
+        return Err("domain refused".to_string());
+    }
+    let record_len = u16::from_be_bytes([client.pending[3], client.pending[4]]) as usize;
     let need = 5usize
         .checked_add(record_len)
         .ok_or_else(|| "domain refused".to_string())?;
     if need > MAX_TLS_INSPECT_BYTES {
         return Err("domain refused".to_string());
     }
-    while record.len() < need {
-        let Some(byte) =
-            read_connect_byte(client, state, started, &mut last_activity, shutdown).await?
-        else {
-            return Err("domain refused".to_string());
-        };
-        record.push(byte);
+    if !fill_connect_pending(client, state, started, &mut last_activity, shutdown, need).await? {
+        return Err("domain refused".to_string());
     }
+    let record = client.pending[..need].to_vec();
+    client.pending.drain(..need);
     let sni = parse_tls_client_hello_sni(&record).map_err(|_| "domain refused".to_string())?;
     check_connect_sni(sni.as_deref(), connect_host, &state.allowed_domains)?;
     Ok(Some(record))
 }
 
-async fn read_connect_byte<S>(
+/// Read CONNECT preface bytes into `client.pending` until `need` bytes
+/// are buffered. Trailing bytes stay in `pending` for the tunnel relay.
+/// Returns `Ok(false)` on EOF, idle timeout, lifetime expiry, or shutdown.
+async fn fill_connect_pending<S>(
     client: &mut BufferedStream<S>,
     state: &ProxyState,
     started: Instant,
     last_activity: &mut Instant,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<Option<u8>, String>
+    need: usize,
+) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    if !client.pending.is_empty() {
-        *last_activity = Instant::now();
-        return Ok(Some(client.pending.remove(0)));
-    }
-    let lifetime_left = state.tunnel_max_lifetime.saturating_sub(started.elapsed());
-    let idle_left = state
-        .tunnel_idle_timeout
-        .saturating_sub(last_activity.elapsed());
-    if lifetime_left.is_zero() || idle_left.is_zero() {
-        return Ok(None);
-    }
-    let mut byte = [0u8; 1];
-    tokio::select! {
-        _ = wait_for_shutdown(shutdown) => Ok(None),
-        _ = tokio::time::sleep(idle_left.min(lifetime_left)) => Ok(None),
-        read = client.stream.read(&mut byte) => {
-            match read {
-                Ok(0) | Err(_) => Ok(None),
-                Ok(_) => {
-                    *last_activity = Instant::now();
-                    Ok(Some(byte[0]))
+    while client.pending.len() < need {
+        let lifetime_left = state.tunnel_max_lifetime.saturating_sub(started.elapsed());
+        let idle_left = state
+            .tunnel_idle_timeout
+            .saturating_sub(last_activity.elapsed());
+        if lifetime_left.is_zero() || idle_left.is_zero() {
+            return Ok(false);
+        }
+        let mut chunk = [0u8; HEADER_READ_CHUNK];
+        tokio::select! {
+            _ = wait_for_shutdown(shutdown) => return Ok(false),
+            _ = tokio::time::sleep(idle_left.min(lifetime_left)) => return Ok(false),
+            read = client.stream.read(&mut chunk) => {
+                match read {
+                    Ok(0) | Err(_) => return Ok(false),
+                    Ok(n) => {
+                        client.pending.extend_from_slice(&chunk[..n]);
+                        *last_activity = Instant::now();
+                    }
                 }
             }
         }
     }
+    Ok(true)
 }
 
 async fn relay_tunnel<S>(
@@ -3593,6 +3592,44 @@ mod tests {
             .unwrap();
         assert_eq!(&echoed, b"ping");
         assert_eq!(&*captured.lock().unwrap(), b"ping");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connect_sni_guard_enforces_byte_cap_and_keeps_trailing_bytes() {
+        let hello = client_hello_with_sni("api.example.com");
+        assert!(hello.len() > 8, "hello len {}", hello.len());
+
+        let (mock, captured) = spawn_capture_server().await;
+        let mut config = sni_connect_config(mock);
+        config.tunnel_max_bytes = 8;
+        let handle = start_proxy(config).await;
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        stream.write_all(&hello).await.unwrap();
+        let mut buf = [0u8; 8];
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(handle.stats().tunnel_byte_limit_hits >= 1);
+        handle.shutdown().await;
+
+        let (mock, captured) = spawn_capture_server().await;
+        let mut config = sni_connect_config(mock);
+        // The relay counts both directions, so the ceiling covers the
+        // ClientHello, the trailing bytes, and the echoed copy.
+        config.tunnel_max_bytes = ((hello.len() + 4) * 2) as u64;
+        let handle = start_proxy(config).await;
+        let mut stream = open_connect_tunnel(&handle, mock).await;
+        let mut packet = hello.clone();
+        packet.extend_from_slice(b"PING");
+        stream.write_all(&packet).await.unwrap();
+        let mut echoed = vec![0u8; packet.len()];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, packet);
+        assert_eq!(&*captured.lock().unwrap(), &packet);
         handle.shutdown().await;
     }
 }

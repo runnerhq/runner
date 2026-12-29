@@ -15,7 +15,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::auth::{grant_expired, Grant, OidcManager, Role, SessionStore};
-use super::fleet::{FleetRegistry, HeartbeatPayload, RunnerRegistration};
+use super::fleet::{
+    FleetRegistry, HeartbeatPayload, LiveRefresh, RegisterRefusal, RunnerRegistration,
+};
 
 /// Paid control-plane entitlements, snapshotted from the license
 /// at construction. Defaults to none (fail-closed): HA and OIDC
@@ -430,19 +432,37 @@ async fn register_runner(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("");
-    if state.fleet.is_live(&registration.runner_id).await {
-        if !state
-            .fleet
-            .authenticate(&registration.runner_id, presented)
-            .await
-        {
+    // Liveness, the node-bearer check, and the refresh share one
+    // write lock. A live id never falls through to Operator auth.
+    match state
+        .fleet
+        .refresh_live_registration(&registration, presented)
+        .await
+    {
+        LiveRefresh::Refreshed(token) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "runner_id": registration.runner_id, "token": token })),
+            )
+                .into_response();
+        }
+        LiveRefresh::Unauthorized => {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "bad or missing bearer token" })),
             )
                 .into_response();
         }
-    } else if let Err(response) = authorize(&headers, &state, Role::Operator).await {
+        LiveRefresh::EmptyId => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "runner_id must not be empty" })),
+            )
+                .into_response();
+        }
+        LiveRefresh::Absent => {}
+    }
+    if let Err(response) = authorize(&headers, &state, Role::Operator).await {
         return *response;
     }
     if registration.runner_id.trim().is_empty() {
@@ -452,9 +472,20 @@ async fn register_runner(
         )
             .into_response();
     }
-    let token = match state.fleet.try_register(registration.clone()).await {
+    let token = match state
+        .fleet
+        .register_absent_or_refresh_live(registration.clone(), presented)
+        .await
+    {
         Ok(token) => token,
-        Err(err) => {
+        Err(RegisterRefusal::Unauthorized) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "bad or missing bearer token" })),
+            )
+                .into_response();
+        }
+        Err(RegisterRefusal::CapExceeded(err)) => {
             audit_mutation(
                 &state,
                 crate::audit::LogLevel::Warn,
@@ -5108,6 +5139,84 @@ mod tests {
             entry.event.message
         );
         assert_eq!(entry.fence_term, Some(lease.term));
+    }
+
+    #[tokio::test]
+    async fn live_runner_cannot_be_hijacked_by_an_operator() {
+        use super::super::fleet::RunnerRegistration;
+        let dir = runner_core::test_support::TempDir::new("srv-reg-live").unwrap();
+        let state = AppState::new(
+            FleetRegistry::with_ttl(std::time::Duration::from_millis(80)),
+            SessionStore::new(std::time::Duration::from_secs(3600)),
+            None,
+            Some("fleet-operator".to_string()),
+            None,
+            Some(dir.path().join("audit.log")),
+        );
+        let registration = |host: &str| RunnerRegistration {
+            runner_id: "r-live".to_string(),
+            hostname: host.to_string(),
+            capacity: 4,
+            supported_providers: vec!["github".to_string()],
+            compute_units: None,
+            gpu_slice_count: None,
+        };
+        let (status, body) = response_json(
+            super::register_runner(
+                axum::extract::State(state.clone()),
+                bearer("fleet-operator"),
+                axum::Json(registration("owner")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let token = body["token"].as_str().unwrap().to_string();
+
+        let (status, _) = response_json(
+            super::register_runner(
+                axum::extract::State(state.clone()),
+                bearer("fleet-operator"),
+                axum::Json(registration("hijack")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        let live = state.fleet.active_runners().await;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].registration.hostname, "owner");
+        assert!(state.fleet.authenticate("r-live", &token).await);
+
+        let (status, body) = response_json(
+            super::register_runner(
+                axum::extract::State(state.clone()),
+                bearer(&token),
+                axum::Json(registration("owner")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let refreshed = body["token"].as_str().unwrap().to_string();
+        assert!(state.fleet.authenticate("r-live", &refreshed).await);
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(!state.fleet.is_live("r-live").await);
+        let (status, body) = response_json(
+            super::register_runner(
+                axum::extract::State(state.clone()),
+                bearer("fleet-operator"),
+                axum::Json(registration("rejoined")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let rejoined = body["token"].as_str().unwrap().to_string();
+        assert!(state.fleet.authenticate("r-live", &rejoined).await);
+        let live = state.fleet.active_runners().await;
+        assert_eq!(live[0].registration.hostname, "rejoined");
     }
 
     #[test]

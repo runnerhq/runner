@@ -1538,6 +1538,33 @@ mod tests {
         assert!(resolved.enforced);
     }
 
+    /// Dial once the listener is accepting. `bind` publishes the socket
+    /// path before `listen`, so a connect that waits only for
+    /// `path.exists()` can still see `NotFound` or `ConnectionRefused`.
+    #[cfg(unix)]
+    async fn connect_unix_retry_async(path: &Path) -> tokio::net::UnixStream {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::net::UnixStream::connect(path).await {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "connect {} timed out: {err}",
+                        path.display()
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("connect {}: {err}", path.display()),
+            }
+        }
+    }
+
     fn runtime(tag: &str) -> (runner_core::test_support::TempDir, MachineRuntime) {
         let dir = runner_core::test_support::TempDir::new(tag).unwrap();
         let config = SandboxMachinesConfig {
@@ -2325,12 +2352,7 @@ mod tests {
             let uds = uds.clone();
             async move { crate::vsock::VsockSession::connect(&uds, Duration::from_secs(10)).await }
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !listen_path.exists() {
-            assert!(std::time::Instant::now() < deadline, "listener never bound");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let guest = tokio::net::UnixStream::connect(&listen_path).await.unwrap();
+        let guest = connect_unix_retry_async(&listen_path).await;
         let mut session = dialed.await.unwrap().unwrap();
 
         // Unknown machine, empty argv, wrong backend, unrunning
@@ -2412,12 +2434,7 @@ mod tests {
             let uds = uds.clone();
             async move { crate::vsock::VsockSession::connect(&uds, Duration::from_secs(10)).await }
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !listen_path.exists() {
-            assert!(std::time::Instant::now() < deadline, "listener never bound");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let guest = tokio::net::UnixStream::connect(&listen_path).await.unwrap();
+        let guest = connect_unix_retry_async(&listen_path).await;
         let (guest_reader, mut guest_writer) = guest.into_split();
         let mut guest_lines = tokio::io::BufReader::new(guest_reader).lines();
         let mut session = dialed.await.unwrap().unwrap();

@@ -168,6 +168,28 @@ struct RunnerRecord {
     gpu_slice_count: Option<u32>,
 }
 
+/// Outcome of a live-id refresh attempted under the registry write lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveRefresh {
+    /// The id was live and the node bearer matched; carries the new token.
+    Refreshed(String),
+    /// The id was live and the presented bearer was missing or wrong.
+    Unauthorized,
+    /// The id was live and the bearer matched, but `runner_id` is empty.
+    EmptyId,
+    /// No unexpired row exists for this id.
+    Absent,
+}
+
+/// Refusal from [`FleetRegistry::register_absent_or_refresh_live`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterRefusal {
+    /// The id became live and the presented bearer is not the node token.
+    Unauthorized,
+    /// A new id would exceed `max_nodes`.
+    CapExceeded(String),
+}
+
 /// Thread-safe fleet registry with heartbeat TTL eviction.
 pub struct FleetRegistry {
     ttl: Duration,
@@ -254,24 +276,24 @@ impl FleetRegistry {
         Instant::now().duration_since(record.last_heartbeat) < self.ttl
     }
 
-    /// Register under the optional `max_nodes` cap.
-    ///
-    /// Expired rows are dropped first. Re-registering a live id is allowed
-    /// only after the HTTP layer has checked the current node bearer.
-    /// A new id at the cap returns an error (the HTTP layer maps it to 403).
-    pub async fn try_register(&self, registration: RunnerRegistration) -> Result<String, String> {
-        let mut guard = self.runners.write().await;
-        let now = Instant::now();
-        guard.retain(|_, record| now.duration_since(record.last_heartbeat) < self.ttl);
-        let known = guard.contains_key(&registration.runner_id);
-        if !known {
-            if let Some(limit) = self.max_nodes {
-                if guard.len() >= limit {
-                    return Err(format!("fleet max_nodes {limit} reached"));
-                }
-            }
+    /// Compare a presented bearer with the stored node token in
+    /// constant time, then accept a live cluster HMAC when configured.
+    fn bearer_matches(&self, record: &RunnerRecord, runner_id: &str, token: &str) -> bool {
+        if super::tenants::constant_time_eq(record.token.as_bytes(), token.as_bytes()) {
+            return true;
         }
-        let token = Self::mint_token(self.token_secret.as_deref(), &registration.runner_id);
+        match self.token_secret.as_deref() {
+            Some(secret) => verify_fleet_token(secret, token, runner_id, fleet_unix_ms()),
+            None => false,
+        }
+    }
+
+    fn store_registration(
+        guard: &mut HashMap<String, RunnerRecord>,
+        registration: RunnerRegistration,
+        token_secret: Option<&str>,
+    ) -> String {
+        let token = Self::mint_token(token_secret, &registration.runner_id);
         let compute_units = registration.compute_units;
         let gpu_slice_count = registration.gpu_slice_count;
         guard.insert(
@@ -287,7 +309,98 @@ impl FleetRegistry {
                 gpu_slice_count,
             },
         );
-        Ok(token)
+        token
+    }
+
+    fn drop_expired(guard: &mut HashMap<String, RunnerRecord>, ttl: Duration) {
+        let now = Instant::now();
+        guard.retain(|_, record| now.duration_since(record.last_heartbeat) < ttl);
+    }
+
+    /// Register under the optional `max_nodes` cap.
+    ///
+    /// Expired rows are dropped first. Re-registering a live id is allowed
+    /// only after the HTTP layer has checked the current node bearer.
+    /// A new id at the cap returns an error (the HTTP layer maps it to 403).
+    pub async fn try_register(&self, registration: RunnerRegistration) -> Result<String, String> {
+        let mut guard = self.runners.write().await;
+        Self::drop_expired(&mut guard, self.ttl);
+        let known = guard.contains_key(&registration.runner_id);
+        if !known {
+            if let Some(limit) = self.max_nodes {
+                if guard.len() >= limit {
+                    return Err(format!("fleet max_nodes {limit} reached"));
+                }
+            }
+        }
+        Ok(Self::store_registration(
+            &mut guard,
+            registration,
+            self.token_secret.as_deref(),
+        ))
+    }
+
+    /// Refresh a live runner under one write lock.
+    ///
+    /// Liveness, the constant-time node-bearer check, and the
+    /// registration update happen together so a concurrent insert
+    /// cannot slip between `is_live` and `try_register`. A missing
+    /// or expired id returns [`LiveRefresh::Absent`] without mutating.
+    pub async fn refresh_live_registration(
+        &self,
+        registration: &RunnerRegistration,
+        presented: &str,
+    ) -> LiveRefresh {
+        let mut guard = self.runners.write().await;
+        let now = Instant::now();
+        let Some(record) = guard.get(&registration.runner_id) else {
+            return LiveRefresh::Absent;
+        };
+        if now.duration_since(record.last_heartbeat) >= self.ttl {
+            return LiveRefresh::Absent;
+        }
+        if !self.bearer_matches(record, &registration.runner_id, presented) {
+            return LiveRefresh::Unauthorized;
+        }
+        if registration.runner_id.trim().is_empty() {
+            return LiveRefresh::EmptyId;
+        }
+        LiveRefresh::Refreshed(Self::store_registration(
+            &mut guard,
+            registration.clone(),
+            self.token_secret.as_deref(),
+        ))
+    }
+
+    /// Insert a new or expired id, or refresh it when it became live.
+    ///
+    /// The caller has already authorized an Operator for an absent id.
+    /// The write lock re-checks liveness: a node that registered in
+    /// the meantime still needs its current bearer, so an Operator
+    /// token cannot take the live id over.
+    pub async fn register_absent_or_refresh_live(
+        &self,
+        registration: RunnerRegistration,
+        presented: &str,
+    ) -> Result<String, RegisterRefusal> {
+        let mut guard = self.runners.write().await;
+        Self::drop_expired(&mut guard, self.ttl);
+        if let Some(record) = guard.get(&registration.runner_id) {
+            if !self.bearer_matches(record, &registration.runner_id, presented) {
+                return Err(RegisterRefusal::Unauthorized);
+            }
+        } else if let Some(limit) = self.max_nodes {
+            if guard.len() >= limit {
+                return Err(RegisterRefusal::CapExceeded(format!(
+                    "fleet max_nodes {limit} reached"
+                )));
+            }
+        }
+        Ok(Self::store_registration(
+            &mut guard,
+            registration,
+            self.token_secret.as_deref(),
+        ))
     }
 
     /// True when the bearer token matches the registered node.
@@ -300,13 +413,7 @@ impl FleetRegistry {
         let Some(record) = guard.get(runner_id) else {
             return false;
         };
-        if record.token == token {
-            return true;
-        }
-        match self.token_secret.as_deref() {
-            Some(secret) => verify_fleet_token(secret, token, runner_id, fleet_unix_ms()),
-            None => false,
-        }
+        self.bearer_matches(record, runner_id, token)
     }
 
     /// Record a heartbeat; unknown ids are rejected. `Some`
