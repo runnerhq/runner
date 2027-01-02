@@ -18,7 +18,7 @@ Use the repository’s instructions for **runner init** to select your organizat
 
 Enable SSH, an encrypted way to use the remote computer. Verify its identity with the owner or provider before signing in. Install Runner there, choose one computer as the coordinator and follow the [fleet setup instructions](https://github.com/runnerhq/runner) to register the worker with that coordinator. Check that it appears in the fleet before assigning jobs. Use an encrypted tunnel rather than sending credentials over plain HTTP. Keep management ports off the public internet.
 
-## Connect the web app
+<h2 id="connect-the-web-app">Connect the web app</h2>
 
 Set NEXT_PUBLIC_RUNNER_API_URL to the trusted HTTPS origin of your Runner service before building the frontend. Do not include credentials. The service must accept requests from this site and provide a secure, browser-managed session cookie. The web app checks identity at /api/v1/whoami. A local dashboard session on a different host does not automatically sign you in here. Account and billing services need separate backend support.
 

@@ -2,11 +2,18 @@
 import { useState, useRef, type ReactNode } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import type { Result } from "@/lib/api";
-export function Offline() {
+export function Offline({
+  message = "Not connected. This service is unavailable.",
+  href = "/docs",
+  linkLabel = "Read the setup guide",
+}: {
+  message?: string;
+  href?: string;
+  linkLabel?: string;
+} = {}) {
   return (
     <p className="notice">
-      Not connected. This service is unavailable.{" "}
-      <a href="/docs">Read the setup guide</a>.
+      {message} <a href={href}>{linkLabel}</a>.
     </p>
   );
 }

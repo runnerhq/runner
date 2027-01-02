@@ -19,7 +19,11 @@ export async function generateMetadata({ params }: Props) {
   return {
     title:
       title(path) ??
-      path.charAt(0).toUpperCase() + path.slice(1).replaceAll("-", " "),
+      (path === "faq"
+        ? "FAQ"
+        : path === "404"
+          ? "404"
+          : path.charAt(0).toUpperCase() + path.slice(1).replaceAll("-", " ")),
     robots: title(path) ? { index: false } : undefined,
   };
 }

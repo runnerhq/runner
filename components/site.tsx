@@ -88,23 +88,27 @@ export function Site({
         <div className="wrap flex flex-wrap justify-between gap-8">
           <Brand />
           <div className="links">
+            <h2 className="footer-heading">Product</h2>
             <a href="/product">Product</a>
             <a href="/use-cases">Use cases</a>
             <a href="/pricing">Pricing</a>
             <a href="/security">Security</a>
           </div>
           <div className="links">
+            <h2 className="footer-heading">Docs</h2>
             <a href="/docs">Docs</a>
             <a href="/faq">FAQ</a>
             <a href={repo}>GitHub</a>
             <a href={repo + "/releases"}>Releases</a>
           </div>
           <div className="links">
+            <h2 className="footer-heading">Project</h2>
             <a href="/about">About</a>
             <a href="/support">Support</a>
             <a href="/schedule">Schedule a call</a>
           </div>
           <div className="links">
+            <h2 className="footer-heading">Legal</h2>
             <a href="/privacy">Privacy</a>
             <a href="/terms">Terms</a>
           </div>

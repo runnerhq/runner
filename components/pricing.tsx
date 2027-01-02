@@ -2,27 +2,44 @@
 import { useState } from "react";
 import { teamPrice } from "@/lib/pricing";
 const plans = ["Individual", "Team Starter", "Team", "Enterprise"];
-const features = [
-  ["Unlimited builds and tests", "Basic device network"],
-  [],
-  [
-    "Central control panel",
-    "Roles and permissions",
-    "Usage policies and quotas",
-    "Cost tracking by team or project",
-    "Shared setup templates",
-    "Offline license keys",
-    "Standard support",
-  ],
-  [
-    "Automatic backup hub",
-    "Company single sign-in",
-    "Tamper-evident audit trail",
-    "Offline keys for disconnected networks and perpetual use",
-    "Multi-team controls",
-    "Dedicated onboarding",
-    "Priority support",
-  ],
+const features: {
+  name: string;
+  included: [boolean, boolean, boolean, boolean];
+}[] = [
+  { name: "Unlimited builds and tests", included: [true, true, true, true] },
+  { name: "Basic device network", included: [true, true, true, true] },
+  {
+    name: "Single-user terminal, browser and desktop",
+    included: [true, true, true, true],
+  },
+  { name: "Parallel task groups", included: [true, true, true, true] },
+  {
+    name: "Shared takeover and team roles",
+    included: [false, false, true, true],
+  },
+  { name: "Central control panel", included: [false, false, true, true] },
+  { name: "Roles and permissions", included: [false, false, true, true] },
+  { name: "Usage policies and quotas", included: [false, false, true, true] },
+  {
+    name: "Cost tracking by team or project",
+    included: [false, false, true, true],
+  },
+  { name: "Shared setup templates", included: [false, false, true, true] },
+  { name: "Offline license keys", included: [false, false, true, true] },
+  { name: "Standard support", included: [false, false, true, true] },
+  { name: "Automatic backup hub", included: [false, false, false, true] },
+  { name: "Company single sign-in", included: [false, false, false, true] },
+  {
+    name: "Tamper-evident audit trail (including takeover records)",
+    included: [false, false, false, true],
+  },
+  {
+    name: "Offline keys for disconnected networks and perpetual use",
+    included: [false, false, false, true],
+  },
+  { name: "Multi-team controls", included: [false, false, false, true] },
+  { name: "Dedicated onboarding", included: [false, false, false, true] },
+  { name: "Priority support", included: [false, false, false, true] },
 ];
 const money = (value: number) =>
   value.toLocaleString("en-US", {
@@ -49,12 +66,42 @@ export function Pricing({ upgrade = false }: { upgrade?: boolean }) {
   return (
     <div className="stack">
       <p>
-        Every plan includes isolated builds, tests and single-user terminal,
-        browser and desktop access on your own computers and servers. Run
-        automated tasks in parallel. Shared takeover, team roles and takeover
-        audit records require Team or Enterprise. Runner charges no per-minute
-        fees. You pay your hardware or cloud provider directly.
+        Every plan includes unlimited builds, tests, and single-user terminal,
+        browser, and desktop access on your own hardware. Parallel automated
+        tasks are included. Shared takeover and team roles require Team or
+        Enterprise. Tamper-evident takeover audit records require Enterprise.
+        Runner charges no per-minute fees. You pay your hardware or cloud
+        provider directly.
       </p>
+      <div className="cols plans">
+        {[
+          "Free forever for solo developers, students and hobbyists. Up to five personal computers, no card or expiration. Run locally, connect a private network and use the basic local view offline without usage tracking.",
+          "Free core features for companies evaluating the software on up to five devices. Run jobs and connect devices without central controls or priority support.",
+          "For 6 to 50 devices, or smaller teams that need permissions. Includes Starter plus central controls, policies, cost tracking, templates, offline keys and standard support.",
+          "A flat annual license based on device count for 51 or more devices with no upper limit, or smaller teams needing extra controls. Includes Team plus the Enterprise features below. Invoices and purchase orders supported.",
+        ].map((p, i) => (
+          <div key={p}>
+            <h3>{plans[i]}</h3>
+            <p className="text-2xl font-semibold">
+              {i < 2
+                ? "$0"
+                : i === 2
+                  ? annual
+                    ? "From $180 per year"
+                    : "From $19 per month"
+                  : "Custom annual quote"}
+            </p>
+            <p>{p}</p>
+            <a href={i ? "/schedule" : "/docs"}>
+              {i === 0
+                ? "Read getting started"
+                : i === 1
+                  ? "Request 30-day evaluation"
+                  : "Schedule a call"}
+            </a>
+          </div>
+        ))}
+      </div>
       <section className="panel calculator">
         <div className="stack">
           <h2>Team calculator</h2>
@@ -94,6 +141,12 @@ export function Pricing({ upgrade = false }: { upgrade?: boolean }) {
               <div>
                 <strong className="price">{money(total)}</strong> per {period}
               </div>
+              {count >= 1 && count <= 5 && (
+                <p>
+                  Core features are free ($0) for up to 5 devices. This Team
+                  price adds central controls, roles, and shared takeover.
+                </p>
+              )}
               <p>
                 {money(total / count)} per device per {period}.
                 {annual &&
@@ -125,35 +178,6 @@ export function Pricing({ upgrade = false }: { upgrade?: boolean }) {
           .
         </strong>
       )}
-      <div className="cols plans">
-        {[
-          "Free forever for solo developers, students and hobbyists. Up to five personal computers, no card or expiration. Run locally, connect a private network and use the basic local view offline without usage tracking.",
-          "Free core features for companies evaluating the software on up to five devices. Run jobs and connect devices without central controls or priority support.",
-          "For 6 to 50 devices, or smaller teams that need permissions. Includes Starter plus central controls, policies, cost tracking, templates, offline keys and standard support.",
-          "A flat annual license based on device count for 51 or more devices with no upper limit, or smaller teams needing extra controls. Includes Team plus the Enterprise features below. Invoices and purchase orders supported.",
-        ].map((p, i) => (
-          <div key={p}>
-            <h3>{plans[i]}</h3>
-            <p className="text-2xl font-semibold">
-              {i < 2
-                ? "$0"
-                : i === 2
-                  ? annual
-                    ? "From $180 per year"
-                    : "From $19 per month"
-                  : "Custom annual quote"}
-            </p>
-            <p>{p}</p>
-            <a href={i ? "/schedule" : "/docs"}>
-              {i === 0
-                ? "Read getting started"
-                : i === 1
-                  ? "Request 30-day evaluation"
-                  : "Schedule a call"}
-            </a>
-          </div>
-        ))}
-      </div>
       <h2>Compare plans</h2>
       <p>
         All plans support Linux, macOS and Windows. Both free plans exclude
@@ -169,18 +193,16 @@ export function Pricing({ upgrade = false }: { upgrade?: boolean }) {
           </tr>
         </thead>
         <tbody>
-          {features.flatMap((group, start) =>
-            group.map((f) => (
-              <tr key={f}>
-                <th scope="row">{f}</th>
-                {plans.map((p, i) => (
-                  <td key={p} data-label={p}>
-                    {i >= start ? "Included" : "Not included"}
-                  </td>
-                ))}
-              </tr>
-            )),
-          )}
+          {features.map((feature) => (
+            <tr key={feature.name}>
+              <th scope="row">{feature.name}</th>
+              {plans.map((plan, i) => (
+                <td key={plan} data-label={plan}>
+                  {feature.included[i] ? "Included" : "Not included"}
+                </td>
+              ))}
+            </tr>
+          ))}
         </tbody>
       </table>
       <h2>Try the full controls</h2>

@@ -7,6 +7,11 @@ import { Action, Field, Form, Offline } from "./ui";
 export function Auth({ path }: { path: string }) {
   const login = path === "login",
     register = path === "register";
+  const offlineMessage = login
+    ? "Connect a Runner backend to sign in."
+    : register
+      ? "Connect a Runner backend to create an account."
+      : "Connect a Runner backend to reset your password.";
   const [team, set] = useState(false);
   const { data } = useSWR(login ? "capabilities" : null, api.capabilities);
   return (
@@ -25,7 +30,13 @@ export function Auth({ path }: { path: string }) {
               ? "Create an account"
               : "Reset your password"}
         </h1>
-        {!connected && <Offline />}
+        {!connected && (
+          <Offline
+            message={offlineMessage}
+            href="/docs#connect-the-web-app"
+            linkLabel="Connect the web app"
+          />
+        )}
         <Form
           label={
             login ? "Sign in" : register ? "Create account" : "Send reset link"
