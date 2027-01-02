@@ -1,231 +1,60 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
+<!doctype html>
+<html lang="en"><head><link rel="icon" href="data:,">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>runner fleet dashboard</title>
 <script>
-"use strict";
-/* Paint the saved theme before first render (no flash). */
 try {
-  var t = localStorage.getItem("runner.theme");
-  if (t !== "light" && t !== "dark") {
-    t = (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches)
-      ? "light" : "dark";
-  }
-  document.documentElement.dataset.theme = t;
-} catch (e) { document.documentElement.dataset.theme = "dark"; }
+  const savedTheme = localStorage.getItem("runner.theme");
+  document.documentElement.classList.toggle("dark", savedTheme ? savedTheme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
+} catch {}
 </script>
 <style>
-  :root {
-    --bg0: #05080f; --bg1: #0a1120;
-    --panel: rgba(148, 163, 184, 0.055);
-    --panel-solid: #0c1424; --border: rgba(148, 163, 184, 0.16);
-    --fg: #e9eff8; --muted: #8fa0b5; --faint: #5b6b82;
-    --green: #3ddc84; --yellow: #f5b83d; --red: #ff6b6b;
-    --accent: #38e0c8; --accent2: #7aa8ff;
-    --radius: 14px;
-    color-scheme: dark;
-  }
-  /* Runner design system: light theme mirrors every dark token so
-     components never branch on theme. Toggle persists to localStorage. */
-  [data-theme="light"] {
-    --bg0: #e9eef6; --bg1: #f7fafd;
-    --panel: rgba(255, 255, 255, 0.78);
-    --panel-solid: #ffffff; --border: rgba(15, 35, 70, 0.13);
-    --fg: #0e1626; --muted: #54667e; --faint: #93a3b8;
-    --green: #0d9d61; --yellow: #b97a0c; --red: #d64545;
-    --accent: #0e9f85; --accent2: #2f6fed;
-    color-scheme: light;
-  }
-  [data-theme="light"] body {
-    background:
-      radial-gradient(1100px 420px at 12% -8%, rgba(14, 159, 133, 0.10), transparent 60%),
-      radial-gradient(900px 380px at 88% -6%, rgba(47, 111, 237, 0.10), transparent 60%),
-      linear-gradient(var(--bg1), var(--bg0));
-  }
-  [data-theme="light"] header { background: rgba(255, 255, 255, 0.82); }
-  [data-theme="light"] .badge { background: rgba(15, 35, 70, 0.04); }
-  [data-theme="light"] header input { background: rgba(255, 255, 255, 0.9); }
-  [data-theme="light"] header button {
-    background: linear-gradient(135deg,
-      rgba(14, 159, 133, 0.12), rgba(47, 111, 237, 0.12)); }
-  [data-theme="light"] thead th { background: rgba(247, 250, 253, 0.95); }
-  [data-theme="light"] tbody tr:hover { background: rgba(15, 35, 70, 0.035); }
-  [data-theme="light"] .bar { background: rgba(15, 35, 70, 0.08); }
-  [data-theme="light"] .card { box-shadow: 0 1px 2px rgba(15, 35, 70, 0.06),
-    0 8px 24px rgba(15, 35, 70, 0.06); }
-  [data-theme="light"] .badge.ok { background: rgba(13, 157, 97, 0.10); }
-  [data-theme="light"] .badge.bad { background: rgba(214, 69, 69, 0.10); }
-  [data-theme="light"] .badge.warn { background: rgba(185, 122, 12, 0.12); }
-  [data-theme="light"] .pill { background: rgba(14, 159, 133, 0.12); }
-  [data-theme="light"] main button.btn-danger { color: #b33737; }
-  [data-theme="light"] main button { background: rgba(255, 255, 255, 0.9); }
-  [data-theme="light"] .empty { color: var(--muted); }
-  [data-theme="light"] #conn { background: linear-gradient(90deg, #b3402e, #d6543c, #b3402e); }
-  #theme-toggle { padding: 6px 10px; }
-  #theme-toggle .icon-sun { display: none; }
-  [data-theme="light"] #theme-toggle .icon-sun { display: inline; }
-  [data-theme="light"] #theme-toggle .icon-moon { display: none; }
-  #theme-toggle svg { vertical-align: -2px; }
-  * { box-sizing: border-box; }
-  body { margin: 0; color: var(--fg);
-    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI",
-      Inter, Roboto, "Helvetica Neue", sans-serif;
-    background:
-      radial-gradient(1100px 420px at 12% -8%, rgba(56, 224, 200, 0.10), transparent 60%),
-      radial-gradient(900px 380px at 88% -6%, rgba(122, 168, 255, 0.12), transparent 60%),
-      radial-gradient(700px 500px at 50% 110%, rgba(61, 220, 132, 0.06), transparent 60%),
-      linear-gradient(var(--bg1), var(--bg0));
-    background-attachment: fixed;
-    min-height: 100vh; }
-  header { position: sticky; top: 0; z-index: 20;
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-    padding: 10px 22px; border-bottom: 1px solid var(--border);
-    background: rgba(7, 11, 20, 0.82);
-    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
-  header .logo { display: flex; align-items: center; gap: 10px;
-    font-size: 19px; font-weight: 800; letter-spacing: -0.01em; }
-  header .logo .mark { width: 30px; height: 30px; border-radius: 9px;
-    display: inline-flex; align-items: center; justify-content: center;
-    color: #05080f;
-    background: linear-gradient(135deg, var(--accent), var(--accent2));
-    box-shadow: 0 2px 14px rgba(56, 224, 200, 0.35); }
-  header .logo small { display: block; font-size: 10px; font-weight: 600;
-    color: var(--muted); text-transform: uppercase; letter-spacing: 0.14em; }
-  .badge { display: inline-flex; align-items: center; gap: 7px;
-    font-size: 12px; font-weight: 600; padding: 3px 12px 3px 9px;
-    border-radius: 999px; border: 1px solid var(--border);
-    color: var(--muted); background: rgba(148, 163, 184, 0.06);
-    white-space: nowrap; }
-  .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%;
-    background: var(--faint); flex: none; }
-  .badge.ok { color: var(--green); border-color: rgba(61, 220, 132, 0.45); }
-  .badge.ok::before { background: var(--green);
-    box-shadow: 0 0 8px var(--green); }
-  .badge.bad { color: var(--red); border-color: rgba(255, 107, 107, 0.5); }
-  .badge.bad::before { background: var(--red);
-    box-shadow: 0 0 8px var(--red); }
-  .badge.warn { color: var(--yellow); border-color: rgba(245, 184, 61, 0.45); }
-  .badge.warn::before { background: var(--yellow);
-    box-shadow: 0 0 8px var(--yellow); }
-  #stream.ok::before { animation: pulse 1.6s ease-in-out infinite; }
-  @keyframes pulse { 50% { opacity: 0.35; } }
-  header .spacer { flex: 1; }
-  header .auth { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  header a.sso { color: var(--accent); text-decoration: none; font-size: 13px;
-    font-weight: 600; padding: 4px 6px; border-radius: 6px; }
-  header a.sso:hover { text-decoration: underline; }
-  main { padding: 26px 22px 40px; max-width: 1180px; margin: 0 auto; }
-  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
-  .card { position: relative; background: var(--panel);
-    border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 16px 18px; overflow: hidden; }
-  .kpis .card::after, .meters .card::after { content: ""; position: absolute;
-    top: 0; left: 18px; right: 18px; height: 2px; border-radius: 2px;
-    background: linear-gradient(90deg, transparent, var(--accent), transparent);
-    opacity: 0.55; }
-  .card .label { display: flex; align-items: center; gap: 7px;
-    font-size: 11px; font-weight: 700; color: var(--muted);
-    text-transform: uppercase; letter-spacing: 0.09em; }
-  .card .label svg { opacity: 0.75; flex: none; }
-  .card .value { font-size: 29px; font-weight: 800; letter-spacing: -0.02em;
-    margin-top: 6px; font-variant-numeric: tabular-nums; line-height: 1.1; }
-  section { margin-top: 26px; }
-  section h2 { display: flex; align-items: baseline; gap: 10px;
-    font-size: 13px; font-weight: 700; margin: 0 0 12px; color: var(--fg);
-    text-transform: uppercase; letter-spacing: 0.1em; }
-  section h2::after { content: ""; flex: 1; height: 1px;
-    background: linear-gradient(90deg, var(--border), transparent); }
-  .gauge { margin: 10px 0; }
-  .gauge .row { display: flex; justify-content: space-between;
-    font-size: 13px; margin-bottom: 6px; color: var(--muted); }
-  .gauge .row span:last-child { color: var(--fg); font-weight: 700;
-    font-variant-numeric: tabular-nums; }
-  .bar { height: 12px; border-radius: 999px; padding: 2px;
-    background: rgba(5, 8, 15, 0.7);
-    border: 1px solid var(--border); }
-  .bar > div { height: 100%; border-radius: 999px;
-    background: var(--fill, var(--faint));
-    box-shadow: 0 0 10px var(--fill, transparent);
-    transition: width 0.5s ease; min-width: 0; }
-  .table-card { padding: 6px 0; overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px;
-    min-width: 560px; }
-  th, td { text-align: left; padding: 10px 18px;
-    border-bottom: 1px solid var(--border); }
-  thead th { position: sticky; top: 0; color: var(--muted);
-    font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.08em; background: rgba(12, 20, 36, 0.9); }
-  tbody tr { transition: background 0.15s; }
-  tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
-  tbody tr:last-child td { border-bottom: none; }
-  .empty { color: var(--faint); padding: 22px; text-align: center;
-    font-style: italic; }
-  .pill { display: inline-block; font-size: 12px; font-weight: 700;
-    padding: 1px 10px; border-radius: 999px;
-    color: var(--accent); background: rgba(56, 224, 200, 0.1);
-    border: 1px solid rgba(56, 224, 200, 0.35); }
-  #conn { display: none; text-align: center; padding: 8px;
-    font-size: 13px; font-weight: 600; color: #fff;
-    background: linear-gradient(90deg, #7f2d2d, #b3402e, #7f2d2d); }
-  header input { background: rgba(5, 8, 15, 0.8); border: 1px solid var(--border);
-    color: var(--fg); border-radius: 9px; padding: 6px 12px;
-    font-size: 13px; width: 190px; }
-  header input:focus { outline: none; border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(56, 224, 200, 0.18); }
-  header button { background: linear-gradient(135deg,
-      rgba(56, 224, 200, 0.16), rgba(122, 168, 255, 0.16));
-    border: 1px solid rgba(56, 224, 200, 0.4); color: var(--fg);
-    border-radius: 9px; padding: 6px 14px; font-size: 13px; font-weight: 700;
-    cursor: pointer; }
-  header button:hover { border-color: var(--accent);
-    box-shadow: 0 0 12px rgba(56, 224, 200, 0.25); }
-  main button { background: rgba(148, 163, 184, 0.08);
-    border: 1px solid var(--border); color: var(--fg);
-    border-radius: 8px; padding: 4px 12px; font-size: 12px; font-weight: 600;
-    cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
-  main button:hover:not(:disabled) { border-color: var(--accent);
-    box-shadow: 0 0 10px rgba(56, 224, 200, 0.2); }
-  main button:disabled { opacity: 0.4; cursor: not-allowed; }
-  main button.btn-danger { color: #ffb4b4;
-    border-color: rgba(255, 107, 107, 0.35); }
-  main button.btn-danger:hover:not(:disabled) { border-color: var(--red);
-    box-shadow: 0 0 10px rgba(255, 107, 107, 0.2); }
-  main button:focus-visible, header button:focus-visible,
-  header input:focus-visible, header a.sso:focus-visible {
-    outline: 2px solid var(--accent); outline-offset: 2px; }
-  .meters { display: grid; grid-template-columns: repeat(4, 1fr);
-    gap: 12px; }
-  .rbac { display: grid; grid-template-columns: 1fr 1.5fr; gap: 12px; }
-  .sessrow { display: flex; justify-content: space-between; gap: 12px;
-    padding: 8px 0; border-bottom: 1px solid var(--border);
-    font-size: 13px; }
-  .sessrow:last-child { border-bottom: none; }
-  .sessrow > span:first-child { color: var(--muted); }
-  .sessrow strong { font-size: 14px; text-transform: capitalize; }
-  .matrix td[data-col], .matrix th[data-col] { text-align: center; }
-  .matrix .you { background: rgba(56, 224, 200, 0.10); }
-  [data-theme="light"] .matrix .you { background: rgba(14, 159, 133, 0.10); }
-  .mono { font-variant-numeric: tabular-nums;
-    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-    font-size: 12.5px; }
-  .note { color: var(--faint); font-size: 12px; font-weight: 400;
-    text-transform: none; letter-spacing: normal; }
-  #storewarn { display: none; }
-  .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center;
-    flex-wrap: wrap; }
-  .stack { margin-top: 12px; }
-  #pty-dialog { border: 1px solid var(--border); background: var(--panel-solid);
-    color: var(--fg); border-radius: var(--radius); padding: 16px; width: min(920px, 96vw); }
-  #pty-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+:root{color-scheme:light;--bg:#f6f8fc;--paper:#fff;--ink:#182338;--muted:#596881;--line:#e0e6ef;--blue:#285ee7;--teal:#008679;--amber:#a45308;--wash:#edf3ff;--pad:clamp(22px,3vw,54px);--gap:18px}
+.dark{color-scheme:dark;--bg:#101622;--paper:#182131;--ink:#eef3ff;--line:#2c394c;--muted:#aab9d2;--blue:#88acff;--teal:#55d8c2;--amber:#ffb660;--wash:#213354}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;display:grid;grid-template-columns:clamp(226px,18vw,274px) minmax(0,1fr);background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;min-height:100vh;letter-spacing:-.015em}
+h1,h2,p,dl,dd{margin:0}h1{font-size:25px;letter-spacing:-.04em}h2,summary{font-size:18px;letter-spacing:-.025em;font-weight:650}small,footer,.system,p{font-size:14px;color:var(--muted)}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round;flex:none}
+button,select,input{font:inherit;color:inherit}button,select,.field{background:var(--paper);border:1px solid var(--line);border-radius:9px;min-height:40px;padding:0 10px;font-weight:550;font-size:14px;display:flex;align-items:center;justify-content:center;gap:9px}
+button:not(:disabled),summary{cursor:pointer}button:hover:not(:disabled){background:var(--wash);color:var(--blue)}button:disabled,select:disabled{color:var(--muted);cursor:not-allowed}button:focus-visible,summary:focus-visible,.field:focus-within,.scroll:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+aside{background:var(--paper);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:0 16px;position:sticky;top:0;height:100dvh;overflow:auto}
+.brand,header{min-height:84px;display:flex;align-items:center;gap:10px}.brand{padding-left:14px;font-size:29px;letter-spacing:-.06em;font-weight:780}.mark{display:flex;gap:3px;transform:skew(-23deg);margin:0 4px 0 2px}.mark,.mark:before,.mark:after{height:24px}.mark:before,.mark:after{content:'';width:9px;background:var(--blue);border-radius:2px}.mark:before{height:17px;align-self:end}
+nav{display:grid;gap:6px;margin:22px 0}nav button{border:0;justify-content:start;gap:13px;min-height:46px;color:var(--muted);padding:0 14px;font-size:15px;font-weight:500}nav [aria-current=page]{background:var(--wash);color:var(--blue);font-weight:650}
+.system{margin:auto 12px 24px}.system h2{font-size:14px;color:var(--ink);margin:20px 0 16px}.system dl{display:grid;grid-template-columns:1fr auto;row-gap:15px}.system dd{text-align:right}.system svg,small svg{width:16px;height:16px}.version{display:flex;justify-content:space-between;border-top:1px solid var(--line);padding-top:17px;margin-top:20px}
+.workspace{display:flex;flex-direction:column}header{background:var(--paper);padding:14px var(--pad);border-bottom:1px solid var(--line)}h1{margin-right:auto}.auth,.actions,.title,small,dt,h2,.meter>div,label{display:flex;align-items:center;gap:10px}.field{color:var(--muted);gap:8px}.field svg{width:17px}.field button{border:0;min-height:30px;padding:0 4px;color:var(--muted)}input{width:clamp(110px,12vw,200px);border:0;outline:none;background:none;color:var(--ink);font-weight:400}input::placeholder{color:var(--muted)}#connect{background:#285ee7;border-color:transparent;color:white;padding:0 18px}#sso{color:var(--blue)}.dark #theme-toggle svg:first-child,html:not(.dark) #theme-toggle svg:last-child{display:none}
+main,footer{width:100%;max-width:1500px;margin:0 auto;padding:26px var(--pad)}footer{text-align:center;margin-top:auto;padding-top:10px}
+#banner{display:flex;gap:13px;align-items:center;border-radius:11px;background:color-mix(in srgb,var(--amber) 8%,var(--paper));border:1px solid color-mix(in srgb,var(--amber) 24%,var(--paper));padding:15px 19px;margin-bottom:28px;font-size:14px}#banner svg,#banner strong{color:var(--amber)}#banner span{margin-left:14px;color:var(--ink)}
+section{display:grid;gap:var(--gap)}.title,.metrics>div{justify-content:space-between}.title h2{font-size:21px;letter-spacing:-.035em}.cards,.pair{display:grid;gap:var(--gap);grid-template-columns:repeat(3,minmax(0,1fr))}.pair{grid-template-columns:1.25fr 1fr;margin-top:5px}.access{grid-template-columns:1fr 2fr}
+article,.card,details,dialog{background:var(--paper);border:1px solid var(--line);border-radius:15px;box-shadow:0 2px 4px #10285806,0 1px 2px #10285804;padding:22px 24px}
+.card{position:relative;isolation:isolate;overflow:hidden;--accent:var(--blue);padding:20px 22px}.card:nth-child(2),.card:nth-child(6){--accent:var(--teal)}.card:nth-child(3),.card:nth-child(5){--accent:var(--amber)}.card dt{font-weight:570;gap:12px}.card dt span{display:grid;place-items:center;width:36px;height:36px;background:color-mix(in srgb,var(--accent) 10%,var(--paper));color:var(--accent);border-radius:10px}.card dt svg{width:21px;height:21px}.card dd:not(.model){font-weight:580;font-size:32px;line-height:1.2;margin-top:18px}
+.card:before{content:'';position:absolute;inset:0;z-index:-2;background:radial-gradient(var(--accent) .8px,transparent 1px) 0 0/10px 10px;opacity:.19;mask-image:radial-gradient(ellipse 53% 105% at 93% 85%,black,transparent)}
+.model{position:absolute;right:31px;bottom:22px;width:48px;height:48px;transform:scaleY(.57) rotate(45deg);color:color-mix(in srgb,var(--accent) 53%,var(--paper));z-index:-1}.model i{position:absolute;inset:0;background:color-mix(in srgb,var(--accent) 10%,var(--paper));border:1.5px solid;border-radius:6px;box-shadow:inset 0 0 0 3px color-mix(in srgb,var(--paper) 53%,transparent)}.model i:nth-child(2){transform:translate(-11px,-11px)}.model i:nth-child(3){transform:translate(-22px,-22px)}.servers i,.database i{box-shadow:4px 4px 0 -1px color-mix(in srgb,var(--accent) 22%,var(--paper)),4px 4px 0 currentColor}.database i,.target i{border-radius:50%}.servers i:before,.chip i:before{content:'';position:absolute;inset:7px;border:1px solid;border-radius:3px}.bolt{transform:skew(-25deg);bottom:27px;right:20px}.bolt i{width:14px;transform:translateX(-20px);border-radius:4px}.bolt i:nth-child(2){transform:none}.bolt i:nth-child(3){transform:translateX(20px)}.chip{bottom:28px;outline:3px dashed;outline-offset:2px}.target{bottom:31px;transform:rotate(-24deg) skew(-14deg) scaleX(1.3)}.target i:nth-child(2){transform:scale(.68)}.target i:nth-child(3){transform:scale(.36);background:currentColor}
+article h2 svg{color:var(--blue);width:21px;height:21px}article h2{margin-bottom:18px}.meters{display:grid;gap:19px;padding:2px 0}.meter,.metrics{color:var(--muted)}.meter svg{width:17px}.meter output{margin-left:auto;color:var(--ink)}.track{margin-top:9px;border-radius:3px;height:10px;background:repeating-linear-gradient(90deg,var(--line) 0 6px,transparent 6px 9px)}.metrics>div{display:flex;padding:13px 0;gap:10px}.metrics>div+div{border-top:1px solid var(--line)}.metrics dd{color:var(--ink);overflow-wrap:anywhere}.metrics>div:last-child{padding-bottom:0}.metrics>div:first-child{padding-top:4px}
+.scroll{overflow:auto;margin:12px 0}table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}td,th{padding:12px;border-bottom:1px solid var(--line)}th{font-weight:550}thead{background:var(--bg);color:var(--muted);white-space:nowrap}.empty{text-align:center;color:var(--muted);height:120px}.access td{text-align:center}.access td[aria-label=Allowed]{color:var(--teal);font-weight:700}summary+dl,details article,article>.meter{margin:22px 0}.actions,label{flex-wrap:wrap;margin:16px 0}p{margin-top:10px}dialog{width:min(900px,94%);color:var(--ink)}dialog::backdrop{background:#0b122566;backdrop-filter:blur(4px)}pre,canvas{display:block;width:100%;background:#101622;color:#eef3ff;border-radius:9px}pre{min-height:120px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere}dialog pre{min-height:36vh}
+@media(max-width:1150px){.model{scale:.76;transform-origin:center;right:22px;bottom:19px}.card{padding:17px}.card dt{gap:8px}.cards,.pair{gap:12px}header{flex-wrap:wrap}}
+@media(max-width:990px){body{display:flex;flex-direction:column}aside{display:contents}.brand{background:var(--paper);min-height:66px;padding-left:var(--pad)}nav{margin:0;background:var(--paper);grid-template-columns:repeat(3,1fr);padding:0 var(--pad) 14px;border-bottom:1px solid var(--line)}nav button{font-size:14px;gap:8px;padding:0 8px}.system{order:2;margin:0;padding:16px var(--pad);background:var(--paper)}.system h2{margin:0 0 10px}.system dl{grid-template-columns:repeat(3,1fr auto);gap:12px}.version{margin-top:12px;padding-top:12px}#theme-toggle{position:absolute;top:13px;right:var(--pad)}header{min-height:70px}h1{font-size:22px}.workspace{flex:1}.access{grid-template-columns:1fr}.model{scale:.65;bottom:17px}.card dt{font-size:14px}.card dd:not(.model){margin-top:22px}}
+@media(max-width:720px){:root{--pad:16px;--gap:14px}nav,.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}nav{gap:3px}nav button{font-size:14px;min-height:40px;letter-spacing:-.03em;padding:0 4px;gap:6px}nav svg{width:16px}.pair{grid-template-columns:1fr}header{gap:8px}h1{width:100%}.auth{flex:1}.field{flex:1}input{flex:1}#connect{padding:0 11px}main{padding-top:16px}#banner{align-items:start;margin-bottom:20px;padding:12px;gap:9px}#banner span{display:block;margin:3px 0 0}.title h2{font-size:18px}small{gap:6px}.card{padding:13px}.card dt{flex-direction:column;align-items:start}.card dt span{width:31px;height:31px}.card dd:not(.model){font-size:25px;margin-top:8px}.model{scale:.55;bottom:auto;top:9px;right:8px}.bolt,.target{top:5px}.bolt{right:3px}article,details,dialog{padding:16px}.system dl{grid-template-columns:1fr auto}.empty{text-align:left}th,td{padding:9px}.auth:has(a:not([hidden])){flex-wrap:wrap}.auth a:not([hidden]){width:100%}}
+
+@media(min-width:991px) and (max-height:720px){
+  .brand{min-height:62px}nav{margin:8px 0;gap:3px}nav button{min-height:40px}
+  .system{margin-bottom:14px}.system h2{margin:10px 0}.system dl{row-gap:8px}.version{margin-top:12px;padding-top:10px}
+}
+@media(max-width:990px){#signout span{display:none}}
+header,.actions{flex-wrap:wrap}
+.card dd,.metrics dd,p,pre{overflow-wrap:anywhere}
+td button{display:inline-flex;margin:2px;min-height:32px}
+.you{background:var(--wash);color:var(--blue)}
+.ok{color:var(--teal)}.warn,.bad,.danger{color:var(--amber)}
+pre{white-space:pre-wrap}
+progress.track{display:block;width:100%;border:0;accent-color:var(--teal)}
+progress.warn{accent-color:var(--amber)}progress.bad{accent-color:#d94a47}
+dialog{color:var(--ink);width:min(920px,96vw)}
+dialog::backdrop{background:#0009}
+dialog .actions{margin:10px 0}
   #pty-screen { height: 320px; overflow: auto; margin: 8px 0; padding: 8px;
     background: #05080f; color: #e9eff8; white-space: pre-wrap; }
   #pty-screen div { min-height: 1em; }
-  #screen-dialog { border: 1px solid var(--border); background: var(--panel-solid);
-    color: var(--fg); border-radius: var(--radius); padding: 16px; width: min(920px, 96vw); }
-  #screen-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
   #cu-canvas { width: 100%; height: auto; background: #05080f; margin: 8px 0;
     image-rendering: pixelated; }
   .ansi-bold { font-weight: 700; }
@@ -248,189 +77,38 @@ try {
   .ansi-fg-95 { color: #e4b8ff; }
   .ansi-fg-96 { color: #8ff3e4; }
   .ansi-fg-97 { color: #ffffff; }
-  #action-status { color: var(--muted); font-size: 13px; }
-  footer { margin-top: 30px; padding-top: 14px;
-    border-top: 1px solid var(--border); color: var(--faint);
-    font-size: 12px; display: flex; gap: 8px; align-items: center; }
-  footer .dotsep::before { content: "·"; margin-right: 8px; }
-  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(3, 1fr); } }
-  @media (max-width: 760px) {
-    .rbac { grid-template-columns: 1fr; }
-    .kpis, .meters { grid-template-columns: repeat(2, 1fr); }
-    main { padding: 18px 14px 32px; }
-    header input { width: 140px; }
-  }
-  @media (max-width: 480px) { .kpis, .meters { grid-template-columns: 1fr; } }
-  @media (prefers-reduced-motion: reduce) {
-    .bar > div, tbody tr, main button { transition: none; }
-    #stream.ok::before { animation: none; }
-  }
-</style>
-</head>
+</style></head>
 <body>
-<div id="conn">reconnecting to control plane…</div>
-<header>
-  <span class="logo"><span class="mark" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#05080f" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 7 10l-4.5 4M8 6l4.5 4L8 14M13.5 6 18 10l-4.5 4"/></svg></span><span>runner<small>fleet console</small></span></span>
-  <span class="badge" id="version">…</span>
-  <span class="badge" id="health">…</span>
-  <span class="badge" id="cloud">cloud …</span>
-  <span class="badge" id="stream">stream …</span>
-  <span class="badge" id="role">role …</span>
-  <span class="badge bad" id="storewarn">storage unavailable</span>
-  <span class="spacer"></span>
-  <span class="auth">
-    <button id="theme-toggle" title="Toggle light / dark theme" aria-label="Toggle light and dark theme"><span class="icon-moon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 8.5A5 5 0 0 1 5.5 2 5 5 0 1 0 12 8.5z"/></svg></span><span class="icon-sun"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="2.6"/><path d="M7 1v1.6M7 11.4V13M1 7h1.6M11.4 7H13M2.8 2.8l1.1 1.1M10.1 10.1l1.1 1.1M11.2 2.8 10.1 3.9M3.9 10.1l-1.1 1.1"/></svg></span></button>
-    <input id="token" type="password" placeholder="console token" autocomplete="off" aria-label="console token">
-    <button id="connect">Connect</button>
-    <button id="signout">Sign out</button>
-    <a class="sso" href="/auth/login">Sign in via SSO</a>
-  </span>
-</header>
+<aside>
+<div class="brand"><span class="mark" aria-hidden="true"></span>runner</div>
+<nav aria-label="Fleet console"><button aria-controls="overview" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Overview</button>
+<button aria-controls="machine-panel" aria-current="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H3z M8 21h8m-4-4v4"/></svg>Machines</button>
+<button aria-controls="jobs-swarms" aria-current="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 4h8v4H8z M8 6H4v15h16V6h-4 M8 12h8m-8 4h5"/></svg>Jobs &amp; Swarms</button>
+<button aria-controls="fleet-policies" aria-current="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3h6v6H9z M2 16h6v6H2z M16 16h6v6h-6z M12 9v4M5 16v-3h14v3"/></svg>Fleet &amp; Policies</button>
+<button aria-controls="storage-cache" aria-current="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg>Storage &amp; Cache</button>
+<button aria-controls="system-access" aria-current="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2q4 3 9 3v6q0 7-9 11Q3 18 3 11V5q5 0 9-3z M8.5 12l2.5 2.5 5-5"/></svg>System &amp; Access</button></nav>
+<div class="system"><h2>Console status</h2><dl><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Health</dt><dd id="health">—</dd><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0"/></svg>Stream</dt><dd id="stream">Offline</dd><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 21q0-7 8-7t8 7"/></svg>Role</dt><dd id="role">—</dd></dl><p id="storewarn" hidden>Storage needs attention.</p><div class="version">Version <span id="version">—</span></div></div>
+</aside>
+<div class="workspace">
+<header><h1>Overview</h1><div class="auth"><div class="field"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 13a6 6 0 1 0-3-3l-9 9v3h5v-3h3v-3zM17 7h.1"/></svg><input id="token" aria-label="Console token" type="password" autocomplete="off" spellcheck="false" placeholder="Console token"><button id="show">Show</button></div><button id="connect">Connect</button><a id="sso" href="/auth/login" hidden>Sign in via SSO</a></div><button id="signout" title="Sign out" aria-label="Sign out" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6M9 12h12l-4-4m4 4-4 4"/></svg><span>Sign out</span></button><button id="theme-toggle" title="Toggle dark mode" aria-label="Dark mode" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 14A9.5 9.5 0 0 1 10 3a9.5 9.5 0 1 0 11 11z"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg></button></header>
 <main>
-  <div class="kpis">
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="3" cy="3" r="1.6"/><circle cx="11" cy="3" r="1.6"/><circle cx="7" cy="11" r="1.6"/><path d="M4.2 4.2 5.8 9.8M9.8 4.2 8.2 9.8M4.6 3h4.8"/></svg>Fleet nodes</div><div class="value" id="k-nodes">–</div></div>
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="1.5" width="11" height="11" rx="2"/><path d="M1.5 5.5h11M5.5 5.5v7"/></svg>Capacity slots</div><div class="value" id="k-slots">–</div></div>
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 1.5 12.5 7 7 12.5 1.5 7z"/><circle cx="7" cy="7" r="1.6"/></svg>In-flight jobs</div><div class="value" id="k-jobs">–</div></div>
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 10.5 5 7l2.5 2.5L12 5"/><path d="M2 13h10"/></svg>Host load state</div><div class="value" id="k-gov">–</div></div>
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="5.5"/><path d="M7 4v3l2 1.5"/></svg>Cache hit rate</div><div class="value" id="k-cache-hit">–</div></div>
-    <div class="card"><div class="label"><svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="7" cy="3.5" rx="5" ry="2"/><path d="M2 3.5v7c0 1.1 2.2 2 5 2s5-.9 5-2v-7M2 7c0 1.1 2.2 2 5 2s5-.9 5-2"/></svg>Cached data</div><div class="value" id="k-cache-mb">–</div></div>
-  </div>
-  <section>
-    <h2>Access &amp; roles <span class="note">(this session, live)</span></h2>
-    <div class="rbac">
-      <div class="card"><div class="label">Current session</div>
-        <div class="sessrow"><span>Role</span><strong id="rbac-role">–</strong></div>
-        <div class="sessrow"><span>Identity</span><span id="rbac-actor" class="mono">–</span></div>
-        <div class="sessrow"><span>Grant</span><span id="rbac-kind">–</span></div>
-      </div>
-      <div class="card table-card"><table class="matrix">
-        <thead><tr><th>Capability</th><th data-col="viewer">Viewer</th><th data-col="operator">Operator</th><th data-col="admin">Admin</th></tr></thead>
-        <tbody>
-          <tr><td>Observe metrics &amp; stream</td><td data-col="viewer">✓</td><td data-col="operator">✓</td><td data-col="admin">✓</td></tr>
-          <tr><td>Cancel jobs</td><td data-col="viewer">—</td><td data-col="operator">✓</td><td data-col="admin">✓</td></tr>
-          <tr><td>Preview &amp; prune cache</td><td data-col="viewer">—</td><td data-col="operator">✓</td><td data-col="admin">✓</td></tr>
-          <tr><td>Terminate swarms</td><td data-col="viewer">—</td><td data-col="operator">—</td><td data-col="admin">✓</td></tr>
-          <tr><td>Drain / undrain nodes</td><td data-col="viewer">—</td><td data-col="operator">✓</td><td data-col="admin">✓</td></tr>
-          <tr><td>Set fleet selection policy</td><td data-col="viewer">—</td><td data-col="operator">—</td><td data-col="admin">✓</td></tr>
-          <tr><td>Terminate cloud nodes</td><td data-col="viewer">—</td><td data-col="operator">✓</td><td data-col="admin">✓</td></tr>
-          <tr><td>Purge idle cloud nodes</td><td data-col="viewer">—</td><td data-col="operator">—</td><td data-col="admin">✓</td></tr>
-        </tbody>
-      </table></div>
-    </div>
-  </section>
-  <section>
-    <h2>Control-plane host PSI</h2>
-    <div class="card">
-      <div class="gauge"><div class="row"><span>CPU pressure</span><span id="g-cpu-t">–</span></div>
-        <div class="bar"><div id="g-cpu"></div></div></div>
-      <div class="gauge"><div class="row"><span>Memory pressure</span><span id="g-mem-t">–</span></div>
-        <div class="bar"><div id="g-mem"></div></div></div>
-      <div class="gauge"><div class="row"><span>IO pressure</span><span id="g-io-t">–</span></div>
-        <div class="bar"><div id="g-io"></div></div></div>
-    </div>
-  </section>
-  <section>
-    <h2>Governor <span class="note">(this host, live)</span></h2>
-    <div class="meters">
-      <div class="card"><div class="label">Weight</div><div class="value mono" id="m-weight">–</div></div>
-      <div class="card"><div class="label">Slots</div><div class="value mono" id="m-slots">–</div></div>
-      <div class="card"><div class="label">In flight</div><div class="value mono" id="m-inflight">–</div></div>
-      <div class="card"><div class="label">Queue depth</div><div class="value mono" id="m-queue">–</div></div>
-    </div>
-  </section>
-  <section>
-    <h2>Active jobs <span class="note">(this host, live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Job ID</th><th>Name</th><th>Provider</th><th>Age</th><th>Action</th></tr></thead>
-      <tbody id="jobs"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>OCI layer cache</h2>
-    <div class="meters">
-      <div class="card"><div class="label">Images</div><div class="value mono" id="oci-images">–</div></div>
-      <div class="card"><div class="label">Layers present</div><div class="value mono" id="oci-present">–</div></div>
-      <div class="card"><div class="label">Cache size</div><div class="value mono" id="oci-mb">–</div></div>
-      <div class="card"><div class="label">Last event</div><div class="value mono" id="tick">–</div></div>
-    </div>
-    <div class="card stack">
-      <div class="gauge"><div class="row"><span>Blob presence</span><span id="oci-t">–</span></div>
-        <div class="bar"><div id="oci-bar"></div></div></div>
-      <div class="actions">
-        <button data-action="prune-preview" id="btn-preview">Preview prune</button>
-        <button data-action="prune" id="btn-prune" class="btn-danger">Prune cache</button>
-        <span id="action-status"></span>
-      </div>
-    </div>
-  </section>
-  <section>
-    <h2>Swarm sessions <span class="note">(this host, live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Swarm</th><th>Status</th><th>Members</th><th>Waiting</th>
-        <th>Jobs</th><th>CPU weight</th><th>Memory</th><th>Spent</th><th>Action</th></tr></thead>
-      <tbody id="swarms"><tr><td colspan="9" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>Local GPUs &amp; fleet selection policy <span class="note">(this host, live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Device</th><th>SKU</th><th>Free</th><th>Total</th><th>Compute</th></tr></thead>
-      <tbody id="gpus"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-    <div class="card stack">
-      <div class="row"><span>Default selection policy</span>
-        <select id="policy-select" aria-label="default selection policy">
-          <option value="best-fit">best-fit</option>
-          <option value="max-headroom">max-headroom</option>
-          <option value="local-first">local-first</option>
-        </select>
-      </div>
-    </div>
-  </section>
-  <section>
-    <h2>WAN peers &amp; drain controls <span class="note">(live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Node ID</th><th>Status</th><th>Drained</th><th>Cores</th><th>GPUs / SKUs</th><th>Action</th></tr></thead>
-      <tbody id="peers"><tr><td colspan="6" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>Cloud burst nodes &amp; spend <span class="note">(live)</span></h2>
-    <div class="meters">
-      <div class="card"><div class="label">Month spend</div><div class="value mono" id="spend-now">–</div></div>
-      <div class="card"><div class="label">Spend cap</div><div class="value mono" id="spend-cap">–</div></div>
-      <div class="card"><div class="label">Active nodes</div><div class="value mono" id="cloud-count">–</div></div>
-    </div>
-    <div class="card table-card stack"><table>
-      <thead><tr><th>Node ID</th><th>Provider</th><th>Status</th><th>Name</th><th>Action</th></tr></thead>
-      <tbody id="cloud-nodes"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-    <div class="card stack">
-      <div class="actions">
-        <button data-action="purge-cloud" id="btn-purge" class="btn-danger">Purge idle nodes</button>
-        <span id="cloud-status"></span>
-      </div>
-    </div>
-  </section>
-  <section>
-    <h2>Active fleet nodes</h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Node ID</th><th>Hostname</th><th>Providers</th>
-        <th>Capacity</th><th>Jobs</th><th>PSI</th><th>Last heartbeat</th></tr></thead>
-      <tbody id="fleet"><tr><td colspan="7" class="empty">loading…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>Machines <span class="note">(live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Name</th><th>Backend</th><th>Profile</th>
-        <th>State</th><th>Tenant</th><th>Actions</th></tr></thead>
-      <tbody id="machines"><tr><td colspan="6" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-    <div class="card stack">
-      <div class="actions"><span id="machine-status"></span></div>
-      <pre id="machine-exec-out" class="mono"></pre>
-    </div>
+<p id="action-status" role="status"></p>
+<div id="banner" role="status"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M8 8l-4 4a5.7 5.7 0 0 0 8 8l4-4M3 21l2-2M11 5l1-1a5.7 5.7 0 0 1 8 8l-1 1M19 5l2-2"/></svg><div><strong id="conn-title">Disconnected</strong><span id="conn">Enter your console token to view live fleet data.</span></div></div>
+<section id="overview" aria-label="Overview">
+<div class="title"><h2>Fleet summary</h2><small><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 7v5l3 2"/></svg>Last updated <span id="tick">—</span></small></div>
+<dl class="cards"><div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h.5M7 17h.5"/></svg></span>Fleet nodes</dt><dd id="k-nodes">—</dd><dd aria-hidden="true" class="model servers"><i></i><i></i><i></i></dd></div>
+<div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></span>Capacity slots</dt><dd id="k-slots">—</dd><dd aria-hidden="true" class="model layers"><i></i><i></i><i></i></dd></div>
+<div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2L4 14h7l-1 8 10-13h-7z"/></svg></span>In-flight jobs</dt><dd id="k-jobs">—</dd><dd aria-hidden="true" class="model bolt"><i></i><i></i><i></i></dd></div>
+<div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg></span>Host load state</dt><dd id="k-gov">—</dd><dd aria-hidden="true" class="model chip"><i></i><i></i></dd></div>
+<div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 20L20 4M4 7a3 3 0 1 0 6 0a3 3 0 1 0-6 0M14 17a3 3 0 1 0 6 0a3 3 0 1 0-6 0"/></svg></span>Cache hit rate</dt><dd id="k-cache-hit">—</dd><dd aria-hidden="true" class="model layers"><i></i><i></i><i></i></dd></div>
+<div class="card"><dt><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg></span>Cached data</dt><dd id="k-cache-mb">—</dd><dd aria-hidden="true" class="model database"><i></i><i></i><i></i></dd></div></dl>
+<div class="pair"><article><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19a10 10 0 1 1 16 0zM12 15l5-6M6 13h1m5-7v1"/></svg>Host pressure</h2><div class="meters"><div class="meter"><div><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"/></svg>CPU pressure<output id="g-cpu-t">—</output></div><progress class="track" id="g-cpu" aria-label="cpu" max="100" value="0"></progress></div><div class="meter"><div><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6h20v11H2zM6 10v3m4-3v3m4-3v3m4-3v3M5 17v2m5-2v2m4-2v2m5-2v2"/></svg>Memory pressure<output id="g-mem-t">—</output></div><progress class="track" id="g-mem" aria-label="memory" max="100" value="0"></progress></div><div class="meter"><div><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 3v17l-4-4m4 4 4-4M17 21V4l-4 4m4-4 4 4"/></svg>IO pressure<output id="g-io-t">—</output></div><progress class="track" id="g-io" aria-label="io" max="100" value="0"></progress></div></div></article>
+<article><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 4h4v6H7zM13 14h4v6h-4z"/></svg>Governor</h2><dl class="metrics"><div><dt>Weight</dt><dd id="m-weight">—</dd></div><div><dt>Slots</dt><dd id="m-slots">—</dd></div><div><dt>In flight</dt><dd id="m-inflight">—</dd></div><div><dt>Queue depth</dt><dd id="m-queue">—</dd></div></dl></article>
+</div>
+</section>
+<section id="machine-panel" aria-label="Machines" hidden>
+<article><h2>Machines</h2><div class="scroll" tabindex="0" role="region" aria-label="Machines"><table><thead><tr><th>Name</th><th>Backend</th><th>Profile</th><th>State</th><th>Tenant</th><th>Actions</th></tr></thead><tbody id="machines"><tr><td class="empty" colspan="6">Waiting for live connection</td></tr></tbody></table></div></article>
+<article><h2>Command output</h2><p id="machine-status" role="status">No command running</p><pre id="machine-exec-out">—</pre></article>
     <dialog id="pty-dialog">
       <div class="row"><strong id="pty-title">terminal</strong>
         <span id="pty-status" class="badge">idle</span></div>
@@ -467,44 +145,67 @@ try {
         <button type="button" data-action="screen-esc">Esc</button>
       </div>
     </dialog>
-  </section>
-  <section>
-    <h2>Tenants <span class="note">(live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Tenant ID</th><th>Name</th><th>Machines</th>
-        <th>Quota</th><th>Profiles</th></tr></thead>
-      <tbody id="tenants"><tr><td colspan="5" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>Host Hardware &amp; ComputeUnits <span class="note">(live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Metric</th><th>Value</th></tr></thead>
-      <tbody id="hardware"><tr><td colspan="2" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <section>
-    <h2>HA Lease <span class="note">(live)</span></h2>
-    <div class="card table-card"><table>
-      <thead><tr><th>Field</th><th>Value</th></tr></thead>
-      <tbody id="ha"><tr><td colspan="2" class="empty">waiting for stream…</td></tr></tbody>
-    </table></div>
-  </section>
-  <footer><span>runner fleet console</span><span class="dotsep">single-file air-gapped bundle</span><span class="dotsep">live event stream</span></footer>
-</main>
+</section>
+<section id="jobs-swarms" aria-label="Jobs &amp; Swarms" hidden>
+<article><h2>Active jobs</h2><div class="scroll" tabindex="0" role="region" aria-label="Active jobs"><table><thead><tr><th>Job ID</th><th>Name</th><th>Provider</th><th>Age</th><th>Action</th></tr></thead><tbody id="jobs"><tr><td class="empty" colspan="5">Waiting for live connection</td></tr></tbody></table></div></article>
+<article><h2>Swarm sessions</h2><div class="scroll" tabindex="0" role="region" aria-label="Swarm sessions"><table><thead><tr><th>Swarm</th><th>Status</th><th>Members</th><th>Waiting</th><th>Jobs</th><th>CPU weight</th><th>Memory</th><th>Spent</th><th>Action</th></tr></thead><tbody id="swarms"><tr><td class="empty" colspan="9">Waiting for live connection</td></tr></tbody></table></div></article>
+
+</section>
+<section id="fleet-policies" aria-label="Fleet &amp; Policies" hidden>
+<article><h2>Active fleet nodes</h2><div class="scroll" tabindex="0" role="region" aria-label="Active fleet nodes"><table><thead><tr><th>Node ID</th><th>Hostname</th><th>Providers</th><th>Capacity</th><th>Jobs</th><th>PSI</th><th>Last heartbeat</th></tr></thead><tbody id="fleet"><tr><td class="empty" colspan="7">Waiting for live connection</td></tr></tbody></table></div></article>
+<article><h2>WAN peers and drain controls</h2><div class="scroll" tabindex="0" role="region" aria-label="WAN peers and drain controls"><table><thead><tr><th>Node ID</th><th>Status</th><th>Drained</th><th>Cores</th><th>GPUs / SKUs</th><th>Action</th></tr></thead><tbody id="peers"><tr><td class="empty" colspan="6">Waiting for live connection</td></tr></tbody></table></div></article>
+<article><h2>Local GPUs</h2><label>Default selection policy <select id="policy-select" disabled><option>best-fit</option><option>max-headroom</option><option>local-first</option></select></label><div class="scroll" tabindex="0" role="region" aria-label="Local GPUs"><table><thead><tr><th>Device</th><th>SKU</th><th>Free</th><th>Total</th><th>Compute</th></tr></thead><tbody id="gpus"><tr><td class="empty" colspan="5">Waiting for live connection</td></tr></tbody></table></div></article>
+<details><summary>Cloud burst nodes and spend <small id="cloud"></small></summary><dl class="metrics"><div><dt>Month spend</dt><dd id="spend-now">—</dd></div><div><dt>Spend cap</dt><dd id="spend-cap">—</dd></div><div><dt>Active nodes</dt><dd id="cloud-count">—</dd></div></dl><article><h2>Cloud nodes</h2><div class="scroll" tabindex="0" role="region" aria-label="Cloud nodes"><table><thead><tr><th>Node ID</th><th>Provider</th><th>Status</th><th>Name</th><th>Action</th></tr></thead><tbody id="cloud-nodes"><tr><td class="empty" colspan="5">Waiting for live connection</td></tr></tbody></table></div></article>
+<button id="btn-purge" data-action="purge-cloud" disabled>Purge idle nodes</button><p id="cloud-status" role="status">Connect to manage cloud nodes.</p></details>
+</section>
+<section id="storage-cache" aria-label="Storage &amp; Cache" hidden>
+<article><h2>OCI layer cache</h2><dl class="metrics"><div><dt>Images</dt><dd id="oci-images">—</dd></div><div><dt>Layers present</dt><dd id="oci-present">—</dd></div><div><dt>Cache size</dt><dd id="oci-mb">—</dd></div><div><dt>Last event</dt><dd id="oci-tick">—</dd></div></dl><div class="meter"><div>Blob presence<output id="oci-t">—</output></div><progress class="track" id="oci" aria-label="blob-presence" max="100" value="0"></progress></div><div class="actions"><button id="btn-preview" data-action="prune-preview" disabled>Preview prune</button><button id="btn-prune" data-action="prune" disabled>Prune cache</button></div></article>
+
+</section>
+<section id="system-access" aria-label="System &amp; Access" hidden>
+<div class="pair access"><article><h2>Current session</h2><dl class="metrics"><div><dt>Role</dt><dd id="rbac-role">—</dd></div><div><dt>Identity</dt><dd id="rbac-actor">—</dd></div><div><dt>Grant</dt><dd id="rbac-kind">—</dd></div></dl></article>
+<article><h2>Capabilities</h2><div class="scroll" tabindex="0" role="region" aria-label="Permissions"><table><thead><tr><th>Capability</th><th data-col="viewer">Viewer</th><th data-col="operator">Operator</th><th data-col="admin">Admin</th></tr></thead><tbody><tr><th scope="row">Observe metrics and stream</th><td data-col="viewer" aria-label="Allowed">✓</td><td data-col="operator" aria-label="Allowed">✓</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Cancel jobs</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Allowed">✓</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Preview and prune cache</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Allowed">✓</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Terminate swarms</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Not allowed">—</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Drain / undrain nodes</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Allowed">✓</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Set fleet selection policy</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Not allowed">—</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Terminate cloud nodes</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Allowed">✓</td><td data-col="admin" aria-label="Allowed">✓</td></tr><tr><th scope="row">Purge idle cloud nodes</th><td data-col="viewer" aria-label="Not allowed">—</td><td data-col="operator" aria-label="Not allowed">—</td><td data-col="admin" aria-label="Allowed">✓</td></tr></tbody></table></div></article>
+</div><article><h2>Tenants</h2><div class="scroll" tabindex="0" role="region" aria-label="Tenants"><table><thead><tr><th>Tenant ID</th><th>Name</th><th>Machines</th><th>Quota</th><th>Profiles</th></tr></thead><tbody id="tenants"><tr><td class="empty" colspan="5">Waiting for live connection</td></tr></tbody></table></div></article>
+<div class="pair"><article><h2>Host Hardware and ComputeUnits</h2><div class="scroll" tabindex="0" role="region" aria-label="Host Hardware and ComputeUnits"><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody id="hardware"><tr><td class="empty" colspan="2">Waiting for live connection</td></tr></tbody></table></div></article>
+<article><h2>HA Lease</h2><div class="scroll" tabindex="0" role="region" aria-label="HA Lease"><table><thead><tr><th>Field</th><th>Value</th></tr></thead><tbody id="ha"><tr><td class="empty" colspan="2">Waiting for live connection</td></tr></tbody></table></div></article>
+</div>
+</section>
+</main><footer>Runner · Local fleet console</footer></div>
 <script>
 "use strict";
-function color(v) {
-  if (v == null) return "var(--border)";
-  if (v < 10) return "var(--green)";
-  if (v < 25) return "var(--yellow)";
-  return "var(--red)";
+
+const get = id => document.getElementById(id);
+const theme = get('theme-toggle');
+function setTheme(dark) {
+  document.documentElement.classList.toggle('dark', dark);
+  theme.setAttribute('aria-pressed', String(dark));
 }
+setTheme(document.documentElement.classList.contains('dark'));
+theme.addEventListener('click', () => {
+  const dark = !document.documentElement.classList.contains('dark');
+  setTheme(dark);
+  try { localStorage.setItem('runner.theme', dark ? 'dark' : 'light'); } catch {}
+});
+const links = document.querySelectorAll('nav button');
+links.forEach(link => link.addEventListener('click', () => {
+  links.forEach(item => {
+    item.setAttribute('aria-current', item === link ? 'page' : 'false');
+    get(item.getAttribute('aria-controls')).hidden = item !== link;
+  });
+  document.querySelector('h1').textContent = link.textContent;
+}));
+get('show').addEventListener('click', () => {
+  const reveal = get('token').type === 'password';
+  get('token').type = reveal ? 'text' : 'password';
+  get('show').textContent = reveal ? 'Hide' : 'Show';
+});
+
 function gauge(id, v) {
-  var bar = document.getElementById(id), txt = document.getElementById(id + "-t");
-  if (v == null || isNaN(v)) { bar.style.width = "0%"; bar.style.setProperty("--fill", "var(--faint)"); txt.textContent = "n/a"; return; }
-  bar.style.width = Math.min(100, v) + "%"; bar.style.setProperty("--fill", color(v));
-  txt.textContent = v.toFixed(1) + "%";
+  const bar = get(id);
+  bar.value = Number.isFinite(v) ? v : 0;
+  bar.classList.toggle("warn", v >= 10 && v < 25);
+  bar.classList.toggle("bad", v >= 25);
+  setText(id + "-t", Number.isFinite(v) ? v.toFixed(1) + "%" : "n/a");
 }
 function setText(id, v) {
   document.getElementById(id).textContent = (v == null || v === "") ? "–" : String(v);
@@ -522,11 +223,12 @@ function paintBanner() {
     msg = "reconnecting to control plane…";
   }
   if (msg == null) {
-    el.style.display = "none";
+    get("banner").hidden = true;
     return;
   }
   el.textContent = msg;
-  el.style.display = "block";
+  get("banner").hidden = false;
+  setText("conn-title", get("stream").textContent);
 }
 function streamBanner(msg) {
   streamState.bannerMsg = msg;
@@ -542,6 +244,7 @@ function canUse(min) {
   return roleRank(streamState.role) >= roleRank(min);
 }
 function paintStaticButtons() {
+  get("signout").disabled = !streamState.token;
   var ops = canUse("operator");
   var preview = document.getElementById("btn-preview");
   var prune = document.getElementById("btn-prune");
@@ -563,7 +266,7 @@ function paintStaticButtons() {
 function actionStatus(msg, isErr) {
   var el = document.getElementById("action-status");
   el.textContent = msg;
-  el.style.color = isErr ? "var(--red)" : "var(--muted)";
+  el.classList.toggle("bad", isErr);
 }
 function authHeader() {
   return { "Authorization": "Bearer " + streamState.token };
@@ -665,7 +368,7 @@ async function doPurgeCloud() {
 function cloudStatus(msg, isErr) {
   var el = document.getElementById("cloud-status");
   el.textContent = msg;
-  el.style.color = isErr ? "var(--red)" : "var(--muted)";
+  el.classList.toggle("bad", isErr);
 }
 async function doPrune(dryRun) {
   if (!dryRun && !confirm("Prune unreferenced blobs and stale staging? This deletes cache data.")) return;
@@ -687,7 +390,7 @@ async function doPrune(dryRun) {
 function machineStatus(msg, isErr) {
   var el = document.getElementById("machine-status");
   el.textContent = msg;
-  el.style.color = isErr ? "var(--red)" : "var(--muted)";
+  el.classList.toggle("bad", isErr);
 }
 async function doMachineControl(id, action, destructive) {
   if (destructive && !confirm("Remove machine " + id + "? The slot and its workspace are deleted.")) return;
@@ -1019,13 +722,13 @@ function renderOci(oci) {
     ? null : (present + " / " + layers));
   setText("oci-mb", (oci.size_bytes == null)
     ? null : (oci.size_bytes / 1048576).toFixed(1) + " MB");
-  var bar = document.getElementById("oci-bar"), txt = document.getElementById("oci-t");
+  var bar = document.getElementById("oci"), txt = document.getElementById("oci-t");
   if (present == null || layers == null || layers === 0) {
-    bar.style.width = "0%"; bar.style.setProperty("--fill", "var(--faint)");
+    bar.value = 0;
     txt.textContent = "n/a"; return;
   }
   var pct = Math.round(present / layers * 100);
-  bar.style.width = pct + "%"; bar.style.setProperty("--fill", "var(--accent)");
+  bar.value = pct;
   txt.textContent = pct + "% present";
 }
 function renderSwarms(swarms) {
@@ -1312,6 +1015,7 @@ function renderTables(evt) {
   renderTenants(evt.tenants);
   renderHardware(evt.hardware);
   renderHa(evt.ha);
+  setText("oci-tick", evt.ts_secs == null ? null : new Date(evt.ts_secs * 1000).toLocaleTimeString());
   setText("tick", (evt.ts_secs == null)
     ? null : new Date(evt.ts_secs * 1000).toLocaleTimeString());
 }
@@ -1324,23 +1028,25 @@ function renderEvent(evt) {
 }
 async function refresh() {
   try {
-    var fleetHeaders = {};
-    var fleetToken = streamState.token || loadToken();
-    if (fleetToken) fleetHeaders["Authorization"] = "Bearer " + fleetToken;
-    var res = await Promise.all([
-      fetch("/health"),
-      fetch("/api/v1/health", { headers: fleetHeaders }),
-      fetch("/api/v1/fleet", { headers: fleetHeaders })
-    ]);
-    var health = await res[0].json(), summary = await res[1].json(), fleet = await res[2].json();
+    const token = streamState.token;
+    const generation = streamState.activeId;
+    const health = await (await fetch("/health")).json();
     pollDown = false;
     paintBanner();
     document.getElementById("version").textContent = "v" + health.version;
     var h = document.getElementById("health");
     h.textContent = health.status;
     h.className = "badge " + (health.status === "healthy" ? "ok" : "bad");
-    document.getElementById("cloud").textContent =
-      "cloud " + (summary.cloud_nodes_active == null ? "n/a" : summary.cloud_nodes_active);
+    if (!streamState.token || isStale(token, generation)) return;
+    const headers = authHeader();
+    const [healthResponse, fleetResponse] = await Promise.all([
+      fetch("/api/v1/health", { headers }),
+      fetch("/api/v1/fleet", { headers })
+    ]);
+    if (!healthResponse.ok || !fleetResponse.ok) return;
+    const summary = await healthResponse.json(), fleet = await fleetResponse.json();
+    if (isStale(token, generation)) return;
+    setText("cloud", "Active: " + (summary.cloud_nodes_active ?? "n/a"));
     document.getElementById("k-gov").textContent = summary.governor || "–";
     var runners = fleet.runners || [];
     document.getElementById("k-nodes").textContent = runners.length;
@@ -1382,7 +1088,7 @@ function loadToken() {
 }
 function saveToken(t) {
   try { sessionStorage.setItem("runner.token", t); }
-  catch (e) { document.getElementById("storewarn").style.display = "inline"; }
+  catch (e) { get("storewarn").hidden = false; }
 }
 function clearToken() {
   try { sessionStorage.removeItem("runner.token"); } catch (e) {}
@@ -1420,15 +1126,11 @@ async function consumeStream(token, myId) {
   clearTimeout(connectTimer);
   if (res.status === 401) {
     if (isStale(token, myId)) return;
-    streamState.live = false;
+    disconnect(true);
     setBadge("stream", "unauthorized", "bad");
-    streamBanner("session rejected or expired — paste a fresh console token and Connect, or sign in via SSO");
+    if (!get("token").value) get("token").value = token;
+    streamBanner("Token not accepted — check for missing or extra characters, or open the link printed by runner dashboard. Trimmed length: " + token.trim().length + ".");
     clearToken();
-    streamState.token = null;
-    streamState.role = null;
-    paintStaticButtons();
-    renderSession(null);
-    if (streamState.lastEvent) renderTables(streamState.lastEvent);
     try { document.getElementById("token").focus(); } catch (e) {}
     return;
   }
@@ -1440,6 +1142,9 @@ async function consumeStream(token, myId) {
     return;
   }
   if (!res.ok) { if (!isStale(token, myId)) scheduleReconnect(); return; }
+  if (isStale(token, myId)) return;
+  saveToken(token);
+  if (get("token").value.trim() === token) get("token").value = "";
   streamBanner(null);
   setBadge("stream", "live", "ok");
   streamState.backoffMs = 1000;
@@ -1477,12 +1182,11 @@ async function consumeStream(token, myId) {
   if (!isStale(token, myId)) scheduleReconnect();
 }
 function connect(token) {
-  disconnect(true);
+  disconnect(true, token);
   streamState.token = token;
   streamState.activeId++;
   streamState.abort = new AbortController();
-  saveToken(token);
-  document.getElementById("token").value = "";
+
   // Least privilege until whoami answers; repaints rows too so
   // buttons never linger enabled for a weaker grant.
   streamState.role = null;
@@ -1505,7 +1209,12 @@ function connect(token) {
   });
   consumeStream(token, myId);
 }
-function disconnect(silent) {
+function disconnect(silent, nextToken) {
+  streamState.activeId++;
+  if (!silent || streamState.token !== nextToken) {
+    if (ptyOpen) closePty();
+    if (screenOpen) closeScreen();
+  }
   streamState.token = null;
   streamState.live = false;
   streamState.role = null;
@@ -2001,6 +1710,7 @@ document.getElementById("connect").addEventListener("click", function () {
   if (t) connect(t);
 });
 document.getElementById("signout").addEventListener("click", function () {
+  get("token").value = "";
   disconnect(false);
   clearToken();
 });
@@ -2010,18 +1720,24 @@ document.getElementById("token").addEventListener("keydown", function (e) {
     if (t) connect(t);
   }
 });
-function applyTheme(t) {
-  document.documentElement.dataset.theme = t;
-  try { localStorage.setItem("runner.theme", t); } catch (e) {}
+
+get("screen-dialog").addEventListener("cancel", closeScreen);
+function startConsole() {
+  const token = new URLSearchParams(window.location.hash.slice(1)).get("token")?.trim();
+  if (token) {
+    history.replaceState(null, "", location.pathname + location.search);
+    connect(token);
+    return;
+  }
+  const saved = loadToken();
+  if (saved) connect(saved);
+  else {
+    paintStaticButtons();
+    setBadge("stream", "offline", "");
+    streamBanner("Enter your console token to view live fleet data.");
+  }
 }
-document.getElementById("theme-toggle").addEventListener("click", function () {
-  var cur = document.documentElement.dataset.theme;
-  applyTheme(cur === "light" ? "dark" : "light");
-});
-var saved = loadToken();
-paintStaticButtons();
-if (saved) connect(saved);
-else setBadge("stream", "offline", "");
+startConsole();
 refresh();
 setInterval(refresh, 2500);
 </script>

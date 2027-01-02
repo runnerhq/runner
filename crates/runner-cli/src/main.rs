@@ -1,5 +1,6 @@
 //! `runner` CLI entrypoint: host supervisor controls for humans and agents.
 
+mod background;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use runner_core::mesh::invite::{
 use runner_core::mesh::peer::generate_keypair;
 use runner_core::pidfile::{
     lock_path_for, process_alive, read_pid, remove as remove_pidfile, resolve_pid_path,
-    signal_daemon, wait_for_exit, write_current_pid, DaemonLock,
+    signal_daemon, write_current_pid, DaemonLock,
 };
 use runner_core::status::status_report;
 
@@ -54,10 +55,9 @@ enum Commands {
     },
     /// Start the coordinator daemon (governor loop + IPC socket)
     Start {
-        /// Stay in the foreground. systemd, launchd, or setsid perform
-        /// the detach.
-        #[arg(long)]
-        daemon: bool,
+        /// Run in the foreground for systemd or another supervisor
+        #[arg(long, alias = "daemon")]
+        foreground: bool,
         /// Refuse to start when Tier-2 sandboxing is unavailable
         #[arg(long, default_value_t = false)]
         strict: bool,
@@ -111,6 +111,9 @@ enum Commands {
     /// Serve the local web console and open it in a browser
     #[command(alias = "ui")]
     Dashboard {
+        /// Run in the foreground for systemd or another supervisor
+        #[arg(long)]
+        foreground: bool,
         /// Listen address, e.g. 127.0.0.1:8080
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
@@ -1336,14 +1339,34 @@ fn cmd_stop(force: bool) -> Result<()> {
     #[cfg(not(windows))]
     let signame = if force { "SIGKILL" } else { "SIGTERM" };
     eprintln!("sent {signame} to daemon pid {pid}");
-    if force {
-        let _ = wait_for_exit(pid, std::time::Duration::from_secs(2));
-    } else if !wait_for_exit(pid, std::time::Duration::from_secs(10)) {
-        anyhow::bail!("daemon pid {pid} did not exit in 10s; retry with --force");
+    // The supervisor releases its lock on exit, even if its parent has
+    // not yet reaped it. Never unlink a replacement daemon's socket.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(_lock) = DaemonLock::try_acquire(&lock_path_for(&pid_path))? {
+            anyhow::ensure!(
+                !matches!(read_pid(&pid_path), Ok(other) if other != pid),
+                "daemon restarted during stop"
+            );
+            remove_pidfile(&pid_path);
+            if let Ok(dir) = background::directory() {
+                let user_pid = dir.join("runner.pid");
+                if read_pid(&user_pid).ok() == Some(pid) {
+                    remove_pidfile(&user_pid);
+                }
+            }
+            if sock_path.try_exists()? {
+                std::fs::remove_file(&sock_path)?;
+            }
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "daemon pid {pid} did not exit in 10s, retry with --force"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    if cleanup_pid_and_sock_after_lock(&pid_path, &sock_path)? {
-        eprintln!("daemon stopped; socket and pid file cleaned");
-    }
+    eprintln!("daemon stopped");
     if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
         log.append(
             runner_enterprise::audit::LogLevel::Info,
@@ -3434,7 +3457,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             cmd_init(&config, org, repo, token)?;
         }
         Commands::Start {
-            daemon,
+            foreground,
             strict,
             selection_policy,
         } => {
@@ -3450,6 +3473,9 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                         std::process::exit(1);
                     }
                 }
+            }
+            if !foreground {
+                return background::launch(None).await;
             }
             // Double-start prevention first: never hijack a live
             // daemon's socket and pidfile.
@@ -3487,9 +3513,6 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = write_current_pid(&pid_path) {
-                eprintln!("runner: pid file unavailable ({e})");
-            }
             let strict = runner_core::config::is_strict(strict, &config);
             if strict {
                 if let Err(err) = runner_enterprise::ha::validate_ha_strict(&config.ha) {
@@ -3514,11 +3537,17 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 }
                 std::process::exit(1);
             }
-            if daemon {
-                eprintln!(
-                    "runner: --daemon keeps this process in the foreground; \
-                     systemd, launchd, or setsid perform the detach"
-                );
+            let detached = std::env::var_os("RUNNER_BACKGROUND_START").is_some();
+            // Keep the system lock and PID for privileged installs, and
+            // expose the same PID alongside the user's background log.
+            let user_pid = if detached {
+                Some(background::directory()?.join("runner.pid")).filter(|p| p != &pid_path)
+            } else {
+                None
+            };
+            write_current_pid(&pid_path).context("writing daemon PID")?;
+            if let Some(path) = &user_pid {
+                write_current_pid(path).context("writing user PID")?;
             }
             let state = new_shared_state();
             state.write().await.seed_from_config(&config);
@@ -3540,6 +3569,11 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     });
                 }
                 Err(e) => {
+                    if detached {
+                        if let Some(path) = &user_pid { remove_pidfile(path); }
+                        remove_pidfile(&pid_path);
+                        return Err(e).context("IPC bind failed");
+                    }
                     eprintln!("runner: ipc unavailable ({e}); continuing without socket");
                 }
             }
@@ -3639,7 +3673,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             }
             let slice = runner_core::governor::cgroup::CgroupSlice::system_default();
             if let Err(err) = slice.ensure_baseline_with_caps(&config.governor) {
-                eprintln!("runner: cgroup caps unavailable ({err})");
+                eprintln!("runner: cgroup caps unavailable ({err}). Poll-only mode works normally.");
             }
             if let Some(mut log) = runner_enterprise::audit::AuditLog::open_default() {
                 log.append(
@@ -3717,8 +3751,10 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
             spawn_embedded_listener(&config, state.clone()).await;
             let power_watcher = runner_core::power::start();
             spawn_power_audit_task(power_watcher.as_ref().map(|w| w.subscribe()));
-            run_supervisor(state, power_watcher.as_ref().map(|w| w.subscribe())).await?;
+            let result = run_supervisor(state, power_watcher.as_ref().map(|w| w.subscribe())).await;
+            if let Some(path) = &user_pid { remove_pidfile(path); }
             remove_pidfile(&pid_path);
+            result?;
             Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -3728,17 +3764,30 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
         }
         Commands::Status { format } => {
             Box::pin(async {
-            let report = status_report();
-            if format == "json" {
-                // Prefer the daemon's state-enriched report (per-forge
-                // health included); fall back to a local kernel read.
-                let sock_path = resolve_sock_path();
-                match ipc_call(&sock_path, "status").await {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+            let mut report = status_report();
+            let method = if format == "json" { "status" } else { "snapshot" };
+            let socket = resolve_sock_path();
+            let result = if cfg!(unix) && !socket.try_exists()? {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                ipc_call(&socket, method).await
+            };
+            let response = match result {
+                Ok(resp) if resp.get("result").is_some() => resp,
+                Ok(_) => anyhow::bail!("invalid daemon status response"),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+                    report.status = "stopped";
+                    if format == "json" {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!("runner stopped");
                     }
-                    _ => println!("{}", serde_json::to_string_pretty(&report)?),
+                    return Ok(());
                 }
+                Err(e) => return Err(e.into()),
+            };
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&response["result"])?);
             } else {
                 let temp = report
                     .host
@@ -3750,20 +3799,8 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 } else {
                     "AC"
                 };
-                // Prefer the daemon's live AFK latch; local read otherwise.
-                let (afk_boost, afk_mode) = match ipc_call(&resolve_sock_path(), "snapshot").await {
-                    Ok(resp) => (
-                        resp["result"]["afk_boosted"].as_bool().unwrap_or(false),
-                        resp["result"]["afk_mode"]
-                            .as_str()
-                            .unwrap_or("auto")
-                            .to_string(),
-                    ),
-                    _ => (
-                        report.concurrency.afk_boost,
-                        report.concurrency.afk_mode.clone(),
-                    ),
-                };
+                let afk_boost = response["result"]["afk_boosted"].as_bool().unwrap_or(false);
+                let afk_mode = response["result"]["afk_mode"].as_str().unwrap_or("auto").to_string();
                 let afk = if afk_boost {
                     format!("BOOSTED ({afk_mode})")
                 } else {
@@ -3923,6 +3960,7 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
         Commands::Dashboard {
             listen,
             port,
+            foreground,
             no_open,
             token,
             allow_insecure_remote,
@@ -3943,6 +3981,14 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                     std::env::var("RUNNER_DASHBOARD_TOKEN").ok(),
                     random_hex(16),
                 );
+                if !foreground {
+                    return background::launch(Some(background::Dashboard {
+                        token: &token,
+                        no_open,
+                        addr,
+                    }))
+                    .await;
+                }
                 if runner_core::config::is_strict(false, &config) {
                     runner_enterprise::ha::validate_ha_strict(&config.ha)
                         .map_err(anyhow::Error::msg)?;
@@ -3995,19 +4041,30 @@ async fn dispatch_command(cli: Cli, config: RunnerConfig) -> Result<()> {
                 // Advertise the bound address (not the requested one),
                 // so `--port 0` opens the OS-assigned port.
                 let bound = listener.local_addr()?;
-                let url = format!("http://{bound}/");
-                eprintln!("runner: dashboard listening on {bound}");
-                eprintln!("runner: console bearer token: {token}");
+                let url = background::dashboard_url(bound, &token);
+                let mut dashboard_lock = None;
+                if std::env::var_os("RUNNER_BACKGROUND_DASHBOARD").is_some() {
+                    let dir = background::directory()?;
+                    dashboard_lock = Some(
+                        DaemonLock::try_acquire(&dir.join("dashboard.lock"))?
+                            .context("dashboard already running")?,
+                    );
+                    write_current_pid(&dir.join("dashboard.pid"))?;
+                    println!("{bound}");
+                } else {
+                    eprintln!("runner: dashboard listening at {url}");
+                }
                 if !no_open {
                     // Detached: browser exit waits must never delay
                     // serving (dropping the handle keeps it running).
                     tokio::task::spawn_blocking(move || {
                         if open_browser(&url).is_err() {
-                            eprintln!("runner: could not open a browser; visit {url}");
+                            eprintln!("runner: could not open a browser. Use the printed link.");
                         }
                     });
                 }
                 serve_on(listener, state).await?;
+                drop(dashboard_lock);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -4895,6 +4952,33 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_link_encodes_reserved_characters_in_fragment() {
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(
+            background::dashboard_url(addr, "a+b&c#%?"),
+            "http://127.0.0.1:8080/#token=a%2Bb%26c%23%25%3F"
+        );
+    }
+
+    #[test]
+    fn foreground_opt_in() {
+        for cmd in ["start", "dashboard"] {
+            assert!(matches!(
+                Cli::try_parse_from(["runner", cmd, "--foreground"])
+                    .unwrap()
+                    .command,
+                Commands::Start {
+                    foreground: true,
+                    ..
+                } | Commands::Dashboard {
+                    foreground: true,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn dashboard_parse_defaults_and_alias() {
         use clap::Parser;
         for argv in [vec!["runner", "dashboard"], vec!["runner", "ui"]] {
@@ -4903,12 +4987,14 @@ mod tests {
                 Commands::Dashboard {
                     listen,
                     port,
+                    foreground,
                     no_open,
                     token,
                     allow_insecure_remote,
                 } => {
                     assert_eq!(listen, "127.0.0.1:8080");
                     assert_eq!(port, None);
+                    assert!(!foreground);
                     assert!(!no_open);
                     assert_eq!(token, None);
                     assert!(!allow_insecure_remote);
@@ -4932,12 +5018,14 @@ mod tests {
             Commands::Dashboard {
                 listen,
                 port,
+                foreground,
                 no_open,
                 token,
                 allow_insecure_remote,
             } => {
                 assert_eq!(listen, "127.0.0.1:9000");
                 assert_eq!(port, Some(9001));
+                assert!(!foreground);
                 assert!(no_open);
                 assert_eq!(token.as_deref(), Some("secret"));
                 assert!(!allow_insecure_remote);

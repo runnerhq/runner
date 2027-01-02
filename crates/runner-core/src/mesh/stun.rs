@@ -589,10 +589,20 @@ pub async fn resolve_stun_servers_filtered(
     filter: &StunCandidateFilter,
     allowlist: &[String],
 ) -> Vec<SocketAddr> {
+    resolve_stun_candidates(servers, filter, allowlist, true).await
+}
+
+/// Doctor summarizes failures in its NAT check instead of logging each endpoint.
+pub async fn resolve_stun_candidates(
+    servers: &[String],
+    filter: &StunCandidateFilter,
+    allowlist: &[String],
+    verbose: bool,
+) -> Vec<SocketAddr> {
     let mut resolved = Vec::new();
     for server in servers {
         if let Ok(addr) = server.parse::<SocketAddr>() {
-            push_filtered(&mut resolved, addr, filter, allowlist);
+            push_filtered(&mut resolved, addr, filter, allowlist, verbose);
             continue;
         }
         match tokio::net::lookup_host(server.as_str()).await {
@@ -600,12 +610,13 @@ pub async fn resolve_stun_servers_filtered(
                 let mut any = false;
                 for addr in addrs {
                     any = true;
-                    push_filtered(&mut resolved, addr, filter, allowlist);
+                    push_filtered(&mut resolved, addr, filter, allowlist, verbose);
                 }
-                if !any {
+                if verbose && !any {
                     eprintln!("runner: STUN server {server} resolved to nothing; skipped");
                 }
             }
+            Err(_) if !verbose => (),
             Err(e) => eprintln!("runner: STUN server {server} unresolvable ({e}); skipped"),
         }
     }
@@ -617,13 +628,14 @@ fn push_filtered(
     addr: SocketAddr,
     filter: &StunCandidateFilter,
     allowlist: &[String],
+    verbose: bool,
 ) {
     if filter.allows_addr_or_allowlist(addr, allowlist) {
         let canon = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
         if !out.contains(&canon) {
             out.push(canon);
         }
-    } else {
+    } else if verbose {
         eprintln!("runner: STUN server {addr} blocked by SSRF filter; skipped");
     }
 }

@@ -771,19 +771,19 @@ fn validate_hook_args(spec_path: &Path, args: &[String]) -> Result<(), String> {
                         .get(index + 1)
                         .ok_or_else(|| err("chmod hook flag without a value"))?;
                     if token == "--mode" {
-                        validate_hook_octal_mode(value).map_err(&err)?;
+                        validate_hook_octal_mode(value).map_err(err)?;
                     } else {
-                        validate_hook_path_token(value).map_err(&err)?;
+                        validate_hook_path_token(value).map_err(err)?;
                     }
                     index += 2;
                 } else if let Some(mode) = token.strip_prefix("--mode=") {
-                    validate_hook_octal_mode(mode).map_err(&err)?;
+                    validate_hook_octal_mode(mode).map_err(err)?;
                     index += 1;
                 } else if let Some(path) = token.strip_prefix("--path=") {
-                    validate_hook_path_token(path).map_err(&err)?;
+                    validate_hook_path_token(path).map_err(err)?;
                     index += 1;
                 } else {
-                    validate_hook_path_token(token).map_err(&err)?;
+                    validate_hook_path_token(token).map_err(err)?;
                     index += 1;
                 }
             }
@@ -808,7 +808,7 @@ fn validate_hook_args(spec_path: &Path, args: &[String]) -> Result<(), String> {
                     "enable-cuda-compat hook takes a driver version or nothing",
                 ));
             };
-            validate_hook_driver_version(version).map_err(&err)
+            validate_hook_driver_version(version).map_err(err)
         }
         _ => Err(err("unknown hook subcommand")),
     }

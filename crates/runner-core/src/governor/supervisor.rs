@@ -1974,7 +1974,7 @@ async fn run_supervisor_inner(
     let writable = match slice.ensure_baseline() {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("runner: cgroup slice unavailable ({e}); running poll-only");
+            eprintln!("runner: cgroup slice unavailable ({e}). Poll-only mode works normally.");
             false
         }
     };

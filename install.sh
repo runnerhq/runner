@@ -6,7 +6,7 @@
 #   ./install.sh --help       show help
 set -eu
 
-VERSION="2.33.0"
+VERSION="2.34.0"
 MIN_KERNEL_MAJOR=5
 MIN_KERNEL_MINOR=8
 
@@ -273,7 +273,7 @@ if [ "$MODE" = "system" ]; then
     CONF_FILE="$CONF_DIR/config.toml"
     ENV_FILE="$CONF_DIR/env"
     UNIT_FILE="/etc/systemd/system/runner.service"
-    EXEC_START="/usr/local/bin/runner start"
+    EXEC_START="/usr/local/bin/runner start --foreground"
     ENV_LINE="EnvironmentFile=-/etc/runner/env"
     PATH_LINE='Environment="PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin"'
     WANTED_BY="multi-user.target"
@@ -285,7 +285,7 @@ else
     CONF_FILE="$CONF_DIR/config.toml"
     ENV_FILE="$CONF_DIR/env"
     UNIT_FILE="$HOME_DIR/.config/systemd/user/runner.service"
-    EXEC_START="%h/.local/bin/runner start"
+    EXEC_START="%h/.local/bin/runner start --foreground"
     ENV_LINE="EnvironmentFile=-%h/.config/runner/env"
     PATH_LINE='Environment="PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"'
     WANTED_BY="default.target"
@@ -371,6 +371,7 @@ if [ "$OS" = "Darwin" ]; then
   <array>
     <string>$BIN_DST</string>
     <string>start</string>
+    <string>--foreground</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

@@ -722,12 +722,16 @@ impl Pump {
             Cmd::DiscoverStun { server, reply } => {
                 let txid = random_txid();
                 let request = build_binding_request(&txid);
+                // Return send failures to the discovery caller for aggregation.
+                if let Err(error) = self.socket.send_to(&request, server).await {
+                    let _ = reply.send(Err(error.to_string()));
+                    return;
+                }
                 self.stun_pending.push(StunPending {
                     txid,
                     reply: Some(reply),
                     deadline: Instant::now() + STUN_PENDING_TTL,
                 });
-                self.transmit(Endpoint::Udp(server), &request).await;
             }
             Cmd::ProbeCandidate {
                 node_id,

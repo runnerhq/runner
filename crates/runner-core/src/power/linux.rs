@@ -295,7 +295,9 @@ pub fn spawn(tx: tokio::sync::broadcast::Sender<crate::power::PowerEvent>) -> bo
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            eprintln!("[runner] power watcher disabled: {helper} not available");
+            eprintln!(
+                "[runner] {helper} unavailable. Power monitoring works normally in poll-only mode."
+            );
             return false;
         }
     }
@@ -337,7 +339,9 @@ async fn monitor_loop(tx: tokio::sync::broadcast::Sender<crate::power::PowerEven
     {
         Ok(child) => child,
         Err(e) => {
-            eprintln!("[runner] power watcher: gdbus monitor failed ({e}); disabled");
+            eprintln!(
+                "[runner] power watcher: gdbus unavailable ({e}). Poll-only mode works normally."
+            );
             return;
         }
     };

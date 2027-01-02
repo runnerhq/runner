@@ -228,8 +228,14 @@ async fn cloud_stats() -> (Option<usize>, Option<f64>) {
 /// Embedded fleet dashboard (single file, zero external assets).
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
-async fn dashboard() -> impl IntoResponse {
-    Html(DASHBOARD_HTML)
+async fn dashboard(State(state): State<AppState>) -> impl IntoResponse {
+    // Only alter markup outside the CSP-hashed blocks.
+    if state.oidc.is_some() && state.entitlements.sso {
+        Html(DASHBOARD_HTML.replace(r#"href="/auth/login" hidden"#, r#"href="/auth/login""#))
+            .into_response()
+    } else {
+        Html(DASHBOARD_HTML).into_response()
+    }
 }
 
 /// Inline `<script>` and `<style>` bodies, exact bytes between the tags.

@@ -151,15 +151,27 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport, String> {
         .map_err(|e| format!("create {}: {e}", opts.cache_dir.display()))?;
 
     let token_present = TokenStore::new(opts.env_path.clone()).has_token(ProviderSlot::Github);
-    let mut next_steps = Vec::new();
+    let mut next_steps = vec![
+        "runner start  # launch the coordinator".to_string(),
+        "runner dashboard  # open the local console".to_string(),
+        "runner exec --help".to_string(),
+        "runner machine --help".to_string(),
+    ];
     if token_present {
         next_steps.push("runner auth status  # verify stored credentials".to_string());
     } else {
-        next_steps.push("runner auth github --token <T>  # store a GitHub token".to_string());
+        next_steps.push("runner auth github --token <T>  # optional GitHub CI setup".to_string());
     }
     next_steps.push("runner service install  # run the daemon under systemd".to_string());
     next_steps.push("runner doctor  # verify host readiness".to_string());
-    next_steps.push("runner start  # launch the coordinator".to_string());
+    if let Some(home) = std::env::var_os("HOME") {
+        let bin = std::path::PathBuf::from(home).join(".local/bin");
+        if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|p| p == bin) {
+            next_steps.push(
+                r#"Add ~/.local/bin to PATH: export PATH="$HOME/.local/bin:$PATH""#.to_string(),
+            );
+        }
+    }
 
     Ok(InitReport {
         config_path: opts.config_path.clone(),

@@ -260,7 +260,7 @@ runner init --org=my-org --repo=my-org/my-repo --token=ghp_...
 
 # 4. Start the daemon
 systemctl --user enable --now runner
-# ... or in the foreground:
+# ... or launch it directly in the background:
 runner start
 
 # 5. Verify host telemetry
@@ -395,6 +395,17 @@ commit. Existing hooks are backed up to `pre-commit.bak` and
 restored by `runner hook uninstall`.
 
 ### Web control plane dashboard
+
+Run `runner dashboard` to open the local console. The printed link contains
+a bearer token in its URL fragment. Keep it private. Use `--no-open` to
+skip the browser launch.
+
+`runner start` and `runner dashboard` run in the background by default.
+Each prints its PID and log path. Use `runner stop` for the coordinator
+and the dashboard’s printed stop command for the console. For systemd,
+launchd, or another supervisor, add `--foreground` to either command.
+
+For the enterprise server, run the following command.
 
 ```bash
 runner server --listen 127.0.0.1:8080

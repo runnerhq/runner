@@ -1724,13 +1724,13 @@ fn nat_verdict(facts: &NatFacts) -> Check {
         }
         (Some(addr), None) => Check::pass("nat", format!("reflexive {addr}")),
         (None, _) => match &facts.error {
-            Some(error) => Check::warn(
+            Some(_) => Check::warn(
                 "nat",
-                format!("STUN silent ({error}); WAN peers route via observed source only"),
+                "STUN unavailable. WAN peers route via observed source only".to_string(),
             ),
             None => Check::warn(
                 "nat",
-                "STUN disabled or unresolvable; WAN peers route via observed source only".to_string(),
+                "STUN disabled or no usable IPv4 endpoints; WAN peers route via observed source only".to_string(),
             ),
         },
     }
@@ -1741,17 +1741,20 @@ fn nat_verdict(facts: &NatFacts) -> Check {
 /// symmetric — the mesh degrades gracefully in all three cases.
 async fn check_nat(config: &runner_core::config::RunnerConfig) -> Check {
     use runner_core::mesh::stun::{
-        discover_via_transport, local_addr_for, resolve_stun_servers_filtered, stun_servers,
+        discover_via_transport, local_addr_for, resolve_stun_candidates, stun_servers,
         StunCandidateFilter,
     };
     use runner_core::mesh::transport::{PeerTransport, TransportConfig};
 
-    let servers = resolve_stun_servers_filtered(
+    let mut servers = resolve_stun_candidates(
         &stun_servers(&config.mesh),
         &StunCandidateFilter::default(),
         &config.mesh.stun_allowlist,
+        false,
     )
     .await;
+    // The local probe binds an IPv4 socket.
+    servers.retain(std::net::SocketAddr::is_ipv4);
     if servers.is_empty() {
         return nat_verdict(&NatFacts {
             reflexive: None,

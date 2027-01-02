@@ -1037,8 +1037,8 @@ pub fn parse_volume_spec(spec: &str) -> Result<OciVolume, String> {
         ("", spec)
     };
     let mut parts = rest.split(':');
-    let host = parts.next().ok_or_else(&invalid)?;
-    let container = parts.next().ok_or_else(&invalid)?;
+    let host = parts.next().ok_or_else(invalid)?;
+    let container = parts.next().ok_or_else(invalid)?;
     let opts = parts.next().unwrap_or("rw");
     if parts.next().is_some() {
         return Err(invalid());

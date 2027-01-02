@@ -51,6 +51,12 @@ pub fn fallback_pid_path() -> Option<PathBuf> {
 /// Pick the privileged path when its parent is writable, else the fallback.
 #[cfg(not(windows))]
 pub fn resolve_pid_path() -> PathBuf {
+    // A user-scoped IPC override must not share the system daemon's PID.
+    if std::env::var("RUNNER_SOCK").is_ok_and(|s| !s.trim().is_empty()) {
+        if let Some(path) = fallback_pid_path() {
+            return path;
+        }
+    }
     let primary = PathBuf::from(PID_PATH);
     if let Some(parent) = primary.parent() {
         if std::fs::create_dir_all(parent).is_ok() && write_probe_succeeds(parent) {

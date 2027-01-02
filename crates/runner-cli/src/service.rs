@@ -183,7 +183,7 @@ fn systemctl_checked(args: &[&str]) -> Result<()> {
 pub fn install() -> Result<()> {
     let unit_path = user_unit_path().context("no HOME for service unit path")?;
     let exec = current_binary_path()?;
-    write_unit_file_at(&unit_path, &format!("{exec} start"))?;
+    write_unit_file_at(&unit_path, &format!("{exec} start --foreground"))?;
     println!("wrote {}", unit_path.display());
     systemctl_checked(&["daemon-reload"])?;
     systemctl_checked(&["enable", "runner"])?;

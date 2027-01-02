@@ -3,15 +3,15 @@
 .SYNOPSIS
   Installs the runner Windows Tier-3 binary (no admin required).
 .PARAMETER Version
-  Release tag (`vX.Y.Z` or `X.Y.Z`). Empty installs the pinned v2.33.0 release.
+  Release tag (`vX.Y.Z` or `X.Y.Z`). Empty installs the pinned v2.34.0 release.
 .EXAMPLE
-  .\install.ps1 -Version v2.33.0
+  .\install.ps1 -Version v2.34.0
 #>
-param([string]$Version = "2.33.0")
+param([string]$Version = "2.34.0")
 $ErrorActionPreference = 'Stop'
 $repo = 'runnerhq/runner'
 if ([string]::IsNullOrWhiteSpace($Version)) {
-  $Version = "2.33.0"
+  $Version = "2.34.0"
 }
 $normalized = $Version.Trim()
 if ($normalized -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+$') {

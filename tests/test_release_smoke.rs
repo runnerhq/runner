@@ -229,7 +229,10 @@ fn manifest_versions_agree() {
 fn windows_installer_accepts_a_semver_override() {
     let script = read("install.ps1");
     assert!(
-        script.contains("param([string]$Version = \"2.33.0\")"),
+        script.contains(&format!(
+            "param([string]$Version = \"{}\")",
+            workspace_version(&read("Cargo.toml"))
+        )),
         "install.ps1 must accept -Version and pin the release"
     );
     assert!(
