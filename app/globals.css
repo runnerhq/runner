@@ -952,6 +952,107 @@ th {
     padding-inline: 12px;
   }
 }
+.resource {
+  min-width: 0;
+  max-width: 100%;
+}
+.resource * {
+  min-width: 0;
+}
+.resource :is(button, input, select, a, div, ul, dl) {
+  max-width: 100%;
+}
+.resource button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.resource td button {
+  font-size: 14px;
+  padding: 8px 12px;
+  min-height: 40px;
+}
+.resource td .stack {
+  gap: 10px;
+}
+.resource select {
+  appearance: auto;
+}
+.filters,
+.facts {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 18px;
+}
+.facts div {
+  padding: 16px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.facts dt {
+  font-size: 15px;
+  color: var(--muted);
+}
+.facts dd {
+  font-weight: 600;
+}
+.view-links {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  border-bottom: 1px solid var(--rule);
+  column-gap: 20px;
+}
+.view-links a {
+  color: var(--muted);
+  text-decoration: none;
+  padding-block: 12px;
+  font-size: 16px;
+  border-bottom: 2px solid transparent;
+}
+.view-links a[aria-current],
+.view-links a:hover {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.live-display {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--black);
+  border-radius: 10px;
+}
+.live-display[hidden] {
+  display: none;
+}
+.pty {
+  width: 100%;
+  height: clamp(280px, 48vh, 600px);
+  padding: 12px;
+  background: var(--black);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.pty .xterm textarea {
+  width: 1px;
+  padding: 0;
+  border: none;
+}
+.resource .xterm div {
+  max-width: none;
+}
+.resource .xterm {
+  height: 100%;
+}
+.resource .xterm-viewport {
+  overflow-x: hidden;
+}
+.resource .xterm-screen {
+  overflow-wrap: normal;
+}
+.resource .notice {
+  color: var(--muted);
+}
 @media print {
   header,
   nav,

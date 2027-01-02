@@ -1,4 +1,24 @@
 import { z } from "zod";
+import { stringify, LosslessNumber } from "lossless-json";
+import {
+  machine,
+  group,
+  snapshot,
+  arbitration,
+  tree,
+  openPty,
+  openScreen,
+  integer,
+  type ScreenInput,
+  decode,
+} from "./machine-protocol";
+export type {
+  Machine,
+  ScreenInput,
+  Frame,
+  NodeInfo,
+  Lease,
+} from "./machine-protocol";
 const str = z.string(),
   num = z.number(),
   flag = z.boolean(),
@@ -45,6 +65,9 @@ const device = z.object({
   runner_id: id,
   hostname: str,
   capacity: num,
+  free_bytes: integer.nullish(),
+  cache_bytes: integer.nullish(),
+  snapshot_bytes: integer.nullish(),
   active_jobs: num.optional(),
   last_heartbeat_secs_ago: num.optional(),
   last_seen: text,
@@ -166,7 +189,7 @@ async function request<T>(
   try {
     const r = await fetch(base + path, {
       method: body ? "POST" : "GET",
-      body: body ? JSON.stringify(body) : undefined,
+      body: body ? stringify(body) : undefined,
       headers: body ? { "Content-Type": "application/json" } : undefined,
       credentials: "include",
       cache: "no-store",
@@ -195,8 +218,15 @@ async function request<T>(
     )
       return { state: "not_connected" };
     if (!r.ok) return { state: "error" };
-    const data = r.status === 204 ? undefined : await r.json();
-    if (data?.error || data?.ok === false) return { state: "error" };
+    const data = r.status === 204 ? undefined : decode(await r.text());
+    if (
+      data &&
+      typeof data === "object" &&
+      (("error" in data && data.error) ||
+        ("ok" in data && data.ok === false) ||
+        ("applied" in data && data.applied === false))
+    )
+      return { state: "error" };
     const value = schema.parse(data);
     if (Array.isArray(value) && !value.length) return { state: "empty" };
     return { state: "ready", data: value };
@@ -222,7 +252,74 @@ const part = (s: string) => encodeURIComponent(id.parse(s));
 function unavailable<T = void>(..._args: unknown[]): Promise<Result<T>> {
   return Promise.resolve({ state: "not_connected" });
 }
+const pathFor = (name: string) => `machines/${part(name)}/`;
+const metrics = z.object({
+  swarms: z.array(group).nullish(),
+  oci_cache: z.object({ size_bytes: integer }).nullish(),
+});
+let latest: z.infer<typeof metrics> | undefined;
 export const api = {
+  machines: () =>
+    request("machines", z.array(machine), undefined, "Viewer", "Team"),
+  control: (name: string, action: "stop" | "remove") =>
+    post(pathFor(name) + "control", { action }, "Operator", "Team"),
+  ptyStream: (name: string, options: Parameters<typeof openPty>[1]) =>
+    openPty(base + pathFor(name), options),
+  screenStream: (name: string, options: Parameters<typeof openScreen>[1]) =>
+    openScreen(base + pathFor(name), options),
+  ptyInput: (name: string, session_id: string, data: string) =>
+    post(pathFor(name) + "pty/input", { session_id, data }, "Operator", "Team"),
+  resize: (name: string, session_id: string, cols: number, rows: number) =>
+    post(
+      pathFor(name) + "pty/resize",
+      { session_id, cols, rows },
+      "Operator",
+      "Team",
+    ),
+  takeover: (name: string, session_id: string, release: boolean) =>
+    post(
+      pathFor(name) + "pty/" + (release ? "handoff" : "takeover"),
+      { session_id },
+      "Operator",
+      "Team",
+    ),
+  elements: (name: string) =>
+    request(pathFor(name) + "a11y", tree, undefined, "Operator", "Team"),
+  arbitration: (name: string, action?: "acquire" | "hand_back") =>
+    request(
+      pathFor(name) + "arbitration",
+      arbitration,
+      action ? { action, actor_kind: "human", ttl_secs: 60 } : undefined,
+      "Operator",
+      "Team",
+    ),
+  input: (name: string, generation: string, action: ScreenInput) =>
+    post(
+      pathFor(name) + "input",
+      {
+        generation: new LosslessNumber(integer.parse(generation)),
+        actor_kind: "human",
+        action,
+      },
+      "Operator",
+      "Team",
+    ),
+  async listTaskGroups(): Promise<Result<z.infer<typeof group>[]>> {
+    const groups = latest?.swarms;
+    return !groups
+      ? { state: "not_connected" }
+      : groups.length
+        ? { state: "ready", data: groups }
+        : { state: "empty" };
+  },
+  async cacheSize(): Promise<Result<string>> {
+    const bytes = latest?.oci_cache?.size_bytes;
+    return bytes ? { state: "ready", data: bytes } : { state: "not_connected" };
+  },
+  snapshots: () =>
+    request("snapshots", z.array(snapshot), undefined, "Viewer", "Team"),
+  snapshotAction: (key: string, action: "restore" | "delete") =>
+    post(`snapshots/${part(key)}/${action}`, {}, "Operator", "Team"),
   whoami: () => request("whoami", identity),
   logout: () => {
     live?.close();
@@ -272,11 +369,17 @@ export const api = {
     }));
     source.onopen = () => update("Connected");
     source.onerror = () => {
+      latest = undefined;
       update(source.readyState === 2 ? "Disconnected" : "Reconnecting");
       refresh();
     };
     let last = 0;
-    source.onmessage = () => {
+    source.onmessage = (e) => {
+      try {
+        latest = metrics.parse(decode(e.data));
+      } catch {
+        latest = undefined;
+      }
       if (Date.now() - last > 10000) {
         last = Date.now();
         refresh();
@@ -284,7 +387,10 @@ export const api = {
     };
     for (const event of ["expired", "session_expired", "unauthenticated"])
       source.addEventListener(event, expired);
-    return () => source.close();
+    return () => {
+      latest = undefined;
+      source.close();
+    };
   },
   fleet: () =>
     request(
@@ -341,7 +447,7 @@ export const api = {
       "Admin",
       "Team",
     ),
-  prune: () => post("cache/prune", { dry_run: false }, "Admin", "Team"),
+  prune: () => post("cache/prune", { dry_run: false }, "Operator", "Team"),
   tenants: () =>
     request(
       "tenants",
@@ -362,14 +468,20 @@ export const api = {
         enabled: flag,
         local_role: str,
         node_id: id,
-        term: z.int(),
+        term: integer,
         holder_id: text,
       }),
     ),
-  promote: (candidate_id: string, expected_term: number) =>
-    post("ha/promote", { candidate_id, expected_term }),
-  stepDown: (holder_id: string, expected_term: number) =>
-    post("ha/step-down", { holder_id, expected_term }),
+  promote: (candidate_id: string, expected_term: string) =>
+    post("ha/promote", {
+      candidate_id,
+      expected_term: new LosslessNumber(integer.parse(expected_term)),
+    }),
+  stepDown: (holder_id: string, expected_term: string) =>
+    post("ha/step-down", {
+      holder_id,
+      expected_term: new LosslessNumber(integer.parse(expected_term)),
+    }),
   login: (email: string, password: string) => unavailable(email, password),
   register: (fields: {
     name: string;

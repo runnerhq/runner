@@ -2,7 +2,7 @@
 title: Security and isolation
 status: published
 ---
-Use a dedicated computer for untrusted jobs. A temporary workspace separates files, but running a normal process does not protect everything that account can access.
+Keep builds, automated tests, sandboxed terminals and parallel assistant tasks separate from personal files. A live browser or desktop session can reveal private content through the screen and readable elements. Review permissions before handing control to an assistant. Use a dedicated computer for untrusted jobs. A temporary workspace separates files, but running a normal process does not protect everything that account can access.
 
 ## Choose the right boundary
 

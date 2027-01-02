@@ -6,6 +6,8 @@ import { denial, pages, title, permissions } from "@/lib/access";
 import { Brand, Theme } from "./site";
 import { State, Data, Action, Gate } from "./ui";
 import { Devices, Runs, Details } from "./work";
+import { Machines } from "./machines";
+import { Views, Storage, Groups } from "./resources";
 import { Administration } from "./administration";
 import { Billing } from "./billing";
 export function ConsoleLayout({ path }: { path: string }) {
@@ -49,7 +51,9 @@ function Shell({ user, path }: { user: User; path: string }) {
   useEffect(
     () =>
       api.stream(set, () => {
-        void mutate(() => true);
+        void mutate("groups", api.listTaskGroups(), { revalidate: false });
+        void mutate("cache-size", api.cacheSize(), { revalidate: false });
+        void mutate((key) => key !== "groups" && key !== "cache-size");
       }),
     [mutate, generation],
   );
@@ -64,11 +68,15 @@ function Shell({ user, path }: { user: User; path: string }) {
       <main className="wrap console">
         <nav aria-label="Workspace">
           {Object.entries(pages)
-            .slice(0, 8)
+            .slice(0, 9)
             .map(([url, name]) => (
               <a
                 href={"/" + url}
-                aria-current={url === path ? "page" : undefined}
+                aria-current={
+                  url === path || path.startsWith(url + "/")
+                    ? "page"
+                    : undefined
+                }
                 key={url}
               >
                 {name}
@@ -103,9 +111,21 @@ function Shell({ user, path }: { user: User; path: string }) {
         {path === "dashboard" ? (
           <Dashboard user={user} />
         ) : path === "devices" ? (
-          <Devices user={user} />
+          <Views
+            items={{
+              devices: ["Devices", <Devices user={user} />],
+              storage: ["Storage and snapshots", <Storage user={user} />],
+            }}
+          />
+        ) : path === "machines" || path.startsWith("machines/") ? (
+          <Machines user={user} name={path.split("/")[1]} />
         ) : path === "runs" ? (
-          <Runs />
+          <Views
+            items={{
+              runs: ["Runs", <Runs />],
+              groups: ["Task groups", <Groups user={user} />],
+            }}
+          />
         ) : path.startsWith("runs/") ? (
           <Details id={path.slice(5)} user={user} status={status} />
         ) : /^(billing|invoices)/.test(path) ? (

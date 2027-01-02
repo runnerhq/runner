@@ -12,7 +12,7 @@ Windows can run jobs directly with runner.exe. For Linux jobs, WSL2 is a Linux e
 
 ## Connect a project
 
-Use the repository’s instructions for **runner init** to select your organization and project. Keep credentials private. Run **runner doctor** to check your setup, **runner start** to start accepting work and **runner dashboard** to see local activity. Try a trusted test job and review the result before adding more devices.
+Use the repository’s instructions for **runner init** to select your organization and project. Keep credentials private. Run **runner doctor** to check your setup, **runner start** to start accepting work and **runner dashboard** to see local activity. Try a trusted build or automated test. In [Machines](/machines), open a running workspace for a sandboxed terminal, browser automation or desktop use. Check Screen Elements for readable controls when supported. Use Task groups in [Runs](/runs?tab=groups) to follow parallel tasks.
 
 ## Connect a spare computer or rented server
 

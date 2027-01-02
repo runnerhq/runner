@@ -9,21 +9,24 @@
     "test": "node --test lib/*.test.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "latest",
+    "@tailwindcss/postcss": "^4",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "lossless-json": "^4.3.4",
     "next": "^16.2.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "swr": "^2.3.0",
-    "zod": "^4.0.0",
-    "v0-cms": "latest",
-    "@fontsource-variable/inter": "latest",
     "tailwindcss": "^4",
-    "@tailwindcss/postcss": "^4"
+    "v0-cms": "latest",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
-    "typescript": "^5.9",
     "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "prettier": "^3"
+    "prettier": "^3",
+    "typescript": "^5.9"
   }
 }

@@ -3,11 +3,11 @@ import "./globals.css";
 import { cookies } from "next/headers";
 export const metadata = {
   title: {
-    default: "Runner — Build and test on your own hardware",
+    default: "Runner — Isolated workspaces on your own hardware",
     template: "%s | Runner",
   },
   description:
-    "Run unlimited software builds and tests on computers you already own. Start free with up to five devices.",
+    "Run builds, tests, sandboxed terminals, browsers, desktop apps and parallel tasks on your own computers. Start free with up to five devices.",
 };
 export async function generateViewport() {
   return {

@@ -16,7 +16,7 @@ Use SSH, an encrypted remote connection, to set up a spare PC or a server you re
 
 ## Keep automated work separate
 
-Choose an isolated workspace to keep temporary build files apart from daily work. Use a dedicated machine for code you don’t trust.
+Run assistant groups in parallel in isolated workspaces. Use a sandboxed terminal to investigate a failed test, automate browser checks or take over a desktop app to review the result. Use a dedicated machine for code you don’t trust.
 
 ## Check different systems
 

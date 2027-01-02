@@ -2,6 +2,7 @@ import type { User } from "./api";
 export const pages = {
   dashboard: "Dashboard",
   devices: "Devices",
+  machines: "Machines",
   runs: "Runs",
   "settings/policy": "Policy",
   "settings/integrations": "Integrations",
@@ -15,6 +16,7 @@ export const pages = {
   invoices: "Invoices",
 };
 export function title(path: string) {
+  if (/^machines\/[^/]+$/.test(path)) return "Isolated workspace";
   if (/^runs\/[^/]+$/.test(path)) return "Run details";
   if (/^invoices\/[^/]+$/.test(path)) return "Invoice";
   return Object.hasOwn(pages, path)

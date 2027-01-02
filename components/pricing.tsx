@@ -49,8 +49,11 @@ export function Pricing({ upgrade = false }: { upgrade?: boolean }) {
   return (
     <div className="stack">
       <p>
-        License Runner for computers and servers you already own. Runner charges
-        no per-minute fees. You pay your hardware or cloud provider directly.
+        Every plan includes isolated builds, tests and single-user terminal,
+        browser and desktop access on your own computers and servers. Run
+        automated tasks in parallel. Shared takeover, team roles and takeover
+        audit records require Team or Enterprise. Runner charges no per-minute
+        fees. You pay your hardware or cloud provider directly.
       </p>
       <section className="panel calculator">
         <div className="stack">

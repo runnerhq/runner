@@ -4,7 +4,7 @@ status: published
 ---
 ## Why charge by device?
 
-You supply the computing time. Licensing by computer lets you run more tests without a higher Runner bill for each minute.
+You supply the computing time. Run builds, tests, sandboxed terminals, browser automation, desktop apps and parallel tasks in isolated workspaces without paying Runner by the minute. Single-user access is included on both free plans. Shared takeover, roles and takeover audit records require Team or Enterprise.
 
 ## Do both free plans cover five devices?
 

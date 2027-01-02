@@ -5,7 +5,7 @@ import type { Result } from "@/lib/api";
 export function Offline() {
   return (
     <p className="notice">
-      Backend not connected. This service is not configured.{" "}
+      Not connected. This service is unavailable.{" "}
       <a href="/docs">Read the setup guide</a>.
     </p>
   );
@@ -105,7 +105,10 @@ export function Action({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { result, run, pending } = useAction();
-  const begin = () => (confirm ? dialog.current?.showModal() : run(action));
+  const begin = () => {
+    if (!disabled && !pending)
+      return confirm ? dialog.current?.showModal() : run(action);
+  };
   return (
     <div>
       <button type="button" disabled={disabled || pending} onClick={begin}>
@@ -127,6 +130,7 @@ export function Action({
               <button
                 type="button"
                 className="btn"
+                disabled={disabled || pending}
                 onClick={() => {
                   dialog.current?.close();
                   run(action);

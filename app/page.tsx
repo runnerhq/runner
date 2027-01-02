@@ -7,18 +7,15 @@ export default function Home() {
           <div className="intro">
             <div className="eyebrow font-mono">Bring your own compute</div>
             <h1>
-              Run builds and
+              Isolated
               <br />
-              tests on{" "}
-              <span>
-                your
-                <br />
-                hardware.
-              </span>
+              workspaces on <br />
+              <span>your hardware.</span>
             </h1>
             <p>
-              Turn the computers and servers you already own into a private
-              build and test network. No per-minute fees.
+              Run builds and tests, open sandboxed terminals, and automate
+              browsers and desktops on computers you already own. No per-minute
+              fees.
             </p>
             <div className="row">
               <a className="btn" href="/docs">
@@ -64,8 +61,8 @@ export default function Home() {
               "Choose which projects can use the computer and how much of it they can use.",
             ],
             [
-              "Run your tests",
-              "Runner assigns work to an available device. Follow each job and read the results.",
+              "Run tasks in parallel",
+              "Split work across devices. Follow assistant groups, watch a live screen or take control when needed.",
             ],
           ].map(([title, text], index) => (
             <div key={title}>
