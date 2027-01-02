@@ -6,3 +6,8 @@ MUSE_CLI_PROMPT.md
 *.swp
 *.tmp
 .DS_Store
+.next/
+node_modules/
+.env*
+*.tsbuildinfo
+next-env.d.ts
