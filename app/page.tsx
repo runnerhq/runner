@@ -2,27 +2,44 @@ import { Site } from "@/components/site";
 export default function Home() {
   return (
     <Site home>
-      <section className="sun hero text-center">
-        <div className="wrap">
-          <h1>
-            Run builds and tests
-            <br />
-            <em className="font-serif">on your own hardware.</em>
-          </h1>
-          <p>
-            Runner turns the computers and servers you already own into a
-            private build and test network. No per-minute fees.
-          </p>
-          <div className="row justify-center">
-            <a className="btn" href="/docs">
-              Get started free
-            </a>
-            <a className="btn outline-btn" href="/pricing">
-              View pricing
-            </a>
+      <section className="hero">
+        <div className="wrap landing">
+          <div className="intro">
+            <div className="eyebrow font-mono">Bring your own compute</div>
+            <h1>
+              Run builds and
+              <br />
+              tests on{" "}
+              <span>
+                your
+                <br />
+                hardware.
+              </span>
+            </h1>
+            <p>
+              Turn the computers and servers you already own into a private
+              build and test network. No per-minute fees.
+            </p>
+            <div className="row">
+              <a className="btn" href="/docs">
+                Get started free
+              </a>
+              <a className="btn outline-btn" href="/pricing">
+                View pricing
+              </a>
+            </div>
+            <div className="note">
+              Free for up to 5 devices. No credit card required.
+            </div>
           </div>
-          <div className="note">
-            Free for up to 5 devices. No credit card required.
+          <div className="rack" aria-hidden="true">
+            {[2, 1, 0].map((level) => (
+              <div className={`layer level-${level}`} key={level}>
+                <div className="slab">{level === 0 && <b>Runner</b>}</div>
+                <div className="edge" />
+                <div className="edge vents" />
+              </div>
+            ))}
           </div>
         </div>
       </section>
@@ -50,8 +67,9 @@ export default function Home() {
               "Run your tests",
               "Runner assigns work to an available device. Follow each job and read the results.",
             ],
-          ].map(([title, text]) => (
+          ].map(([title, text], index) => (
             <div key={title}>
+              <span className="eyebrow font-mono">Step {index + 1}</span>
               <h3>{title}</h3>
               <p>{text}</p>
             </div>

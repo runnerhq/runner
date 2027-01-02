@@ -9,11 +9,16 @@ export const metadata = {
   description:
     "Run unlimited software builds and tests on computers you already own. Start free with up to five devices.",
 };
-export const viewport = {
-  themeColor: "#f5c842",
-  width: "device-width",
-  initialScale: 1,
-};
+export async function generateViewport() {
+  return {
+    themeColor:
+      (await cookies()).get("appearance")?.value === "dark"
+        ? "#0c1323"
+        : "#ffffff",
+    width: "device-width",
+    initialScale: 1,
+  };
+}
 export default async function Root({
   children,
 }: {

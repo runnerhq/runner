@@ -1,19 +1,34 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 export const repo = "https://github.com/runnerhq/runner";
 export function Theme() {
+  const [dark, setDark] = useState(false);
+  useEffect(() => {
+    setDark(document.documentElement.dataset.theme === "dark");
+  }, []);
   return (
     <button
+      type="button"
+      role="switch"
+      aria-checked={dark}
+      aria-label="Dark mode"
+      title={dark ? "Switch to light mode" : "Switch to dark mode"}
       className="plain theme"
       onClick={() => {
         const el = document.documentElement;
         const next = el.dataset.theme === "dark" ? "light" : "dark";
         el.dataset.theme = next;
+        setDark(next === "dark");
+        document
+          .querySelector('meta[name="theme-color"]')
+          ?.setAttribute("content", getComputedStyle(el).backgroundColor);
         document.cookie = `appearance=${next}; Path=/; Max-Age=31536000; SameSite=Lax`;
       }}
     >
-      <span>Dark mode</span>
-      <span>Light mode</span>
+      <span className="track" aria-hidden="true">
+        <i className="day" />
+        <i className="night" />
+      </span>
     </button>
   );
 }
